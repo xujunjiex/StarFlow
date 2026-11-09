@@ -53,14 +53,13 @@ class SolidFillEraser : BubbleEraser {
         if (abs(request.angle) > 0.5f) return false
         if (target.isRecycled) return false
 
-        val container = containerOf(request, spaceW, spaceH) ?: return false
-        val left = (container.left * scale).toInt().coerceIn(0, target.width - 1)
-        val top = (container.top * scale).toInt().coerceIn(0, target.height - 1)
-        val right = (container.right * scale).toInt().coerceIn(left + 1, target.width)
-        val bottom = (container.bottom * scale).toInt().coerceIn(top + 1, target.height)
-        val w = right - left
-        val h = bottom - top
-        if (w < 4 || h < 4) return false
+        val container = EraseGeometry.containerOf(request, spaceW, spaceH) ?: return false
+        val region = EraseGeometry.toPixelRegion(container, scale, target.width, target.height)
+            ?: return false
+        val left = region.left
+        val top = region.top
+        val w = region.width
+        val h = region.height
 
         val pixels = IntArray(w * h)
         target.getPixels(pixels, 0, w, left, top, w, h)
@@ -130,31 +129,6 @@ class SolidFillEraser : BubbleEraser {
         }
         val n = brighter.size
         return (0xFF shl 24) or ((r / n).toInt() shl 16) or ((g / n).toInt() shl 8) or (b / n).toInt()
-    }
-
-    /** 容器：优先气泡框并集；没有就文字框按短边 8% 外扩（至少 8px），并夹在坐标空间内。 */
-    private fun containerOf(request: EraseRequest, spaceW: Int, spaceH: Int): Rect? {
-        val source = if (request.balloonRects.isNotEmpty()) {
-            Rect(
-                request.balloonRects.minOf { it.left },
-                request.balloonRects.minOf { it.top },
-                request.balloonRects.maxOf { it.right },
-                request.balloonRects.maxOf { it.bottom }
-            )
-        } else {
-            val pad = max(8, (min(request.rect.width(), request.rect.height()) * 0.08f).toInt())
-            Rect(
-                request.rect.left - pad,
-                request.rect.top - pad,
-                request.rect.right + pad,
-                request.rect.bottom + pad
-            )
-        }
-        val l = source.left.coerceIn(0, max(0, spaceW - 1))
-        val t = source.top.coerceIn(0, max(0, spaceH - 1))
-        val r = source.right.coerceIn(l + 1, spaceW)
-        val b = source.bottom.coerceIn(t + 1, spaceH)
-        return if (r - l < 4 || b - t < 4) null else Rect(l, t, r, b)
     }
 
     /** 掩膜内近白像素占比 ≥60% 才算"白气泡"（阈值与竞品 SolidFillErasure 的同名常量一致）。 */

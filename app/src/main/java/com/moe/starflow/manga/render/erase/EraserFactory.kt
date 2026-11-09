@@ -21,7 +21,7 @@ object EraserFactory {
 
     fun fromMode(mode: Int): BubbleEraser? = when (mode) {
         MODE_SOLID -> SolidFillEraser()
-        // 精细档在下一步接入；未接入前按「关」处理，绝不悄悄换成快速档
+        MODE_MASK -> OtsuMaskEraser()
         else -> null
     }
 }
