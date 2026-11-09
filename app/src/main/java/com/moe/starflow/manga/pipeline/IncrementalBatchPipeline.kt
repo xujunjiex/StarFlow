@@ -689,6 +689,7 @@ class IncrementalBatchPipeline(
         centerY = centerY,
         fromCache = fromCache,
         isInMemoryCache = isInMemoryCache,
+        balloonRect = balloonRect,
     )
 
     /** TextRegionGroup → TextBlockInfo（原两条 PP 路线 `recognizeBatch` 末尾的映射，逐字保留）。 */

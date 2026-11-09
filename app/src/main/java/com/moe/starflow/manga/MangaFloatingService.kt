@@ -2829,6 +2829,7 @@ class MangaFloatingService : LifecycleService() {
                         angle = b.angle,
                         centerX = b.centerX,
                         centerY = b.centerY,
+                        balloonRect = b.balloonRect,
                     )
                 }
                 renderAndShowMergedOverlay(bitmap, ocrBubbles)

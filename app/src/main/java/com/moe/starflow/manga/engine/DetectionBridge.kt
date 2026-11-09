@@ -349,20 +349,6 @@ object DetectionBridge {
     }
 
     /**
-     * 计算 containment：inner 有多少比例被 outer 包含。
-     * 返回值 1.0 表示 inner 完全在 outer 内部。
-     */
-    private fun calcContainment(outer: Rect, inner: Rect): Float {
-        val interLeft = maxOf(outer.left, inner.left)
-        val interTop = maxOf(outer.top, inner.top)
-        val interRight = minOf(outer.right, inner.right)
-        val interBottom = minOf(outer.bottom, inner.bottom)
-        val interArea = maxOf(0, interRight - interLeft) * maxOf(0, interBottom - interTop).toFloat()
-        val innerArea = (inner.right - inner.left) * (inner.bottom - inner.top).toFloat()
-        return if (innerArea > 0) interArea / innerArea else 0f
-    }
-
-    /**
      * 判断是否是纯符号模式（如 ". . . " 或 "· · ·"）
      */
     private fun isDotOnlyPattern(text: String): Boolean {
@@ -429,6 +415,8 @@ object DetectionBridge {
             // - text_free(蓝色, classId=2): keepTextFree 时保留，否则丢弃
             // - bubble(红色, classId=0): 压缩15%后保留（减轻OCR压力）
             val greenBubbles = allBubbles.filter { it.classId == 1 || (keepTextFree && it.classId == 2) }
+            // 气泡外框（未压缩）：擦除要用完整轮廓，压缩版只用于 OCR 裁剪
+            val balloonRects = allBubbles.filter { it.classId == 0 }.map { it.rect }
             val redBubbles = allBubbles.filter { it.classId == 0 }.map { bubble ->
                 // 压缩15%，去除气泡外框多余的边距
                 val cx = (bubble.rect.left + bubble.rect.right) / 2
@@ -447,7 +435,7 @@ object DetectionBridge {
             val dedupedBubbles = greenBubbles.toMutableList()
             for (red in redBubbles) {
                 // 红色完全包裹绿色时丢弃红色（绿色面积90%以上在红色内部）
-                val fullyContained = greenBubbles.any { green -> calcContainment(red.rect, green.rect) > 0.9f }
+                val fullyContained = greenBubbles.any { green -> BalloonMatcher.containment(red.rect, green.rect) > 0.9f }
                 if (!fullyContained) {
                     dedupedBubbles.add(red)
                 }
@@ -483,7 +471,8 @@ object DetectionBridge {
                         text = text,
                         boundingBox = rect,
                         cornerPoints = null,
-                        isVertical = isVertical
+                        isVertical = isVertical,
+                        balloonRect = BalloonMatcher.match(rect, balloonRects)
                     ))
                     LogCollector.d(TAG, "RT-DETR-V2(MangaOcr) [$i]: rect=$rect, class=${sortedBubbles[i].classId}, text='$text', isVertical=$isVertical(设置=$resolvedRt)")
                 }
@@ -532,6 +521,8 @@ object DetectionBridge {
         // - text_free(classId=2): keepTextFree 时保留，否则丢弃
         // - bubble(classId=0): 压缩 15% 后保留
         val greenBubbles = allBubbles.filter { it.classId == 1 || (keepTextFree && it.classId == 2) }
+        // 气泡外框（未压缩）：擦除要用完整轮廓，压缩版只用于 OCR 裁剪
+        val balloonRects = allBubbles.filter { it.classId == 0 }.map { it.rect }
         val redBubbles = allBubbles.filter { it.classId == 0 }.map { bubble ->
             val cx = (bubble.rect.left + bubble.rect.right) / 2
             val cy = (bubble.rect.top + bubble.rect.bottom) / 2
@@ -548,7 +539,7 @@ object DetectionBridge {
         // Step 3: 去重
         val dedupedBubbles = greenBubbles.toMutableList()
         for (red in redBubbles) {
-            val fullyContained = greenBubbles.any { green -> calcContainment(red.rect, green.rect) > 0.9f }
+            val fullyContained = greenBubbles.any { green -> BalloonMatcher.containment(red.rect, green.rect) > 0.9f }
             if (!fullyContained) {
                 dedupedBubbles.add(red)
             }
@@ -578,7 +569,8 @@ object DetectionBridge {
                         croppedBitmap = crop,
                         rect = bubble.rect,
                         classId = bubble.classId,
-                        confidence = bubble.confidence
+                        confidence = bubble.confidence,
+                        balloonRect = BalloonMatcher.match(bubble.rect, balloonRects)
                     ))
                 } catch (e: Throwable) {
                     if (!crop.isRecycled) crop.recycle()
@@ -627,7 +619,8 @@ object DetectionBridge {
                         text = text,
                         boundingBox = bubble.rect,
                         cornerPoints = null,
-                        isVertical = isVertical
+                        isVertical = isVertical,
+                        balloonRect = bubble.balloonRect
                     ))
                     LogCollector.d(TAG, "recognizeCroppedBubbles(MangaOcr) [$i]: rect=${bubble.rect}, text='$text', isVertical=$isVertical(设置=$rtDirection)")
                 }
@@ -674,7 +667,8 @@ object DetectionBridge {
                         text = trimmed,
                         boundingBox = bubble.rect,
                         cornerPoints = null,
-                        isVertical = isVertical
+                        isVertical = isVertical,
+                        balloonRect = bubble.balloonRect
                     )))
                     LogCollector.d(TAG, "recognizeCroppedBubblesStreaming(MangaOcr) [$i]: rect=${bubble.rect}, text='$trimmed', isVertical=$isVertical(设置=$rtDirection)")
                 }
@@ -724,7 +718,7 @@ object DetectionBridge {
         }
         val finalRegions = greenBubbles.map { it.rect }.toMutableList()
         for (red in redBubbles) {
-            val fullyContained = greenBubbles.any { green -> calcContainment(red.rect, green.rect) > 0.9f }
+            val fullyContained = greenBubbles.any { green -> BalloonMatcher.containment(red.rect, green.rect) > 0.9f }
             if (!fullyContained) {
                 finalRegions.add(red.rect)
             }
@@ -841,7 +835,8 @@ object DetectionBridge {
                 direction = direction,
                 angle = block.angle,
                 centerX = block.centerX,
-                centerY = block.centerY
+                centerY = block.centerY,
+                balloonRect = block.balloonRect
             )
         }
     }

@@ -95,7 +95,7 @@ object ComicBubbleDetector {
      *
      * @param bitmap 原始截图
      * @param confThreshold 置信度阈值，默认 0.4
-     * @return 检测到的气泡/文字区域列表（已过滤 classId=0，已 NMS 去重）
+     * @return 检测到的全部区域（classId 0=气泡框 / 1=气泡内文字 / 2=自由文字，已 NMS 去重）
      */
     fun detectBubbles(bitmap: Bitmap, confThreshold: Float = 0.4f): List<DetectedBubble> = sessionLock.withLock {
         if (!isInitialized) {
@@ -382,3 +382,4 @@ object ComicBubbleDetector {
         }
     }
 }
+

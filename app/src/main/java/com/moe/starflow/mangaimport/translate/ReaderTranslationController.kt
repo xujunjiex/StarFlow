@@ -1315,6 +1315,7 @@ class ReaderTranslationController(
                 angle = bubble.angle,
                 centerX = bubble.centerX,
                 centerY = bubble.centerY,
+                balloonRect = bubble.balloonRect,
             )
         }
         val sourceText = PageTranslationCodec.sourceText(originals)
@@ -1373,6 +1374,7 @@ class ReaderTranslationController(
                 angle = bubble.angle,
                 centerX = bubble.centerX,
                 centerY = bubble.centerY,
+                balloonRect = bubble.balloonRect,
             )
         }
         try {

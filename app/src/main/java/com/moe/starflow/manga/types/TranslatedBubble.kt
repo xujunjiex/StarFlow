@@ -17,5 +17,8 @@ data class TranslatedBubble(
     val centerX: Float = -1f,
     val centerY: Float = -1f,
     val fromCache: Boolean = false,  // true = 来自数据库反序列化（不进 ⚡）
-    val isInMemoryCache: Boolean = false  // true = 来自内存 translatedRegions 命中（显示 ⚡）
+    val isInMemoryCache: Boolean = false,  // true = 来自内存 translatedRegions 命中（显示 ⚡）
+    /** 气泡外框（RT-DETR class 0）；擦除时优先用它，没有则按文字框外扩。 */
+    val balloonRect: Rect? = null
 )
+

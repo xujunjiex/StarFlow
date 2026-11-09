@@ -58,7 +58,9 @@ data class CroppedBubble(
     val croppedBitmap: Bitmap,
     val rect: Rect,
     val classId: Int,
-    val confidence: Float
+    val confidence: Float,
+    /** 该裁剪框所属气泡的外框（class 0 配对结果）；没有则为 null。 */
+    val balloonRect: Rect? = null
 )
 
 /**
@@ -76,3 +78,4 @@ data class CroppedTextLine(
     val centerX: Float = -1f,
     val centerY: Float = -1f
 )
+
