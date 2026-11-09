@@ -211,6 +211,28 @@
 - **重叠合并**：非自动大字号扩展后 `neededRect` 重叠的相邻气泡合并成一个白块（union-find），组间用记号分隔（竖排 `◇` / 横排 `──`），顺序按阅读流（RL 右列先、LR 左列先）；异方向/倾斜/字号不一致 fallback 独立绘制 —— ⚠️ **「字号不一致」这一条只对非自动字号模式成立**（自动模式下字号本来就要被重算，`sameFontOk = autoFit || 组内字号差 < 2f`），别按它去改合并判据。开关 `Manga_Overlap_Merge`（个性化页，**默认关**）关掉即各自绘制、允许白块相叠
 - ⚠️ **合并块的绘制区恒等于「成员气泡矩形（`region.rect`）的并集」，与合并后文字有多长无关** —— 硬约束。曾按**文本长度**反推块尺寸（`balancedVerticalSize(合并文本长度…)` 定宽 + `maxOf(高度, 文字块高)` 定高），而块内字号又由 `LayoutEngine.plan` 按**块尺寸**二分选号（区域越大字号上限越高）→「文本越长→块越大→字号越大」正反馈 → 真机上并出**盖住大半页、字同样巨大**的白块。断言「并块 = 成员气泡并集」是唯一可靠判据，**不要**给它加字号封顶/相交占比等启发式（试过，全无效且会误伤正常合并）
 
+### 原文擦除（2026-11）
+
+设置项 `Manga_Erase_Mode`：`0`=关（默认）/ `1`=快速（纯色）/ `2`=精细（掩膜）。两档**不自动切换**：
+精细档判失败时该气泡按原渲染走，绝不悄悄换成快速档。键在 `watchedKeys` 里，改完实时生效。
+
+- 入口在 `OverlayRenderer.renderOverlay(..., eraser = ...)`（默认 `null`，其余调用点零改动）。
+  擦除只写 `result` 位图；成功时跳过"重铺底图 + 半透明白块"，译文直接落在擦干净的底色上。
+  `useOriginalText = true`（看原文）不擦。
+- 快速档 `SolidFillEraser`：先做形状推断 `BubbleShapeDetector`（中心 40% 区域主色 + 容差连通域 + 填洞 +
+  最大连通域，失败回退内切椭圆/内缩圆角矩形），**只在掩膜内填一个底色** —— 椭圆气泡四角保持原画。
+  没有气泡框且底色非近白时返回 `false`（多半是压在画面上的旁白，整块填会糊画面）。
+- 精细档 `OtsuMaskEraser`：`GlyphMasker` 用形态学背景（局部最大/最小）+ 局部反差判字；字底亮度极差 <32
+  或边缘像素占比 >8%（花纹/网点底）判失败。只替换笔画像素，颜色由周围底色**向内扩散**得到，
+  粗笔画也能补满、渐变不被拉平。
+- 倾斜气泡（`|angle| > 0.5`）暂不擦，返回 `false` 保持原渲染。
+- 合并块：快速档按成员气泡框并集整块填；精细档不擦（并集里夹着气泡之间的画面）。
+- `balloonRect`：RT-DETR class 0 气泡框与文字框配对（`BalloonMatcher`：文字 90% 以上在框内、取最小），
+  经 `TextBlockInfo` → `BubbleRegion` → `TranslatedBubble` 贯通；缓存 JSON 写可选 `bl/bt/br/bb`，
+  旧记录读作 `null`。没有气泡框时擦除回退到"文字框外扩 8%"。
+- 回归：`BubbleShapeDetectorTest`、`BalloonMatcherTest`、`SolidFillEraserTest`、`GlyphMaskerTest`、
+  `OtsuMaskEraserTest`、`OverlayEraseTest`（关闭时逐像素不变、椭圆四角不被涂）。
+
 ### 竖排符号与 PP 识别内存
 
 - `render/VerticalGlyphRules` 只决定竖排显示字形、旋转与位置；`VerticalTextRenderer` 在字符格内绘制。原文、译文共用，横排保持原字符；已有竖排字符不重复旋转，不改 OCR 输出或持久化文本。
