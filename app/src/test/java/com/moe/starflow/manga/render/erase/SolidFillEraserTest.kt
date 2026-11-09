@@ -172,4 +172,3 @@ class SolidFillEraserTest {
         assertTrue("颜色偏差过大: expected=$expected actual=$actual", d <= 2)
     }
 }
-

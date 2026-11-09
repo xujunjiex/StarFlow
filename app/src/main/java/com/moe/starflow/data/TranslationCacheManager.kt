@@ -1303,4 +1303,3 @@ fun HistoryEntity.toHistoryEntry() = HistoryEntry(
     bubbleRects = bubbleRects,
     processingState = processingState,
 )
-

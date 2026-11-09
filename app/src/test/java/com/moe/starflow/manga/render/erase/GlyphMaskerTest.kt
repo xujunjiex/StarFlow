@@ -113,4 +113,3 @@ class GlyphMaskerTest {
         assertNotNull("reason=${r.reason}", r.mask)
         assertEquals(1, r.mask!![26 * w + 100].toInt())
     }}
-

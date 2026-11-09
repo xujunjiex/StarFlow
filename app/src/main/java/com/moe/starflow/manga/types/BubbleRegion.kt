@@ -31,5 +31,3 @@ data class DetectedBubble(
     val classId: Int,    // 0=bubble(气泡框), 1=text_bubble, 2=text_free
     val confidence: Float
 )
-
-

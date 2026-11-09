@@ -89,4 +89,3 @@ class OverlayEraseTest {
         assertTrue("原文字未擦除", Color.red(out.getPixel(100, 80)) > 200)
     }
 }
-

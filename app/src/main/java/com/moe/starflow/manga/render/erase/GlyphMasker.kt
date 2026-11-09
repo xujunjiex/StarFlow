@@ -178,4 +178,3 @@ internal object GlyphMasker {
         return out
     }
 }
-

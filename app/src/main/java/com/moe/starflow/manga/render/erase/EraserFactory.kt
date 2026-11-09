@@ -43,6 +43,3 @@ object EraserFactory {
         else -> null
     }
 }
-
-
-

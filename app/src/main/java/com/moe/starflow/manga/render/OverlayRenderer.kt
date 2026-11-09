@@ -618,4 +618,3 @@ object OverlayRenderer {
         return Rect(left, top, left + w, top + h)
     }
 }
-

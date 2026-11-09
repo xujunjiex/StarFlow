@@ -382,4 +382,3 @@ object ComicBubbleDetector {
         }
     }
 }
-

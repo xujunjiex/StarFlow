@@ -4280,4 +4280,3 @@ class MangaFloatingService : LifecycleService() {
         }
     }
 }
-

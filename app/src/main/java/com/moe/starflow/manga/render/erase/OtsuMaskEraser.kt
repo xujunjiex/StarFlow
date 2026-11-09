@@ -169,4 +169,3 @@ class OtsuMaskEraser : BubbleEraser {
         }
     }
 }
-

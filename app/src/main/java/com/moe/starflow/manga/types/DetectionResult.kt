@@ -78,4 +78,3 @@ data class CroppedTextLine(
     val centerX: Float = -1f,
     val centerY: Float = -1f
 )
-

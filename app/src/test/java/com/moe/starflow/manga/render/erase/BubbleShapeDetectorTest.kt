@@ -156,4 +156,3 @@ class BubbleShapeDetectorTest {
         assertFalse(mask.areaRatio() == 0f)
     }
 }
-

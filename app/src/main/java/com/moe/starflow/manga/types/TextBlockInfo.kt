@@ -26,4 +26,3 @@ data class TextBlockInfo(
     fun inferredVertical(): Boolean =
         BubbleOrientation.textVerticalOfBlock(cornerPoints, boundingBox, isVertical)
 }
-

@@ -21,4 +21,3 @@ data class TranslatedBubble(
     /** 气泡外框（RT-DETR class 0）；擦除时优先用它，没有则按文字框外扩。 */
     val balloonRect: Rect? = null
 )
-
