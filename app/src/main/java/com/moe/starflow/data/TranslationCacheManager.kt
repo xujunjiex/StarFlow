@@ -166,12 +166,24 @@ class TranslationCacheManager(private val context: Context) {
                 fullBitmap
             } else {
                 val mappedBubbles = bubbles.map { b ->
-                    b.copy(rect = android.graphics.Rect(
-                        pageCache.cropLeft + b.rect.left,
-                        pageCache.cropTop + b.rect.top,
-                        pageCache.cropLeft + b.rect.right,
-                        pageCache.cropTop + b.rect.bottom
-                    ))
+                    b.copy(
+                        rect = android.graphics.Rect(
+                            pageCache.cropLeft + b.rect.left,
+                            pageCache.cropTop + b.rect.top,
+                            pageCache.cropLeft + b.rect.right,
+                            pageCache.cropTop + b.rect.bottom
+                        ),
+                        // ⚠️ 气泡外框也必须一起平移：漏掉它会按裁剪空间坐标去擦全图，
+                        // 擦到完全不相干的位置（缩放/偏移都不一致）。
+                        balloonRect = b.balloonRect?.let { r ->
+                            android.graphics.Rect(
+                                pageCache.cropLeft + r.left,
+                                pageCache.cropTop + r.top,
+                                pageCache.cropLeft + r.right,
+                                pageCache.cropTop + r.bottom
+                            )
+                        }
+                    )
                 }
                 try {
                     OverlayRenderer.renderOverlay(
@@ -269,7 +281,7 @@ class TranslationCacheManager(private val context: Context) {
             showCacheMarker, horizontalAlign, spacing.trackingRatio, spacing.leadingRatio, mergeOverlap,
             // 替换表现读（与 mergeOverlap 同口径）：改完规则重新渲染即生效，不必重翻
             replacementRules = com.moe.starflow.manga.config.TranslationTextRules.load(prefs),
-            eraseMode = prefs.getInt(com.moe.starflow.manga.render.erase.EraserFactory.KEY_ERASE_MODE, 0)
+            eraseMode = com.moe.starflow.manga.render.erase.EraserFactory.modeFromPrefs(prefs)
         )
     }
 

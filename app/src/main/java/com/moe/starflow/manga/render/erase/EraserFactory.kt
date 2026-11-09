@@ -17,7 +17,25 @@ object EraserFactory {
     const val MODE_MASK = 2
 
     /** 现在读取（与 mergeOverlap / 缓存标记同口径），改设置即刻生效。 */
-    fun fromPrefs(prefs: SharedPreferences): BubbleEraser? = fromMode(prefs.getInt(KEY_ERASE_MODE, MODE_OFF))
+    fun fromPrefs(prefs: SharedPreferences): BubbleEraser? = fromMode(modeFromPrefs(prefs))
+
+    /**
+     * 读档位。**不能用 `getInt`**：设置页的 `ListPreference` 用 `persistString` 写入 String，
+     * 用 `getInt` 会在用户选过档位后抛 `ClassCastException`（已用测试复现）。
+     * 这里同时兼容 String / Int（旧数据或代码写入），未知值一律按关处理。
+     */
+    fun modeFromPrefs(prefs: SharedPreferences): Int {
+        val raw = prefs.all[KEY_ERASE_MODE]
+        val mode = when (raw) {
+            is Int -> raw
+            is String -> raw.toIntOrNull()
+            else -> null
+        }
+        return when (mode) {
+            MODE_OFF, MODE_SOLID, MODE_MASK -> mode
+            else -> MODE_OFF
+        }
+    }
 
     fun fromMode(mode: Int): BubbleEraser? = when (mode) {
         MODE_SOLID -> SolidFillEraser()
@@ -25,4 +43,6 @@ object EraserFactory {
         else -> null
     }
 }
+
+
 

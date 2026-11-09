@@ -3064,6 +3064,8 @@ class ReaderTranslationController(
         // 超分底图的倍率（v2）：底图 2x 时把 overlay 坐标空间反算回去。
         // ⚠️ `resetScale` 与底图倍率无关，输出尺寸恒为 `坐标空间宽 × renderScale`。
         baseScale = base?.scale ?: 1f,
+        // 原文擦除：与悬浮窗/历史同一档位；看原文时 renderOverlay 内部会自动跳过
+        eraser = com.moe.starflow.manga.render.erase.EraserFactory.fromMode(cfg.eraseMode),
     )
 
     /** 解析该页底图后再渲染（分页路径的统一入口：底图 + 渲染一起做完）。 */

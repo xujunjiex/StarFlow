@@ -97,4 +97,20 @@ class GlyphMaskerTest {
         assertNull(r.mask)
         assertTrue("reason=${r.reason}", r.reason.startsWith("busy-background"))
     }
-}
+
+    @Test
+    fun denseText_isStillDetected_notMistakenForBusyBackground() {
+        val w = 220
+        val h = 220
+        val px = canvas(w, h, white)
+        // 8 行文字：边缘像素约 8%，如果阈值按 8% 卡会误杀真实漫画页
+        for (line in 0 until 8) {
+            px.fill(w, 30, 20 + line * 22, 190, 32 + line * 22, black)
+        }
+
+        val r = GlyphMasker.detect(px, w, h, null)
+
+        assertNotNull("reason=${r.reason}", r.mask)
+        assertEquals(1, r.mask!![26 * w + 100].toInt())
+    }}
+

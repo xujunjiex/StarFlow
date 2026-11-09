@@ -18,8 +18,8 @@ import kotlin.math.min
  */
 class OtsuMaskEraser : BubbleEraser {
 
-    /** 最近一次结果摘要（诊断用；生产路径不读）。 */
-    var lastReason: String = ""
+    /** 最近一次结果摘要（诊断/测试用；生产路径不读）。 */
+    internal var lastReason: String = ""
         private set
 
     override fun erase(
@@ -30,6 +30,9 @@ class OtsuMaskEraser : BubbleEraser {
         spaceH: Int
     ): Boolean {
         if (abs(request.angle) > 0.5f) return false
+        // 合并块 = 多个气泡框的并集，缝隙里夹着画面；逐像素擦会把缝隙也算成背景。
+        // 按既定行为矩阵：精细档对合并块不擦，保持原渲染。
+        if (request.merged) return false
         if (target.isRecycled) return false
 
         val container = EraseGeometry.containerOf(request, spaceW, spaceH) ?: return false
@@ -67,8 +70,9 @@ class OtsuMaskEraser : BubbleEraser {
             pixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
             changed++
         }
-        if (changed == 0) { lastReason = "changed0 glyph=${glyph.count { it.toInt() != 0 }}"; return false }
-        lastReason = "ok changed=$changed glyph=${glyph.count { it.toInt() != 0 }} center=${Integer.toHexString(filled[(h / 2) * w + w / 2])} glyphAtCenter=${glyph[(h / 2) * w + w / 2].toInt()}"
+        val glyphCount = glyph.count { it.toInt() != 0 }
+        if (changed == 0) { lastReason = "changed0"; return false }
+        lastReason = "ok(changed=$changed,glyph=$glyphCount)"
         target.setPixels(pixels, 0, w, region.left, region.top, w, h)
         return true
     }
@@ -124,11 +128,12 @@ class OtsuMaskEraser : BubbleEraser {
                     }
                 }
             }
+            // 交换缓冲而不是每轮 copyOf：否则每个气泡每轮都新分配两块数组（几十轮 = 数 MB 垃圾）
             val tmpColor = cur
-            cur = buf.copyOf()
-            val tmpKnown = curKnown
-            curKnown = bufKnown.copyOf()
+            cur = buf
             buf = tmpColor
+            val tmpKnown = curKnown
+            curKnown = bufKnown
             bufKnown = tmpKnown
             if (changed == 0) return cur
         }
