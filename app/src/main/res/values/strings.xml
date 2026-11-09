@@ -2138,4 +2138,9 @@
     <string name="import_desc_restore">Restore original</string>
     <string name="import_desc_saved">Description saved</string>
     <string name="import_desc_too_long">Description is too long to save.</string>
+    <string name="manga_erase_mode_title">Erase original text</string>
+    <string name="manga_erase_mode_summary">Off keeps the current look. Fast covers the bubble with its background color; Fine replaces only the glyph pixels and keeps gradients.</string>
+    <string name="manga_erase_mode_off">Off</string>
+    <string name="manga_erase_mode_fast">Fast (solid)</string>
+    <string name="manga_erase_mode_fine">Fine (mask)</string>
 </resources>

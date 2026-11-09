@@ -266,6 +266,17 @@
             android:title="@string/manga_keep_text_free_title"
             android:summary="@string/manga_keep_text_free_summary" />
 
+        <!-- 原文擦除：快速=按气泡底色整块覆盖（瞬时）；精细=只替换笔画像素（保留渐变/网点）。
+             ⚠️ 两档不自动切换：精细档分不开字底时该气泡保持原渲染。 -->
+        <ListPreference
+            android:key="Manga_Erase_Mode"
+            app:iconSpaceReserved="false"
+            android:defaultValue="0"
+            android:title="@string/manga_erase_mode_title"
+            android:summary="@string/manga_erase_mode_summary"
+            android:entries="@array/manga_erase_mode_entries"
+            android:entryValues="@array/manga_erase_mode_values" />
+
         <!-- RT-DETR-V2 + manga-ocr 的渲染方向：该组合只有矩形气泡框、且只识别日文，
              所以**不做横竖判断**（"气泡高>宽⇒竖排"对多列竖排的宽气泡必反），默认竖排右→左。
              ⚠️ 与上面的「竖排方向」(Manga_Text_Direction) 不是一回事：那个管竖排列序（右→左/左→右）、

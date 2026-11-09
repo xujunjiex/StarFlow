@@ -195,7 +195,9 @@ object OverlayRenderer {
         val merged: Boolean,
         val angle: Float = 0f,
         val centerX: Float = -1f,
-        val centerY: Float = -1f
+        val centerY: Float = -1f,
+        /** 成员气泡的检测外框（class 0）；为空表示没有气泡框，擦除时回退到文字框外扩。 */
+        val balloonRects: List<Rect> = emptyList()
     )
 
     fun renderOverlay(
@@ -250,7 +252,14 @@ object OverlayRenderer {
          * 模型原始输出其实比 2x 少 72px（cunet）/ 32px（swin），直接按同一个倍率去映射会
          * **整体平移**；所以契约必须由引擎兜住，这里才敢用纯缩放。
          */
-        baseScale: Float = 1f
+        baseScale: Float = 1f,
+        /**
+         * 原文擦除器（**默认 null = 完全保持原行为**）。
+         *
+         * 传入后，每个绘制单元在落笔前先尝试擦除：返回 `true` 就跳过"重铺原图 + 半透明白块"，
+         * 译文直接写在擦干净的底色上；返回 `false` 时按原样渲染，不替上层猜。
+         */
+        eraser: com.moe.starflow.manga.render.erase.BubbleEraser? = null
     ): Bitmap {
         val g = solveOverlayCanvas(original.width, original.height, baseScale, renderScale)
 
@@ -359,7 +368,8 @@ object OverlayRenderer {
                 val m = members[0]
                 drawItems += DrawItem(
                     m.neededRect, listOf(m.displayText), m.region.direction, m.fitFontSize,
-                    merged = false, m.region.angle, m.region.centerX, m.region.centerY
+                    merged = false, m.region.angle, m.region.centerX, m.region.centerY,
+                    balloonRects = listOfNotNull(m.region.balloonRect)
                 )
             } else if (members.all { !hasTilt(it.region) } &&
                 members.all { it.region.direction == members[0].region.direction } &&
@@ -372,7 +382,8 @@ object OverlayRenderer {
                 members.forEach { m ->
                     drawItems += DrawItem(
                         m.neededRect, listOf(m.displayText), m.region.direction, m.fitFontSize,
-                        merged = false, m.region.angle, m.region.centerX, m.region.centerY
+                        merged = false, m.region.angle, m.region.centerX, m.region.centerY,
+                        balloonRects = listOfNotNull(m.region.balloonRect)
                     )
                 }
             }
@@ -383,29 +394,46 @@ object OverlayRenderer {
             color = bgColor
             style = Paint.Style.FILL
         }
+        // 看原文时不擦：擦掉原文再显示原文没有意义，也会把用户原图信息抹掉。
+        val activeEraser = if (useOriginalText) null else eraser
         drawItems.sortedByDescending { it.drawRect.width() * it.drawRect.height() }.forEach { item ->
+            val erased = activeEraser?.erase(
+                result,
+                com.moe.starflow.manga.render.erase.EraseRequest(
+                    rect = item.drawRect,
+                    balloonRects = item.balloonRects,
+                    merged = item.merged,
+                    angle = item.angle,
+                    centerX = item.centerX,
+                    centerY = item.centerY
+                ),
+                g.scale, g.spaceW, g.spaceH
+            ) == true
+
             canvas.save()
             if (kotlin.math.abs(item.angle) > 0.5f) {
                 canvas.rotate(item.angle, item.centerX, item.centerY)
             }
-            canvas.save()
-            canvas.clipRect(item.drawRect)
-            // 在气泡框内重新铺一遍底图（白块是**半透明**的，底下这层原画是"透出来"的来源）。
-            //
-            // ⚠️ **必须映射到「坐标空间」的矩形，不能写 `drawBitmap(original, 0f, 0f, null)`**：
-            // 上面已经 `canvas.scale(scale, scale)`，而 `original` 的**像素尺寸**是
-            // `坐标空间 × baseScale` —— 直接按 0,0 落笔在超分底图那一路（baseScale = 2）
-            // 会画出 2 倍大的图，框内透出的是**放大的左上角裁片**（错位内容）。
-            // 映射到 `(0,0,spaceW,spaceH)` 之后，无论 baseScale 是多少都与结果位图逐像素对齐，
-            // 也就是"重新铺一层已经在那儿的底图"（baseScale = 1 时与原写法逐像素等价）。
-            canvas.drawBitmap(
-                original, null,
-                android.graphics.RectF(0f, 0f, g.spaceW.toFloat(), g.spaceH.toFloat()),
-                null
-            )
-            canvas.restore()
+            if (!erased) {
+                canvas.save()
+                canvas.clipRect(item.drawRect)
+                // 在气泡框内重新铺一遍底图（白块是**半透明**的，底下这层原画是"透出来"的来源）。
+                //
+                // ⚠️ **必须映射到「坐标空间」的矩形，不能写 `drawBitmap(original, 0f, 0f, null)`**：
+                // 上面已经 `canvas.scale(scale, scale)`，而 `original` 的**像素尺寸**是
+                // `坐标空间 × baseScale` —— 直接按 0,0 落笔在超分底图那一路（baseScale = 2）
+                // 会画出 2 倍大的图，框内透出的是**放大的左上角裁片**（错位内容）。
+                // 映射到 `(0,0,spaceW,spaceH)` 之后，无论 baseScale 是多少都与结果位图逐像素对齐，
+                // 也就是"重新铺一层已经在那儿的底图"（baseScale = 1 时与原写法逐像素等价）。
+                canvas.drawBitmap(
+                    original, null,
+                    android.graphics.RectF(0f, 0f, g.spaceW.toFloat(), g.spaceH.toFloat()),
+                    null
+                )
+                canvas.restore()
 
-            canvas.drawRect(item.drawRect, bgPaint)
+                canvas.drawRect(item.drawRect, bgPaint)
+            }
 
             canvas.save()
             canvas.clipRect(item.drawRect)
@@ -521,7 +549,10 @@ object OverlayRenderer {
             members.maxOf { it.region.rect.right },
             members.maxOf { it.region.rect.bottom }
         )
-        return DrawItem(drawRect, texts, direction, fontSize, merged = true)
+        return DrawItem(
+            drawRect, texts, direction, fontSize, merged = true,
+            balloonRects = members.mapNotNull { it.region.balloonRect }
+        )
     }
 
     /**
@@ -587,3 +618,4 @@ object OverlayRenderer {
         return Rect(left, top, left + w, top + h)
     }
 }
+

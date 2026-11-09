@@ -2135,4 +2135,9 @@
     <string name="import_desc_restore">恢复原始简介</string>
     <string name="import_desc_saved">简介已保存</string>
     <string name="import_desc_too_long">简介过长，无法保存。</string>
+    <string name="manga_erase_mode_title">原文擦除</string>
+    <string name="manga_erase_mode_summary">关闭保持现状；快速按气泡底色整块覆盖；精细只替换笔画像素，保留渐变与网点（分不开时该气泡不擦）。</string>
+    <string name="manga_erase_mode_off">关闭</string>
+    <string name="manga_erase_mode_fast">快速（纯色）</string>
+    <string name="manga_erase_mode_fine">精细（掩膜）</string>
 </resources>

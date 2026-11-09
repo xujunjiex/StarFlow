@@ -443,6 +443,7 @@ class MangaFloatingService : LifecycleService() {
             "Manga_Text_Color",
             "Manga_BG_Color",
             "Manga_Text_Direction",
+            com.moe.starflow.manga.render.erase.EraserFactory.KEY_ERASE_MODE,
             // RT-DETR + manga-ocr 的渲染方向（在【识别自由文字】正下方）：改完立刻重读 config
             com.moe.starflow.manga.config.RtTextDirection.KEY,
             TranslationCacheManager.KEY_MANGA_HORIZONTAL_ALIGN,
@@ -2933,7 +2934,11 @@ class MangaFloatingService : LifecycleService() {
                 mergeOverlap = prefs.getBoolean(com.moe.starflow.data.TranslationCacheManager.KEY_OVERLAP_MERGE, false),
                 // 译文替换表：渲染时套用（现读 → 下次渲染/截屏即生效，与上面几个渲染项同口径）
                 replacementRules = TranslationTextRules.load(prefs.getSharedPreferences()),
-                density = resources.displayMetrics.density
+                density = resources.displayMetrics.density,
+                // 原文擦除：现读设置（0=关 / 1=快速 / 2=精细）；关着时与旧渲染路径完全一致
+                eraser = com.moe.starflow.manga.render.erase.EraserFactory.fromPrefs(
+                    prefs.getSharedPreferences()
+                )
             )
         }
         withContext(Dispatchers.Main) {
@@ -2994,7 +2999,11 @@ class MangaFloatingService : LifecycleService() {
                 mergeOverlap = prefs.getBoolean(com.moe.starflow.data.TranslationCacheManager.KEY_OVERLAP_MERGE, false),
                 // 译文替换表：渲染时套用（现读）
                 replacementRules = TranslationTextRules.load(prefs.getSharedPreferences()),
-                density = resources.displayMetrics.density
+                density = resources.displayMetrics.density,
+                // 原文擦除：现读设置（0=关 / 1=快速 / 2=精细）；关着时与旧渲染路径完全一致
+                eraser = com.moe.starflow.manga.render.erase.EraserFactory.fromPrefs(
+                    prefs.getSharedPreferences()
+                )
             )
         }
 
@@ -4271,3 +4280,4 @@ class MangaFloatingService : LifecycleService() {
         }
     }
 }
+

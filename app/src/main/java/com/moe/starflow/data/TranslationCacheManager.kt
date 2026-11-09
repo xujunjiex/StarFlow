@@ -117,7 +117,9 @@ class TranslationCacheManager(private val context: Context) {
          * 所以改完规则**不用重翻**，重新渲染该页即可（阅读器返回时自动作废译图缓存，
          * 见 `ReaderTranslationController.refreshIfRulesChanged`）。
          */
-        val replacementRules: List<com.moe.starflow.manga.config.ReplacementRule> = emptyList()
+        val replacementRules: List<com.moe.starflow.manga.config.ReplacementRule> = emptyList(),
+        /** 原文擦除档位（[com.moe.starflow.manga.render.erase.EraserFactory]）：0=关 / 1=快速 / 2=精细。 */
+        val eraseMode: Int = 0
     )
 
     /**
@@ -188,6 +190,7 @@ class TranslationCacheManager(private val context: Context) {
                         leadingRatio = config.leadingRatio,
                         mergeOverlap = config.mergeOverlap,
                         replacementRules = config.replacementRules,
+                        eraser = com.moe.starflow.manga.render.erase.EraserFactory.fromMode(config.eraseMode),
                         density = context.resources.displayMetrics.density
                     )
                 } finally {
@@ -230,6 +233,7 @@ class TranslationCacheManager(private val context: Context) {
                         leadingRatio = config.leadingRatio,
                         mergeOverlap = config.mergeOverlap,
                         replacementRules = config.replacementRules,
+                        eraser = com.moe.starflow.manga.render.erase.EraserFactory.fromMode(config.eraseMode),
                         density = context.resources.displayMetrics.density
                     )
                 }
@@ -264,7 +268,8 @@ class TranslationCacheManager(private val context: Context) {
             fontSize, autoFit, textColor, bgColor, textDirection,
             showCacheMarker, horizontalAlign, spacing.trackingRatio, spacing.leadingRatio, mergeOverlap,
             // 替换表现读（与 mergeOverlap 同口径）：改完规则重新渲染即生效，不必重翻
-            replacementRules = com.moe.starflow.manga.config.TranslationTextRules.load(prefs)
+            replacementRules = com.moe.starflow.manga.config.TranslationTextRules.load(prefs),
+            eraseMode = prefs.getInt(com.moe.starflow.manga.render.erase.EraserFactory.KEY_ERASE_MODE, 0)
         )
     }
 
@@ -1286,3 +1291,4 @@ fun HistoryEntity.toHistoryEntry() = HistoryEntry(
     bubbleRects = bubbleRects,
     processingState = processingState,
 )
+
