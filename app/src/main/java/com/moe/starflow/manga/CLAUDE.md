@@ -236,6 +236,15 @@
   `OtsuMaskEraserTest`、`OverlayEraseTest`、`EraserFactoryTest`（关闭时逐像素不变、椭圆四角不被涂、
   倾斜/粗笔画/超限容器各有断言；`EraserFactoryTest` 锁 ListPreference 的 String 存储）。
 
+### 气泡边界调试（M1）
+
+- 开发者页 `Manga_Bubble_Boundary_Debug` 默认关闭；必须同时开启当前 PP-OCRv5/v6 调试。普通翻译、旧调试、阅读器和擦除器不接入此分析。
+- `render/erase/BubbleBoundaryAnalyzer` 只读源截图 ROI，使用 `TextRegionGroup.members` 四边形；`BubbleBoundaryGeometry` 记录源页整数 ROI 和局部像素 Mask，比例恒为 1:1，不使用排版扩框、不二次旋转。
+- 内部与保护带独立；低置信只有原因和指标，不返回可用 Mask。泄漏、缺边缘支撑、多候选、成员覆盖不足、复杂底和超限为硬拒绝，不做形状回退。阈值集中在 `BoundaryPolicy`，日志带策略版本。
+- 单 ROI 上限 60 万、单页累计 600 万像素，按原组顺序处理；页预算不足后后续块均拒绝，不跳块重试。
+- `debug/BoundaryDebugSession` 由服务持有，复用同帧分析切换四种图层；后台复制、分析、合成及裁剪遮罩，主线程上屏。帧代次/图层版本拒绝迟到结果，取消后等待工作实际退出才释放私有源图；显示图由调试控制器先解除 View 引用再释放。
+- 回归仅 `BubbleBoundaryAnalyzerTest`、`BubbleBoundaryGeometryTest`、`BubbleBoundaryDebugIntegrationTest`。真实页、Canvas 效果和 Android 性能需用户实测；调试代码交付不代表 M1 效果验收通过，M2 仍需真机确认。
+
 ### 竖排符号与 PP 识别内存
 
 - `render/VerticalGlyphRules` 只决定竖排显示字形、旋转与位置；`VerticalTextRenderer` 在字符格内绘制。原文、译文共用，横排保持原字符；已有竖排字符不重复旋转，不改 OCR 输出或持久化文本。

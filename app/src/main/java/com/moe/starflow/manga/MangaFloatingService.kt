@@ -16,6 +16,11 @@ import com.moe.starflow.manga.pipeline.IncrementalBatchPipeline
 import com.moe.starflow.manga.debug.MangaDebugOverlays
 import com.moe.starflow.manga.debug.MangaDebugPanelController
 import com.moe.starflow.manga.debug.MangaDebugSliders
+import com.moe.starflow.manga.debug.BoundaryDebugFrame
+import com.moe.starflow.manga.debug.BoundaryDebugLayer
+import com.moe.starflow.manga.debug.BoundaryDebugSession
+import com.moe.starflow.manga.debug.BubbleBoundaryDebugOverlay
+import com.moe.starflow.manga.render.erase.BubbleBoundaryAnalyzer
 import android.annotation.SuppressLint
 import android.app.AlertDialog
 import android.app.Notification
@@ -96,6 +101,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.CancellationException
 import kotlin.coroutines.resume
 import translationapi.bingtranslation.BingTranslation
 import translationapi.niutrans.NiuTranslation
@@ -367,6 +375,8 @@ class MangaFloatingService : LifecycleService() {
     private var pendingFullBitmap: Bitmap? = null
 
     private lateinit var debugPanel: MangaDebugPanelController
+    private var boundaryDebugSession: BoundaryDebugSession<BoundaryDebugFrame, Bitmap>? = null
+    private val boundaryDebugGeneration = java.util.concurrent.atomic.AtomicLong()
 
     private sealed class GestureType {
         object Click : GestureType()
@@ -455,6 +465,10 @@ class MangaFloatingService : LifecycleService() {
         )
         prefChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
             when {
+                key == BubbleBoundaryDebugOverlay.KEY_ENABLED || key == "PPOcrV5_Debug_View" || key == "PPOcrV6_Debug_View" -> {
+                    dismissBoundaryDebug()
+                    if (::debugPanel.isInitialized) debugPanel.dismiss()
+                }
                 // 翻译模型切换：重建 translator（共享 Hy-MT2 实例由 Holder 换出/重建，无需重启服务）
                 key == "Text_API" || key == "Text_AI" -> {
                     if (!TranslationExecutionMode.isImage(this)) initTranslator()
@@ -467,6 +481,7 @@ class MangaFloatingService : LifecycleService() {
                 // 悬浮球大小 / 透明度：设置页拖完立刻应用到在屏的球
                 key in FloatingBallStyle.KEYS -> applyBallStyle()
                 key in watchedKeys -> {
+                    dismissBoundaryDebug()
                     config = loadConfig()
                     checkLanguageHints()
                 }
@@ -556,6 +571,7 @@ class MangaFloatingService : LifecycleService() {
     }
 
     override fun onDestroy() {
+        dismissBoundaryDebug()
         displayMonitor?.close()
         displayMonitor = null
         super.onDestroy()
@@ -2401,6 +2417,10 @@ class MangaFloatingService : LifecycleService() {
     }
 
     private suspend fun processMangaScreenshot(bitmap: Bitmap, precomputedPHash: Long? = null, precomputedExtHashes: LongArray? = null) {
+        if (boundaryDebugSession != null) {
+            dismissBoundaryDebug()
+            debugPanel.dismiss()
+        } else dismissBoundaryDebug()
         val generation = translationGeneration.get()
         processingFrameActive = true
         try {
@@ -2511,7 +2531,9 @@ class MangaFloatingService : LifecycleService() {
                         }
                         val (mergedRegions, contentDiscarded) = PPOcrPostProcessing.filterMergedRegions(allMerged)
                         LogCollector.d(TAG, "PP-OCRv6 Debug: merged=${allMerged.size}, 内容丢弃=${contentDiscarded.size}, 输出=${mergedRegions.size}")
-                        showPPOcrV6DebugView(bitmap, ocrResult, mergedRegions, debugDet)
+                        if (prefs.getBoolean(BubbleBoundaryDebugOverlay.KEY_ENABLED, false)) {
+                            showBubbleBoundaryDebug(bitmap, mergedRegions, DetEngine.PP_OCR_V6)
+                        } else showPPOcrV6DebugView(bitmap, ocrResult, mergedRegions, debugDet)
                     }
                     DetEngine.PP_OCR_V5 -> {
                         LogCollector.d(TAG, "PP-OCRv5 Debug Mode: 开始检测+识别")
@@ -2606,7 +2628,9 @@ class MangaFloatingService : LifecycleService() {
                                 val r = region.rect
                                 LogCollector.d(TAG, "PP-OCRv5 CONTENT_DISCARD: $reason [${r.left},${r.top},${r.right},${r.bottom}] \"${text.take(20)}\"")
                             }
-                            showPPOcrV5DebugView(bitmap, ocrResult, mergedRegions, debugDet)
+                            if (prefs.getBoolean(BubbleBoundaryDebugOverlay.KEY_ENABLED, false)) {
+                                showBubbleBoundaryDebug(bitmap, mergedRegions, DetEngine.PP_OCR_V5)
+                            } else showPPOcrV5DebugView(bitmap, ocrResult, mergedRegions, debugDet)
                         } else {
                             LogCollector.w(TAG, "PP-OCRv5 Debug Mode: 不支持的语言 ${config.sourceLang}")
                             showToast(getString(R.string.toast_lang_unsupported_v5, config.sourceLang), true)
@@ -3247,6 +3271,7 @@ class MangaFloatingService : LifecycleService() {
     }
 
     private fun dismissResultOverlay() {
+        dismissBoundaryDebug()
         dismissTextResult()
         shownMapping = null
         renderToggleJob?.cancel()
@@ -3957,6 +3982,7 @@ class MangaFloatingService : LifecycleService() {
      * showMessage=false 用于强制关闭自动翻译时（由「自动翻译已停止」提示代替）。
      */
     private fun cancelInFlightTranslation(showMessage: Boolean = true) {
+        dismissBoundaryDebug()
         activeCaptureRequest = -1L
         pendingCleanScreenshot = false
         pendingDetectionPHash = 0L
@@ -3976,6 +4002,7 @@ class MangaFloatingService : LifecycleService() {
 
     /** 旧几何只允许结束，不能在新屏幕上继续回填或沿用旧框选。 */
     private fun invalidateDisplayGeometry() {
+        dismissBoundaryDebug()
         LogCollector.w(TAG, "显示几何变化或坐标校验失败，丢弃旧帧结果")
         val notify = isProcessing || isResultShowing || isCropActive
         val hadCropOrAuto = cropRect != null || autoTranslateEngine.isAutoTranslating
@@ -4130,6 +4157,99 @@ class MangaFloatingService : LifecycleService() {
     /**
      * PP-OCRv5 调试模式：渲染检测+识别+合并结果并显示
      */
+    private fun dismissBoundaryDebug() {
+        boundaryDebugGeneration.incrementAndGet()
+        boundaryDebugSession?.close()
+        boundaryDebugSession = null
+    }
+
+    private suspend fun showBubbleBoundaryDebug(bitmap: Bitmap, mergedRegions: List<TextRegionGroup>, engine: DetEngine) {
+        // Clear existing windows before creating this session. Its first publication must not invalidate itself.
+        dismissResultOverlay()
+        val frame = boundaryDebugGeneration.get()
+        val generation = translationGeneration.get()
+        val screen = getScreenSize()
+        val crop = cropRect?.let { RectF(it) }
+        val groups = BubbleBoundaryDebugOverlay.groups(mergedRegions)
+        val requestJob = currentCoroutineContext()[Job]
+        val debugKey = if (engine == DetEngine.PP_OCR_V6) "PPOcrV6_Debug_View" else "PPOcrV5_Debug_View"
+        fun current() = boundaryDebugGeneration.get() == frame && translationGeneration.get() == generation &&
+            !translationCancelled && config.detEngine == engine && prefs.getBoolean(debugKey, false) &&
+            prefs.getBoolean(BubbleBoundaryDebugOverlay.KEY_ENABLED, false)
+        var shown = false
+        var page: com.moe.starflow.manga.render.erase.BoundaryPage? = null
+        boundaryDebugSession = BoundaryDebugSession.start(
+            lifecycleScope, current(), ::current,
+            prepare = {
+                fun check() {
+                    requestJob?.ensureActive()
+                    OcrExecution.checkCancellation()
+                    if (!current()) throw CancellationException("Boundary debug frame expired")
+                }
+                check()
+                val source = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+                try {
+                    val result = BubbleBoundaryAnalyzer.analyzePage(source.width, source.height, groups, { roi ->
+                        IntArray(roi.area).also { source.getPixels(it, 0, roi.width, roi.left, roi.top, roi.width, roi.height) }
+                    }, ::check)
+                    page = result
+                    BoundaryDebugFrame(source, result)
+                } catch (e: Throwable) { source.recycle(); throw e }
+            },
+            render = { data, layer ->
+                val job = currentCoroutineContext()[Job]
+                val check = {
+                    job?.ensureActive()
+                    if (!current()) throw CancellationException("Boundary debug frame expired")
+                }
+                val started = System.nanoTime()
+                val overlay = BubbleBoundaryDebugOverlay.render(data.source, data.page, layer, check)
+                var display: Bitmap? = null
+                var completed = false
+                try {
+                    check()
+                    display = MangaDebugOverlays.applyCropDimming(overlay, crop, screen)
+                    check()
+                    LogCollector.d(TAG, "BoundaryDebug compose layer=$layer ms=${(System.nanoTime() - started) / 1_000_000.0}")
+                    completed = true
+                    display
+                } catch (e: Throwable) {
+                    if (display !== overlay) display?.recycle()
+                    throw e
+                } finally { if (display !== overlay || !completed) overlay.recycle() }
+            },
+            publish = { display ->
+                if (shown) debugPanel.replacePreparedBitmap(display) else {
+                    debugPanel.showDebugOverlay(display, null, screen, false, "Bubble boundary", preparedDisplay = true,
+                        dismissExisting = false, onDismiss = ::dismissBoundaryDebug) { container ->
+                        val controls = android.widget.LinearLayout(this).apply { orientation = android.widget.LinearLayout.VERTICAL }
+                        val layers = android.widget.LinearLayout(this).apply { orientation = android.widget.LinearLayout.HORIZONTAL }
+                        val labels = listOf(R.string.dev_boundary_all, R.string.dev_boundary_geometry, R.string.dev_boundary_interior, R.string.dev_boundary_protection)
+                        BoundaryDebugLayer.entries.forEachIndexed { index, layer ->
+                            layers.addView(android.widget.Button(this).apply {
+                                text = getString(labels[index]); textSize = 11f
+                                setOnClickListener { boundaryDebugSession?.select(layer) }
+                                com.moe.starflow.utils.FontSync.apply(this)
+                            }, android.widget.LinearLayout.LayoutParams(0, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                        }
+                        controls.addView(layers)
+                        val lines = listOf(getString(R.string.dev_boundary_legend)) + BubbleBoundaryDebugOverlay.details(page!!)
+                        controls.addView(MangaDebugOverlays.createInfoPanelView(this, lines, true, screen.height / 3))
+                        container.addView(controls, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT).apply { gravity = Gravity.BOTTOM })
+                        controls
+                    }
+                    shown = true
+                    if (current()) {
+                        LogCollector.d(TAG, BubbleBoundaryDebugOverlay.summary(page!!))
+                        BubbleBoundaryDebugOverlay.details(page!!).drop(1).forEach { LogCollector.d(TAG, "BoundaryDebug $it") }
+                    }
+                }
+            },
+            discard = { it.recycle() }, dispose = { it.source.recycle() },
+            onFailure = { LogCollector.e(TAG, "Boundary debug composition failed", it); debugPanel.dismiss() }
+        )
+    }
+
     private fun showPPOcrV5DebugView(bitmap: Bitmap, ocrResult: OcrResult, mergedRegions: List<TextRegionGroup>, debugDet: PPOcrV5Engine.DebugDetResult? = null) {
         val debugBitmap = MangaDebugOverlays.renderPPOcrV5DebugWithMerge(bitmap, ocrResult, mergedRegions, debugDet, prefs.getFloat("ppocr_text_score_thresh", 0.5f))
         debugPanel.showDebugOverlay(

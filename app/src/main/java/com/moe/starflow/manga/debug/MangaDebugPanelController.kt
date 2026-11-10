@@ -44,6 +44,9 @@ class MangaDebugPanelController(
     private var panelCollapsed = false
     private var toggleButton: TextView? = null
     private var toggleButtonAdded = false
+    private var preparedImage: ImageView? = null
+    private var preparedBitmap: Bitmap? = null
+    private var onPreparedDismiss: (() -> Unit)? = null
 
     val isPanelAdded: Boolean get() = panelAdded
 
@@ -59,13 +62,16 @@ class MangaDebugPanelController(
         screenSize: Size,
         initialCollapsed: Boolean,
         errorTag: String,
+        preparedDisplay: Boolean = false,
+        dismissExisting: Boolean = true,
+        onDismiss: (() -> Unit)? = null,
         buildContent: (container: FrameLayout) -> View?
     ) {
         // 清理上次显示的结果 overlay（isResultShowing 判断在 onDismissAll 内部）
-        onDismissAll()
+        if (dismissExisting) onDismissAll()
 
         // 应用框选外区域遮罩
-        val displayBitmap = MangaDebugOverlays.applyCropDimming(bitmap, cropRect, screenSize)
+        val displayBitmap = if (preparedDisplay) bitmap else MangaDebugOverlays.applyCropDimming(bitmap, cropRect, screenSize)
 
         // 创建容器 FrameLayout + 全屏 ImageView
         val container = FrameLayout(context)
@@ -107,7 +113,17 @@ class MangaDebugPanelController(
             panelView = container
             panelAdded = true
             panelCollapsed = initialCollapsed
+            if (preparedDisplay) {
+                preparedImage = imageView
+                preparedBitmap = bitmap
+                onPreparedDismiss = onDismiss
+            }
         } catch (e: Exception) {
+            if (preparedDisplay) {
+                imageView.setImageDrawable(null)
+                bitmap.recycle()
+                onDismiss?.invoke()
+            }
             LogCollector.e("MangaDebugPanelController", "$errorTag: 显示失败", e)
         }
 
@@ -150,7 +166,24 @@ class MangaDebugPanelController(
             panelAdded = false
             panelCollapsed = false
         }
+        preparedImage?.setImageDrawable(null)
+        preparedImage = null
+        preparedBitmap?.recycle()
+        preparedBitmap = null
+        val dismissed = onPreparedDismiss
+        onPreparedDismiss = null
+        dismissed?.invoke()
         removeToggleButton()
+    }
+
+    /** Takes ownership of a background-composed frame, clearing the View before retiring the old frame. */
+    fun replacePreparedBitmap(bitmap: Bitmap) {
+        val view = preparedImage
+        if (!panelAdded || view == null) { bitmap.recycle(); return }
+        val previous = preparedBitmap
+        view.setImageBitmap(bitmap)
+        preparedBitmap = bitmap
+        if (previous !== bitmap) previous?.recycle()
     }
 
     /** 记录展开/折叠按钮引用（buildContent 内创建按钮后调用；P6 的 ⚙ 按钮不记录） */

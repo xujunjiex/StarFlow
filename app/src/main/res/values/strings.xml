@@ -2143,4 +2143,10 @@
     <string name="manga_erase_mode_off">Off</string>
     <string name="manga_erase_mode_fast">Fast (solid)</string>
     <string name="manga_erase_mode_fine">Fine (mask)</string>
+    <string name="dev_boundary_debug">Bubble boundaries (requires PP-OCR debug)</string>
+    <string name="dev_boundary_all">All</string>
+    <string name="dev_boundary_geometry">ROI / OCR</string>
+    <string name="dev_boundary_interior">Interior</string>
+    <string name="dev_boundary_protection">Boundary</string>
+    <string name="dev_boundary_legend">Yellow: ROI · Cyan: OCR · Green: interior · Blue: protection · Red: rejected. Tap the image to close.</string>
 </resources>

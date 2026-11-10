@@ -2140,4 +2140,10 @@
     <string name="manga_erase_mode_off">关闭</string>
     <string name="manga_erase_mode_fast">快速（纯色）</string>
     <string name="manga_erase_mode_fine">精细（掩膜）</string>
+    <string name="dev_boundary_debug">气泡边界（需同时开启 PP-OCR 调试）</string>
+    <string name="dev_boundary_all">全部</string>
+    <string name="dev_boundary_geometry">ROI / OCR</string>
+    <string name="dev_boundary_interior">内部</string>
+    <string name="dev_boundary_protection">保护带</string>
+    <string name="dev_boundary_legend">黄：ROI · 青：OCR · 绿：内部 · 蓝：保护带 · 红：拒绝。点击图像关闭。</string>
 </resources>
