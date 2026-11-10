@@ -100,7 +100,13 @@ internal object BubbleShapeDetector {
         val largest = keepLargestComponent(raw, w, h) ?: return null
 
         val candidate = BubbleMask(BubbleShapeKind.CONTOUR, w, h, largest)
-        if (candidate.areaRatio() !in MIN_AREA_RATIO..MAX_AREA_RATIO) return null
+        val ratio = candidate.areaRatio()
+        if (ratio < MIN_AREA_RATIO) return null
+        if (ratio > MAX_AREA_RATIO) {
+            // 整个容器同色 = 容器本身就是气泡（没有"画外"要保护）。
+            // 此时回退椭圆会漏掉矩形气泡的四角，直接整块。
+            return BubbleMask(BubbleShapeKind.RECT, w, h, ByteArray(w * h) { 1 })
+        }
         return candidate
     }
 

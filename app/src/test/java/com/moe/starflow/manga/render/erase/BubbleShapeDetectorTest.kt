@@ -109,20 +109,17 @@ class BubbleShapeDetectorTest {
     }
 
     @Test
-    fun uniformImage_isDegenerate_fallsBackToEllipseOrRect() {
+    fun uniformImage_isWholeContainer_returnsRect() {
         val w = 200
         val h = 160
         val px = newCanvas(w, h, white)
 
-        val ellipse = BubbleShapeDetector.detect(px, w, h, preferEllipse = true)
-        assertEquals(BubbleShapeKind.ELLIPSE, ellipse.kind)
-        assertFalse(ellipse.contains(0, 0))
-        assertTrue(ellipse.areaRatio() in 0.6f..0.85f)
+        // 整块同色 = 容器本身就是气泡（没有"画外"要保护）：直接整块，不能回退椭圆漏掉四角
+        val mask = BubbleShapeDetector.detect(px, w, h, preferEllipse = true)
 
-        val rect = BubbleShapeDetector.detect(px, w, h, preferEllipse = false)
-        assertEquals(BubbleShapeKind.RECT, rect.kind)
-        assertFalse(rect.contains(0, 0))
-        assertTrue(rect.areaRatio() in 0.6f..0.95f)
+        assertEquals(BubbleShapeKind.RECT, mask.kind)
+        assertTrue("四角应在掩膜内", mask.contains(12, 12))
+        assertTrue(mask.areaRatio() > 0.9f)
     }
 
     @Test

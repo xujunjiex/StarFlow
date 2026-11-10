@@ -141,4 +141,49 @@ class OtsuMaskEraserTest {
         val after = IntArray(w * h).also { bmp.getPixels(it, 0, w, 0, 0, w, h) }
         assertTrue(before.contentEquals(after))
     }
+
+    @Test
+    fun thickStroke_isFullyFilled() {
+        val w = 300
+        val h = 220
+        val bmp = bitmap(w, h) { px ->
+            px.fill(w, 0, 0, w, h, white)
+            px.fill(w, 70, 70, 230, 150, black)
+        }
+
+        val e = OtsuMaskEraser()
+        val ok = e.erase(
+            bmp,
+            EraseRequest(Rect(0, 0, w, h), listOf(Rect(0, 0, w, h)), false, 0f, -1f, -1f),
+            1f, w, h
+        )
+
+        assertTrue("ok=$ok ${e.lastReason}", ok)
+        // 80px 粗的笔画中心也必须补满（旧实现按圈扩散会留黑）
+        assertTrue("p=${Color.red(bmp.getPixel(150, 110))}", Color.red(bmp.getPixel(150, 110)) > 200)
+    }
+
+    @Test
+    fun rotatedBubble_isStillErased() {
+        val w = 200
+        val h = 160
+        val bmp = bitmap(w, h) { px ->
+            px.fill(w, 0, 0, w, h, white)
+            for (y in 20 until 140) {
+                for (x in 20 until 180) {
+                    if (kotlin.math.abs(x - y) <= 6) px[y * w + x] = black
+                }
+            }
+        }
+
+        val e = OtsuMaskEraser()
+        val ok = e.erase(
+            bmp,
+            EraseRequest(Rect(0, 0, w, h), listOf(Rect(0, 0, w, h)), false, 45f, 100f, 80f),
+            1f, w, h
+        )
+
+        assertTrue("ok=$ok ${e.lastReason}", ok)
+        assertTrue(Color.red(bmp.getPixel(100, 100)) > 200)
+    }
 }

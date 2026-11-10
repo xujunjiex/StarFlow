@@ -72,7 +72,7 @@ class SolidFillEraserTest {
         // 笔画位置被底色覆盖
         assertTrue(Color.red(bmp.getPixel(100, 55)) > 200)
         // 气泡内部仍是白
-        assertTrue(Color.red(bmp.getPixel(100, 100)) > 200)
+        assertTrue("ok=$ok px=${Integer.toHexString(bmp.getPixel(100, 90))}", Color.red(bmp.getPixel(100, 90)) > 200)
         // 容器外的像素一个不动
         assertColor(before[0], bmp.getPixel(0, 0))
     }
@@ -102,15 +102,42 @@ class SolidFillEraserTest {
     }
 
     @Test
-    fun angledRequest_isNotErased() {
-        val w = 120
-        val h = 100
-        val bmp = bitmap(w, h, gray) { px -> px.ellipse(w, h, 5, 5, 115, 95, white) }
-        val before = IntArray(w * h).also { bmp.getPixels(it, 0, w, 0, 0, w, h) }
+    fun rotatedBubble_isStillErased() {
+        val w = 200
+        val h = 160
+        val bmp = bitmap(w, h, gray) { px ->
+            px.ellipse(w, h, 10, 10, 190, 150, white)
+            // 45° 斜置的一条"原文"：两端都留在气泡内，否则笔画会连到画外、被当成背景
+            for (y in 40 until 135) {
+                for (x in 45 until 145) {
+                    if (kotlin.math.abs((x - 55) - (y - 45)) <= 6) px[y * w + x] = black
+                }
+            }
+        }
 
         val ok = SolidFillEraser().erase(
             bmp,
-            EraseRequest(Rect(5, 5, 115, 95), listOf(Rect(5, 5, 115, 95)), false, 12f, 60f, 50f),
+            EraseRequest(Rect(10, 10, 190, 150), listOf(Rect(10, 10, 190, 150)), false, 45f, 100f, 80f),
+            1f, w, h
+        )
+
+        assertTrue(ok)
+        // 斜线位置被底色覆盖，气泡外四角仍是灰底
+        assertTrue("ok=$ok px=${Integer.toHexString(bmp.getPixel(100, 90))}", Color.red(bmp.getPixel(100, 90)) > 200)
+        assertColor(gray, bmp.getPixel(14, 14))
+    }
+
+    @Test
+    fun oversizedContainer_isRejected() {
+        val w = 800
+        val h = 800
+        val bmp = bitmap(w, h, white) { }
+        val before = IntArray(w * h).also { bmp.getPixels(it, 0, w, 0, 0, w, h) }
+
+        // 800x800 = 64 万像素 > 60 万上限：不擦，保持原渲染
+        val ok = SolidFillEraser().erase(
+            bmp,
+            EraseRequest(Rect(0, 0, w, h), listOf(Rect(0, 0, w, h)), false, 0f, -1f, -1f),
             1f, w, h
         )
 

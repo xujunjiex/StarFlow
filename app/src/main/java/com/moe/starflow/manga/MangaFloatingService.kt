@@ -3602,7 +3602,10 @@ class MangaFloatingService : LifecycleService() {
                         mergeOverlap = prefs.getBoolean(com.moe.starflow.data.TranslationCacheManager.KEY_OVERLAP_MERGE, false),
                         // 译文替换表：渲染时套用（现读）
                         replacementRules = TranslationTextRules.load(prefs.getSharedPreferences()),
-                        density = resources.displayMetrics.density
+                        density = resources.displayMetrics.density,
+                        eraser = com.moe.starflow.manga.render.erase.EraserFactory.fromPrefs(
+                            prefs.getSharedPreferences()
+                        )
                     )
                 }
                 withContext(Dispatchers.Main) {

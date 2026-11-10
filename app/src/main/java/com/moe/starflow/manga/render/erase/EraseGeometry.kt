@@ -14,6 +14,14 @@ internal data class PixelRegion(val left: Int, val top: Int, val width: Int, val
  */
 internal object EraseGeometry {
 
+    /**
+     * 单次擦除分析的像素上限。
+     *
+     * 擦除器要为容器开 IntArray/ByteArray；2x 渲染时一个 500x500 气泡就是 100 万像素，
+     * 几个气泡同时处理会明显吃内存。超过上限就不擦（保持原渲染），行为可预期。
+     */
+    const val MAX_ERASE_PIXELS = 600_000
+
     /** 容器：优先气泡框并集；没有就文字框按短边 8% 外扩（至少 8px），并夹在坐标空间内。 */
     fun containerOf(request: EraseRequest, spaceW: Int, spaceH: Int): Rect? {
         val source = if (request.balloonRects.isNotEmpty()) {

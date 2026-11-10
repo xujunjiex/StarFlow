@@ -1,17 +1,15 @@
 package com.moe.starflow.manga.render.erase
 
 import android.graphics.Bitmap
-import kotlin.math.abs
-import kotlin.math.min
 
 /**
- * 精细档：只替换笔画像素，颜色由**周围底色向内扩散**得到（不是整块平涂）。
+ * 精细档：只替换笔画像素，颜色取**最近的周围底色**（多源 BFS，不是整块平涂）。
  *
  * 与快速档的区别只在填充粒度：快速整块一个色，精细让渐变、网点与淡彩留下来。
  *
- * 为什么用扩散而不是"非字像素做模糊"：笔画粗时（常见 20px+ 的标题字），
- * 模糊窗口里全是字，权重为 0 就填不进去；扩散从笔画边缘一圈圈向内推进，粗字也能补满，
- * 且填出来的是两侧底色的自然过渡（渐变气泡不会被拉平）。
+ * 为什么用最近色填充而不是"非字像素做模糊"：笔画粗时（常见 20px+ 的标题字），
+ * 模糊窗口里全是字，权重为 0 就填不进去；从已知底色做多源 BFS 则一次覆盖整块笔画，
+ * 再做笔画内平滑，渐变气泡也不会被拉平。
  *
  * 字底分不开（极差 <32）、笔画占比异常由 [GlyphMasker] 判失败，这里直接返回 `false` ——
  * 调用方保持原渲染，**不会偷偷降级成快速档**。
@@ -29,7 +27,6 @@ class OtsuMaskEraser : BubbleEraser {
         spaceW: Int,
         spaceH: Int
     ): Boolean {
-        if (abs(request.angle) > 0.5f) return false
         // 合并块 = 多个气泡框的并集，缝隙里夹着画面；逐像素擦会把缝隙也算成背景。
         // 按既定行为矩阵：精细档对合并块不擦，保持原渲染。
         if (request.merged) return false
@@ -39,6 +36,7 @@ class OtsuMaskEraser : BubbleEraser {
         val region = EraseGeometry.toPixelRegion(container, scale, target.width, target.height) ?: return false
         val w = region.width
         val h = region.height
+        if (w.toLong() * h > EraseGeometry.MAX_ERASE_PIXELS) return false
         val n = w * h
         val pixels = IntArray(n)
         target.getPixels(pixels, 0, w, region.left, region.top, w, h)
@@ -51,7 +49,7 @@ class OtsuMaskEraser : BubbleEraser {
         for (i in 0 until n) {
             if (glyph[i].toInt() == 0) known[i] = 1
         }
-        val filled = diffuseFill(pixels, known, w, h)
+        val filled = fillFromBackground(pixels, known, glyph, w, h)
 
         // 笔画掩膜羽化 → 逐像素 alpha（笔画边缘不至于出现硬边）
         val alpha = FloatArray(n) { if (glyph[it].toInt() != 0) 1f else 0f }
@@ -81,63 +79,69 @@ class OtsuMaskEraser : BubbleEraser {
         (original + (background - original) * alpha).toInt().coerceIn(0, 255)
 
     /**
-     * 从已知底色向未知区域逐圈扩散（4 邻域平均）。
+     * 从已知底色向笔画内部填充。
      *
-     * 最大迭代 = 短边（最多 64），保证最粗的笔画也能补满。
+     * 组合「多源 BFS（取最近已知像素的颜色）」+「笔画内 3x3 平滑」：
+     * - BFS 是 O(n)，**任意粗细**的笔画都能一次填满；此前按圈扩散、64 轮封顶，
+     *   超粗笔画（>128px）中心会填不到、留下原色；
+     * - 平滑只改笔画像素，把左右两侧的低频差异抹平，避免中间出现一条硬缝。
      */
-    private fun diffuseFill(color: IntArray, known: ByteArray, w: Int, h: Int): IntArray {
+    private fun fillFromBackground(
+        color: IntArray,
+        known: ByteArray,
+        glyph: ByteArray,
+        w: Int,
+        h: Int
+    ): IntArray {
         val n = color.size
-        var cur = color.copyOf()
-        var curKnown = known.copyOf()
-        var buf = IntArray(n)
-        var bufKnown = ByteArray(n)
-        val maxIter = min(w, h).coerceAtMost(64)
-        repeat(maxIter) {
-            var changed = 0
-            for (y in 0 until h) {
-                for (x in 0 until w) {
+        val out = color.copyOf()
+        val filled = known.copyOf()
+        val queue = IntArray(n)
+        var head = 0
+        var tail = 0
+
+        fun spread(j: Int, c: Int) {
+            if (filled[j].toInt() != 0) return
+            if (glyph[j].toInt() == 0) return
+            out[j] = c
+            filled[j] = 1
+            queue[tail++] = j
+        }
+
+        for (i in 0 until n) if (known[i].toInt() != 0) queue[tail++] = i
+        while (head < tail) {
+            val i = queue[head++]
+            val c = out[i]
+            val x = i % w
+            val y = i / w
+            if (x > 0) spread(i - 1, c)
+            if (x < w - 1) spread(i + 1, c)
+            if (y > 0) spread(i - w, c)
+            if (y < h - 1) spread(i + w, c)
+        }
+
+        repeat(2) {
+            val src = out.copyOf()
+            for (y in 1 until h - 1) {
+                for (x in 1 until w - 1) {
                     val i = y * w + x
-                    if (curKnown[i].toInt() != 0) {
-                        buf[i] = cur[i]
-                        bufKnown[i] = 1
-                        continue
-                    }
+                    if (glyph[i].toInt() == 0) continue
                     var r = 0
                     var g = 0
                     var b = 0
-                    var c = 0
-                    if (x > 0 && curKnown[i - 1].toInt() != 0) {
-                        val p = cur[i - 1]; r += (p shr 16) and 0xFF; g += (p shr 8) and 0xFF; b += p and 0xFF; c++
+                    for (dy in -1..1) {
+                        for (dx in -1..1) {
+                            val p = src[i + dy * w + dx]
+                            r += (p shr 16) and 0xFF
+                            g += (p shr 8) and 0xFF
+                            b += p and 0xFF
+                        }
                     }
-                    if (x < w - 1 && curKnown[i + 1].toInt() != 0) {
-                        val p = cur[i + 1]; r += (p shr 16) and 0xFF; g += (p shr 8) and 0xFF; b += p and 0xFF; c++
-                    }
-                    if (y > 0 && curKnown[i - w].toInt() != 0) {
-                        val p = cur[i - w]; r += (p shr 16) and 0xFF; g += (p shr 8) and 0xFF; b += p and 0xFF; c++
-                    }
-                    if (y < h - 1 && curKnown[i + w].toInt() != 0) {
-                        val p = cur[i + w]; r += (p shr 16) and 0xFF; g += (p shr 8) and 0xFF; b += p and 0xFF; c++
-                    }
-                    if (c > 0) {
-                        buf[i] = (0xFF shl 24) or ((r / c) shl 16) or ((g / c) shl 8) or (b / c)
-                        bufKnown[i] = 1
-                        changed++
-                    } else {
-                        buf[i] = cur[i]
-                        bufKnown[i] = 0
-                    }
+                    out[i] = (0xFF shl 24) or ((r / 9) shl 16) or ((g / 9) shl 8) or (b / 9)
                 }
             }
-            // 交换缓冲而不是每轮 copyOf：否则每个气泡每轮都新分配两块数组（几十轮 = 数 MB 垃圾）
-            val tmpColor = cur
-            cur = buf
-            buf = tmpColor
-            val tmpKnown = curKnown
-            curKnown = bufKnown
-            bufKnown = tmpKnown
-            if (changed == 0) return cur
         }
-        return cur
+        return out
     }
 
     /** 可分离盒式模糊（两次，近似高斯），就地修改。 */

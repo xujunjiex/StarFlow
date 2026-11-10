@@ -2,9 +2,7 @@ package com.moe.starflow.manga.render.erase
 
 import android.graphics.Bitmap
 import android.graphics.Rect
-import kotlin.math.abs
 import kotlin.math.max
-import kotlin.math.min
 
 /**
  * 一次擦除请求。所有坐标都在**坐标空间**（气泡坐标所在空间），
@@ -50,7 +48,7 @@ class SolidFillEraser : BubbleEraser {
         spaceW: Int,
         spaceH: Int
     ): Boolean {
-        if (abs(request.angle) > 0.5f) return false
+        // 倾斜气泡不做几何旋转：掩膜是从**实际像素**里长出来的，旋转对它没有影响。
         if (target.isRecycled) return false
 
         val container = EraseGeometry.containerOf(request, spaceW, spaceH) ?: return false
@@ -60,6 +58,7 @@ class SolidFillEraser : BubbleEraser {
         val top = region.top
         val w = region.width
         val h = region.height
+        if (w.toLong() * h > EraseGeometry.MAX_ERASE_PIXELS) return false
 
         val pixels = IntArray(w * h)
         target.getPixels(pixels, 0, w, left, top, w, h)

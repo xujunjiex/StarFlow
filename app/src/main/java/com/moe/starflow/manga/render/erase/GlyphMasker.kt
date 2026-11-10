@@ -98,6 +98,9 @@ internal object GlyphMasker {
             if (isGlyph) glyph[i] = 1
         }
         dilate(glyph, w, h, 2)
+        // 粗笔画只有"边缘一圈"能被局部反差检出，内部是一个封闭洞；
+        // 把不与容器边界连通的非笔画区域并入掩膜，粗字才能整块擦掉。
+        fillEnclosed(glyph, w, h)
         return Result(glyph, "ok(ratio=$ratio,dark=$darkCount,light=$lightCount)")
     }
 
@@ -114,6 +117,41 @@ internal object GlyphMasker {
         val g = (color shr 8) and 0xFF
         val b = color and 0xFF
         return (77 * r + 150 * g + 29 * b) shr 8
+    }
+
+    /** 把不与边界连通的非笔画区域并入掩膜（填洞）。 */
+    private fun fillEnclosed(mask: ByteArray, w: Int, h: Int) {
+        val outside = ByteArray(w * h)
+        val stack = IntArray(w * h)
+        var top = 0
+
+        fun push(x: Int, y: Int) {
+            val i = y * w + x
+            if (outside[i].toInt() != 0 || mask[i].toInt() != 0) return
+            outside[i] = 1
+            stack[top++] = i
+        }
+
+        for (x in 0 until w) {
+            push(x, 0)
+            push(x, h - 1)
+        }
+        for (y in 0 until h) {
+            push(0, y)
+            push(w - 1, y)
+        }
+        while (top > 0) {
+            val i = stack[--top]
+            val x = i % w
+            val y = i / w
+            if (x > 0) push(x - 1, y)
+            if (x < w - 1) push(x + 1, y)
+            if (y > 0) push(x, y - 1)
+            if (y < h - 1) push(x, y + 1)
+        }
+        for (i in mask.indices) {
+            if (mask[i].toInt() == 0 && outside[i].toInt() == 0) mask[i] = 1
+        }
     }
 
     /** 3×3 膨胀 [times] 次：盖住笔画抗锯齿边缘。 */

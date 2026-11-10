@@ -223,15 +223,18 @@
   最大连通域，失败回退内切椭圆/内缩圆角矩形），**只在掩膜内填一个底色** —— 椭圆气泡四角保持原画。
   没有气泡框且底色非近白时返回 `false`（多半是压在画面上的旁白，整块填会糊画面）。
 - 精细档 `OtsuMaskEraser`：`GlyphMasker` 用形态学背景（局部最大/最小）+ 局部反差判字；字底亮度极差 <32
-  或边缘像素占比 >8%（花纹/网点底）判失败。只替换笔画像素，颜色由周围底色**向内扩散**得到，
-  粗笔画也能补满、渐变不被拉平。
-- 倾斜气泡（`|angle| > 0.5`）暂不擦，返回 `false` 保持原渲染。
+  或边缘像素占比 >8%（花纹/网点底）判失败。只替换笔画像素；填充走**多源 BFS 最近底色 + 笔画内平滑**，
+  粗笔画靠"填洞"补齐内部，渐变不会被拉平。
+- 倾斜气泡不拦截：掩膜是从实际像素长出来的，与 `angle` 无关。
+- 单次分析上限 `EraseGeometry.MAX_ERASE_PIXELS`（60 万像素）：超过就不擦、保持原渲染
+  （2x 上屏时 500x500 气泡就是 100 万像素，避免几个气泡同时开大数组）。
 - 合并块：快速档按成员气泡框并集整块填；精细档不擦（并集里夹着气泡之间的画面）。
 - `balloonRect`：RT-DETR class 0 气泡框与文字框配对（`BalloonMatcher`：文字 90% 以上在框内、取最小），
   经 `TextBlockInfo` → `BubbleRegion` → `TranslatedBubble` 贯通；缓存 JSON 写可选 `bl/bt/br/bb`，
   旧记录读作 `null`。没有气泡框时擦除回退到"文字框外扩 8%"。
 - 回归：`BubbleShapeDetectorTest`、`BalloonMatcherTest`、`SolidFillEraserTest`、`GlyphMaskerTest`、
-  `OtsuMaskEraserTest`、`OverlayEraseTest`（关闭时逐像素不变、椭圆四角不被涂）。
+  `OtsuMaskEraserTest`、`OverlayEraseTest`、`EraserFactoryTest`（关闭时逐像素不变、椭圆四角不被涂、
+  倾斜/粗笔画/超限容器各有断言；`EraserFactoryTest` 锁 ListPreference 的 String 存储）。
 
 ### 竖排符号与 PP 识别内存
 
