@@ -200,6 +200,12 @@
   - 回归：`VerticalTypographyTest.units_marksCompressiblePunctuation` / `unitAdvance_punctuationIsHalfEm` /
     `columnHeight_countsCompressedPunctuationAsHalf` / `bracketsAndQuotesStayFullWidth`；
     `LayoutEngineTest.verticalPunctuation_*`（半格高度、字距、列尾、避头尾、混合不丢字）。
+- **竖排 `！？：；` 墨迹居中（2026-11）**：`︕︖︓︔` 是按竖排原点设计的字形，直接以横排基线 + advance 居中绘制
+  会整体右偏约 0.22em（Noto Sans SC / Yu Gothic / 微软雅黑实测 0.22–0.35em）。渲染器对这四个字取
+  `getTextBounds`，把**墨迹中心**放到格心（`VerticalTextRenderer.inkCenteredOrigin`）；`、。，` 仍保持右上角，
+  正文与文本块不参与墨迹平移。
+  - 这是参考实现里 ink 的唯一正确落点（`CHARS_UPRIGHT_CENTER`）；不要再把它扩到正文行/块。
+  - 回归：`VerticalTextRendererTest.verticalInkCenteredOrigin_putsInkCenterAtCellCenter`。
 
 - **绘制函数参数**：`VerticalTextRenderer.drawVerticalTextRL/LR` 支持 `centered`（列组水平居中 + 单列短文字垂直居中）和 `columnSpacingOverride`（填满列距）
 - **重叠合并**：非自动大字号扩展后 `neededRect` 重叠的相邻气泡合并成一个白块（union-find），组间用记号分隔（竖排 `◇` / 横排 `──`），顺序按阅读流（RL 右列先、LR 左列先）；异方向/倾斜/字号不一致 fallback 独立绘制 —— ⚠️ **「字号不一致」这一条只对非自动字号模式成立**（自动模式下字号本来就要被重算，`sameFontOk = autoFit || 组内字号差 < 2f`），别按它去改合并判据。开关 `Manga_Overlap_Merge`（个性化页，**默认关**）关掉即各自绘制、允许白块相叠

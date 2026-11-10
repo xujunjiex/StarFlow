@@ -57,8 +57,15 @@ object VerticalTextRenderer {
                         val glyph = glyphs.getOrPut(ch) {
                             VerticalGlyphRules.resolve(ch, paint::hasGlyph, defaultTypefacePaint::hasGlyph)
                         }
-                        // 压缩标点也按整格基线落笔（墨迹仍在右上角），只有下面的步进减半。
-                        drawVerticalGlyph(canvas, glyph, line.x, y, paint, bounds)
+                        if (ch in VERTICAL_INK_CENTER) {
+                            // `︕︖︓︔` 是按竖排原点设计的字形：直接用横排基线居中画会整体右偏
+                            // 约 0.22em（Noto/YuGothic/雅黑实测 0.22–0.35em）。这里按墨迹中心
+                            // 落到格心 —— 参考实现里 ink 的唯一正确用途，正文不参与。
+                            drawInkCenteredGlyph(canvas, glyph, line.x, y, paint, bounds)
+                        } else {
+                            // 压缩标点也按整格基线落笔（墨迹仍在右上角），只有下面的步进减半。
+                            drawVerticalGlyph(canvas, glyph, line.x, y, paint, bounds)
+                        }
                     }
                     y += VerticalTypography.unitAdvance(unit, fontSize) + layout.tracking
                 }
@@ -101,6 +108,53 @@ object VerticalTextRenderer {
             canvas.restoreToCount(saved)
         }
     }
+
+    /**
+     * 需要按墨迹居中到格心的竖排标点（参考实现 `CHARS_UPRIGHT_CENTER = "！？：；."`；
+     * 这里不含 `.`，点号在本项目走「点串右上角」规则）。
+     */
+    private val VERTICAL_INK_CENTER = setOf('！', '？', '：', '；')
+
+    /**
+     * 把 [glyph] 的**墨迹中心**放到 `(cx, cellCenterY)`，而不是 advance 框中心。
+     *
+     * 只对 [VERTICAL_INK_CENTER] 使用；旋转/角标字形仍走 [drawVerticalGlyph]。
+     * `getTextBounds` 为空（假字体、无字形）时退回原位，保持旧行为。
+     */
+    private fun drawInkCenteredGlyph(
+        canvas: Canvas, glyph: VerticalGlyphRules.Glyph, x: Float, baseline: Float,
+        paint: Paint, bounds: Rect,
+    ) {
+        if (glyph.rotation != 0f || glyph.corner) {
+            drawVerticalGlyph(canvas, glyph, x, baseline, paint, bounds)
+            return
+        }
+        val previousTypeface = paint.typeface
+        if (glyph.useDefaultTypeface) paint.typeface = Typeface.DEFAULT
+        try {
+            paint.getTextBounds(glyph.text, 0, glyph.text.length, bounds)
+            if (bounds.isEmpty) {
+                canvas.drawText(glyph.text, x, baseline, paint)
+                return
+            }
+            val previousAlign = paint.textAlign
+            paint.textAlign = Paint.Align.LEFT
+            try {
+                val (dx, dy) = inkCenteredOrigin(
+                    bounds, x, baseline - paint.textSize / 2f
+                )
+                canvas.drawText(glyph.text, dx, dy, paint)
+            } finally {
+                paint.textAlign = previousAlign
+            }
+        } finally {
+            paint.typeface = previousTypeface
+        }
+    }
+
+    /** 墨迹中心对齐到 `(cx, cy)` 时，`Paint.Align.LEFT` 的落笔点。 */
+    internal fun inkCenteredOrigin(bounds: Rect, cx: Float, cy: Float): Pair<Float, Float> =
+        (cx - (bounds.left + bounds.right) / 2f) to (cy - (bounds.top + bounds.bottom) / 2f)
 
     private fun drawVerticalGlyph(
         canvas: Canvas, glyph: VerticalGlyphRules.Glyph, x: Float, baseline: Float,

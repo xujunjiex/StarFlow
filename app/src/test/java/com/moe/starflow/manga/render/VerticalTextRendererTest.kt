@@ -5,6 +5,7 @@ import com.moe.starflow.manga.types.TextDirection
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Rect
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -92,6 +93,19 @@ class VerticalTextRendererTest {
      * TCY：一组数字必须**一次**画完（横排、占一格），不能按字符竖着重画。
      * 判据用 drawText 的调用序列 —— Robolectric 画不出字形，但能记录调用。
      */
+    /**
+     * 竖排 `！？：；`：墨迹中心必须落到格心（参考实现里 ink 的唯一正确用法）。
+     * 100px 下 `︕` 的墨迹相对笔位是 x=18..27、y=-83..-7（Noto Sans SC 实测），
+     * 不居中就会整体右偏约 0.22em。
+     */
+    @Test
+    fun verticalInkCenteredOrigin_putsInkCenterAtCellCenter() {
+        val bounds = Rect(18, -83, 27, -7)
+        val (x, y) = VerticalTextRenderer.inkCenteredOrigin(bounds, cx = 50f, cy = 200f)
+        assertEquals(27.5f, x, 0.01f)   // 50 - (18 + 27) / 2
+        assertEquals(245f, y, 0.01f)    // 200 - (-83 + -7) / 2
+    }
+
     @Test
     fun tcy_drawsDigitRunAsSingleHorizontalCall() {
         val layout = LayoutEngine.plan(
