@@ -312,14 +312,14 @@ object LayoutEngine {
         // 于是 fits() 判定所有多行布局都装不下，二分搜索退化到「整段挤成一行」的极小字号
         // （实测 363×214 的气泡：有字距 → 7.65px/1 行，无字距 → 33.4px/5 行）。
         val tracking = (trackingRatio * font).coerceAtLeast(0f)
-        val lines = wrapHorizontal(measurer, text, availW, tracking)
+        val lines = wrapHorizontal(measurer, text, availW, tracking, font)
         if (lines.isEmpty()) return TextLayout(font, emptyList(), 0f, 0f, 0f, 0f, 0f)
 
-        val naturalWidths = lines.map { measurer.measure(it) }
         // 同一行的字形宽度与字距一起度量，再取最大值。窄标点多的行可能字符更多，
         // 将「最宽行」与另一行的「最多字符数」相加会凭空制造超宽，压垮自动字号。
-        val lineWidths = lines.mapIndexed { i, line ->
-            naturalWidths[i] + tracking * (line.length - 1).coerceAtLeast(0)
+        // `。，、` 按参考实现压到半格，宽度/断行/绘制共用 HorizontalTypography。
+        val lineWidths = lines.map { line ->
+            HorizontalTypography.lineWidth(line, font, tracking) { measurer.measure(it) }
         }
         val totalWidth = lineWidths.maxOrNull() ?: 0f
 
@@ -492,7 +492,8 @@ object LayoutEngine {
         measurer: TextMeasurer,
         text: String,
         maxWidth: Float,
-        tracking: Float
+        tracking: Float,
+        font: Float
     ): List<String> {
         if (maxWidth <= 0f) return emptyList()
         val lines = mutableListOf<String>()
@@ -503,7 +504,7 @@ object LayoutEngine {
             }
             lines.addAll(
                 if (shouldWrapByWord(paragraph)) {
-                    wrapByWord(measurer, paragraph, maxWidth, tracking)
+                    wrapByWord(measurer, paragraph, maxWidth, tracking, font)
                 } else {
                     wrapByChar(measurer, paragraph, maxWidth, tracking)
                 }
@@ -536,8 +537,12 @@ object LayoutEngine {
             c in 0x3040..0x30FF || c in 0xAC00..0xD7AF
     }
 
-    private fun lineWidth(measurer: TextMeasurer, text: String, tracking: Float): Float =
-        measurer.measure(text) + tracking * (text.length - 1).coerceAtLeast(0)
+    private fun lineWidth(
+        measurer: TextMeasurer,
+        text: String,
+        tracking: Float,
+        font: Float
+    ): Float = HorizontalTypography.lineWidth(text, font, tracking) { measurer.measure(it) }
 
     /**
      * 拉丁按词断：优先把整个单词放到下一行；只有单词本身比整行还宽时才退回逐字符断。
@@ -547,7 +552,8 @@ object LayoutEngine {
         measurer: TextMeasurer,
         paragraph: String,
         maxWidth: Float,
-        tracking: Float
+        tracking: Float,
+        font: Float
     ): List<String> {
         val words = paragraph.split(' ').filter { it.isNotEmpty() }
         if (words.isEmpty()) return listOf("")
@@ -555,7 +561,7 @@ object LayoutEngine {
         var line = ""
         for (word in words) {
             val candidate = if (line.isEmpty()) word else "$line $word"
-            if (lineWidth(measurer, candidate, tracking) <= maxWidth) {
+            if (lineWidth(measurer, candidate, tracking, font) <= maxWidth) {
                 line = candidate
                 continue
             }
@@ -563,7 +569,7 @@ object LayoutEngine {
                 out.add(line)
                 line = ""
             }
-            if (lineWidth(measurer, word, tracking) <= maxWidth) {
+            if (lineWidth(measurer, word, tracking, font) <= maxWidth) {
                 line = word
             } else {
                 // 单词本身超过整行：只能逐字符断，保证不丢字。
@@ -575,7 +581,7 @@ object LayoutEngine {
             }
         }
         if (line.isNotEmpty()) out.add(line)
-        balanceLastLine(out, measurer, maxWidth, tracking)
+        balanceLastLine(out, measurer, maxWidth, tracking, font)
         return out
     }
 
@@ -587,7 +593,8 @@ object LayoutEngine {
         lines: MutableList<String>,
         measurer: TextMeasurer,
         maxWidth: Float,
-        tracking: Float
+        tracking: Float,
+        font: Float
     ) {
         if (lines.size < 2) return
         val last = lines.last()
@@ -595,12 +602,19 @@ object LayoutEngine {
         val previousWords = lines[lines.size - 2].split(' ').filter { it.isNotEmpty() }
         if (previousWords.size < 2) return
         val candidateLast = "${previousWords.last()} $last"
-        if (lineWidth(measurer, candidateLast, tracking) > maxWidth) return
+        if (lineWidth(measurer, candidateLast, tracking, font) > maxWidth) return
         lines[lines.size - 2] = previousWords.dropLast(1).joinToString(" ")
         lines[lines.size - 1] = candidateLast
     }
 
-    /** 逐字符断行（CJK、长单词兜底）。 */
+    /**
+     * 逐字符断行（CJK、长单词兜底）。
+     *
+     * 断行预算按**字体自然宽**算（`breakText` + 字距回退），不按压缩后的标点宽算：
+     * 半格只会让最终行更窄，保守断行绝不溢出；若反过来放宽断行预算，就必须保证
+     * 断行与 [HorizontalTypography.lineWidth] 对每个字符的步进完全一致，否则会重演
+     * 「2% 字距把字号压崩」那类预算不自洽。
+     */
     private fun wrapByChar(
         measurer: TextMeasurer,
         paragraph: String,

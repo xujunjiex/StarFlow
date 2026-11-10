@@ -181,6 +181,15 @@
   同一段里「密」「的」会比「你」左偏几个像素，正文行缘不再齐平。参考实现（MTU）的 ink 只用于
   **标点自身的格内居中/贴边**；正文与文本块仍按 advance 排。**不要再把 ink 内边距接回
   `buildHorizontal` 的行起点或块原点。**
+- **横排 `。，、` 半格（2026-11）**：参考 MTU 的 `TARGET_PUNCTS` + `punctAlign=half`，这三种标点在横排
+  只占 **0.5 em**，字面留在槽位左半边；行宽、居中/右对齐、字号搜索都按压缩宽度，绘制逐字步进 0.5 em。
+  - 原因：行尾 `，` 的右半格空白会被算进行宽，居中/右对齐时整行视觉重心偏左（用户反馈「畸形」）。
+  - 断行仍按字体自然宽（保守）：半格只缩小最终行宽，绝不放宽断行预算；若两边算法不一致，
+    会重演「2% 字距把字号压崩」(`smallTracking_fontSizeNeverCollapses`)。
+  - 不含压缩标点的行仍整串 `drawText`（保留拉丁 kerning）；压缩行逐字绘制并临时关掉 `letterSpacing`，
+    改为手动加 `layout.tracking`。`！？：；` 横排不压缩。
+  - 回归：`HorizontalTypographyTest`、`LayoutEngineTest.horizontalPunctuation_*`、
+    `VerticalTextRendererTest.horizontalPunctuation_drawsCompressedAdvance`。
 - **竖排字格与 TCY 縦中横（2026-11）**：竖排不再假定「一个字符一格」。字符流先由
   `render/VerticalTypography.units` 切成格子：连续 `0-9` / `０-９` 按 4 位分组，长度 ≥2 的组为 TCY
   （横排占 1 格，整组压到 1.1 字宽以内），单个数字与普通字为 CHAR。

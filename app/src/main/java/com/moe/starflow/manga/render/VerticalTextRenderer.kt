@@ -73,8 +73,47 @@ object VerticalTextRenderer {
         } else {
             for (line in layout.lines) {
                 if (line.text.isEmpty()) continue
-                canvas.drawText(line.text, line.x, line.baseline, paint)
+                if (line.text.any(HorizontalTypography::isCompressed)) {
+                    // `。，、` 占半格：整行 drawText 会用字体自然 advance，必须逐字按压缩步进画。
+                    drawCompressedHorizontalLine(canvas, line, layout, paint)
+                } else {
+                    canvas.drawText(line.text, line.x, line.baseline, paint)
+                }
             }
+        }
+    }
+
+    /**
+     * 横排含 `。，、` 的行逐字绘制：压缩标点步进 0.5em，字面留在槽位左半边。
+     * 逐字绘制会把 `letterSpacing` 在每个字后再加一遍，这里置 0，改用手动 [TextLayout.tracking]。
+     */
+    private fun drawCompressedHorizontalLine(
+        canvas: Canvas, line: TextLine, layout: TextLayout, paint: Paint
+    ) {
+        val previousSpacing = paint.letterSpacing
+        val previousAlign = paint.textAlign
+        paint.letterSpacing = 0f
+        paint.textAlign = Paint.Align.LEFT
+        try {
+            var x = line.x
+            var i = 0
+            while (i < line.text.length) {
+                val cp = line.text.codePointAt(i)
+                val count = Character.charCount(cp)
+                val text = line.text.substring(i, i + count)
+                canvas.drawText(text, x, line.baseline, paint)
+                val natural = paint.measureText(text)
+                val advance = if (count == 1) {
+                    HorizontalTypography.advance(line.text[i], layout.fontSize, natural)
+                } else {
+                    natural
+                }
+                x += advance + layout.tracking
+                i += count
+            }
+        } finally {
+            paint.letterSpacing = previousSpacing
+            paint.textAlign = previousAlign
         }
     }
 

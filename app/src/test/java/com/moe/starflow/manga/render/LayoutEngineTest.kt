@@ -591,6 +591,58 @@ class LayoutEngineTest {
         }
     }
 
+    // ---------- ⑤-5 横排标点半格（参考 TARGET_PUNCTS） ----------
+
+    /** `。，、` 横排占 0.5 em：行宽按压缩后计算，不再把行尾标点的空白算进去。 */
+    @Test
+    fun horizontalPunctuation_halfAdvance() {
+        val layout = LayoutEngine.plan(
+            measurer(), "あ、い", Box(0f, 0f, 200f, 100f), TextDirection.HORIZONTAL,
+            10f, false, TextAlign.LEFT, trackingRatio = 0f, leadingRatio = 0f, minPaddingPx = 0f
+        )
+        assertEquals(1, layout.lines.size)
+        assertEquals("10 + 5 + 10", 25f, layout.totalWidth, 0.01f)
+    }
+
+    /**
+     * 居中时行尾 `，` 不再把整行推左：两行取最宽行做块宽，首行（含半格逗号）的
+     * 行宽 = 15，块宽 = 30，块居中后它的中心必须仍在选区中心。
+     */
+    @Test
+    fun horizontalPunctuation_centeredLineEndsWithCommaKeepsVisualCenter() {
+        val region = Box(0f, 0f, 100f, 100f)
+        val layout = LayoutEngine.plan(
+            measurer(), "あ，\nあああ", region, TextDirection.HORIZONTAL,
+            10f, false, TextAlign.CENTER, 0f, 0f, 0f
+        )
+        val first = layout.lines[0]
+        assertEquals("10 + 5", 15f, first.width, 0.01f)
+        assertEquals("首行中心仍在选区中心", region.centerX, first.x + first.width / 2f, 0.01f)
+    }
+
+    /** 断行仍按自然宽（保守）：半格只影响行宽/绘制，不放宽断行预算。 */
+    @Test
+    fun horizontalPunctuation_wrapStaysConservative() {
+        val layout = LayoutEngine.plan(
+            measurer(), "あ、い", Box(0f, 0f, 21f, 100f), TextDirection.HORIZONTAL,
+            10f, false, TextAlign.LEFT, 0f, 0f, 0f
+        )
+        assertEquals(listOf("あ、", "い"), layout.lines.map { it.text })
+        assertNoOverflow(layout, Box(0f, 0f, 21f, 100f))
+    }
+
+    @Test
+    fun horizontalPunctuation_zeroTracking_noOverflow() {
+        val region = Box(0f, 0f, 200f, 200f)
+        val text = "蜜桃公主，你其实知道的吧？"
+        val layout = LayoutEngine.plan(
+            measurer(), text, region, TextDirection.HORIZONTAL,
+            16f, false, TextAlign.LEFT, 0f, 0f, PAD
+        )
+        assertEquals(text, layout.lines.joinToString("") { it.text })
+        assertNoOverflow(layout, region)
+    }
+
     @Test
     fun vertical_alignSettingDoesNotApply() {
         // 竖排不受 align 影响（列块恒定水平居中）
@@ -1115,3 +1167,4 @@ class LayoutEngineTest {
         assertEquals(listOf("aa bb", "cc dd"), lines)
     }
 }
+

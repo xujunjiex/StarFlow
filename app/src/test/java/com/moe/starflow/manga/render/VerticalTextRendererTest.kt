@@ -106,6 +106,30 @@ class VerticalTextRendererTest {
         assertEquals(245f, y, 0.01f)    // 200 - (-83 + -7) / 2
     }
 
+    /**
+     * 横排 `。，、` 必须逐字按半格步进绘制（整行 drawText 会用字体自然 advance）。
+     * 判据：第二个字相对第一个字 +1em，第三个字相对第二个字 +0.5em（字号 20，字距 0）。
+     */
+    @Test
+    fun horizontalPunctuation_drawsCompressedAdvance() {
+        val layout = LayoutEngine.plan(
+            PaintTextMeasurer(), "あ、い", Box(0f, 0f, 200f, 60f), TextDirection.HORIZONTAL,
+            requestedFontSize = 20f, autoFit = false, align = TextAlign.LEFT,
+            trackingRatio = 0f, leadingRatio = 0f, minPaddingPx = 0f
+        )
+        val calls = mutableListOf<Pair<String, Float>>()
+        val canvas = object : Canvas(Bitmap.createBitmap(200, 60, Bitmap.Config.ARGB_8888)) {
+            override fun drawText(text: String, x: Float, y: Float, paint: Paint) {
+                calls += text to x
+            }
+        }
+        VerticalTextRenderer.draw(canvas, layout, 0xFF000000.toInt())
+        assertEquals(listOf("あ", "、", "い"), calls.map { it.first })
+        val oneEm = Paint().apply { textSize = 20f }.measureText("あ")
+        assertEquals("1em", oneEm, calls[1].second - calls[0].second, 0.5f)
+        assertEquals("0.5em", 10f, calls[2].second - calls[1].second, 0.01f)
+    }
+
     @Test
     fun tcy_drawsDigitRunAsSingleHorizontalCall() {
         val layout = LayoutEngine.plan(
