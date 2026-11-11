@@ -442,7 +442,7 @@ object PPOcrV5Engine {
         resizeW = PPOcrDetGeometry.alignTo32(resizeW)
 
         // 2a. 安全保护：防止极薄横屏框选 + 用户误调 limit_side_len 到很大值时爆 OOM
-        val absoluteMax = PPOcrDefault.LIMIT_SIDE_MAX
+        val absoluteMax = 4000
         if (resizeW > absoluteMax || resizeH > absoluteMax) {
             val capRatio = absoluteMax.toFloat() / max(resizeW, resizeH)
             resizeH = (resizeH * capRatio).roundToInt()

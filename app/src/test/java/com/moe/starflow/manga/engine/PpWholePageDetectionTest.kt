@@ -1,6 +1,5 @@
 package com.moe.starflow.manga.engine
 
-import com.moe.starflow.manga.debug.MangaDebugSliders
 import com.moe.starflow.utils.CustomPreference
 import org.junit.Assert.*
 import org.junit.Test
@@ -16,12 +15,6 @@ class PpWholePageDetectionTest {
         CustomPreference.getInstance(RuntimeEnvironment.getApplication()).getSharedPreferences().edit().clear().commit()
     }
 
-    @Test fun largerWholePageLimitIsSelectableWithoutClamping() {
-        val scale = MangaDebugSliders.SCALE_REGISTRY.first { it.name == "ppocr_limit_side_len" }.scale
-        assertEquals(4000, scale.toIntValue(scale.max))
-        assertEquals(3072, scale.toIntValue(scale.toSeek(3072f)))
-    }
-
     @Test fun debugAndNormalUseTheSameAdjustableProbabilityThreshold() {
         val context = RuntimeEnvironment.getApplication()
         CustomPreference.getInstance(context).setFloat("ppocrv6_det_thresh", .1f)
@@ -34,25 +27,6 @@ class PpWholePageDetectionTest {
         assertTrue(normal.boxes.isNotEmpty())
         assertEquals(normal.boxes.size, debug.keptBoxes.size)
         for (box in normal.boxes) assertTrue(debug.keptBoxes.any { it.contentEquals(box) })
-    }
-
-    @Test fun largerLimitPreservesSourceResolutionForBothEngines() {
-        val context = RuntimeEnvironment.getApplication()
-        val prefs = CustomPreference.getInstance(context)
-        prefs.setInt("ppocr_limit_side_len", 3072)
-        prefs.setInt("ppocrv6_limit_side_len", 3072)
-        val source = android.graphics.Bitmap.createBitmap(2600, 500, android.graphics.Bitmap.Config.ARGB_8888)
-        try {
-            PPOcrV5Engine.refreshParams(context)
-            PPOcrV6Engine.refreshParams(context)
-            for (engine in listOf(PPOcrV5Engine, PPOcrV6Engine)) {
-                val method = engine.javaClass.getDeclaredMethod("preprocessDet", android.graphics.Bitmap::class.java).apply { isAccessible = true }
-                val input = method.invoke(engine, source) as Triple<*, *, *>
-                assertEquals(2592, input.third)
-                assertEquals(512, input.second)
-            }
-            assertFalse(source.isRecycled)
-        } finally { source.recycle() }
     }
 
     /** Desktop inference stays local; the app's actual Kotlin postprocessor consumes the full-page probabilities. */

@@ -354,7 +354,7 @@ object PPOcrV6Engine {
         // 案例：min_side=20 → ratio=1.5 → resizeW=3529 → limit_side 阶段再 ratio=24.5 → 86,558x736
         // FloatArray(3*736*86558) ≈ 190M floats ≈ 760 MB → OOM
         // Bitmap 硬件上限约 16384px，留余量设上限 4000
-        val absoluteMax = PPOcrDefault.LIMIT_SIDE_MAX
+        val absoluteMax = 4000
         if (resizeW > absoluteMax || resizeH > absoluteMax) {
             val capRatio = absoluteMax.toFloat() / max(resizeW, resizeH)
             resizeH = (resizeH * capRatio).roundToInt()
