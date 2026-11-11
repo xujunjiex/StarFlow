@@ -14,6 +14,24 @@ import org.junit.Test
  */
 class GlyphMaskerTest {
 
+    @Test fun slidingExtremaMatchClippedWindowsIncludingSinglePixelAxes() {
+        val random=java.util.Random(41)
+        for (w in listOf(1,2,9,20)) for (h in listOf(1,3,15)) for (radius in listOf(0,1,4,30)) {
+            val input=FloatArray(w*h) { random.nextInt(256).toFloat() }
+            for (maximum in listOf(false,true)) {
+                val expected=FloatArray(input.size) { i ->
+                    val x=i%w; val y=i/w
+                    var value=if(maximum) Float.NEGATIVE_INFINITY else Float.POSITIVE_INFINITY
+                    for(yy in maxOf(0,y-radius)..minOf(h-1,y+radius)) for(xx in maxOf(0,x-radius)..minOf(w-1,x+radius)) {
+                        value=if(maximum) maxOf(value,input[yy*w+xx]) else minOf(value,input[yy*w+xx])
+                    }
+                    value
+                }
+                org.junit.Assert.assertArrayEquals(expected,GlyphMasker.extrema(input,w,h,radius,maximum),0f)
+            }
+        }
+    }
+
     // 纯 JVM 测试里 android.graphics.Color 是桩（返回 0），必须自己拼 ARGB
     private fun argb(r: Int, g: Int, b: Int): Int = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
 

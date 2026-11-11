@@ -172,47 +172,31 @@ internal object GlyphMasker {
         }
     }
 
-    /** 可分离最大值滤波（背景估计用），半径 [radius]。 */
-    private fun maxFilter(src: FloatArray, w: Int, h: Int, radius: Int): FloatArray {
-        val tmp = FloatArray(src.size)
-        val out = FloatArray(src.size)
-        for (y in 0 until h) {
-            val row = y * w
-            for (x in 0 until w) {
-                var m = src[row + x]
-                for (k in max(0, x - radius)..min(w - 1, x + radius)) if (src[row + k] > m) m = src[row + k]
-                tmp[row + x] = m
-            }
-        }
-        for (x in 0 until w) {
-            for (y in 0 until h) {
-                var m = tmp[y * w + x]
-                for (k in max(0, y - radius)..min(h - 1, y + radius)) if (tmp[k * w + x] > m) m = tmp[k * w + x]
-                out[y * w + x] = m
-            }
-        }
-        return out
-    }
+    private fun maxFilter(src: FloatArray, w: Int, h: Int, radius: Int) = extrema(src,w,h,radius,true)
+    private fun minFilter(src: FloatArray, w: Int, h: Int, radius: Int) = extrema(src,w,h,radius,false)
 
-    /** 可分离最小值滤波，半径 [radius]。 */
-    private fun minFilter(src: FloatArray, w: Int, h: Int, radius: Int): FloatArray {
+    /** Separable clipped extrema. Every sample enters/leaves its monotonic deque once: O(w*h). */
+    internal fun extrema(src: FloatArray, w: Int, h: Int, radius: Int, maximum: Boolean): FloatArray {
+        require(w>0 && h>0 && w.toLong()*h==src.size.toLong() && radius>=0)
         val tmp = FloatArray(src.size)
         val out = FloatArray(src.size)
-        for (y in 0 until h) {
-            val row = y * w
-            for (x in 0 until w) {
-                var m = src[row + x]
-                for (k in max(0, x - radius)..min(w - 1, x + radius)) if (src[row + k] < m) m = src[row + k]
-                tmp[row + x] = m
+        val deque=IntArray(max(w,h))
+        fun line(input:FloatArray,output:FloatArray,base:Int,stride:Int,length:Int) {
+            var head=0; var tail=0; var added=0
+            for(position in 0 until length) {
+                val end=min((length-1).toLong(),position.toLong()+radius).toInt()
+                while(added<=end) {
+                    val value=input[base+added*stride]
+                    while(tail>head && (if(maximum) input[base+deque[tail-1]*stride]<=value else input[base+deque[tail-1]*stride]>=value)) tail--
+                    deque[tail++]=added++
+                }
+                val start=max(0,position-radius)
+                while(head<tail && deque[head]<start) head++
+                output[base+position*stride]=input[base+deque[head]*stride]
             }
         }
-        for (x in 0 until w) {
-            for (y in 0 until h) {
-                var m = tmp[y * w + x]
-                for (k in max(0, y - radius)..min(h - 1, y + radius)) if (tmp[k * w + x] < m) m = tmp[k * w + x]
-                out[y * w + x] = m
-            }
-        }
+        for(y in 0 until h) line(src,tmp,y*w,1,w)
+        for(x in 0 until w) line(tmp,out,x,w,h)
         return out
     }
 }

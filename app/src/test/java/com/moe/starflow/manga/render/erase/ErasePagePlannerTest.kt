@@ -1,0 +1,188 @@
+package com.moe.starflow.manga.render.erase
+
+import android.graphics.Rect
+import com.moe.starflow.manga.types.OcrSourceGeometry
+import com.moe.starflow.manga.types.TranslatedBubble
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import java.util.concurrent.CancellationException
+
+@RunWith(RobolectricTestRunner::class)
+class ErasePagePlannerTest {
+    @Test fun invalidUnrelatedDetMemberCannotInvalidateEveryOtherBubble() {
+        val f=BoundaryFixture();f.bubble();f.box(92,75,128,115,-16777216)
+        val own=f.quad().points
+        val far=floatArrayOf(1f,1f,4f,1f,4f,1f,1f,1f)
+        val source=OcrSourceGeometry.fromBoxes(f.w,f.h,listOf(own,far))
+        val r=regions(f).single().copy(originalGeometry=source.group(0,listOf(0)))
+        assertTrue(plan(f,listOf(r)).entries.single().accepted)
+        val overlapping=floatArrayOf(100f,85f,105f,85f,105f,85f,100f,85f)
+        val bad=OcrSourceGeometry.fromBoxes(f.w,f.h,listOf(own,overlapping))
+        assertFalse(plan(f,listOf(r.copy(originalGeometry=bad.group(0,listOf(0))))).entries.single().accepted)
+    }
+
+    @Test fun isolatedLowContrastCompressionPixelIsPreservedOutsideTextMask() {
+        val f=BoundaryFixture();f.bubble();f.box(92,75,128,115,-16777216)
+        f.pixels[55*f.w+70]=0xffeeeeee.toInt()
+        val entry=plan(f).entries.single()
+        assertTrue(entry.reason.toString(),entry.accepted)
+        val i=(55-entry.roi!!.top)*entry.roi.width+70-entry.roi.left
+        assertEquals(0,entry.textMask!![i].toInt())
+        assertEquals(0xffeeeeee.toInt(),ErasePagePlanner.fill(entry,EraserFactory.MODE_SOLID)!![i])
+    }
+    private fun regions(f: BoundaryFixture, boxes: List<FloatArray> = listOf(f.quad().points), translated: Int = boxes.size): List<TranslatedBubble> {
+        val source = OcrSourceGeometry.fromBoxes(f.w, f.h, boxes)
+        return boxes.take(translated).mapIndexed { i, _ -> TranslatedBubble(Rect(), "original", "translation", -1,
+            originalGeometry=source.group(i,listOf(i))) }
+    }
+    private fun plan(f: BoundaryFixture, regions: List<TranslatedBubble> = regions(f)) =
+        ErasePagePlanner.plan(f.w,f.h,regions,f::read,allowUnframed=true)
+
+    @Test fun closedBubbleSharesExactWriteMaskAcrossBothFillModes() {
+        val f=BoundaryFixture(); f.bubble(); f.box(92,75,128,115,-16777216)
+        val entry=plan(f).entries.single()
+        assertTrue("${entry.reason}",entry.accepted)
+        val quick=ErasePagePlanner.fill(entry,EraserFactory.MODE_SOLID)!!
+        val fine=ErasePagePlanner.fill(entry,EraserFactory.MODE_MASK)!!
+        for (i in quick.indices) {
+            if (entry.textMask!![i].toInt()==0 || entry.protection!![i].toInt()!=0) {
+                assertEquals(entry.sourcePixels!![i],quick[i]); assertEquals(entry.sourcePixels[i],fine[i])
+            }
+        }
+        val roi=entry.roi!!; val center=(90-roi.top)*roi.width+100-roi.left
+        assertEquals(-1,quick[center]); assertEquals(-1,fine[center])
+    }
+
+    @Test fun completeRosterPreventsErasingOnlyTranslatedHalfOfSameBubble() {
+        val f=BoundaryFixture(); f.bubble(); f.box(80,70,95,110,-16777216); f.box(115,70,130,110,-16777216)
+        val boxes=listOf(f.quad(75f,65f,100f,120f).points,f.quad(110f,65f,135f,120f).points)
+        val entry=plan(f,regions(f,boxes,1)).entries.single()
+        assertFalse(entry.accepted); assertEquals(EraseRefusal.INCOMPLETE_ROSTER,entry.reason)
+    }
+
+    @Test fun translatedSiblingInkIsPreservedByEachIndividualGroupMask() {
+        val f=BoundaryFixture(); f.bubble(); f.box(80,70,95,110,-16777216); f.box(115,70,130,110,-16777216)
+        val boxes=listOf(f.quad(75f,65f,100f,120f).points,f.quad(110f,65f,135f,120f).points)
+        val entries=plan(f,regions(f,boxes)).entries
+        assertTrue(entries.all { it.accepted })
+        val first=entries.first(); val i=(80-first.roi!!.top)*first.roi.width+120-first.roi.left
+        assertEquals(0,first.textMask!![i].toInt())
+        assertEquals(-16777216,ErasePagePlanner.fill(first,EraserFactory.MODE_MASK)!![i])
+    }
+
+    @Test fun productionReadsEachPlannedRoiOnlyOnce() {
+        val f=BoundaryFixture(); f.bubble(); f.box(92,75,128,115,-16777216)
+        var reads=0
+        val result=ErasePagePlanner.plan(f.w,f.h,regions(f),{ reads++; f.read(it) })
+        assertTrue(result.entries.single().accepted); assertEquals(1,reads)
+    }
+
+    @Test fun neutralUnframedTextNeedsFourCleanCollars() {
+        val f=BoundaryFixture(); f.box(0,0,f.w,f.h,-1); f.box(92,75,128,115,-16777216)
+        assertTrue(plan(f).entries.single().accepted)
+        f.box(80,40,82,150,-16777216)
+        assertFalse(plan(f).entries.single().accepted)
+    }
+
+    @Test fun openBubbleLeakDoesNotBecomeAnUnframedPermission() {
+        val f=BoundaryFixture(); f.box(0,0,f.w,f.h,-1); f.bubble(); f.box(60,25,160,29,-1); f.box(92,75,128,115,-16777216)
+        assertEquals(BoundaryReason.LEAKED_TO_ROI,f.analyze().results.single().reason)
+        assertFalse(plan(f).entries.single().accepted)
+    }
+
+    @Test fun coloredAndGradientUnframedBackgroundsRefuse() {
+        val f=BoundaryFixture(); f.box(0,0,f.w,f.h,0xffddaaaa.toInt()); f.box(92,75,128,115,-16777216)
+        assertFalse(plan(f).entries.single().accepted)
+        for (y in 0 until f.h) for (x in 0 until f.w) { val c=180+x/4; f.pixels[y*f.w+x]=(0xff000000.toInt() or (c shl 16) or (c shl 8) or c) }
+        f.box(92,75,128,115,-16777216); assertFalse(plan(f).entries.single().accepted)
+    }
+
+    @Test fun supportedBlackWhiteAndNeutralGrayBackgroundsRemoveAntialiasedThickInk() {
+        for((background,ink) in listOf(-1 to -16777216,-16777216 to -1,0xffaaaaaa.toInt() to -16777216)) {
+            val f=BoundaryFixture(background=background,ink=ink); f.bubble()
+            val edge=if(ink==-1) 0xffe0e0e0.toInt() else 0xff202020.toInt()
+            f.box(91,74,129,116,edge); f.box(92,75,128,115,ink)
+            val entry=plan(f).entries.single(); assertTrue("${entry.reason}",entry.accepted)
+            for(mode in listOf(EraserFactory.MODE_SOLID,EraserFactory.MODE_MASK)) {
+                val out=ErasePagePlanner.fill(entry,mode)!!; val roi=entry.roi!!
+                for(y in 74 until 116) for(x in 91 until 129) assertEquals(background,out[(y-roi.top)*roi.width+x-roi.left])
+            }
+        }
+    }
+
+    @Test fun hardBoundaryFailuresCannotUseUnframedProofOrReadPixels() {
+        val box=floatArrayOf(1f,1f,1999f,1f,1999f,1999f,1f,1999f)
+        val geometry=OcrSourceGeometry.fromBoxes(2000,2000,listOf(box)).group(0,listOf(0))
+        val region=TranslatedBubble(Rect(),"a","b",-1,originalGeometry=geometry)
+        var reads=0
+        val entry=ErasePagePlanner.plan(2000,2000,listOf(region),{ reads++; IntArray(it.area) { -1 } },allowUnframed=true).entries.single()
+        assertFalse(entry.accepted); assertEquals(0,reads)
+    }
+
+    @Test fun uniformUnframedIsGatedOffUntilExplicitlyEnabled() {
+        val f=BoundaryFixture(); f.box(0,0,f.w,f.h,-1); f.box(92,75,128,115,-16777216)
+        assertFalse(ErasePagePlanner.plan(f.w,f.h,regions(f),f::read).entries.single().accepted)
+    }
+
+    @Test fun constrainedFineFillNeverSamplesProtectedInk() {
+        val roi=BoundaryRoi(0,0,5,3)
+        val colors=IntArray(15) { -16777216 }; colors[6]=-1; colors[8]=-1
+        val inside=ByteArray(15) { 1 }; val protection=ByteArray(15) { if(it in listOf(6,7,8)) 0 else 1 }
+        val mask=ByteArray(15) { if(it==7) 1 else 0 }; val known=ByteArray(15) { if(it==6 || it==8) 1 else 0 }
+        val entry=ErasePlanEntry(0,"frame",0,roi,EraseRefusal.ACCEPTED,interior=inside,protection=protection,textMask=mask,safeBackground=known,sourcePixels=colors,backgroundColor=-1)
+        val out=ErasePagePlanner.fill(entry,EraserFactory.MODE_MASK)!!
+        assertEquals(-1,out[7]); assertEquals(-16777216,out[2]); assertArrayEquals(IntArray(15) { if(it==6 || it==8) -1 else -16777216 },colors)
+    }
+
+    @Test fun mediumPairRefusesWhileOneHighSideRequiresOppositeBackgroundSupport() {
+        val f=BoundaryFixture(); f.bubble(); f.box(92,75,128,95,0xffeeeeee.toInt()); f.box(92,95,128,115,-16777216)
+        val regions=regions(f)
+        val group=BoundaryGroup(0,listOf(f.quad()),50f,"VERTICAL_RL",listOf(0))
+        val page=BubbleBoundaryAnalyzer.analyzePage(f.w,f.h,listOf(group),f::read)
+        val highMedium=ErasePagePlanner.planFromBoundary(f.w,f.h,regions,page,f::read).entries.single()
+        assertTrue("${highMedium.reason}",highMedium.accepted); assertEquals(BoundaryConfidence.MEDIUM,highMedium.glyphConfidence)
+        val mediumPage=page.copy(results=page.results.map { it.copy(confidence=BoundaryConfidence.MEDIUM) })
+        assertEquals(EraseRefusal.LOW_CONFIDENCE,ErasePagePlanner.planFromBoundary(f.w,f.h,regions,mediumPage,f::read).entries.single().reason)
+        f.box(92,75,128,115,-16777216)
+        val mediumHigh=ErasePagePlanner.planFromBoundary(f.w,f.h,regions,mediumPage,f::read).entries.single()
+        assertTrue("${mediumHigh.reason}",mediumHigh.accepted); assertEquals(BoundaryConfidence.HIGH,mediumHigh.glyphConfidence)
+    }
+
+    @Test(expected=CancellationException::class) fun fillCancellationLeavesInputUntouched() {
+        val f=BoundaryFixture(); f.bubble(); f.box(92,75,128,115,-16777216)
+        val entry=plan(f).entries.single(); val original=entry.sourcePixels!!.copyOf()
+        try { ErasePagePlanner.fill(entry,EraserFactory.MODE_MASK) { throw CancellationException() } }
+        finally { assertArrayEquals(original,entry.sourcePixels) }
+    }
+
+    @Test fun layoutCandidatesContainOnlyCertifiedInteriorWithoutProtection() {
+        val f=BoundaryFixture(); f.bubble(); f.box(92,75,128,115,-16777216)
+        val entry=plan(f).entries.single(); assertTrue(entry.accepted)
+        assertTrue(entry.layoutCandidates.isNotEmpty()); assertTrue(entry.layoutCandidates.size<=8)
+        for (b in entry.layoutCandidates) for (y in b.top until b.bottom) for (x in b.left until b.right) {
+            val i=(y-entry.roi!!.top)*entry.roi.width+x-entry.roi.left
+            assertEquals(1,entry.interior!![i].toInt()); assertEquals(0,entry.protection!![i].toInt())
+        }
+    }
+
+    @Test fun lowParentDiagnosticChildCannotAuthorizeErasure() {
+        val f=BoundaryFixture(); f.bubble(20,20,100,160); f.bubble(120,20,200,160)
+        f.box(55,60,70,110,-16777216); f.box(150,60,165,110,-16777216)
+        val source=OcrSourceGeometry.fromBoxes(f.w,f.h,listOf(f.quad(45f,50f,80f,120f).points,f.quad(140f,50f,175f,120f).points))
+        val region=TranslatedBubble(Rect(),"a","b",-1,originalGeometry=source.group(0,listOf(0,1)))
+        assertFalse(plan(f,listOf(region)).entries.single().accepted)
+    }
+
+    @Test fun precomputedBoundaryMustMatchExactOriginalMemberQuads() {
+        val f=BoundaryFixture(); f.bubble(); f.box(92,75,128,115,-16777216)
+        val page=f.analyze().let { p -> p.copy(results=p.results.map { it.copy(group=it.group.copy(members=listOf(f.quad(86f,65f,136f,125f)))) }) }
+        val entry=ErasePagePlanner.planFromBoundary(f.w,f.h,regions(f),page,f::read).entries.single()
+        assertEquals(EraseRefusal.INVALID_GEOMETRY,entry.reason)
+    }
+
+    @Test(expected=CancellationException::class) fun cancellationNeverReturnsPartialPlan() {
+        val f=BoundaryFixture(); ErasePagePlanner.plan(f.w,f.h,regions(f),f::read,check={ throw CancellationException() })
+    }
+}

@@ -9,9 +9,10 @@ import kotlin.math.min
 /** Pure ROI processing. The caller owns the source; only this page owns the returned mask arrays. */
 internal object BubbleBoundaryAnalyzer {
     fun analyzePage(width: Int, height: Int, groups: List<BoundaryGroup>, read: (BoundaryRoi) -> IntArray,
-                    check: () -> Unit = {}): BoundaryPage {
+                    check: () -> Unit = {}, completeMembers: List<BoundaryQuad>? = null,
+                    onAnalyzed: ((BoundaryResult, IntArray) -> Unit)? = null): BoundaryPage {
         val start = System.nanoTime()
-        val pageMembers = groups.flatMap { it.members }
+        val pageMembers = completeMembers ?: groups.flatMap { it.members }
         val rois = BoundaryGeometry.pageRois(groups,width,height,check)
         var used = 0L; var peak = 0; var exhausted = false
         val results = groups.mapIndexed { index, group ->
@@ -33,7 +34,7 @@ internal object BubbleBoundaryAnalyzer {
                 used += roi.longArea; peak = max(peak, roi.area)
                 val pixels = read(roi)
                 require(pixels.size == roi.area) { "ROI pixel count must match its geometry" }
-                analyze(group, roi, pixels, pageMembers, check)
+                analyze(group, roi, pixels, pageMembers, check).also { onAnalyzed?.invoke(it,pixels) }
             }
             check()
             result.copy(elapsedNanos = System.nanoTime() - blockStart)
