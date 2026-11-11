@@ -14,7 +14,7 @@ import com.moe.starflow.manga.types.VerticalFlow
 import com.moe.starflow.utils.CustomPreference
 
 /** Owns one original page and immutable analysis. No translation, history, or reader cache writes. */
-internal class MangaPageDebugFrame(val source: Bitmap, val boundary: BoundaryPage?, val legacy: (() -> Bitmap)?)
+internal class MangaPageDebugFrame(val source: Bitmap, val boundary: BoundaryPage?, val info: List<String> = emptyList(), val legacy: (() -> Bitmap)?)
 
 internal object MangaPageDebugRunner {
     fun enabled(prefs: SharedPreferences, engine: DetEngine): Boolean = prefs.getBoolean(key(engine),false)
@@ -34,13 +34,13 @@ internal object MangaPageDebugRunner {
             DetEngine.MLKIT -> {
                 val data = DetectionBridge.detectWithMLKitDebug(source,lang)
                 check()
-                return MangaPageDebugFrame(source,null) { MangaDebugOverlays.renderMLKitDebugOverlay(source,data) }
+                return MangaPageDebugFrame(source,null,MangaDebugOverlays.buildMLKitInfoLines(data)) { MangaDebugOverlays.renderMLKitDebugOverlay(source,data) }
             }
             DetEngine.RT_DETR_V2 -> {
                 ComicBubbleDetector.initialize(context)
                 val data = DetectionBridge.detectWithRTDetrV2Debug(source,prefs.getBoolean(MangaModeConfig.KEY_KEEP_TEXT_FREE,true))
                 check()
-                return MangaPageDebugFrame(source,null) { MangaDebugOverlays.renderRTDetrV2DebugOverlay(source,data) }
+                return MangaPageDebugFrame(source,null,MangaDebugOverlays.buildRTDetrInfoLines(data,prefs.getBoolean(MangaModeConfig.KEY_KEEP_TEXT_FREE,true))) { MangaDebugOverlays.renderRTDetrV2DebugOverlay(source,data) }
             }
             else -> Unit
         }
@@ -59,21 +59,32 @@ internal object MangaPageDebugRunner {
         val direction = VerticalFlow.fromPref(prefs.getString("Manga_Text_Direction","0")).toTextDirection()
         val merged = PPOcrPostProcessing.filterMergedRegions(PPOcrPostProcessing.runTextLineMerge(context,ocr,source.width,source.height,
             isV6=v6,textDirection=direction)).first
-        if (prefs.getBoolean(BubbleBoundaryDebugOverlay.KEY_ENABLED,false)) {
-            val page = BubbleBoundaryAnalyzer.analyzePage(source.width,source.height,BubbleBoundaryDebugOverlay.groups(merged), { roi ->
+        val page = if (prefs.getBoolean(BubbleBoundaryDebugOverlay.KEY_ENABLED,false)) {
+            BubbleBoundaryAnalyzer.analyzePage(source.width,source.height,BubbleBoundaryDebugOverlay.groups(merged), { roi ->
                 IntArray(roi.area).also { source.getPixels(it,0,roi.width,roi.left,roi.top,roi.width,roi.height) }
             },check)
-            return MangaPageDebugFrame(source,page,null)
-        }
+        } else null
         val threshold = prefs.getFloat(if (v6) "ppocrv6_text_score" else "ppocr_text_score_thresh",.5f)
-        return if (v6) {
+        val render: ()->Bitmap
+        val discarded: PpMangaDetection.Pass
+        if (v6) {
             val det = PPOcrV6Engine.runDetForDebug(context,source,filter)
             check()
-            MangaPageDebugFrame(source,null) { MangaDebugOverlays.renderPPOcrV6DebugWithMerge(source,ocr,merged,det,threshold) }
+            render = { MangaDebugOverlays.renderPPOcrV6DebugWithMerge(source,ocr,merged,det,threshold) }
+            discarded=PpMangaDetection.Pass(det.keptBoxes,det.keptScores,det.discardedBoxes,det.discardedScores,det.discardedReasons)
         } else {
             val det = PPOcrV5Engine.runDetForDebug(context,source,filter)
             check()
-            MangaPageDebugFrame(source,null) { MangaDebugOverlays.renderPPOcrV5DebugWithMerge(source,ocr,merged,det,threshold) }
+            render = { MangaDebugOverlays.renderPPOcrV5DebugWithMerge(source,ocr,merged,det,threshold) }
+            discarded=PpMangaDetection.Pass(det.keptBoxes,det.keptScores,det.discardedBoxes,det.discardedScores,det.discardedReasons)
         }
+        val info=MangaDebugOverlays.buildPPOcrInfoLines(
+            listOf("$engine ${source.width}×${source.height}","det=${ocr.boxes.size} discarded=${discarded.discarded.size} groups=${merged.size}"),
+            ocr,merged,discarded.discarded,discarded.discardedScores,discarded.reasons,CustomPreference.getInstance(context),
+            if(v6) "ppocrv6_det_box_thresh" else "ppocr_det_box_thresh",if(v6) .5f else .3f,
+            if(v6) "ppocrv6_det_unclip_ratio" else "ppocr_det_unclip_ratio",
+            if(v6) "ppocrv6_text_score" else "ppocr_text_score_thresh",.5f)+
+            (page?.let { BubbleBoundaryDebugOverlay.details(it) } ?: emptyList())
+        return MangaPageDebugFrame(source,page,info,render)
     }
 }

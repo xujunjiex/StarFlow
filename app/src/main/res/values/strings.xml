@@ -2170,6 +2170,12 @@
     <string name="dev_boundary_reason_edge">Missing original edge evidence</string>
     <string name="dev_boundary_reason_texture">Texture, gradient or unstable background</string>
     <string name="reader_debug_title">Manga debug · Page %1$d</string>
+    <string name="reader_debug_details">Details</string>
+    <string name="reader_debug_parameters">Parameters</string>
+    <string name="reader_debug_rerun">Analyze again</string>
+    <string name="reader_debug_ocr_layer">OCR view</string>
+    <string name="reader_debug_boundary_layer">Bubble view</string>
+    <string name="reader_debug_parameters_hint">Changes apply when you close this panel and tap Analyze again.</string>
     <string name="reader_debug_running">Analyzing this page. Tap translate to cancel.</string>
     <string name="reader_debug_single_page">Debug analyzes one page. Close the menu and tap translate.</string>
     <string name="reader_debug_legacy_hint">Current OCR debug result. Pinch to zoom; close to return to reading.</string>

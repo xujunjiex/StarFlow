@@ -6,6 +6,8 @@ import android.view.ViewGroup
 import android.view.Window
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Button
+import android.widget.ScrollView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.preference.PreferenceManager
 import com.moe.starflow.R
@@ -20,6 +22,7 @@ import com.moe.starflow.utils.ReaderDialogs
 import kotlinx.coroutines.*
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Activity-owned single-page debug viewer; never enters the translation/Room/cache pipeline. */
 internal class ReaderMangaDebugController(
@@ -34,6 +37,7 @@ internal class ReaderMangaDebugController(
     private var job: Job? = null
     private var session: BoundaryDebugSession<MangaPageDebugFrame,Bitmap>? = null
     private var dialog: Dialog? = null
+    private var toolsDialog: Dialog? = null
     private var image: ZoomableImageView? = null
     private var displayed: Bitmap? = null
     private var page = -1
@@ -49,6 +53,7 @@ internal class ReaderMangaDebugController(
             com.moe.starflow.utils.OcrEngineManager.getOcrEngineGroup(prefs).mangaDet == engine &&
             MangaPageDebugRunner.enabled(prefs,engine) && prefs.getBoolean(BubbleBoundaryDebugOverlay.KEY_ENABLED,false) == boundaryEnabled
         val options = AtomicReference(BoundaryDebugOptions())
+        val original = AtomicBoolean(false)
         var frame: MangaPageDebugFrame? = null
         notice(activity.getString(R.string.reader_debug_running),false)
         job = scope.launch {
@@ -85,14 +90,14 @@ internal class ReaderMangaDebugController(
                         val composeJob = currentCoroutineContext()[Job]
                         fun check() { composeJob?.ensureActive(); if (!current()) throw CancellationException("Reader debug frame expired") }
                         val start = System.nanoTime()
-                        val bitmap = if (data.boundary != null) BubbleBoundaryDebugOverlay.render(data.source,data.boundary,layer,options.get(),::check)
+                        val bitmap = if (data.boundary != null && !original.get()) BubbleBoundaryDebugOverlay.render(data.source,data.boundary,layer,options.get(),::check)
                             else data.legacy!!.invoke()
                         try { check() } catch(e: Throwable) { bitmap.recycle(); throw e }
                         LogCollector.d("ReaderDebug","compose ms=${(System.nanoTime()-start)/1e6}")
                         bitmap
                     },
                     publish = { bitmap ->
-                        if (dialog == null) show(target,frame!!,options)
+                        if (dialog == null) show(target,engine,frame!!,options,original)
                         val old = displayed
                         image!!.setImageBitmap(bitmap)
                         displayed = bitmap
@@ -112,7 +117,7 @@ internal class ReaderMangaDebugController(
             }
         }
     }
-    private fun show(target: Int, data: MangaPageDebugFrame, options: AtomicReference<BoundaryDebugOptions>) {
+    private fun show(target: Int, engine: DetEngine, data: MangaPageDebugFrame, options: AtomicReference<BoundaryDebugOptions>,original: AtomicBoolean) {
         val context = ReaderDialogs.context(activity,dark())
         val window = Dialog(context).apply { requestWindowFeature(Window.FEATURE_NO_TITLE) }
         val root = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
@@ -122,13 +127,44 @@ internal class ReaderMangaDebugController(
         })
         image = ZoomableImageView(context)
         root.addView(image,LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,0,1f))
+        var rawToggle: Button?=null
+        var boundaryLayer=BoundaryDebugLayer.ALL
         if (data.boundary != null) root.addView(BubbleBoundaryDebugControls(context,data.boundary,
-            { layer, selected -> options.set(selected); session?.select(layer) },::close))
+            { layer, selected -> boundaryLayer=layer;original.set(false);rawToggle?.setText(R.string.reader_debug_ocr_layer)
+                options.set(selected); session?.select(layer) },::close))
         else root.addView(TextView(context).apply {
-            text = activity.getString(R.string.reader_debug_legacy_hint)+"\n"+activity.getString(R.string.dev_boundary_close)
+            text = activity.getString(R.string.reader_debug_legacy_hint)
             textSize = 14f; val p = (16*resources.displayMetrics.density).toInt(); setPadding(p,p,p,p)
-            setOnClickListener { close() }
         })
+        fun row()=LinearLayout(context).also { root.addView(it) }
+        fun action(parent: LinearLayout,label: Int,click: ()->Unit): Button {
+            val button=Button(context).apply { text=activity.getString(label);textSize=12f;isAllCaps=false;setOnClickListener { click() } }
+            parent.addView(button,
+                LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1f))
+            return button
+        }
+        val tools=row()
+        action(tools,R.string.reader_debug_details) {
+            showTools(activity.getString(R.string.reader_debug_details),TextView(context).apply {
+                text=data.info.joinToString("\n");textSize=13f;setTextIsSelectable(true)
+                val pad=(16*resources.displayMetrics.density).toInt();setPadding(pad,pad,pad,pad)
+            })
+        }
+        if(engine==DetEngine.PP_OCR_V5 || engine==DetEngine.PP_OCR_V6) action(tools,R.string.reader_debug_parameters) {
+            val params=LinearLayout(context).apply { orientation=LinearLayout.VERTICAL }
+            params.addView(TextView(context).apply { text=activity.getString(R.string.reader_debug_parameters_hint) })
+            val prefs=com.moe.starflow.utils.CustomPreference.getInstance(activity)
+            params.addView(if(engine==DetEngine.PP_OCR_V6) MangaDebugSliders.createPPOcrV6ParamSlidersView(prefs,context,dark())
+                else MangaDebugSliders.createPPOcrParamSlidersView(prefs,context,dark()))
+            showTools(activity.getString(R.string.reader_debug_parameters),params)
+        }
+        if(data.boundary!=null && data.legacy!=null) rawToggle=action(tools,R.string.reader_debug_ocr_layer) {
+            original.set(!original.get());session?.select(boundaryLayer)
+            rawToggle?.setText(if(original.get()) R.string.reader_debug_boundary_layer else R.string.reader_debug_ocr_layer)
+        }
+        val actions=row()
+        action(actions,R.string.reader_debug_rerun) { close();toggle(target,engine) }
+        action(actions,R.string.dev_boundary_close,::close)
         FontSync.applyToTree(root)
         ReaderDialogs.tintCustomView(root,dark())
         window.setContentView(root)
@@ -138,12 +174,22 @@ internal class ReaderMangaDebugController(
         ReaderDialogs.style(window,dark())
         window.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.MATCH_PARENT)
     }
+    private fun showTools(title: String,content: android.view.View) {
+        toolsDialog?.dismiss()
+        val context=ReaderDialogs.context(activity,dark())
+        val scroll=ScrollView(context).apply { addView(content) }
+        FontSync.applyToTree(scroll);ReaderDialogs.tintCustomView(scroll,dark())
+        toolsDialog=ReaderDialogs.show(activity,dark()) {
+            setTitle(title);setView(scroll);setPositiveButton(R.string.dev_boundary_close,null)
+        }
+    }
     fun close() {
         generation.incrementAndGet()
         job?.cancel(); job = null
         session?.close(); session = null
         image?.setImageDrawable(null); image = null
         displayed?.recycle(); displayed = null
+        toolsDialog?.dismiss();toolsDialog=null
         val previous = dialog; dialog = null
         previous?.setOnDismissListener(null); previous?.dismiss()
         page = -1

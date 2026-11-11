@@ -2167,6 +2167,12 @@
     <string name="dev_boundary_reason_edge">缺少真实边缘证据</string>
     <string name="dev_boundary_reason_texture">纹理、渐变或底色不稳定</string>
     <string name="reader_debug_title">漫画调试 · 第 %1$d 页</string>
+    <string name="reader_debug_details">识别明细</string>
+    <string name="reader_debug_parameters">参数调节</string>
+    <string name="reader_debug_rerun">重新分析</string>
+    <string name="reader_debug_ocr_layer">OCR 调试图</string>
+    <string name="reader_debug_boundary_layer">气泡调试图</string>
+    <string name="reader_debug_parameters_hint">修改后关闭面板，点击“重新分析”应用到当前页。</string>
     <string name="reader_debug_running">正在分析本页，点击翻译按钮可取消</string>
     <string name="reader_debug_single_page">调试模式只分析当前页，请关闭菜单后点击翻译按钮</string>
     <string name="reader_debug_legacy_hint">当前 OCR 引擎调试结果，可双指缩放；关闭返回阅读。</string>

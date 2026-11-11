@@ -11,6 +11,52 @@ import org.robolectric.RobolectricTestRunner
 
 @RunWith(RobolectricTestRunner::class)
 class BubbleBoundaryDebugIntegrationTest {
+    @Test fun readerPreparedFrameExposesDetailsAndExistingPpParameterControls() = runBlocking {
+        val activity=org.robolectric.Robolectric.buildActivity(androidx.appcompat.app.AppCompatActivity::class.java).setup().get()
+        val source=Bitmap.createBitmap(20,20,Bitmap.Config.ARGB_8888)
+        val controller=com.moe.starflow.mangaimport.reader.ReaderMangaDebugController(activity,this,{ source },{0},{false},{_,_->})
+        val fixture=BoundaryFixture().apply { bubble() }
+        val frame=MangaPageDebugFrame(source,fixture.analyze(),listOf("frame detail")) { source.copy(Bitmap.Config.ARGB_8888,true) }
+        val original=java.util.concurrent.atomic.AtomicBoolean(false)
+        var renderedLayer=BoundaryDebugLayer.ALL
+        val session=BoundaryDebugSession.start(this,true,{true},{Unit},{_,layer -> renderedLayer=layer;layer},{})!!
+        controller.javaClass.getDeclaredField("session").apply { isAccessible=true }.set(controller,session)
+        try {
+            val method=controller.javaClass.getDeclaredMethod("show",Int::class.javaPrimitiveType,com.moe.starflow.manga.types.DetEngine::class.java,
+                MangaPageDebugFrame::class.java,java.util.concurrent.atomic.AtomicReference::class.java,java.util.concurrent.atomic.AtomicBoolean::class.java).apply { isAccessible=true }
+            method.invoke(controller,0,com.moe.starflow.manga.types.DetEngine.PP_OCR_V6,frame,
+                java.util.concurrent.atomic.AtomicReference(BoundaryDebugOptions()),original)
+            fun find(root: android.view.View,text: String): android.view.View? {
+                if(root is android.widget.TextView && root.text.toString()==text) return root
+                if(root is android.view.ViewGroup) for(i in 0 until root.childCount) find(root.getChildAt(i),text)?.let { return it }
+                return null
+            }
+            val dialog=controller.javaClass.getDeclaredField("dialog").apply { isAccessible=true }.get(controller) as android.app.Dialog
+            val decor=dialog.window!!.decorView
+            assertNotNull(find(decor,activity.getString(com.moe.starflow.R.string.reader_debug_details)))
+            find(decor,activity.getString(com.moe.starflow.R.string.reader_debug_parameters))!!.performClick()
+            val tools=controller.javaClass.getDeclaredField("toolsDialog").apply { isAccessible=true }.get(controller) as android.app.Dialog
+            assertTrue(tools.isShowing)
+            fun sliders(v: android.view.View): Int = (if(v is android.widget.SeekBar) 1 else 0)+
+                if(v is android.view.ViewGroup) (0 until v.childCount).sumOf { sliders(v.getChildAt(it)) } else 0
+            assertTrue(sliders(tools.window!!.decorView)>0)
+            fun unsafeDarkPanel(v: android.view.View): Boolean {
+                val bg=(v.background as? android.graphics.drawable.ColorDrawable)?.color
+                if(bg!=null && android.graphics.Color.alpha(bg)>150 && android.graphics.Color.red(bg)<60 &&
+                    android.graphics.Color.green(bg)<60 && android.graphics.Color.blue(bg)<60) return true
+                return v is android.view.ViewGroup && (0 until v.childCount).any { unsafeDarkPanel(v.getChildAt(it)) }
+            }
+            assertFalse("Light reader must not contain a fixed dark slider surface",unsafeDarkPanel(tools.window!!.decorView))
+            tools.dismiss()
+            find(decor,activity.getString(com.moe.starflow.R.string.dev_boundary_interior))!!.performClick()
+            find(decor,activity.getString(com.moe.starflow.R.string.reader_debug_ocr_layer))!!.performClick()
+            assertTrue(original.get())
+            find(decor,activity.getString(com.moe.starflow.R.string.reader_debug_boundary_layer))!!.performClick()
+            assertFalse(original.get())
+            session.awaitIdle();assertEquals(BoundaryDebugLayer.INTERIOR,renderedLayer)
+            controller.close();assertFalse(dialog.isShowing);assertFalse(tools.isShowing)
+        } finally { controller.close();session.awaitClosed();source.recycle();activity.finish() }
+    }
     @Test fun everyReaderEngineUsesOnlyItsOwnDebugSwitch() {
         val context = org.robolectric.RuntimeEnvironment.getApplication()
         val prefs = context.getSharedPreferences("reader-debug-routing-test",0)
