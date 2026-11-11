@@ -2165,6 +2165,7 @@
     <string name="dev_boundary_reason_leak">在分析范围内未闭合</string>
     <string name="dev_boundary_reason_multiple">成员落在不同或不明确的区域</string>
     <string name="dev_boundary_reason_coverage">未覆盖完整文字区域</string>
+    <string name="dev_boundary_reason_outside_ink">原文字迹位于内部及描边保护范围外</string>
     <string name="dev_boundary_reason_edge">缺少真实边缘证据</string>
     <string name="dev_boundary_reason_texture">纹理、渐变或底色不稳定</string>
     <string name="reader_debug_title">漫画调试 · 第 %1$d 页</string>

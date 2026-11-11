@@ -23,7 +23,7 @@ internal enum class BoundaryConfidence { HIGH, MEDIUM, LOW }
 internal enum class BoundaryReason {
     ACCEPTED, INVALID_GEOMETRY, ROI_TOO_LARGE, PAGE_BUDGET_EXCEEDED,
     NO_BACKGROUND, NO_SEED, LEAKED_TO_ROI, MULTIPLE_CANDIDATES,
-    INSUFFICIENT_TEXT_COVERAGE, UNSUPPORTED_BOUNDARY, TEXTURE_OR_GRADIENT
+    INSUFFICIENT_TEXT_COVERAGE, TEXT_OUTSIDE_BOUNDARY, UNSUPPORTED_BOUNDARY, TEXTURE_OR_GRADIENT
 }
 internal data class BoundaryMetrics(
     val interiorArea: Int = 0,
@@ -100,7 +100,7 @@ internal object BoundaryGeometry {
 
 /** Versioned initial thresholds; rejection gates cannot be compensated by a score. */
 internal object BoundaryPolicy {
-    const val VERSION = "boundary-v3.1-bw"
+    const val VERSION = "boundary-v3.2-bw"
     const val MAX_ROI_PIXELS = EraseGeometry.MAX_ERASE_PIXELS
     const val MAX_PAGE_PIXELS = 6_000_000L
     // Fixed once per group: whitespace and connected lobes routinely exceed four text widths.
@@ -114,8 +114,9 @@ internal object BoundaryPolicy {
     const val COLOR_DISTANCE = 24
     const val STRONG_EDGE = 40
     const val MIN_HOLE_TEXT_SUPPORT = .9f
-    const val MAX_OCR_PADDING = 2f
-    const val OCR_PADDING_FONT_FACTOR = .1f
+    // Retain the middle 75% of the short side for geometry coverage; the full quad's
+    // original ink is checked separately against the interior and protected outline.
+    const val OCR_PADDING_SIDE_FACTOR = .125f
     const val MISSED_TEXT_REACH_FONT_FACTOR = 2f
     const val MAX_MISSED_GLYPH_SIDE_FONT_FACTOR = 2f
     const val MAX_MISSED_GLYPH_AREA_FONT_FACTOR = 1f

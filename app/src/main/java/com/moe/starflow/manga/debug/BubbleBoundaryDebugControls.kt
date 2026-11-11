@@ -142,7 +142,7 @@ internal class BubbleBoundaryDebugControls(
         detail.text = if (result == null) context.getString(R.string.dev_boundary_select_hint) else
             context.getString(R.string.dev_boundary_detail,result.group.id+1,
                 if (result.candidates.isNotEmpty()) "${status(result)} · ${context.getString(reasonLabel(result.reason))}" else status(result),
-                if (result.metrics.interiorArea > 0 || result.reason == BoundaryReason.INSUFFICIENT_TEXT_COVERAGE)
+                if (result.metrics.interiorArea > 0 || result.reason == BoundaryReason.INSUFFICIENT_TEXT_COVERAGE || result.reason == BoundaryReason.TEXT_OUTSIDE_BOUNDARY)
                     String.format("%.1f%%",result.metrics.textCoverage*100) else "—",
                 if (result.metrics.interiorArea > 0) String.format("%.1f%%",result.metrics.edgeSupport*100) else "—",
                 result.elapsedNanos/1_000_000,page.regions(result.group.id).size)
@@ -158,6 +158,7 @@ internal class BubbleBoundaryDebugControls(
             BoundaryReason.LEAKED_TO_ROI -> R.string.dev_boundary_reason_leak
             BoundaryReason.MULTIPLE_CANDIDATES -> R.string.dev_boundary_reason_multiple
             BoundaryReason.INSUFFICIENT_TEXT_COVERAGE -> R.string.dev_boundary_reason_coverage
+            BoundaryReason.TEXT_OUTSIDE_BOUNDARY -> R.string.dev_boundary_reason_outside_ink
             BoundaryReason.UNSUPPORTED_BOUNDARY -> R.string.dev_boundary_reason_edge
             BoundaryReason.TEXTURE_OR_GRADIENT -> R.string.dev_boundary_reason_texture
         }

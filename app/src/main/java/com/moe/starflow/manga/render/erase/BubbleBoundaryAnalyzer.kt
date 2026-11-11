@@ -48,8 +48,7 @@ internal object BubbleBoundaryAnalyzer {
         val text = ByteArray(n)
         val pageText = ByteArray(n)
         val ring = ceil(group.fontSize * BoundaryPolicy.BACKGROUND_RING_FONT_FACTOR).toInt().coerceAtLeast(2)
-        val padding = min(BoundaryPolicy.MAX_OCR_PADDING, group.fontSize * BoundaryPolicy.OCR_PADDING_FONT_FACTOR)
-        val members = group.members.map { rasterMember(it, roi, ring, padding, check) }
+        val members = group.members.map { rasterMember(it, roi, ring, check) }
         members.forEach { member -> member.full.forEach { text[it] = 1 } }
         pageMembers.forEach { quad -> rasterQuad(quad, roi, check) { pageText[it] = 1 } }
         val edge = ByteArray(n)
@@ -205,9 +204,32 @@ internal object BubbleBoundaryAnalyzer {
             }
             if (member.core.isNotEmpty()) covered.toFloat()/member.core.size else 0f
         }
-        val eligible = members.indices.filter { coverages[it] >= BoundaryPolicy.MIN_TEXT_COVERAGE }
+        val radius = ceil(group.fontSize * BoundaryPolicy.BOUNDARY_RADIUS_FONT_FACTOR).toInt()
+            .coerceIn(BoundaryPolicy.MIN_BOUNDARY_RADIUS, BoundaryPolicy.MAX_BOUNDARY_RADIUS)
+        val geometryEligible = members.indices.filter { coverages[it] >= BoundaryPolicy.MIN_TEXT_COVERAGE }
+        val eligible = geometryEligible.filter { index ->
+            // Removing recognition whitespace must not hide actual ink outside the region's
+            // protected outline. Check the original quad, including every excluded margin.
+            members[index].full.withIndex().none { (j, i) ->
+                if (j % 4096 == 0) check()
+                if (inside[i].toInt() != 0 || distance(pixels[i],background) <= BoundaryPolicy.COLOR_DISTANCE) false
+                else {
+                    val x=i%w; val y=i/w
+                    var protected=false
+                    for (yy in max(0,y-radius)..min(h-1,y+radius)) {
+                        for (xx in max(0,x-radius)..min(w-1,x+radius)) {
+                            if (inside[yy*w+xx].toInt() != 0) { protected=true; break }
+                        }
+                        if (protected) break
+                    }
+                    !protected
+                }
+            }
+        }
         val coverage = coverages.minOrNull() ?: 0f
-        if (eligible.isEmpty()) return rejected(BoundaryReason.INSUFFICIENT_TEXT_COVERAGE,BoundaryMetrics(textCoverage=coverage))
+        val coverageReason = if (geometryEligible.size != members.size) BoundaryReason.INSUFFICIENT_TEXT_COVERAGE
+            else BoundaryReason.TEXT_OUTSIDE_BOUNDARY
+        if (eligible.isEmpty()) return rejected(coverageReason,BoundaryMetrics(textCoverage=coverage))
         val outline = ByteArray(n)
         var perimeter = 0; var edgeSupported = 0; var area = 0
         var left = w; var right = 0; var top = h; var bottom = 0
@@ -220,9 +242,13 @@ internal object BubbleBoundaryAnalyzer {
                 if (inside[i].toInt() == 0) continue
                 area++
                 left = min(left,x); right = max(right,x+1); top = min(top,y); bottom = max(bottom,y+1)
-                // Filled glyph holes, including validated missed characters, are text rather
-                // than samples of the background. Only the grown component estimates stability.
-                if (pageText[i].toInt() == 0 && labels[i] == candidate) { distances[distance(pixels[i], background)]++; samples++ }
+                // Only the edge against the flooded exterior is contour antialiasing.
+                // Internal dots/texture have enclosed holes and must remain in the samples.
+                val contourEdge = edge[i].toInt() != 0 && (outside[i-1].toInt() != 0 ||
+                    outside[i+1].toInt() != 0 || outside[i-w].toInt() != 0 || outside[i+w].toInt() != 0)
+                if (pageText[i].toInt() == 0 && !contourEdge && labels[i] == candidate) {
+                    distances[distance(pixels[i], background)]++; samples++
+                }
                 if (inside[i - 1].toInt() == 0 || inside[i + 1].toInt() == 0 || inside[i - w].toInt() == 0 || inside[i + w].toInt() == 0) {
                     outline[i] = 1; perimeter++
                     var supported = false
@@ -249,8 +275,6 @@ internal object BubbleBoundaryAnalyzer {
         if (compactness < BoundaryPolicy.MIN_COMPACTNESS)
             return rejected(BoundaryReason.UNSUPPORTED_BOUNDARY,metrics)
         val band = ByteArray(n)
-        val radius = ceil(group.fontSize * BoundaryPolicy.BOUNDARY_RADIUS_FONT_FACTOR).toInt()
-            .coerceIn(BoundaryPolicy.MIN_BOUNDARY_RADIUS, BoundaryPolicy.MAX_BOUNDARY_RADIUS)
         for (y in 0 until h) {
             check()
             for (x in 0 until w) if (outline[y * w + x].toInt() != 0) {
@@ -262,8 +286,8 @@ internal object BubbleBoundaryAnalyzer {
         val candidateGroup = if (eligible.size == members.size) group else group.copy(
             members=eligible.map { group.members[it] },memberIndices=emptyList())
         val result = BoundaryResult(candidateGroup,roi,confidence,BoundaryReason.ACCEPTED,inside,band,metrics)
-        return if (coverage >= BoundaryPolicy.MIN_TEXT_COVERAGE) result else
-            rejected(BoundaryReason.INSUFFICIENT_TEXT_COVERAGE,metrics.copy(textCoverage=coverage)).copy(candidates=listOf(compactCandidate(result,check)))
+        return if (eligible.size == members.size) result else
+            rejected(coverageReason,metrics.copy(textCoverage=coverage)).copy(candidates=listOf(compactCandidate(result,check)))
     }
 
     /** Parents retain the planned analysis ROI. Diagnostic children own only their local
@@ -309,19 +333,19 @@ internal object BubbleBoundaryAnalyzer {
         }
     }
 
-    private fun rasterMember(quad: BoundaryQuad, roi: BoundaryRoi, ring: Int, padding: Float,
+    private fun rasterMember(quad: BoundaryQuad, roi: BoundaryRoi, ring: Int,
                              check: () -> Unit): MemberRaster {
         val b = bounds(quad,roi)
         val full = IntArray(b.area); val core = IntArray(b.area)
         var count = 0; var coreCount = 0
-        // Ignore at most two source pixels of OCR padding, measured perpendicular to each
-        // original quad edge. Rotated quads stay in source geometry; the mask never expands.
+        // Recognition boxes include whitespace, not just glyphs. Use a scale-relative core
+        // perpendicular to the original edges; never mutate the OCR/merge quad or the mask.
         val p = quad.points
         val lengths = FloatArray(4) { i ->
             val j = (i+1)%4
             kotlin.math.hypot(p[2*j]-p[2*i],p[2*j+1]-p[2*i+1])
         }
-        val inset = min(padding,(lengths.minOrNull() ?: 0f)*.15f)
+        val inset = (lengths.minOrNull() ?: 0f)*BoundaryPolicy.OCR_PADDING_SIDE_FACTOR
         rasterQuad(quad,roi,check) { i ->
             full[count++] = i
             val x = roi.left+i%roi.width+.5f; val y = roi.top+i/roi.width+.5f

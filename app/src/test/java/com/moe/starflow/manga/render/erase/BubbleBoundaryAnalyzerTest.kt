@@ -5,6 +5,61 @@ import org.junit.Test
 import java.util.concurrent.CancellationException
 
 class BubbleBoundaryAnalyzerTest {
+    @Test fun antialiasedSinglePixelHalftoneStillCountsAsInternalTexture() {
+        val f=BoundaryFixture()
+        f.box(0,0,f.w,f.h,f.background); f.bubble()
+        for (y in 35..155 step 5) for (x in 45..170 step 5) {
+            f.box(x,y,x+1,y+1,f.ink)
+            for ((dx,dy) in listOf(-1 to 0,1 to 0,0 to -1,0 to 1))
+                f.box(x+dx,y+dy,x+dx+1,y+dy+1,0xffeaeaea.toInt())
+        }
+        val page=f.analyze()
+        assertEquals(BoundaryConfidence.LOW,page.results.single().confidence)
+        assertTrue(page.regions().isEmpty())
+    }
+    @Test fun antialiasedOutlineIsNotTheBackgroundOfANarrowUniformBubble() {
+        val f=BoundaryFixture(background=0xfffcfcfc.toInt())
+        f.box(0,0,f.w,f.h,f.background)
+        f.bubble(90,25,130,165)
+        f.box(92,27,128,163,0xffe7e7e7.toInt())
+        f.box(93,28,127,162,f.background)
+        f.box(105,65,115,120,f.ink)
+        val result=f.analyze(f.group(members=listOf(f.quad(90f,40f,130f,150f)),font=40f)).results.single()
+        assertNotEquals(result.reason.toString(),BoundaryConfidence.LOW,result.confidence)
+        assertTrue(result.metrics.colorSpread <= 8f)
+    }
+    @Test fun recognitionMarginOverANarrowBubbleOutlineUsesTextScaleWithoutChangingOcrGeometry() {
+        for (scale in listOf(1,2)) {
+            val f = BoundaryFixture(220*scale,190*scale)
+            f.box(0,0,f.w,f.h,f.background)
+            f.bubble(100*scale,25*scale,130*scale,165*scale,border=2*scale)
+            f.box(111*scale,65*scale,119*scale,115*scale,f.ink)
+            val quad = f.quad(98f*scale,50f*scale,132f*scale,140f*scale)
+            val before = quad.points.copyOf()
+            val original = f.pixels.copyOf()
+            val result = f.analyze(f.group(members=listOf(quad),font=34f*scale)).results.single()
+            assertNotEquals("scale=$scale ${result.reason}",BoundaryConfidence.LOW,result.confidence)
+            assertTrue(result.metrics.textCoverage >= .95f)
+            assertArrayEquals(before,result.group.members.single().points,0f)
+            assertArrayEquals(original,f.pixels)
+            val roi=result.roi!!
+            assertEquals(0,result.interior!![(95*scale-roi.top)*roi.width+100*scale-roi.left].toInt())
+        }
+    }
+    @Test fun inkInTheIgnoredMarginOutsideTheProtectionBandStillRejects() {
+        val f=BoundaryFixture(240,200)
+        f.box(0,0,f.w,f.h,f.background)
+        f.bubble(85,25,155,175)
+        // A closed cutout removes a corner from the bubble. The OCR quad's center is
+        // inside, but its outer corner contains real, detached ink outside the border.
+        f.box(85,25,111,67,f.ink); f.box(85,25,109,65,f.background)
+        f.box(99,56,102,59,f.ink)
+        f.box(121,100,132,140,f.ink)
+        val result=f.analyze(f.group(members=listOf(f.quad(96f,53f,144f,153f)),font=48f)).results.single()
+        assertEquals(BoundaryConfidence.LOW,result.confidence)
+        assertEquals(BoundaryReason.TEXT_OUTSIDE_BOUNDARY,result.reason)
+        assertTrue(result.candidates.isEmpty())
+    }
     @Test fun whiteOutsideTheOcrMarginDoesNotCompeteWithAContainedTextCore() {
         val f = BoundaryFixture()
         f.box(0,0,f.w,f.h,f.background)

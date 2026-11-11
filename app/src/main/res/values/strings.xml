@@ -2168,6 +2168,7 @@
     <string name="dev_boundary_reason_leak">Not closed within the analysis window</string>
     <string name="dev_boundary_reason_multiple">Members occupy different or ambiguous regions</string>
     <string name="dev_boundary_reason_coverage">Incomplete text coverage</string>
+    <string name="dev_boundary_reason_outside_ink">Original ink outside the interior and protected border</string>
     <string name="dev_boundary_reason_edge">Missing original edge evidence</string>
     <string name="dev_boundary_reason_texture">Texture, gradient or unstable background</string>
     <string name="reader_debug_title">Manga debug · Page %1$d</string>

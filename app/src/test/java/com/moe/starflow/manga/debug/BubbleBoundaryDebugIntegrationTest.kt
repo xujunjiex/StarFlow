@@ -165,6 +165,18 @@ class BubbleBoundaryDebugIntegrationTest {
             val page = com.moe.starflow.manga.render.erase.BubbleBoundaryAnalyzer.analyzePage(source.width, source.height, groups, { roi ->
                 IntArray(roi.area).also { source.getPixels(it, 0, roi.width, roi.left, roi.top, roi.width, roi.height) }
             })
+            // Optional frozen source-pixel annotations, independent of OCR group numbering.
+            input.optJSONArray("boundaryProbes")?.let { probes ->
+                for (i in 0 until probes.length()) {
+                    val probe=probes.getJSONObject(i); val x=probe.getInt("x"); val y=probe.getInt("y")
+                    val found=page.regions().any { region ->
+                        val roi=region.roi!!
+                        x in roi.left until roi.right && y in roi.top until roi.bottom &&
+                            region.interior!![(y-roi.top)*roi.width+x-roi.left].toInt() != 0
+                    }
+                    assertEquals("${file.name} source point ($x,$y)",probe.getBoolean("inside"),found)
+                }
+            }
             fun encode(result: com.moe.starflow.manga.render.erase.BoundaryResult): org.json.JSONObject {
                 val roi = result.roi
                 return org.json.JSONObject().put("id", result.group.id).put("confidence", result.confidence.name)
