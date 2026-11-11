@@ -2512,12 +2512,10 @@ class MangaFloatingService : LifecycleService() {
                         LogCollector.d(TAG, "PP-OCRv6 Debug Mode: 开始检测+识别")
                         val sizeFilter = PpRegionSizeFilter.read(prefs.getSharedPreferences())
                         engineManager.initPPOcrV6IfNeeded()
+                        lateinit var debugDet: PPOcrV6Engine.DebugDetResult
                         val ocrResult = withContext(Dispatchers.IO) {
                             PPOcrV6Engine.runOCR(this@MangaFloatingService, bitmap, useDet = true,
-                                mangaSizeFilter = sizeFilter)
-                        }
-                        val debugDet = withContext(Dispatchers.IO) {
-                            PPOcrV6Engine.runDetForDebug(this@MangaFloatingService, bitmap, sizeFilter)
+                                mangaSizeFilter = sizeFilter, onDetection = { debugDet = it })
                         }
                         val recDisc = ocrResult.recDebug
                         val scoreDisc = recDisc?.discardedReasons?.count { it == "score" } ?: 0
@@ -2548,13 +2546,10 @@ class MangaFloatingService : LifecycleService() {
                             showToast(getString(R.string.toast_using_dedicated_model, recLang.code), false)
                         }
                         if (recLang != null) {
+                            lateinit var debugDet: PPOcrV5Engine.DebugDetResult
                             val ocrResult = withContext(Dispatchers.IO) {
                                 PPOcrV5Engine.runOCR(this@MangaFloatingService, bitmap, recLang, useDet = true,
-                                    mangaSizeFilter = sizeFilter)
-                            }
-                            // 调试检测：获取被丢弃的选区
-                            val debugDet = withContext(Dispatchers.IO) {
-                                PPOcrV5Engine.runDetForDebug(this@MangaFloatingService, bitmap, sizeFilter)
+                                    mangaSizeFilter = sizeFilter, onDetection = { debugDet = it })
                             }
                             val recDisc = ocrResult.recDebug
                             val scoreDisc = recDisc?.discardedReasons?.count { it == "score" } ?: 0

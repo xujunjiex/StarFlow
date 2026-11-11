@@ -46,14 +46,16 @@ internal object MangaPageDebugRunner {
         }
         val v6 = engine == DetEngine.PP_OCR_V6
         val filter = PpRegionSizeFilter.read(prefs)
+        lateinit var v6Det: PPOcrV6Engine.DebugDetResult
+        lateinit var v5Det: PPOcrV5Engine.DebugDetResult
         val ocr = if (v6) {
             PPOcrV6Engine.initialize(context)
-            PPOcrV6Engine.runOCR(context,source,useDet=true,mangaSizeFilter=filter)
+            PPOcrV6Engine.runOCR(context,source,useDet=true,mangaSizeFilter=filter,onDetection={ v6Det=it })
         } else {
             PPOcrV5Engine.initialize(context)
             val recLang = PPOcrV5Engine.resolveRecLang(context,lang).first
                 ?: error(context.getString(com.moe.starflow.R.string.toast_lang_unsupported_v5,lang))
-            PPOcrV5Engine.runOCR(context,source,recLang,useDet=true,mangaSizeFilter=filter)
+            PPOcrV5Engine.runOCR(context,source,recLang,useDet=true,mangaSizeFilter=filter,onDetection={ v5Det=it })
         }
         check()
         val direction = VerticalFlow.fromPref(prefs.getString("Manga_Text_Direction","0")).toTextDirection()
@@ -66,21 +68,21 @@ internal object MangaPageDebugRunner {
         } else null
         val threshold = prefs.getFloat(if (v6) "ppocrv6_text_score" else "ppocr_text_score_thresh",.5f)
         val render: ()->Bitmap
-        val discarded: PpMangaDetection.Pass
+        val discarded: Triple<List<FloatArray>,List<Float>,List<String>>
         if (v6) {
-            val det = PPOcrV6Engine.runDetForDebug(context,source,filter)
+            val det = v6Det
             check()
             render = { MangaDebugOverlays.renderPPOcrV6DebugWithMerge(source,ocr,merged,det,threshold) }
-            discarded=PpMangaDetection.Pass(det.keptBoxes,det.keptScores,det.discardedBoxes,det.discardedScores,det.discardedReasons)
+            discarded=Triple(det.discardedBoxes,det.discardedScores,det.discardedReasons)
         } else {
-            val det = PPOcrV5Engine.runDetForDebug(context,source,filter)
+            val det = v5Det
             check()
             render = { MangaDebugOverlays.renderPPOcrV5DebugWithMerge(source,ocr,merged,det,threshold) }
-            discarded=PpMangaDetection.Pass(det.keptBoxes,det.keptScores,det.discardedBoxes,det.discardedScores,det.discardedReasons)
+            discarded=Triple(det.discardedBoxes,det.discardedScores,det.discardedReasons)
         }
         val info=MangaDebugOverlays.buildPPOcrInfoLines(
-            listOf("$engine ${source.width}×${source.height}","det=${ocr.boxes.size} discarded=${discarded.discarded.size} groups=${merged.size}"),
-            ocr,merged,discarded.discarded,discarded.discardedScores,discarded.reasons,CustomPreference.getInstance(context),
+            listOf("$engine ${source.width}×${source.height}","det=${ocr.boxes.size} discarded=${discarded.first.size} groups=${merged.size}"),
+            ocr,merged,discarded.first,discarded.second,discarded.third,CustomPreference.getInstance(context),
             if(v6) "ppocrv6_det_box_thresh" else "ppocr_det_box_thresh",if(v6) .5f else .3f,
             if(v6) "ppocrv6_det_unclip_ratio" else "ppocr_det_unclip_ratio",
             if(v6) "ppocrv6_text_score" else "ppocr_text_score_thresh",.5f)+

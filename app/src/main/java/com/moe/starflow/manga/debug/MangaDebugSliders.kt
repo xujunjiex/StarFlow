@@ -72,7 +72,7 @@ object MangaDebugSliders {
     private val SCALE_TEXT_SCORE = LinearScale(0.1f, 0.008f, 100)     // 0.1~0.9，默认 0.5 → 50
     private val SCALE_RATIO = LinearScale(0.3f, 0.005f, 100)          // 0.3~0.8，默认 0.6 → 60
     private val SCALE_GAP = LinearScale(0.5f, 0.05f, 90)              // 0.5~5.0，默认 1.5 → 20
-    private val SCALE_LIMIT_SIDE = LinearScale(64f, 8f, 248)          // 64~2048，默认 1200 → 142
+    private val SCALE_LIMIT_SIDE = LinearScale(64f, 8f, 492)          // 64~4000，默认 1200 → 142
     // v5 专有
     private val SCALE_BOX_V5 = LinearScale(0.01f, 0.005f, 98)         // 0.01~0.50，默认 0.3 → 58
     // v6 专有

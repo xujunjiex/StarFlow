@@ -98,7 +98,7 @@ object PPOcrDefault {
 
     // ── 滑块范围（与默认值配套使用）──
     const val LIMIT_SIDE_MIN = 64
-    const val LIMIT_SIDE_MAX = 2048
+    const val LIMIT_SIDE_MAX = 4000
     /** seek 转 px 时 snap 到 20 像素倍数（保证默认值可往返） */
     const val LIMIT_SIDE_SNAP = 20
 }
