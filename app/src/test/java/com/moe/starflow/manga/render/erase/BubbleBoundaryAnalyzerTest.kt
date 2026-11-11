@@ -5,6 +5,93 @@ import org.junit.Test
 import java.util.concurrent.CancellationException
 
 class BubbleBoundaryAnalyzerTest {
+    @Test fun sparseRegularHalftoneDotsAreNotMissedCharacters() {
+        val f = BoundaryFixture(); f.bubble()
+        for (y in 45 until 145 step 6) for (x in 50 until 170 step 6) f.box(x,y,x+2,y+2,f.ink)
+        val page = f.analyze(f.group(font=25f))
+        assertEquals(BoundaryConfidence.LOW,page.results.single().confidence)
+        assertTrue(page.regions().isEmpty())
+    }
+    @Test fun manyClosedCandidatesStoreLocalMasksWithinThePageBudget() {
+        val f = BoundaryFixture(440,440)
+        val quads = buildList {
+            for (y in 20 until 420 step 40) for (x in 20 until 420 step 40) {
+                f.bubble(x,y,x+34,y+34); add(f.quad((x+9).toFloat(),(y+9).toFloat(),(x+25).toFloat(),(y+25).toFloat()))
+            }
+        }
+        val page = f.analyze(f.group(members=quads,font=10f))
+        assertEquals(100,page.regions().size)
+        val storedBytes = page.regions().sumOf { it.interior!!.size.toLong()+it.boundary!!.size }
+        assertTrue("Masks must stay local: $storedBytes",storedBytes <= page.analyzedPixels*2)
+    }
+    @Test fun raggedPanelContourAroundFreeLetteringIsRejected() {
+        val f = BoundaryFixture(400,300); f.bubble(20,20,380,280)
+        // A figure silhouette encloses the white frame background. Its deep notches are
+        // real edges, but do not provide a usable smooth bubble interior.
+        for (x in 25 until 375 step 20) f.box(x,20,x+9,110,f.ink)
+        val page = f.analyze(f.group(members=listOf(f.quad(160f,145f,240f,220f)),font=25f))
+        assertTrue(page.regions().isEmpty())
+    }
+    @Test fun mixedGroupRetainsIndependentClosedRegionsWithoutAuthorizingGroup() {
+        val f = BoundaryFixture(300,190)
+        f.bubble(15,25,140,165); f.bubble(155,25,280,165)
+        val a = f.quad(55f,65f,100f,120f); val b = f.quad(195f,65f,240f,120f)
+        val page = f.analyze(f.group(members=listOf(a,b)))
+        assertEquals(BoundaryReason.MULTIPLE_CANDIDATES,page.results.single().reason)
+        assertNull(page.results.single().interior)
+        assertEquals(2,page.regions().size)
+        assertTrue(page.regions().all { it.metrics.textCoverage >= .95f })
+    }
+    @Test fun duplicateOcrGroupsShareOneVisibleBoundary() {
+        val f = BoundaryFixture(); f.bubble()
+        val page = BubbleBoundaryAnalyzer.analyzePage(f.w,f.h,listOf(f.group(0),f.group(1)),f::read)
+        assertEquals(1,page.regions().size)
+        assertEquals(1,page.regions(1).size)
+    }
+    @Test fun frameAndCharacterSilhouetteDoNotQualifyAsAnOversizedTextEnclosure() {
+        val f = BoundaryFixture(400,300); f.bubble(10,10,390,290)
+        val r = f.analyze(f.group(members=listOf(f.quad(175f,100f,190f,180f)),font=35f))
+        assertTrue(r.regions().isEmpty())
+    }
+    @Test fun missedColumnInkIsNotUsedToMeasureBackgroundStability() {
+        val f = BoundaryFixture(); f.bubble()
+        for (y in 55 until 140 step 18) {
+            f.box(132,y,148,y+14,f.ink); f.box(112,y,127,y+14,f.ink)
+        }
+        val r = f.analyze(f.group(members=listOf(f.quad(80f,50f,100f,145f)),font=25f)).results.single()
+        assertNotEquals(r.reason.toString(),BoundaryConfidence.LOW,r.confidence)
+        assertEquals(0f,r.metrics.colorSpread,0f)
+    }
+    @Test fun tightFuriganaCounterUsesSurroundingBubbleInsteadOfGlyphInterior() {
+        val f = BoundaryFixture(); f.bubble()
+        f.box(115,70,125,100,f.ink); f.box(118,73,122,97,f.background)
+        val r = f.analyze(f.group(members=listOf(f.quad(85f,65f,105f,125f),
+            f.quad(115f,70f,125f,100f)))).results.single()
+        assertNotEquals(r.reason.toString(),BoundaryConfidence.LOW,r.confidence)
+        assertTrue(r.metrics.interiorArea > 19_000)
+    }
+    @Test fun smallOcrPaddingOverOutlineDoesNotRejectInkSafelyInside() {
+        val f = BoundaryFixture(); f.bubble(); f.box(43,75,65,115,f.ink)
+        val r = f.analyze(f.group(members=listOf(f.quad(34f,65f,74f,125f)))).results.single()
+        assertNotEquals(r.reason.toString(),BoundaryConfidence.LOW,r.confidence)
+        assertTrue(r.metrics.textCoverage >= .95f)
+        assertEquals(0,r.interior!![(95-r.roi!!.top)*r.roi!!.width+35-r.roi!!.left].toInt())
+    }
+    @Test fun missedCompactCharactersNearRecognizedColumnDoNotBecomeTexture() {
+        val f = BoundaryFixture(); f.bubble()
+        f.box(92,70,100,120,f.ink)
+        for (y in 70 until 120 step 18) f.box(135,y,144,y+12,f.ink)
+        val r = f.analyze(f.group(members=listOf(f.quad(85f,65f,110f,125f)))).results.single()
+        assertNotEquals(r.reason.toString(),BoundaryConfidence.LOW,r.confidence)
+        assertTrue(r.metrics.interiorArea > 19_000)
+    }
+    @Test fun unsupportedLargePictureInBubbleStillRejects() {
+        val f = BoundaryFixture(); f.bubble()
+        f.box(125,50,170,140,f.ink)
+        val r = f.analyze(f.group(members=listOf(f.quad(75f,65f,105f,125f)))).results.single()
+        assertEquals(BoundaryConfidence.LOW,r.confidence)
+        assertNull(r.interior)
+    }
     @Test fun otherOcrMembersInsideSameClosedBubbleAreTextNotTexture() {
         val f = BoundaryFixture(400,300); f.bubble(70,60,330,240)
         val left = f.group(0,listOf(f.quad(140f,110f,170f,190f)),20f)

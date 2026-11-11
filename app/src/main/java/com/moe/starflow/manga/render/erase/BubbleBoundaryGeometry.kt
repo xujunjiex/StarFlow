@@ -30,7 +30,8 @@ internal data class BoundaryMetrics(
     val textCoverage: Float = 0f,
     val edgeSupport: Float = 0f,
     val colorSpread: Float = 0f,
-    val compactness: Float = 0f
+    val compactness: Float = 0f,
+    val sourceBounds: BoundaryRoi? = null
 )
 internal data class BoundaryResult(
     val group: BoundaryGroup,
@@ -40,14 +41,22 @@ internal data class BoundaryResult(
     val interior: ByteArray? = null,
     val boundary: ByteArray? = null,
     val metrics: BoundaryMetrics = BoundaryMetrics(),
-    val elapsedNanos: Long = 0
+    val elapsedNanos: Long = 0,
+    // Diagnostic candidates are independent of the whole-group safety decision. They are
+    // never an erasure permission, and contain only members individually inside that region.
+    val candidates: List<BoundaryResult> = emptyList()
 )
 internal data class BoundaryPage(
     val results: List<BoundaryResult>,
     val analyzedPixels: Long,
     val peakRoiPixels: Int,
     val elapsedNanos: Long
-)
+) {
+    fun regions(groupId: Int? = null): List<BoundaryResult> = results
+        .filter { groupId == null || it.group.id == groupId }
+        .flatMap { if (it.interior != null) listOf(it) else it.candidates }
+        .distinctBy { it.metrics.sourceBounds to it.metrics.interiorArea }
+}
 internal object BoundaryGeometry {
     fun roi(group: BoundaryGroup, width: Int, height: Int): BoundaryRoi? {
         if (width <= 0 || height <= 0 || group.members.isEmpty() ||
@@ -91,7 +100,7 @@ internal object BoundaryGeometry {
 
 /** Versioned initial thresholds; rejection gates cannot be compensated by a score. */
 internal object BoundaryPolicy {
-    const val VERSION = "boundary-v2"
+    const val VERSION = "boundary-v3-bw"
     const val MAX_ROI_PIXELS = EraseGeometry.MAX_ERASE_PIXELS
     const val MAX_PAGE_PIXELS = 6_000_000L
     // Fixed once per group: whitespace and connected lobes routinely exceed four text widths.
@@ -105,6 +114,19 @@ internal object BoundaryPolicy {
     const val COLOR_DISTANCE = 24
     const val STRONG_EDGE = 40
     const val MIN_HOLE_TEXT_SUPPORT = .9f
+    const val MAX_OCR_PADDING = 2f
+    const val OCR_PADDING_FONT_FACTOR = .1f
+    const val MISSED_TEXT_REACH_FONT_FACTOR = 2f
+    const val MAX_MISSED_GLYPH_SIDE_FONT_FACTOR = 2f
+    const val MAX_MISSED_GLYPH_AREA_FONT_FACTOR = 1f
+    const val MAX_UNSUPPORTED_HOLE_AREA_RATIO = .12f
+    const val MAX_INTERIOR_TO_TEXT_RATIO = 20f
+    const val MIN_COMPACTNESS = .2f
+    const val MIN_DOT_AREA = 4
+    const val MAX_DOT_SIDE = 4
+    const val MIN_DOT_DENSITY = .7f
+    const val MIN_REPEATED_DOTS = 24
+    const val MIN_DOT_GRID_SIDE = 4
     const val MIN_TEXT_COVERAGE = .95f
     const val MIN_EDGE_SUPPORT = .85f
     const val EDGE_SUPPORT_RADIUS = 2

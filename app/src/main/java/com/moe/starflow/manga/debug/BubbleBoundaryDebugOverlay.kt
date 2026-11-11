@@ -25,7 +25,7 @@ internal object BubbleBoundaryDebugOverlay {
                options: BoundaryDebugOptions = BoundaryDebugOptions(), check: () -> Unit): Bitmap {
         val output = source.copy(Bitmap.Config.ARGB_8888, true)
         try {
-            for (result in page.results) {
+            for (result in page.regions(options.selectedGroup)) {
                 check()
                 if (options.selectedGroup != null && result.group.id != options.selectedGroup) continue
                 val roi = result.roi ?: continue
@@ -75,12 +75,13 @@ internal object BubbleBoundaryDebugOverlay {
     }
 
     fun summary(page: BoundaryPage): String = "${BoundaryPolicy.VERSION} groups=${page.results.size} " +
+        "regions=${page.regions().size} " +
         BoundaryConfidence.entries.joinToString(" ") { level -> "$level=${page.results.count { it.confidence == level }}" } +
         " analyze=${ms(page.elapsedNanos)}ms pixels=${page.analyzedPixels} peakRoi=${page.peakRoiPixels}"
 
     fun details(page: BoundaryPage): List<String> = listOf(summary(page)) + page.results.map {
         "#${it.group.id} members=${it.group.memberIndices} ${it.confidence}/${it.reason} ${ms(it.elapsedNanos)}ms " +
-            "coverage=${fmt(it.metrics.textCoverage)} edge=${fmt(it.metrics.edgeSupport)} spread=${fmt(it.metrics.colorSpread)} compact=${fmt(it.metrics.compactness)}"
+            "coverage=${fmt(it.metrics.textCoverage)} edge=${fmt(it.metrics.edgeSupport)} spread=${fmt(it.metrics.colorSpread)} compact=${fmt(it.metrics.compactness)} candidates=${it.candidates.size}"
     }
     private fun fmt(v: Float) = String.format(Locale.ROOT, "%.2f", v)
     private fun ms(n: Long) = String.format(Locale.ROOT, "%.1f", n / 1_000_000.0)

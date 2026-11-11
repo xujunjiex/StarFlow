@@ -2,6 +2,7 @@ package com.moe.starflow.manga.render.erase
 
 import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 
@@ -10,6 +11,7 @@ internal object BubbleBoundaryAnalyzer {
     fun analyzePage(width: Int, height: Int, groups: List<BoundaryGroup>, read: (BoundaryRoi) -> IntArray,
                     check: () -> Unit = {}): BoundaryPage {
         val start = System.nanoTime()
+        val pageMembers = groups.flatMap { it.members }
         var used = 0L; var peak = 0; var exhausted = false
         val results = groups.map { group ->
             check()
@@ -30,7 +32,7 @@ internal object BubbleBoundaryAnalyzer {
                 used += roi.longArea; peak = max(peak, roi.area)
                 val pixels = read(roi)
                 require(pixels.size == roi.area) { "ROI pixel count must match its geometry" }
-                analyze(group, roi, pixels, groups.flatMap { it.members }, check)
+                analyze(group, roi, pixels, pageMembers, check)
             }
             check()
             result.copy(elapsedNanos = System.nanoTime() - blockStart)
@@ -45,36 +47,28 @@ internal object BubbleBoundaryAnalyzer {
 
         val text = ByteArray(n)
         val pageText = ByteArray(n)
-        val nearbyMembers = pageMembers.filter { quad ->
-            quad.points.size == 8 && quad.points.all { it.isFinite() } &&
-                quad.points.filterIndexed { i, _ -> i % 2 == 0 }.let { it.max() >= roi.left && it.min() <= roi.right } &&
-                quad.points.filterIndexed { i, _ -> i % 2 != 0 }.let { it.max() >= roi.top && it.min() <= roi.bottom }
-        }
+        val ring = ceil(group.fontSize * BoundaryPolicy.BACKGROUND_RING_FONT_FACTOR).toInt().coerceAtLeast(2)
+        val padding = min(BoundaryPolicy.MAX_OCR_PADDING, group.fontSize * BoundaryPolicy.OCR_PADDING_FONT_FACTOR)
+        val members = group.members.map { rasterMember(it, roi, ring, padding, check) }
+        members.forEach { member -> member.full.forEach { text[it] = 1 } }
+        pageMembers.forEach { quad -> rasterQuad(quad, roi, check) { pageText[it] = 1 } }
         val edge = ByteArray(n)
         val histogram = IntArray(4096)
         val surroundingHistogram = IntArray(4096)
-        val ring = ceil(group.fontSize * BoundaryPolicy.BACKGROUND_RING_FONT_FACTOR).toInt().coerceAtLeast(2)
-        val memberBounds = group.members.map { q ->
-            floatArrayOf(q.points.filterIndexed { i, _ -> i % 2 == 0 }.min(), q.points.filterIndexed { i, _ -> i % 2 != 0 }.min(),
-                q.points.filterIndexed { i, _ -> i % 2 == 0 }.max(), q.points.filterIndexed { i, _ -> i % 2 != 0 }.max())
-        }
         val surrounding = ByteArray(n)
+        members.forEach { member -> member.support.forEach { surrounding[it] = 1 } }
         for (y in 0 until h) {
             check()
             for (x in 0 until w) {
                 val i = y * w + x
-                if (group.members.any { BoundaryGeometry.contains(it, roi.left + x + .5f, roi.top + y + .5f) }) text[i] = 1
-                if (nearbyMembers.any { BoundaryGeometry.contains(it, roi.left + x + .5f, roi.top + y + .5f) }) pageText[i] = 1
                 val p = pixels[i]
                 if ((x > 0 && distance(p, pixels[i - 1]) >= BoundaryPolicy.STRONG_EDGE) ||
                     (x + 1 < w && distance(p, pixels[i + 1]) >= BoundaryPolicy.STRONG_EDGE) ||
                     (y > 0 && distance(p, pixels[i - w]) >= BoundaryPolicy.STRONG_EDGE) ||
                     (y + 1 < h && distance(p, pixels[i + w]) >= BoundaryPolicy.STRONG_EDGE)) edge[i] = 1
                 if (text[i].toInt() != 0 && edge[i].toInt() == 0) histogram[bin(p)]++
-                if (pageText[i].toInt() == 0 && edge[i].toInt() == 0 && memberBounds.any { bounds ->
-                    roi.left + x >= bounds[0] - ring && roi.left + x <= bounds[2] + ring &&
-                        roi.top + y >= bounds[1] - ring && roi.top + y <= bounds[3] + ring
-                }) { surrounding[i] = 1; surroundingHistogram[bin(p)]++ }
+                if (surrounding[i].toInt() != 0 && pageText[i].toInt() == 0 && edge[i].toInt() == 0)
+                    surroundingHistogram[bin(p)]++ else surrounding[i] = 0
             }
         }
         val useSurrounding = surroundingHistogram.max() >= BoundaryPolicy.MIN_BACKGROUND_SAMPLES
@@ -105,11 +99,14 @@ internal object BubbleBoundaryAnalyzer {
         val queue = IntArray(n)
         var label = 0
         val touchesBoundary = mutableListOf(false)
+        val sizes = mutableListOf(0)
+        val seeds = ByteArray(n)
+        members.forEach { member -> member.support.forEach { seeds[it] = 1 } }
         // Label every background component reached by OCR support. A scan-order pixel can belong
         // to a glyph counter or the outside of an expanded OCR quad, not the bubble background.
         for (seed in 0 until n) {
             if (seed % 4096 == 0) check()
-            if (text[seed].toInt() == 0 || allowed[seed].toInt() == 0 || barrier[seed].toInt() != 0 || labels[seed] != 0) continue
+            if (seeds[seed].toInt() == 0 || allowed[seed].toInt() == 0 || barrier[seed].toInt() != 0 || labels[seed] != 0) continue
             label++
             var head = 0; var tail = 0
             labels[seed] = label; queue[tail++] = seed
@@ -129,26 +126,50 @@ internal object BubbleBoundaryAnalyzer {
                 if (y + 1 < h) visit(i + w)
             }
             touchesBoundary += touches
+            sizes += tail
         }
-        var candidate = 0
-        for (member in group.members) {
+        val choices = members.map { member ->
             val votes = IntArray(label + 1)
-            for (y in 0 until h) {
-                check()
-                for (x in 0 until w) {
-                    val id = labels[y * w + x]
-                    if (id != 0 && BoundaryGeometry.contains(member, roi.left + x + .5f, roi.top + y + .5f)) votes[id]++
-                }
+            for ((j, i) in member.support.withIndex()) {
+                if (j % 4096 == 0) check()
+                val id = labels[i]
+                // A glyph counter cannot supply a page region, even when its tight OCR box
+                // contains more white pixels than the surrounding bubble does.
+                if (id != 0 && sizes[id] >= group.fontSize * group.fontSize) votes[id]++
             }
-            val bestLabel = (1..label).maxByOrNull { votes[it] } ?: return rejected(BoundaryReason.NO_SEED)
-            if (votes[bestLabel] == 0) return rejected(BoundaryReason.NO_SEED)
-            if (touchesBoundary[bestLabel]) return rejected(BoundaryReason.LEAKED_TO_ROI)
-            if (candidate != 0 && candidate != bestLabel) return rejected(BoundaryReason.MULTIPLE_CANDIDATES)
+            val bestLabel = (1..label).maxByOrNull { votes[it] } ?: 0
             val runnerUp = (1..label).filter { it != bestLabel }.maxOfOrNull { votes[it] } ?: 0
-            if (runnerUp >= votes[bestLabel] * BoundaryPolicy.AMBIGUOUS_SUPPORT_RATIO)
-                return rejected(BoundaryReason.MULTIPLE_CANDIDATES)
-            candidate = bestLabel
+            val reason = when {
+                bestLabel == 0 || votes[bestLabel] == 0 -> BoundaryReason.NO_SEED
+                touchesBoundary[bestLabel] -> BoundaryReason.LEAKED_TO_ROI
+                runnerUp >= votes[bestLabel]*BoundaryPolicy.AMBIGUOUS_SUPPORT_RATIO -> BoundaryReason.MULTIPLE_CANDIDATES
+                else -> null
+            }
+            bestLabel to reason
         }
+        val partitions = choices.indices.filter { choices[it].second == null }.groupBy { choices[it].first }
+        val outcomes = partitions.map { (candidate, indices) ->
+            val candidateGroup = if (indices.size == members.size) group else group.copy(
+                members=indices.map { group.members[it] }, memberIndices=emptyList())
+            finishCandidate(candidateGroup,roi,pixels,pageText,edge,background,labels,candidate,
+                indices.map { members[it] },queue,check).let {
+                if (it.interior != null && (partitions.size > 1 || choices.any { choice -> choice.second != null }))
+                    compactCandidate(it,check) else it
+            }
+        }
+        if (partitions.size == 1 && choices.all { it.second == null }) return outcomes.single()
+        val reason = if (partitions.size > 1) BoundaryReason.MULTIPLE_CANDIDATES else
+            choices.firstNotNullOfOrNull { it.second } ?: BoundaryReason.NO_SEED
+        return rejected(reason).copy(candidates=outcomes.flatMap { if (it.interior != null) listOf(it) else it.candidates })
+    }
+
+    private fun finishCandidate(group: BoundaryGroup, roi: BoundaryRoi, pixels: IntArray,
+                                pageText: ByteArray, edge: ByteArray, background: Int, labels: IntArray,
+                                candidate: Int, members: List<MemberRaster>, queue: IntArray,
+                                check: () -> Unit): BoundaryResult {
+        val w = roi.width; val h = roi.height; val n = pixels.size
+        fun rejected(reason: BoundaryReason, metrics: BoundaryMetrics = BoundaryMetrics()) =
+            BoundaryResult(group,roi,BoundaryConfidence.LOW,reason,metrics=metrics)
         val inside = ByteArray(n) { if (labels[it] == candidate) 1 else 0 }
         // Exterior flood distinguishes enclosed glyph holes from the outside. Only OCR-supported holes may be filled.
         val outside = ByteArray(n)
@@ -166,30 +187,23 @@ internal object BubbleBoundaryAnalyzer {
             if (y > 0) push(i - w)
             if (y + 1 < h) push(i + w)
         }
-        var holes = 0; var supportedHoles = 0
-        for (i in 0 until n) {
-            if (i % 4096 == 0) check()
-            if (inside[i].toInt() == 0 && outside[i].toInt() == 0) {
-                holes++; if (pageText[i].toInt() != 0) supportedHoles++
-            }
-        }
-        if (holes > 0 && supportedHoles.toFloat() / holes < BoundaryPolicy.MIN_HOLE_TEXT_SUPPORT)
+        if (!supportedHoles(inside, outside, pageText, members, roi, group.fontSize, queue, check))
             return rejected(BoundaryReason.TEXTURE_OR_GRADIENT)
         for (i in 0 until n) if (outside[i].toInt() == 0) inside[i] = 1
-        var coverage = 1f
-        for (member in group.members) {
-            var all = 0; var covered = 0
-            for (y in 0 until h) {
-                check()
-                for (x in 0 until w) if (BoundaryGeometry.contains(member, roi.left + x + .5f, roi.top + y + .5f)) {
-                    all++; if (inside[y * w + x].toInt() != 0) covered++
-                }
+        val coverages = members.map { member ->
+            var covered = 0
+            for ((j, i) in member.core.withIndex()) {
+                if (j % 4096 == 0) check()
+                if (inside[i].toInt() != 0) covered++
             }
-            coverage = min(coverage, if (all > 0) covered.toFloat() / all else 0f)
+            if (member.core.isNotEmpty()) covered.toFloat()/member.core.size else 0f
         }
-        if (coverage < BoundaryPolicy.MIN_TEXT_COVERAGE) return rejected(BoundaryReason.INSUFFICIENT_TEXT_COVERAGE, BoundaryMetrics(textCoverage = coverage))
+        val eligible = members.indices.filter { coverages[it] >= BoundaryPolicy.MIN_TEXT_COVERAGE }
+        val coverage = coverages.minOrNull() ?: 0f
+        if (eligible.isEmpty()) return rejected(BoundaryReason.INSUFFICIENT_TEXT_COVERAGE,BoundaryMetrics(textCoverage=coverage))
         val outline = ByteArray(n)
         var perimeter = 0; var edgeSupported = 0; var area = 0
+        var left = w; var right = 0; var top = h; var bottom = 0
         val distances = IntArray(256)
         var samples = 0
         for (y in 1 until h - 1) {
@@ -198,7 +212,10 @@ internal object BubbleBoundaryAnalyzer {
                 val i = y * w + x
                 if (inside[i].toInt() == 0) continue
                 area++
-                if (pageText[i].toInt() == 0) { distances[distance(pixels[i], background)]++; samples++ }
+                left = min(left,x); right = max(right,x+1); top = min(top,y); bottom = max(bottom,y+1)
+                // Filled glyph holes, including validated missed characters, are text rather
+                // than samples of the background. Only the grown component estimates stability.
+                if (pageText[i].toInt() == 0 && labels[i] == candidate) { distances[distance(pixels[i], background)]++; samples++ }
                 if (inside[i - 1].toInt() == 0 || inside[i + 1].toInt() == 0 || inside[i - w].toInt() == 0 || inside[i + w].toInt() == 0) {
                     outline[i] = 1; perimeter++
                     var supported = false
@@ -215,9 +232,15 @@ internal object BubbleBoundaryAnalyzer {
         var seen = 0; var spread = 255f
         for (d in distances.indices) { seen += distances[d]; if (samples > 0 && seen >= ceil(samples * BoundaryPolicy.COLOR_SPREAD_PERCENTILE).toInt()) { spread = d.toFloat(); break } }
         val compactness = if (perimeter > 0) (4 * Math.PI * area / (perimeter.toDouble() * perimeter)).toFloat() else 0f
-        val metrics = BoundaryMetrics(area, coverage, support, spread, compactness)
+        val sourceBounds = BoundaryRoi(roi.left+left,roi.top+top,roi.left+right,roi.top+bottom)
+        val metrics = BoundaryMetrics(area,eligible.minOf { coverages[it] },support,spread,compactness,sourceBounds)
         if (support < BoundaryPolicy.MIN_EDGE_SUPPORT) return rejected(BoundaryReason.UNSUPPORTED_BOUNDARY, metrics)
         if (spread > BoundaryPolicy.MAX_COLOR_SPREAD) return rejected(BoundaryReason.TEXTURE_OR_GRADIENT, metrics)
+        val textArea = eligible.sumOf { members[it].full.size }
+        if (area > textArea*BoundaryPolicy.MAX_INTERIOR_TO_TEXT_RATIO)
+            return rejected(BoundaryReason.UNSUPPORTED_BOUNDARY,metrics)
+        if (compactness < BoundaryPolicy.MIN_COMPACTNESS)
+            return rejected(BoundaryReason.UNSUPPORTED_BOUNDARY,metrics)
         val band = ByteArray(n)
         val radius = ceil(group.fontSize * BoundaryPolicy.BOUNDARY_RADIUS_FONT_FACTOR).toInt()
             .coerceIn(BoundaryPolicy.MIN_BOUNDARY_RADIUS, BoundaryPolicy.MAX_BOUNDARY_RADIUS)
@@ -229,7 +252,141 @@ internal object BubbleBoundaryAnalyzer {
             }
         }
         val confidence = if (spread <= BoundaryPolicy.HIGH_COLOR_SPREAD && compactness >= BoundaryPolicy.HIGH_COMPACTNESS) BoundaryConfidence.HIGH else BoundaryConfidence.MEDIUM
-        return BoundaryResult(group, roi, confidence, BoundaryReason.ACCEPTED, inside, band, metrics)
+        val candidateGroup = if (eligible.size == members.size) group else group.copy(
+            members=eligible.map { group.members[it] },memberIndices=emptyList())
+        val result = BoundaryResult(candidateGroup,roi,confidence,BoundaryReason.ACCEPTED,inside,band,metrics)
+        return if (coverage >= BoundaryPolicy.MIN_TEXT_COVERAGE) result else
+            rejected(BoundaryReason.INSUFFICIENT_TEXT_COVERAGE,metrics.copy(textCoverage=coverage)).copy(candidates=listOf(compactCandidate(result,check)))
+    }
+
+    /** Parents retain the planned analysis ROI. Diagnostic children own only their local
+     * region and band, so N candidates cannot retain N full-size copies of the same ROI. */
+    private fun compactCandidate(result: BoundaryResult, check: () -> Unit): BoundaryResult {
+        val roi = result.roi ?: return result
+        val b = result.metrics.sourceBounds ?: return result
+        val radius = ceil(result.group.fontSize*BoundaryPolicy.BOUNDARY_RADIUS_FONT_FACTOR).toInt()
+            .coerceIn(BoundaryPolicy.MIN_BOUNDARY_RADIUS,BoundaryPolicy.MAX_BOUNDARY_RADIUS)
+        val local = BoundaryRoi(max(roi.left,b.left-radius),max(roi.top,b.top-radius),
+            min(roi.right,b.right+radius),min(roi.bottom,b.bottom+radius))
+        if (local == roi) return result
+        fun crop(mask: ByteArray) = ByteArray(local.area).also { out ->
+            for (y in 0 until local.height) {
+                check()
+                mask.copyInto(out,y*local.width,
+                    (local.top-roi.top+y)*roi.width+local.left-roi.left,
+                    (local.top-roi.top+y)*roi.width+local.right-roi.left)
+            }
+        }
+        return result.copy(roi=local,interior=crop(result.interior!!),boundary=crop(result.boundary!!))
+    }
+
+    private data class MemberRaster(val full: IntArray, val core: IntArray, val support: IntArray,
+                                    val bounds: BoundaryRoi)
+
+    private fun bounds(quad: BoundaryQuad, roi: BoundaryRoi, pad: Int = 0): BoundaryRoi {
+        val p = quad.points
+        return BoundaryRoi(
+            (floor(minOf(p[0],p[2],p[4],p[6])).toInt()-roi.left-pad).coerceIn(0,roi.width),
+            (floor(minOf(p[1],p[3],p[5],p[7])).toInt()-roi.top-pad).coerceIn(0,roi.height),
+            (ceil(maxOf(p[0],p[2],p[4],p[6])).toInt()-roi.left+pad).coerceIn(0,roi.width),
+            (ceil(maxOf(p[1],p[3],p[5],p[7])).toInt()-roi.top+pad).coerceIn(0,roi.height))
+    }
+
+    private fun rasterQuad(quad: BoundaryQuad, roi: BoundaryRoi, check: () -> Unit, put: (Int) -> Unit) {
+        if (quad.points.size != 8 || quad.points.any { !it.isFinite() }) return
+        val b = bounds(quad,roi)
+        for (y in b.top until b.bottom) {
+            check()
+            for (x in b.left until b.right)
+                if (BoundaryGeometry.contains(quad,roi.left+x+.5f,roi.top+y+.5f)) put(y*roi.width+x)
+        }
+    }
+
+    private fun rasterMember(quad: BoundaryQuad, roi: BoundaryRoi, ring: Int, padding: Float,
+                             check: () -> Unit): MemberRaster {
+        val b = bounds(quad,roi)
+        val full = IntArray(b.area); val core = IntArray(b.area)
+        var count = 0; var coreCount = 0
+        // Ignore at most two source pixels of OCR padding, measured perpendicular to each
+        // original quad edge. Rotated quads stay in source geometry; the mask never expands.
+        val p = quad.points
+        val lengths = FloatArray(4) { i ->
+            val j = (i+1)%4
+            kotlin.math.hypot(p[2*j]-p[2*i],p[2*j+1]-p[2*i+1])
+        }
+        val inset = min(padding,(lengths.minOrNull() ?: 0f)*.15f)
+        rasterQuad(quad,roi,check) { i ->
+            full[count++] = i
+            val x = roi.left+i%roi.width+.5f; val y = roi.top+i/roi.width+.5f
+            if ((0..3).all { k ->
+                val j = (k+1)%4
+                lengths[k] > 0 && abs((p[2*j]-p[2*k])*(y-p[2*k+1])-(p[2*j+1]-p[2*k+1])*(x-p[2*k]))/lengths[k] >= inset
+            }) core[coreCount++] = i
+        }
+        val supportBounds = bounds(quad,roi,ring)
+        val support = IntArray(supportBounds.area)
+        var supportCount = 0
+        for (y in supportBounds.top until supportBounds.bottom) {
+            check()
+            for (x in supportBounds.left until supportBounds.right) support[supportCount++] = y*roi.width+x
+        }
+        return MemberRaster(full.copyOf(count),core.copyOf(coreCount),support,b)
+    }
+
+    private fun supportedHoles(inside: ByteArray, outside: ByteArray, pageText: ByteArray,
+                               members: List<MemberRaster>, roi: BoundaryRoi, font: Float,
+                               queue: IntArray, check: () -> Unit): Boolean {
+        val w = roi.width; val h = roi.height
+        val seen = ByteArray(inside.size)
+        val vicinity = font*BoundaryPolicy.MISSED_TEXT_REACH_FONT_FACTOR
+        val l = members.minOf { it.bounds.left }-vicinity; val r = members.maxOf { it.bounds.right }+vicinity
+        val t = members.minOf { it.bounds.top }-vicinity; val b = members.maxOf { it.bounds.bottom }+vicinity
+        var unsupported = 0; var area = 0; var holes = 0; var supportedHoles = 0; var invalidHole = false
+        val dots = mutableMapOf<Triple<Int,Int,Int>,MutableList<Pair<Int,Int>>>()
+        for (seed in inside.indices) {
+            if (seed%4096 == 0) check()
+            if (outside[seed].toInt() == 0) area++
+            if (inside[seed].toInt() != 0 || outside[seed].toInt() != 0 || seen[seed].toInt() != 0) continue
+            var head = 0; var tail = 0; var supported = 0
+            var left = w; var top = h; var right = 0; var bottom = 0
+            fun visit(i: Int) {
+                if (inside[i].toInt() == 0 && outside[i].toInt() == 0 && seen[i].toInt() == 0) {
+                    seen[i] = 1; queue[tail++] = i
+                }
+            }
+            visit(seed)
+            while (head < tail) {
+                if (head%4096 == 0) check()
+                val i = queue[head++]; val x = i%w; val y = i/w
+                left = min(left,x); right = max(right,x+1); top = min(top,y); bottom = max(bottom,y+1)
+                if (pageText[i].toInt() != 0) supported++
+                if (x>0) visit(i-1)
+                if (x+1<w) visit(i+1)
+                if (y>0) visit(i-w)
+                if (y+1<h) visit(i+w)
+            }
+            holes += tail; supportedHoles += supported
+            val width = right-left; val height = bottom-top
+            if (tail >= BoundaryPolicy.MIN_DOT_AREA && width <= BoundaryPolicy.MAX_DOT_SIDE &&
+                height <= BoundaryPolicy.MAX_DOT_SIDE && tail >= width*height*BoundaryPolicy.MIN_DOT_DENSITY)
+                dots.getOrPut(Triple(width,height,tail)) { mutableListOf() }.add(left to top)
+            if (supported.toFloat()/tail >= BoundaryPolicy.MIN_HOLE_TEXT_SUPPORT) continue
+            // Sparse, glyph-sized missed characters near recognized text are compatible with
+            // a uniform interior. Large illustrations and repeated texture remain hard rejects.
+            if (right-left > font*BoundaryPolicy.MAX_MISSED_GLYPH_SIDE_FONT_FACTOR ||
+                bottom-top > font*BoundaryPolicy.MAX_MISSED_GLYPH_SIDE_FONT_FACTOR ||
+                tail > font*font*BoundaryPolicy.MAX_MISSED_GLYPH_AREA_FONT_FACTOR ||
+                left<l || right>r || top<t || bottom>b) invalidHole = true
+            unsupported += tail-supported
+        }
+        check()
+        if (dots.values.any { points ->
+            points.size >= BoundaryPolicy.MIN_REPEATED_DOTS &&
+                points.map { it.first }.distinct().size >= BoundaryPolicy.MIN_DOT_GRID_SIDE &&
+                points.map { it.second }.distinct().size >= BoundaryPolicy.MIN_DOT_GRID_SIDE
+        }) return false
+        return holes == 0 || supportedHoles.toFloat()/holes >= BoundaryPolicy.MIN_HOLE_TEXT_SUPPORT ||
+            (!invalidHole && unsupported <= area*BoundaryPolicy.MAX_UNSUPPORTED_HOLE_AREA_RATIO)
     }
 
     private fun bin(p: Int) = ((p ushr 12) and 0xf00) or ((p ushr 8) and 0xf0) or ((p ushr 4) and 15)

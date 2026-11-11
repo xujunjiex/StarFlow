@@ -37,9 +37,10 @@ internal class BubbleBoundaryDebugControls(
         background = GradientDrawable().apply { setColor(surface); cornerRadius = dp(18).toFloat() }
         elevation = dp(6).toFloat()
         val header = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
-        val accepted = page.results.count { it.confidence != BoundaryConfidence.LOW }
+        val regions = page.regions().size
+        val rejectedGroups = page.results.count { it.confidence == BoundaryConfidence.LOW }
         header.addView(TextView(context).apply {
-            text = context.getString(R.string.dev_boundary_summary, accepted, page.results.size-accepted, page.elapsedNanos/1_000_000)
+            text = context.getString(R.string.dev_boundary_summary, regions, rejectedGroups, page.elapsedNanos/1_000_000)
             setTextColor(primaryColor); textSize = 14f
         }, LayoutParams(0,dp(40),1f))
         header.addView(TextView(context).apply {
@@ -103,7 +104,7 @@ internal class BubbleBoundaryDebugControls(
         val result = page.results.firstOrNull { it.group.id == selected }
         detail.text = if (result == null) context.getString(R.string.dev_boundary_select_hint) else
             context.getString(R.string.dev_boundary_detail,result.group.id+1,context.getString(reasonLabel(result.reason)),
-                result.metrics.textCoverage*100,result.metrics.edgeSupport*100,result.elapsedNanos/1_000_000)
+                result.metrics.textCoverage*100,result.metrics.edgeSupport*100,result.elapsedNanos/1_000_000,page.regions(result.group.id).size)
     }
     companion object {
         fun reasonLabel(reason: BoundaryReason): Int = when(reason) {

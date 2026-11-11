@@ -11,6 +11,20 @@ import org.robolectric.RobolectricTestRunner
 
 @RunWith(RobolectricTestRunner::class)
 class BubbleBoundaryDebugIntegrationTest {
+    @Test fun rejectedMergedGroupStillShowsItsIndependentBoundaryCandidates() {
+        val f = BoundaryFixture(300,190)
+        f.bubble(15,25,140,165); f.bubble(155,25,280,165)
+        val page = f.analyze(f.group(members=listOf(f.quad(55f,65f,100f,120f),f.quad(195f,65f,240f,120f))))
+        assertNull(page.results.single().interior)
+        assertEquals(2,page.regions().size)
+        val source = Bitmap.createBitmap(f.pixels,f.w,f.h,Bitmap.Config.ARGB_8888)
+        val output = BubbleBoundaryDebugOverlay.render(source,page,BoundaryDebugLayer.INTERIOR) {}
+        try {
+            assertNotEquals(source.getPixel(75,95),output.getPixel(75,95))
+            assertNotEquals(source.getPixel(215,95),output.getPixel(215,95))
+            assertEquals(source.getPixel(145,95),output.getPixel(145,95))
+        } finally { output.recycle(); source.recycle() }
+    }
     @Test fun readerPreparedFrameExposesDetailsAndExistingPpParameterControls() = runBlocking {
         val activity=org.robolectric.Robolectric.buildActivity(androidx.appcompat.app.AppCompatActivity::class.java).setup().get()
         val source=Bitmap.createBitmap(20,20,Bitmap.Config.ARGB_8888)
@@ -96,6 +110,9 @@ class BubbleBoundaryDebugIntegrationTest {
         val context = org.robolectric.RuntimeEnvironment.getApplication()
         java.io.File(directory!!).listFiles { f -> f.name.matches(Regex("page-[0-9]+\\.json")) }!!.sorted().forEach { file ->
             val input = org.json.JSONObject(file.readText())
+            val sourceFile = java.io.File(input.getString("source"))
+            val hash = java.security.MessageDigest.getInstance("SHA-256").digest(sourceFile.readBytes()).joinToString("") { "%02x".format(it) }
+            assertEquals("Full-page source changed", input.getString("sha256"), hash)
             val source = android.graphics.BitmapFactory.decodeFile(input.getString("source"))!!
             val rows = input.getJSONArray("boxes")
             val boxes = (0 until rows.length()).map { i ->
@@ -111,18 +128,33 @@ class BubbleBoundaryDebugIntegrationTest {
             val page = com.moe.starflow.manga.render.erase.BubbleBoundaryAnalyzer.analyzePage(source.width, source.height, groups, { roi ->
                 IntArray(roi.area).also { source.getPixels(it, 0, roi.width, roi.left, roi.top, roi.width, roi.height) }
             })
-            val results = org.json.JSONArray()
-            page.results.forEach { result ->
+            fun encode(result: com.moe.starflow.manga.render.erase.BoundaryResult): org.json.JSONObject {
                 val roi = result.roi
-                results.put(org.json.JSONObject().put("id", result.group.id).put("confidence", result.confidence.name)
+                return org.json.JSONObject().put("id", result.group.id).put("confidence", result.confidence.name)
                     .put("reason", result.reason.name).put("roi", roi?.let { org.json.JSONArray(listOf(it.left,it.top,it.right,it.bottom)) })
                     .put("members", org.json.JSONArray(result.group.members.map { org.json.JSONArray(it.points.toList()) }))
+                    .put("fontSize", result.group.fontSize).put("direction", result.group.direction)
                     .put("coverage", result.metrics.textCoverage).put("edge", result.metrics.edgeSupport)
-                    .put("interior", result.interior?.let { java.util.Base64.getEncoder().encodeToString(it) }))
+                    .put("spread", result.metrics.colorSpread).put("area", result.metrics.interiorArea)
+                    .put("compactness", result.metrics.compactness).put("elapsedMs",result.elapsedNanos/1e6)
+                    .put("interior", result.interior?.let { java.util.Base64.getEncoder().encodeToString(it) })
             }
+            val results = org.json.JSONArray(page.results.map(::encode))
+            val regions = org.json.JSONArray(page.regions().map(::encode))
             val report = org.json.JSONObject().put("source", input.getString("source")).put("sha256", input.getString("sha256"))
                 .put("raw", rows.length()).put("groups", groups.size).put("pixels", page.analyzedPixels)
-                .put("elapsedMs", page.elapsedNanos/1e6).put("results",results)
+                .put("elapsedMs", page.elapsedNanos/1e6).put("results",results).put("regions",regions)
+            if (file.name == "page-4.json") {
+                val tenGroups = groups.take(10)
+                fun measure(): Double {
+                    val measured = com.moe.starflow.manga.render.erase.BubbleBoundaryAnalyzer.analyzePage(source.width,source.height,tenGroups,{ roi ->
+                        IntArray(roi.area).also { source.getPixels(it,0,roi.width,roi.left,roi.top,roi.width,roi.height) }
+                    })
+                    return measured.elapsedNanos/1e6
+                }
+                repeat(3) { measure() }
+                report.put("desktop10GroupsMs",org.json.JSONArray(List(10) { measure() }))
+            }
             java.io.File(file.parentFile, file.nameWithoutExtension + "-result.json").writeText(report.toString())
             println("WHOLE_PAGE ${file.name} raw=${rows.length()} groups=${groups.size} accepted=${page.results.count { it.confidence != com.moe.starflow.manga.render.erase.BoundaryConfidence.LOW }} reasons=${page.results.groupingBy { it.reason }.eachCount()}")
             assertEquals(groups.size, page.results.size)
