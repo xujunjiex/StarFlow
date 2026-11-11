@@ -1,0 +1,123 @@
+package com.moe.starflow.manga.debug
+
+import android.content.Context
+import android.graphics.drawable.GradientDrawable
+import android.view.Gravity
+import android.view.View
+import android.widget.*
+import androidx.core.content.ContextCompat
+import com.moe.starflow.R
+import com.moe.starflow.manga.render.erase.*
+import com.moe.starflow.utils.FontSync
+
+/** One control surface for screenshot overlays and the imported-page viewer. Owns UI selection only. */
+internal class BubbleBoundaryDebugControls(
+    context: Context,
+    private val page: BoundaryPage,
+    private val onSelection: (BoundaryDebugLayer, BoundaryDebugOptions) -> Unit,
+    onClose: () -> Unit
+) : LinearLayout(context) {
+    private var layer = BoundaryDebugLayer.ALL
+    private var selected: Int? = null
+    private var rejected = false
+    private val explanation = TextView(context)
+    private val detail = TextView(context)
+    private val buttons = mutableListOf<TextView>()
+    private val primaryColor = ContextCompat.getColor(context, R.color.text_primary)
+    private val secondary = ContextCompat.getColor(context, R.color.text_secondary)
+    private val surface = run {
+        val a = context.obtainStyledAttributes(intArrayOf(android.R.attr.colorBackground))
+        try { a.getColor(0, 0xfffafafa.toInt()) } finally { a.recycle() }
+    }
+    private val labels = listOf(R.string.dev_boundary_all, R.string.dev_boundary_geometry, R.string.dev_boundary_interior, R.string.dev_boundary_protection)
+    private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
+    init {
+        orientation = VERTICAL
+        setPadding(dp(16),dp(10),dp(16),dp(12))
+        background = GradientDrawable().apply { setColor(surface); cornerRadius = dp(18).toFloat() }
+        elevation = dp(6).toFloat()
+        val header = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
+        val accepted = page.results.count { it.confidence != BoundaryConfidence.LOW }
+        header.addView(TextView(context).apply {
+            text = context.getString(R.string.dev_boundary_summary, accepted, page.results.size-accepted, page.elapsedNanos/1_000_000)
+            setTextColor(primaryColor); textSize = 14f
+        }, LayoutParams(0,dp(40),1f))
+        header.addView(TextView(context).apply {
+            text = context.getString(R.string.dev_boundary_close); setTextColor(secondary); textSize = 13f
+            gravity = Gravity.CENTER; setPadding(dp(12),0,dp(8),0); setOnClickListener { onClose() }
+        }, LayoutParams(LayoutParams.WRAP_CONTENT,dp(40)))
+        addView(header)
+        val tabs = LinearLayout(context)
+        labels.forEachIndexed { index, label ->
+            val button = TextView(context).apply {
+                text = context.getString(label); textSize = 13f; gravity = Gravity.CENTER
+                setOnClickListener { layer = BoundaryDebugLayer.entries[index]; changed() }
+            }
+            buttons += button
+            tabs.addView(button,LayoutParams(0,dp(40),1f).apply { marginEnd = dp(4) })
+        }
+        addView(tabs)
+        explanation.apply { setTextColor(secondary); textSize = 12f; setPadding(0,dp(8),0,dp(4)) }
+        addView(explanation)
+        val selectionRow = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
+        val selector = Spinner(context)
+        val names = listOf(context.getString(R.string.dev_boundary_whole_page)) + page.results.map {
+            "${it.group.id + 1} · ${context.getString(reasonLabel(it.reason))}"
+        }
+        selector.adapter = ArrayAdapter(context,android.R.layout.simple_spinner_dropdown_item,names)
+        selector.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                val next = page.results.getOrNull(position-1)?.group?.id
+                if (selected != next) { selected = next; changed() }
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+        selectionRow.addView(selector,LayoutParams(0,dp(44),1f))
+        selectionRow.addView(CheckBox(context).apply {
+            text = context.getString(R.string.dev_boundary_show_rejected); textSize = 12f; setTextColor(secondary)
+            setOnCheckedChangeListener { _, checked -> rejected = checked; changed() }
+        },LayoutParams(LayoutParams.WRAP_CONTENT,dp(44)))
+        addView(selectionRow)
+        detail.apply { setTextColor(secondary); textSize = 12f; maxLines = 3 }
+        addView(detail)
+        refresh()
+        FontSync.applyToTree(this)
+    }
+    private fun changed() { refresh(); onSelection(layer,BoundaryDebugOptions(selected,rejected)) }
+    private fun refresh() {
+        buttons.forEachIndexed { index, button ->
+            val active = index == layer.ordinal
+            button.setTextColor(if (active) primaryColor else secondary)
+            button.background = GradientDrawable().apply {
+                setColor(if (active) (primaryColor and 0xffffff) or 0x18000000 else 0)
+                cornerRadius = dp(10).toFloat()
+            }
+            button.isSelected = active
+        }
+        explanation.setText(when(layer) {
+            BoundaryDebugLayer.ALL -> R.string.dev_boundary_desc_all
+            BoundaryDebugLayer.GEOMETRY -> R.string.dev_boundary_desc_geometry
+            BoundaryDebugLayer.INTERIOR -> R.string.dev_boundary_desc_interior
+            BoundaryDebugLayer.BOUNDARY -> R.string.dev_boundary_desc_protection
+        })
+        val result = page.results.firstOrNull { it.group.id == selected }
+        detail.text = if (result == null) context.getString(R.string.dev_boundary_select_hint) else
+            context.getString(R.string.dev_boundary_detail,result.group.id+1,context.getString(reasonLabel(result.reason)),
+                result.metrics.textCoverage*100,result.metrics.edgeSupport*100,result.elapsedNanos/1_000_000)
+    }
+    companion object {
+        fun reasonLabel(reason: BoundaryReason): Int = when(reason) {
+            BoundaryReason.ACCEPTED -> R.string.dev_boundary_reason_accepted
+            BoundaryReason.INVALID_GEOMETRY -> R.string.dev_boundary_reason_geometry
+            BoundaryReason.ROI_TOO_LARGE -> R.string.dev_boundary_reason_size
+            BoundaryReason.PAGE_BUDGET_EXCEEDED -> R.string.dev_boundary_reason_budget
+            BoundaryReason.NO_BACKGROUND -> R.string.dev_boundary_reason_background
+            BoundaryReason.NO_SEED -> R.string.dev_boundary_reason_seed
+            BoundaryReason.LEAKED_TO_ROI -> R.string.dev_boundary_reason_leak
+            BoundaryReason.MULTIPLE_CANDIDATES -> R.string.dev_boundary_reason_multiple
+            BoundaryReason.INSUFFICIENT_TEXT_COVERAGE -> R.string.dev_boundary_reason_coverage
+            BoundaryReason.UNSUPPORTED_BOUNDARY -> R.string.dev_boundary_reason_edge
+            BoundaryReason.TEXTURE_OR_GRADIENT -> R.string.dev_boundary_reason_texture
+        }
+    }
+}

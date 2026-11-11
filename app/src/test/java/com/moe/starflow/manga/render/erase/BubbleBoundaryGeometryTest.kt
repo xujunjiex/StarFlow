@@ -7,10 +7,10 @@ class BubbleBoundaryGeometryTest {
     @Test fun roiUsesOriginalQuadAndFloorCeil() {
         val f = BoundaryFixture()
         val g = f.group(members = listOf(f.quad(85.2f, 65.7f, 135.1f, 125.2f)), font = 5f)
-        assertEquals(BoundaryRoi(65, 45, 156, 146), BoundaryGeometry.roi(g, f.w, f.h))
+        assertEquals(BoundaryRoi(45, 25, 176, 166), BoundaryGeometry.roi(g, f.w, f.h))
     }
     @Test fun invalidAndPageEdgeAreExplicitlyRejected() {
-        val f = BoundaryFixture(); f.bubble(0, 25, 185, 165)
+        val f = BoundaryFixture(); f.bubble(0, 25, 185, 165); f.box(0,25,2,165,-1)
         val edge = f.analyze().results.single()
         assertEquals(BoundaryConfidence.LOW, edge.confidence)
         val invalid = listOf(f.quad(1f, 2f, Float.NaN, 3f))

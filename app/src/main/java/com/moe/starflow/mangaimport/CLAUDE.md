@@ -4,6 +4,12 @@
 
 ## 书架与阅读器
 
+### 当前页开发者调试
+
+- 当前 OCR 引擎的开发者调试开关开启时，单页翻译按钮由 `ReaderMangaDebugController` 接管；支持 PP-OCRv5/v6、ML Kit、RT-DETR。自动/增量保持手动，整章翻译入口也转为当前页调试，不写翻译记录、历史或缓存。
+- `manga/debug/MangaPageDebugRunner` 复用原引擎和 PP 合并入口；边界开关仅作用于 PP。阅读器使用 Activity 内可缩放原页窗口与截图共用边界控件，分析恒为源像素 1:1，不引入阅读器倍率。
+- Activity 创建并取消调试任务；原图由调试会话持有，OCR 锁登记实际后台执行 Job。关闭、换页、切后台使代次失效，像素/原生任务实际退出后释放源图和锁；显示图先解除 View 引用再回收。人工 UI 和原生引擎结果仍需用户实测。
+
 **书架（`ImportMangaFragment`）**：
 - 存储由 `library/LibrarySession` 固定到启动时的根目录；默认 File 与自定义 SAF 共用 `manga_import/` 和 `.starflow/books/<UUID>/`。约束见 [书库存储指南](../library/CLAUDE.md)。
 - 一次性迁移 `StorageDirStore.migrate()`：把旧版存于 `filesDir` 的漫画文件搬到外部专属目录并重写清单路径（Fragment 启动时后台执行，幂等）；封面缓存保留在应用私有目录；Manifest 已移除废弃的 READ/WRITE/MANAGE_EXTERNAL_STORAGE（漫画导入走 SAF，无需存储权限）

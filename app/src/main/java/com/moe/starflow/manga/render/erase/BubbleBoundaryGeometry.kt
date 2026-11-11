@@ -91,18 +91,20 @@ internal object BoundaryGeometry {
 
 /** Versioned initial thresholds; rejection gates cannot be compensated by a score. */
 internal object BoundaryPolicy {
-    const val VERSION = "boundary-v1"
+    const val VERSION = "boundary-v2"
     const val MAX_ROI_PIXELS = EraseGeometry.MAX_ERASE_PIXELS
     const val MAX_PAGE_PIXELS = 6_000_000L
-    const val ROI_FONT_PADDING = 4
+    // Fixed once per group: whitespace and connected lobes routinely exceed four text widths.
+    const val ROI_FONT_PADDING = 8
     const val MIN_ROI_PADDING = 16
     const val MIN_ROI_SIDE = 4
     const val MIN_QUAD_AREA = 1.0
     const val MIN_BACKGROUND_SAMPLES = 4
+    const val BACKGROUND_RING_FONT_FACTOR = .25f
+    const val AMBIGUOUS_SUPPORT_RATIO = .5f
     const val COLOR_DISTANCE = 24
     const val STRONG_EDGE = 40
     const val MIN_HOLE_TEXT_SUPPORT = .9f
-    const val MAX_HOLE_TO_INTERIOR_RATIO = 1f
     const val MIN_TEXT_COVERAGE = .95f
     const val MIN_EDGE_SUPPORT = .85f
     const val EDGE_SUPPORT_RADIUS = 2

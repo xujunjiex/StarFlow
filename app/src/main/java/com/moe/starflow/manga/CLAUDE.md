@@ -244,6 +244,8 @@
 - 单 ROI 上限 60 万、单页累计 600 万像素，按原组顺序处理；页预算不足后后续块均拒绝，不跳块重试。
 - `debug/BoundaryDebugSession` 由服务持有，复用同帧分析切换四种图层；后台复制、分析、合成及裁剪遮罩，主线程上屏。帧代次/图层版本拒绝迟到结果，取消后等待工作实际退出才释放私有源图；显示图由调试控制器先解除 View 引用再释放。
 - 回归仅 `BubbleBoundaryAnalyzerTest`、`BubbleBoundaryGeometryTest`、`BubbleBoundaryDebugIntegrationTest`。真实页、Canvas 效果和 Android 性能需用户实测；调试代码交付不代表 M1 效果验收通过，M2 仍需真机确认。
+- `boundary-v2` 按文字周围背景估色、成员内连通域支持量选种；已知整页 OCR 成员仅用于区分字形孔洞与纹理，候选和覆盖门槛仍按当前组。保留白色像素通道，1px 断口只在文字支持之外修补。ROI 一次规划为字号 8 倍外扩，超限仍拒绝，不扩区重试。
+- `BubbleBoundaryDebugControls` 是截图与导入阅读器共用的中文图层/说明/单块选择面板；默认不画未通过项，选中后才显示分析 ROI，未通过项用原始 OCR 四边形定位，不能把 ROI 当气泡边界。
 
 ### 竖排符号与 PP 识别内存
 

@@ -87,6 +87,29 @@ import kotlin.math.roundToInt
  * 右下角单个翻页按钮 + 右上角菜单键。横屏与竖屏同为单页（双页显示已移除）。
  */
 class MangaReaderActivity : AppCompatActivity() {
+    private var pageDebug: ReaderMangaDebugController? = null
+
+    private fun activeDebugEngine(): com.moe.starflow.manga.types.DetEngine? {
+        val prefs = PreferenceManager.getDefaultSharedPreferences(this)
+        val engine = com.moe.starflow.utils.OcrEngineManager.getOcrEngineGroup(prefs).mangaDet
+        return engine.takeIf { com.moe.starflow.manga.debug.MangaPageDebugRunner.enabled(prefs,it) }
+    }
+
+    private fun tryDebugCurrentPage(): Boolean {
+        val engine = activeDebugEngine() ?: return false
+        val controller = translationController ?: return true
+        controller.setMode(ReaderTranslationController.MODE_MANUAL)
+        if (controller.busySource() != BusySource.NONE) {
+            notifyUser(getString(R.string.reader_translate_ocr_busy))
+            return true
+        }
+        cancelPendingManualTranslateClick()
+        val debug = pageDebug ?: ReaderMangaDebugController(this,lifecycleScope,
+            { source.loadFull(it) },{ currentPage },::isDarkBackground,
+            { text,error -> notifyUser(text,if(error) AppNotice.Style.ERROR else AppNotice.Style.PROGRESS) }).also { pageDebug = it }
+        debug.toggle(currentPage,engine)
+        return true
+    }
     private val chapterNotificationAccess = com.moe.starflow.translate.batch.ChapterTaskNotificationAccess(this) { isDarkBackground() }
 
     companion object {
@@ -382,7 +405,9 @@ class MangaReaderActivity : AppCompatActivity() {
             // 绝不能只看"模式 != 手动"：控制器是刚新建的，translateMode 恒为手动，
             // 而 `restoredTranslateMode` 在全新进入阅读器时是 **-1**，
             // `-1 != MODE_MANUAL` 为真 → 把 -1 当模式塞进控制器 → **一进阅读器就自动开翻**（踩过）。
-            if (restoredTranslateMode >= 0) {
+            if (activeDebugEngine() != null) {
+                controller.setMode(ReaderTranslationController.MODE_MANUAL)
+            } else if (restoredTranslateMode >= 0) {
                 translationController?.setMode(restoredTranslateMode)
             }
             lifecycleScope.launch {
@@ -446,12 +471,14 @@ class MangaReaderActivity : AppCompatActivity() {
         // 用户在那边换了模型，这里必须重读（真机反馈「切换超分模型返回后颜色面板没有刷新更新」）。
         refreshTranslationChrome()
         (supportFragmentManager.findFragmentByTag(ReaderMenuSheet.TAG) as? ReaderMenuSheet)?.notifySrChanged()
+        if (activeDebugEngine() != null) translationController?.setMode(ReaderTranslationController.MODE_MANUAL)
         translationController?.resumeFromBackground()
         if (TranslationJobService.hasActiveJobs()) TranslationJobService.start(applicationContext)
 
     }
 
     override fun onStop() {
+        pageDebug?.close()
         super.onStop()
         dismissTranslateModePopup()
         cancelPendingManualTranslateClick()
@@ -1217,6 +1244,7 @@ class MangaReaderActivity : AppCompatActivity() {
     }
 
     private fun refreshOverlay() {
+        pageDebug?.onPageChanged()
         refreshPageIndicator()
         // 进度条 = **当前章**口径（拖拽寻页 / 绿条 / 紫条都只表达本章），与胶囊的
         // 「章内第几页 / 本章共几页」同一个坐标系。整本口径下几百页挤在一条线上，一像素好几页，
@@ -1281,6 +1309,7 @@ class MangaReaderActivity : AppCompatActivity() {
      * 已有任务时不延迟，继续保留单击提示、双击取消的既有行为。
      */
     private fun onTranslateButtonTapped() {
+        if (tryDebugCurrentPage()) return
         val controller = translationController ?: return
         LogCollector.d(
             "ReaderTranslate",
@@ -1344,6 +1373,7 @@ class MangaReaderActivity : AppCompatActivity() {
     }
 
     private fun showTranslateModePopup() {
+        if (activeDebugEngine() != null) { tryDebugCurrentPage(); return }
         val controller = translationController ?: return
         if (isTranslateDisabledByMode()) return
         cancelPendingManualTranslateClick()
@@ -1920,6 +1950,7 @@ class MangaReaderActivity : AppCompatActivity() {
     }
 
     private fun startChapterBatch(chapterIndex: Int, pages: List<Int>) {
+        if (tryDebugCurrentPage()) return
         val controller = translationController ?: return
         val chapter = chapters.getOrNull(chapterIndex) ?: return
         if (pages.isEmpty()) {
@@ -2715,7 +2746,8 @@ class MangaReaderActivity : AppCompatActivity() {
                 onTranslateMode = { m ->
                     cancelPendingManualTranslateClick()
                     lastTranslateClickMs = 0L
-                    translationController?.setMode(m)
+                    translationController?.setMode(if (activeDebugEngine() != null) ReaderTranslationController.MODE_MANUAL else m)
+                    if (activeDebugEngine() != null) notifyUser(getString(R.string.reader_debug_single_page))
                     // 切回手动时队列已停，「翻译中…」常驻芯片必须清掉，否则会一直挂在屏幕上
                     if (m == ReaderTranslationController.MODE_MANUAL) {
                         TranslationStatusOverlay.getInstance(this@MangaReaderActivity).dismiss()
@@ -2737,7 +2769,10 @@ class MangaReaderActivity : AppCompatActivity() {
                         showPausedToManualNotice()
                     }
                 },
-                onPanelClosed = { translationController?.setPanelOpen(false) },
+                onPanelClosed = {
+                    if (activeDebugEngine() != null) translationController?.setMode(ReaderTranslationController.MODE_MANUAL)
+                    translationController?.setPanelOpen(false)
+                },
                 onOpenExecutionModeSettings = {
                     startActivity(Intent(this@MangaReaderActivity, SettingPageActivity::class.java)
                         .putExtra(SettingPageActivity.EXTRA_FRAGMENT_TYPE, SettingPageActivity.TYPE_FRAGMENT_TRANSLATE_MODE))

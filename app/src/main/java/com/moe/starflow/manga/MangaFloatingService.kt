@@ -4176,6 +4176,7 @@ class MangaFloatingService : LifecycleService() {
         fun current() = boundaryDebugGeneration.get() == frame && translationGeneration.get() == generation &&
             !translationCancelled && config.detEngine == engine && prefs.getBoolean(debugKey, false) &&
             prefs.getBoolean(BubbleBoundaryDebugOverlay.KEY_ENABLED, false)
+        val options = java.util.concurrent.atomic.AtomicReference(com.moe.starflow.manga.debug.BoundaryDebugOptions())
         var shown = false
         var page: com.moe.starflow.manga.render.erase.BoundaryPage? = null
         boundaryDebugSession = BoundaryDebugSession.start(
@@ -4203,7 +4204,7 @@ class MangaFloatingService : LifecycleService() {
                     if (!current()) throw CancellationException("Boundary debug frame expired")
                 }
                 val started = System.nanoTime()
-                val overlay = BubbleBoundaryDebugOverlay.render(data.source, data.page, layer, check)
+                val overlay = BubbleBoundaryDebugOverlay.render(data.source, data.page, layer, options.get(), check)
                 var display: Bitmap? = null
                 var completed = false
                 try {
@@ -4222,19 +4223,11 @@ class MangaFloatingService : LifecycleService() {
                 if (shown) debugPanel.replacePreparedBitmap(display) else {
                     debugPanel.showDebugOverlay(display, null, screen, false, "Bubble boundary", preparedDisplay = true,
                         dismissExisting = false, onDismiss = ::dismissBoundaryDebug) { container ->
-                        val controls = android.widget.LinearLayout(this).apply { orientation = android.widget.LinearLayout.VERTICAL }
-                        val layers = android.widget.LinearLayout(this).apply { orientation = android.widget.LinearLayout.HORIZONTAL }
-                        val labels = listOf(R.string.dev_boundary_all, R.string.dev_boundary_geometry, R.string.dev_boundary_interior, R.string.dev_boundary_protection)
-                        BoundaryDebugLayer.entries.forEachIndexed { index, layer ->
-                            layers.addView(android.widget.Button(this).apply {
-                                text = getString(labels[index]); textSize = 11f
-                                setOnClickListener { boundaryDebugSession?.select(layer) }
-                                com.moe.starflow.utils.FontSync.apply(this)
-                            }, android.widget.LinearLayout.LayoutParams(0, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                        }
-                        controls.addView(layers)
-                        val lines = listOf(getString(R.string.dev_boundary_legend)) + BubbleBoundaryDebugOverlay.details(page!!)
-                        controls.addView(MangaDebugOverlays.createInfoPanelView(this, lines, true, screen.height / 3))
+                        val controls = com.moe.starflow.manga.debug.BubbleBoundaryDebugControls(this, page!!,
+                            onSelection = { layer, selected ->
+                                options.set(selected)
+                                boundaryDebugSession?.select(layer)
+                            }, onClose = { dismissResultOverlay() })
                         container.addView(controls, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT).apply { gravity = Gravity.BOTTOM })
                         controls
                     }

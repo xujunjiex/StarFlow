@@ -9,6 +9,7 @@ import com.moe.starflow.manga.types.TextRegionGroup
 import java.util.Locale
 
 internal data class BoundaryDebugFrame(val source: Bitmap, val page: BoundaryPage)
+internal data class BoundaryDebugOptions(val selectedGroup: Int? = null, val showRejected: Boolean = false)
 
 internal object BubbleBoundaryDebugOverlay {
     const val KEY_ENABLED = "Manga_Bubble_Boundary_Debug"
@@ -20,11 +21,13 @@ internal object BubbleBoundaryDebugOverlay {
     }
 
     /** Changes a private copy only. Geometry already belongs to the source page, including tilted quads. */
-    fun render(source: Bitmap, page: BoundaryPage, layer: BoundaryDebugLayer, check: () -> Unit): Bitmap {
+    fun render(source: Bitmap, page: BoundaryPage, layer: BoundaryDebugLayer,
+               options: BoundaryDebugOptions = BoundaryDebugOptions(), check: () -> Unit): Bitmap {
         val output = source.copy(Bitmap.Config.ARGB_8888, true)
         try {
             for (result in page.results) {
                 check()
+                if (options.selectedGroup != null && result.group.id != options.selectedGroup) continue
                 val roi = result.roi ?: continue
                 if (result.confidence == BoundaryConfidence.LOW || layer == BoundaryDebugLayer.GEOMETRY) continue
                 val pixels = IntArray(roi.area)
@@ -42,21 +45,28 @@ internal object BubbleBoundaryDebugOverlay {
             val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 2f }
             for (result in page.results) {
                 check()
+                if (options.selectedGroup != null && result.group.id != options.selectedGroup) continue
+                val rejected = result.confidence == BoundaryConfidence.LOW
+                if (rejected && !options.showRejected && options.selectedGroup == null) continue
                 val roi = result.roi ?: continue
-                if (layer == BoundaryDebugLayer.ALL || layer == BoundaryDebugLayer.GEOMETRY || result.confidence == BoundaryConfidence.LOW) {
-                    paint.color = if (result.confidence == BoundaryConfidence.LOW) Color.RED else Color.YELLOW
-                    paint.pathEffect = if (result.confidence == BoundaryConfidence.LOW) android.graphics.DashPathEffect(floatArrayOf(8f, 6f), 0f) else null
+                if (options.selectedGroup != null) {
+                    paint.color = Color.YELLOW
+                    paint.pathEffect = android.graphics.DashPathEffect(floatArrayOf(8f, 6f), 0f)
                     canvas.drawRect(roi.left.toFloat(), roi.top.toFloat(), roi.right.toFloat(), roi.bottom.toFloat(), paint)
                     paint.pathEffect = null
-                    paint.color = Color.CYAN
+                }
+                if (layer == BoundaryDebugLayer.GEOMETRY || rejected || options.selectedGroup != null) {
+                    paint.color = if (rejected) Color.rgb(205, 78, 66) else Color.rgb(0, 165, 190)
                     for (member in result.group.members) for (i in 0..3) {
                         val j = (i + 1) % 4; val p = member.points
                         canvas.drawLine(p[2 * i], p[2 * i + 1], p[2 * j], p[2 * j + 1], paint)
                     }
                 }
-                paint.style = Paint.Style.FILL; paint.color = Color.RED; paint.textSize = 16f
-                canvas.drawText("#${result.group.id} ${result.confidence} ${result.reason} ${ms(result.elapsedNanos)}ms",
-                    roi.left.toFloat(), maxOf(16f, roi.top.toFloat()), paint)
+                val p = result.group.members.firstOrNull()?.points ?: continue
+                paint.style = Paint.Style.FILL; paint.color = if (rejected) Color.rgb(205,78,66) else Color.rgb(0,120,90)
+                paint.textSize = 16f; paint.setShadowLayer(2f,0f,0f,Color.WHITE)
+                canvas.drawText("${result.group.id + 1}", p[0], maxOf(16f,p[1]-3f), paint)
+                paint.clearShadowLayer()
                 paint.style = Paint.Style.STROKE
             }
             check()

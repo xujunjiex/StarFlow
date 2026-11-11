@@ -5,6 +5,37 @@ import org.junit.Test
 import java.util.concurrent.CancellationException
 
 class BubbleBoundaryAnalyzerTest {
+    @Test fun otherOcrMembersInsideSameClosedBubbleAreTextNotTexture() {
+        val f = BoundaryFixture(400,300); f.bubble(70,60,330,240)
+        val left = f.group(0,listOf(f.quad(140f,110f,170f,190f)),20f)
+        val right = f.group(1,listOf(f.quad(230f,110f,260f,190f)),20f)
+        f.box(145,115,165,185,f.ink); f.box(235,115,255,185,f.ink)
+        val page = BubbleBoundaryAnalyzer.analyzePage(f.w,f.h,listOf(left,right),f::read)
+        assertTrue(page.results.all { it.confidence != BoundaryConfidence.LOW })
+    }
+    @Test fun closedBubbleWithWideWhitespaceFitsThePlannedWindow() {
+        val f = BoundaryFixture(400,300); f.bubble(70,60,330,240)
+        val r = f.analyze(f.group(members=listOf(f.quad(175f,120f,225f,180f)),font=20f)).results.single()
+        assertNotEquals(r.reason.toString(), BoundaryConfidence.LOW, r.confidence)
+        assertEquals(1f,r.metrics.textCoverage,0f)
+    }
+    @Test fun smallEnclosedGlyphPocketCannotReplaceBubbleBackground() {
+        val f = BoundaryFixture(); f.bubble()
+        f.box(85, 65, 135, 80, f.ink)
+        f.box(88, 68, 132, 77, f.background)
+        val r = f.analyze().results.single()
+        assertNotEquals(r.reason.toString(), BoundaryConfidence.LOW, r.confidence)
+        assertTrue(r.metrics.textCoverage >= .95f)
+    }
+    @Test fun onePixelWhiteCorridorsBetweenThickGlyphsRemainConnected() {
+        val f = BoundaryFixture(); f.bubble()
+        for (y in 65 until 125 step 8) {
+            f.box(85, y, 135, y + 7, f.ink)
+        }
+        val r = f.analyze().results.single()
+        assertNotEquals(r.reason.toString(), BoundaryConfidence.LOW, r.confidence)
+        assertTrue(r.metrics.textCoverage >= .95f)
+    }
     @Test fun uniformWhiteBlackAndColorKeepBorderAndCoverThickText() {
         for ((bg, ink) in listOf(-1 to -16777216, -16777216 to -1, 0xffbeddf2.toInt() to -16777216)) {
             val f = BoundaryFixture(background = bg, ink = ink)
