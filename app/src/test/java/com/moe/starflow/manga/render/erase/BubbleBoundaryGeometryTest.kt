@@ -4,6 +4,51 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BubbleBoundaryGeometryTest {
+    @Test fun ordinaryBubbleOnLargePageFitsTheBudgetBeforeReadingPixels() {
+        val f = BoundaryFixture(1280,1816)
+        f.bubble(600,250,850,650)
+        val group = f.group(members=listOf(f.quad(660f,350f,735f,580f)),font=75f)
+        val original = f.pixels.copyOf()
+        var reads = 0
+        val page = BubbleBoundaryAnalyzer.analyzePage(f.w,f.h,listOf(group), { roi ->
+            reads++
+            assertTrue(roi.longArea <= 600_000L)
+            f.read(roi)
+        })
+        val result = page.results.single()
+        assertEquals(1,reads)
+        assertNotEquals(result.reason.toString(),BoundaryConfidence.LOW,result.confidence)
+        assertTrue(result.metrics.textCoverage >= .95f)
+        assertArrayEquals(original,f.pixels)
+        val roi=result.roi!!
+        assertEquals(1,result.interior!![(400-roi.top)*roi.width+700-roi.left].toInt())
+        assertEquals(0,result.interior!![(400-roi.top)*roi.width+600-roi.left].toInt())
+    }
+
+    @Test fun boundedWindowDoesNotInventClosureWhenTheBubbleLiesOutsideIt() {
+        val f = BoundaryFixture(1280,1816)
+        f.pixels.fill(-1)
+        val group=f.group(members=listOf(f.quad(560f,750f,640f,1050f)),font=80f)
+        val result=f.analyze(group).results.single()
+        assertEquals(BoundaryReason.LEAKED_TO_ROI,result.reason)
+        assertNull(result.interior)
+    }
+
+    @Test fun earlyLargeSearchMarginsCannotStarveLaterOrdinaryBubbles() {
+        val f=BoundaryFixture(1280,1816)
+        val groups=buildList {
+            for (row in 0 until 4) for (col in 0 until 3) {
+                val x=100+col*380; val y=80+row*400
+                f.bubble(x,y,x+250,y+300)
+                add(f.group(id=size,members=listOf(f.quad(x+85f,y+70f,x+160f,y+230f)),font=75f))
+            }
+        }
+        val page=BubbleBoundaryAnalyzer.analyzePage(f.w,f.h,groups,f::read)
+        assertTrue(page.analyzedPixels <= 6_000_000L)
+        assertEquals(12,page.results.count { it.confidence != BoundaryConfidence.LOW })
+        assertEquals(12,page.regions().size)
+    }
+
     @Test fun roiUsesOriginalQuadAndFloorCeil() {
         val f = BoundaryFixture()
         val g = f.group(members = listOf(f.quad(85.2f, 65.7f, 135.1f, 125.2f)), font = 5f)
@@ -26,7 +71,8 @@ class BubbleBoundaryGeometryTest {
         assertEquals(0, reads)
         assertEquals(BoundaryReason.ROI_TOO_LARGE, r.results.single().reason)
         val small = BoundaryFixture(); small.bubble()
-        val groups = (0 until 200).map { small.group(id = it) }
+        // Even minimum search windows cannot fit this many groups in the page budget.
+        val groups = (0 until 2000).map { small.group(id = it) }
         val page = BubbleBoundaryAnalyzer.analyzePage(small.w, small.h, groups, small::read)
         assertTrue(page.analyzedPixels <= 6_000_000)
         val first = page.results.indexOfFirst { it.reason == BoundaryReason.PAGE_BUDGET_EXCEEDED }

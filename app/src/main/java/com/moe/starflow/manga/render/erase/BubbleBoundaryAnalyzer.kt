@@ -12,11 +12,12 @@ internal object BubbleBoundaryAnalyzer {
                     check: () -> Unit = {}): BoundaryPage {
         val start = System.nanoTime()
         val pageMembers = groups.flatMap { it.members }
+        val rois = BoundaryGeometry.pageRois(groups,width,height,check)
         var used = 0L; var peak = 0; var exhausted = false
-        val results = groups.map { group ->
+        val results = groups.mapIndexed { index, group ->
             check()
             val blockStart = System.nanoTime()
-            val roi = BoundaryGeometry.roi(group, width, height)
+            val roi = rois[index]
             val reason = when {
                 exhausted -> BoundaryReason.PAGE_BUDGET_EXCEEDED
                 roi == null -> BoundaryReason.INVALID_GEOMETRY

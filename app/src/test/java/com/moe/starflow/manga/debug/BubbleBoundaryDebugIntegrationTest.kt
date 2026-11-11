@@ -151,6 +151,8 @@ class BubbleBoundaryDebugIntegrationTest {
             val hash = java.security.MessageDigest.getInstance("SHA-256").digest(sourceFile.readBytes()).joinToString("") { "%02x".format(it) }
             assertEquals("Full-page source changed", input.getString("sha256"), hash)
             val source = android.graphics.BitmapFactory.decodeFile(input.getString("source"))!!
+            if (input.has("width")) assertEquals("Desktop decoder width",input.getInt("width"),source.width)
+            if (input.has("height")) assertEquals("Desktop decoder height",input.getInt("height"),source.height)
             val rows = input.getJSONArray("boxes")
             val boxes = (0 until rows.length()).map { i ->
                 val q = rows.getJSONObject(i).getJSONArray("quad")

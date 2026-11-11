@@ -58,7 +58,27 @@ internal data class BoundaryPage(
         .distinctBy { it.metrics.sourceBounds to it.metrics.interiorArea }
 }
 internal object BoundaryGeometry {
-    fun roi(group: BoundaryGroup, width: Int, height: Int): BoundaryRoi? {
+    /** Fit search whitespace before any pixel work. The common cap leaves small windows
+     * unchanged and shares the remaining page budget between larger ones. If even minimum
+     * windows exceed it, analyzePage retains ordered budget exhaustion and hard rejection. */
+    fun pageRois(groups: List<BoundaryGroup>, width: Int, height: Int,
+                 check: () -> Unit): List<BoundaryRoi?> {
+        fun plan(cap: Int) = groups.map { check(); roi(it,width,height,cap) }
+        fun cost(rois: List<BoundaryRoi?>) = rois.sumOf {
+            it?.longArea?.takeIf { area -> area <= BoundaryPolicy.MAX_ROI_PIXELS } ?: 0L
+        }
+        val full=plan(BoundaryPolicy.MAX_ROI_PIXELS)
+        if (cost(full) <= BoundaryPolicy.MAX_PAGE_PIXELS) return full
+        var low=0; var high=BoundaryPolicy.MAX_ROI_PIXELS
+        while (low < high) {
+            val mid=low+(high-low+1)/2
+            if (cost(plan(mid)) <= BoundaryPolicy.MAX_PAGE_PIXELS) low=mid else high=mid-1
+        }
+        return plan(low)
+    }
+
+    fun roi(group: BoundaryGroup, width: Int, height: Int,
+            pixelBudget: Int = BoundaryPolicy.MAX_ROI_PIXELS): BoundaryRoi? {
         if (width <= 0 || height <= 0 || group.members.isEmpty() ||
             !group.fontSize.isFinite() || group.fontSize <= 0f) return null
         var l = width.toFloat(); var t = height.toFloat(); var r = 0f; var b = 0f
@@ -75,13 +95,29 @@ internal object BoundaryGeometry {
             }
             if (kotlin.math.abs(area) < 2 * BoundaryPolicy.MIN_QUAD_AREA) return null
         }
-        val pad = max(BoundaryPolicy.MIN_ROI_PADDING.toDouble(), ceil(group.fontSize.toDouble() * BoundaryPolicy.ROI_FONT_PADDING))
-        return BoundaryRoi(
-            floor(l - pad).coerceIn(0.0, width.toDouble()).toInt(),
-            floor(t - pad).coerceIn(0.0, height.toDouble()).toInt(),
-            ceil(r + pad).coerceIn(0.0, width.toDouble()).toInt(),
-            ceil(b + pad).coerceIn(0.0, height.toDouble()).toInt()
-        ).takeIf { it.width >= BoundaryPolicy.MIN_ROI_SIDE && it.height >= BoundaryPolicy.MIN_ROI_SIDE }
+        fun window(pad: Int) = BoundaryRoi(
+            floor(l.toDouble() - pad).coerceIn(0.0, width.toDouble()).toInt(),
+            floor(t.toDouble() - pad).coerceIn(0.0, height.toDouble()).toInt(),
+            ceil(r.toDouble() + pad).coerceIn(0.0, width.toDouble()).toInt(),
+            ceil(b.toDouble() + pad).coerceIn(0.0, height.toDouble()).toInt()
+        )
+        val target = max(BoundaryPolicy.MIN_ROI_PADDING.toDouble(),
+            ceil(group.fontSize.toDouble() * BoundaryPolicy.ROI_FONT_PADDING))
+            .coerceAtMost(max(width,height).toDouble()).toInt()
+        var planned = window(target)
+        if (planned.longArea > pixelBudget) {
+            // Plan once, before reading pixels. Large source-page glyphs must not cause an
+            // otherwise small closed bubble to be rejected for unrelated search whitespace.
+            // The minimum window can still exceed the budget; analyzePage rejects it then.
+            var low = BoundaryPolicy.MIN_ROI_PADDING
+            var high = max(low,target)
+            while (low < high) {
+                val mid = low + (high.toLong()-low+1).div(2).toInt()
+                if (window(mid).longArea <= pixelBudget) low = mid else high = mid-1
+            }
+            planned = window(low)
+        }
+        return planned.takeIf { it.width >= BoundaryPolicy.MIN_ROI_SIDE && it.height >= BoundaryPolicy.MIN_ROI_SIDE }
     }
 
     fun contains(quad: BoundaryQuad, x: Float, y: Float): Boolean {
@@ -100,10 +136,10 @@ internal object BoundaryGeometry {
 
 /** Versioned initial thresholds; rejection gates cannot be compensated by a score. */
 internal object BoundaryPolicy {
-    const val VERSION = "boundary-v3.2-bw"
+    const val VERSION = "boundary-v3.3-bw"
     const val MAX_ROI_PIXELS = EraseGeometry.MAX_ERASE_PIXELS
     const val MAX_PAGE_PIXELS = 6_000_000L
-    // Fixed once per group: whitespace and connected lobes routinely exceed four text widths.
+    // Search upper bound, fitted once to MAX_ROI_PIXELS before reading source pixels.
     const val ROI_FONT_PADDING = 8
     const val MIN_ROI_PADDING = 16
     const val MIN_ROI_SIDE = 4
