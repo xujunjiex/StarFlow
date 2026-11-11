@@ -63,7 +63,8 @@ object PPOcrDetGeometry {
         w: Int,
         detMinSize: Int,
         largeBoxEnabled: Boolean,
-        largeBoxRatio: Float
+        largeBoxRatio: Float,
+        onDiscard: ((FloatArray,Float,String)->Unit)? = null
     ): BoxScoreResult {
         val resultBoxes = mutableListOf<FloatArray>()
         val resultScores = mutableListOf<Float>()
@@ -88,7 +89,10 @@ object PPOcrDetGeometry {
                     (clipped[1] - clipped[7]) * (clipped[1] - clipped[7])).toDouble()).toFloat()
             val boxHeight = max(heightA, heightB)
 
-            if (boxWidth < detMinSize || boxHeight < detMinSize) continue
+            if (boxWidth < detMinSize || boxHeight < detMinSize) {
+                onDiscard?.invoke(clipped,scores.getOrElse(i) { 0f },"clipped size below minimum")
+                continue
+            }
 
             // 大框过滤（可选）：宽/高/面积超过图片比例阈值时丢弃
             if (largeBoxEnabled) {
@@ -96,6 +100,7 @@ object PPOcrDetGeometry {
                 val imgArea = w.toFloat() * h.toFloat()
                 val boxArea = boxWidth * boxHeight
                 if (boxWidth > w * ratio || boxHeight > h * ratio || boxArea > imgArea * ratio) {
+                    onDiscard?.invoke(clipped,scores.getOrElse(i) { 0f },"large region filter")
                     continue
                 }
             }

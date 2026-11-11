@@ -63,7 +63,10 @@ object ReaderTranslationHub : ChapterJobSource {
         // 书架删除也清不掉）。指纹不一致 → 丢掉旧实例、重建。
         controllers[manga.translationKey]?.let { cached ->
             // 已关闭（被 releaseIfIdle 回收过）→ 不能再交出去
-            if (!cached.closed && cached.translationKeyOf() == manga.translationKey) return cached
+            if (!cached.closed && cached.translationKeyOf() == manga.translationKey) {
+                cached.endRecreationHold()
+                return cached
+            }
             LogCollector.i(TAG, "mangaId=${manga.id} 身份指纹变了（删除后复用 id）→ 重建控制器")
             controllers.remove(manga.translationKey)
             collectors.remove(manga.translationKey)?.cancel()
@@ -97,6 +100,17 @@ object ReaderTranslationHub : ChapterJobSource {
      * 结果每开一本书就常驻一份 `renderLru`（预算 100MB）+ 页图数据源，直到进程被杀。
      */
     fun onReaderClosed(mangaId: Long, mangaKey: String? = null) {
+        val held = mangaKey?.let { controllers[it] }
+        if (held?.awaitingUiRecreation == true) {
+            scope.launch {
+                kotlinx.coroutines.delay(5_000)
+                if (controllers[mangaKey] === held && !held.uiAttached) {
+                    held.endRecreationHold(expired=true)
+                    releaseIfIdle(mangaId,mangaKey)
+                }
+            }
+            return
+        }
         releaseIfIdle(mangaId, mangaKey)
     }
 
@@ -108,7 +122,7 @@ object ReaderTranslationHub : ChapterJobSource {
     fun releaseIfIdle(mangaId: Long, mangaKey: String? = null) {
         val mapKey = mangaKey ?: controllers.values.firstOrNull { it.mangaId == mangaId }?.translationKeyOf() ?: return
         val c = controllers[mapKey] ?: return
-        if (c.uiAttached || c.isChapterBatchRunning() || c.srChapterJobs.value.isNotEmpty()) return
+        if (c.uiAttached || c.awaitingUiRecreation || c.isChapterBatchRunning() || c.srChapterJobs.value.isNotEmpty()) return
         controllers.remove(mapKey)
         collectors.remove(mapKey)?.cancel()
         c.shutdownAll()

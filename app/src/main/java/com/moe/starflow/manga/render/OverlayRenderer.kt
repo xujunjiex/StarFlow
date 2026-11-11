@@ -7,6 +7,7 @@ import com.moe.starflow.manga.*
 
 import com.moe.starflow.manga.engine.*
 import com.moe.starflow.manga.config.*
+import com.moe.starflow.manga.render.erase.*
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -183,7 +184,8 @@ object OverlayRenderer {
         val region: TranslatedBubble,
         val displayText: String,
         val fitFontSize: Float,
-        val neededRect: Rect
+        val neededRect: Rect,
+        val sourceIndex: Int
     )
 
     /** 一个绘制单元：单气泡，或同方向合并组（多气泡文本用记号连接成一个白块） */
@@ -197,7 +199,8 @@ object OverlayRenderer {
         val centerX: Float = -1f,
         val centerY: Float = -1f,
         /** 成员气泡的检测外框（class 0）；为空表示没有气泡框，擦除时回退到文字框外扩。 */
-        val balloonRects: List<Rect> = emptyList()
+        val balloonRects: List<Rect> = emptyList(),
+        val sourceIndices: List<Int> = emptyList()
     )
 
     fun renderOverlay(
@@ -259,9 +262,14 @@ object OverlayRenderer {
          * 传入后，每个绘制单元在落笔前先尝试擦除：返回 `true` 就跳过"重铺原图 + 半透明白块"，
          * 译文直接写在擦干净的底色上；返回 `false` 时按原样渲染，不替上层猜。
          */
-        eraser: com.moe.starflow.manga.render.erase.BubbleEraser? = null
+        eraser: com.moe.starflow.manga.render.erase.BubbleEraser? = null,
+        eraseContext: EraseRenderContext? = null,
+        preserveBaseSize: Boolean = false
     ): Bitmap {
-        val g = solveOverlayCanvas(original.width, original.height, baseScale, renderScale)
+        val g = if(preserveBaseSize && eraseContext!=null) OverlayCanvasGeometry(
+            eraseContext.source.width,eraseContext.source.height,original.width,original.height,
+            original.width.toFloat()/eraseContext.source.width,false)
+            else solveOverlayCanvas(original.width, original.height, baseScale, renderScale)
 
         val result: Bitmap = if (!g.fillBase) {
             // 输出尺寸 == 底图尺寸 → 直接复制（底图 1:1 落上去，零重采样）
@@ -269,6 +277,7 @@ object OverlayRenderer {
         } else {
             Bitmap.createBitmap(g.outW, g.outH, Bitmap.Config.ARGB_8888)
         }
+        try {
         val canvas = Canvas(result)
         if (g.fillBase) {
             // 底图铺满输出。⚠️ baseScale < renderScale 时这里是放大（底图该多糊还多糊 —— 那是图源决定的）。
@@ -295,7 +304,7 @@ object OverlayRenderer {
         val textMeasurer = PaintTextMeasurer(Paint().apply { isAntiAlias = true; typeface = fontTypeface })
 
         // Phase 1: 每气泡的绘制参数（文字、字号、所需矩形）
-        val params = effectiveRegions.map { region ->
+        val params = effectiveRegions.mapIndexed { sourceIndex, region ->
             // 实际显示的文字：原文模式用 originalText，否则用译文
             // 注意：⚡ 标志只用于翻译进程中的内存缓存命中（isInMemoryCache），数据库反序列化的 bubbles 永远不显示 ⚡
             // ⚠️ 这里跑译文文本规则：① 点串归一化（修复前存进库的 `.\n.\n.` 也要正常显示）
@@ -348,7 +357,7 @@ object OverlayRenderer {
                     trackingRatio, leadingRatio, LayoutEngine.MIN_PADDING_DP * density
                 )
             }
-            Param(region, displayText, fitFontSize, drawRect)
+            Param(region, displayText, fitFontSize, drawRect,sourceIndex)
         }
 
         // Phase 2: neededRect 重叠的气泡合并成组（union-find 传递闭包）
@@ -369,7 +378,7 @@ object OverlayRenderer {
                 drawItems += DrawItem(
                     m.neededRect, listOf(m.displayText), m.region.direction, m.fitFontSize,
                     merged = false, m.region.angle, m.region.centerX, m.region.centerY,
-                    balloonRects = listOfNotNull(m.region.balloonRect)
+                    balloonRects = listOfNotNull(m.region.balloonRect), sourceIndices=listOf(m.sourceIndex)
                 )
             } else if (members.all { !hasTilt(it.region) } &&
                 members.all { it.region.direction == members[0].region.direction } &&
@@ -383,19 +392,23 @@ object OverlayRenderer {
                     drawItems += DrawItem(
                         m.neededRect, listOf(m.displayText), m.region.direction, m.fitFontSize,
                         merged = false, m.region.angle, m.region.centerX, m.region.centerY,
-                        balloonRects = listOfNotNull(m.region.balloonRect)
+                        balloonRects = listOfNotNull(m.region.balloonRect), sourceIndices=listOf(m.sourceIndex)
                     )
                 }
             }
         }
 
+        val production = !useOriginalText && eraser != null && eraseContext?.complete == true &&
+            eraseContext.source.width == g.spaceW && eraseContext.source.height == g.spaceH &&
+            effectiveRegions.any { it.originalGeometry != null }
+        if (!production) {
         // 绘制（面积降序，避免小单元被大单元的白块覆盖）
         val bgPaint = Paint().apply {
             color = bgColor
             style = Paint.Style.FILL
         }
         // 看原文时不擦：擦掉原文再显示原文没有意义，也会把用户原图信息抹掉。
-        val activeEraser = if (useOriginalText) null else eraser
+        val activeEraser: BubbleEraser? = null
         drawItems.sortedByDescending { it.drawRect.width() * it.drawRect.height() }.forEach { item ->
             val erased = activeEraser?.erase(
                 result,
@@ -464,7 +477,87 @@ object OverlayRenderer {
             canvas.restore()
         }
 
+        } else {
+            val context=eraseContext!!
+            val check=context.check
+            val frameKey=effectiveRegions.joinToString(";") {
+                val geo=it.originalGeometry
+                "${geo?.source?.frameId}:${geo?.groupId}:${geo?.memberIds}:${it.translatedText.isNotBlank()}"
+            }+"|"+ErasePlanCache.POLICY_VERSION
+            val plan=ErasePlanCache.get(frameKey) ?: ErasePagePlanner.plan(g.spaceW,g.spaceH,effectiveRegions,{ roi ->
+                IntArray(roi.area).also { context.source.getPixels(it,0,roi.width,roi.left,roi.top,roi.width,roi.height) }
+            },check=check).also { ErasePlanCache.put(frameKey,it) }
+            val mode=if(eraser is SolidFillEraser) EraserFactory.MODE_SOLID else EraserFactory.MODE_MASK
+            val sorted=drawItems.sortedByDescending { it.drawRect.width().toLong()*it.drawRect.height() }
+            fun text(item:DrawItem):String=if(item.merged) item.displayTexts.joinToString(
+                if(item.direction==TextDirection.HORIZONTAL) HORIZONTAL_SEPARATOR else VERTICAL_SEPARATOR) else item.displayTexts[0]
+            fun layout(item:DrawItem,rect:Rect)=LayoutEngine.plan(textMeasurer,text(item),Box.from(rect),item.direction,
+                item.fitFontSize,autoFit,align,trackingRatio,leadingRatio,LayoutEngine.MIN_PADDING_DP*density)
+            // Only a single, unrotated, certified physical bubble can change automatic placement.
+            val plannedRects=sorted.map { item ->
+                if(!autoFit || item.merged || kotlin.math.abs(item.angle)>.5f || item.sourceIndices.size!=1) item.drawRect
+                else {
+                    val entry=plan.entries[item.sourceIndices.single()]
+                    val candidates=if(entry.accepted && !entry.unframed) entry.layoutCandidates else emptyList()
+                    candidates.map { Rect(it.left,it.top,it.right,it.bottom) }.map { it to layout(item,it) }
+                        .filter { !it.second.isEmpty && it.second.fontSize>=8f }
+                        .maxWithOrNull(compareBy<Pair<Rect,TextLayout>> { it.second.fontSize }.thenBy { it.first.width()*it.first.height() })?.first ?: item.drawRect
+                }
+            }.toMutableList()
+            val layouts=sorted.mapIndexed { i,item -> layout(item,plannedRects[i]) }.toMutableList()
+            val visible=sorted.flatMap { it.sourceIndices }.toSet()
+            val states=Array(effectiveRegions.size) { EraseDisplayState.NOT_ERASED }
+            val transactions=EraseTransactions.groups(plan,effectiveRegions,sorted.map { it.sourceIndices },check)
+            val staged=mutableListOf<Pair<List<Int>,List<EraseTargetPatch>>>()
+            for(ids in transactions) {
+                check()
+                if(ids.any { it !in visible || !plan.entries[it].accepted })continue
+                val patches=ids.map { EraseTargetMapping.prepare(plan.entries[it],result,g.spaceW,g.spaceH,mode,check) }
+                if(patches.any { it==null })continue
+                val proposed=mutableMapOf<Int,EraseDisplayState>()
+                sorted.forEachIndexed { i,item ->
+                    if(item.sourceIndices.any { it in ids }) {
+                        val state=if(layouts[i].isEmpty) EraseDisplayState.NOT_ERASED else EraseReadability.decidePixels(textColor,
+                            EraseTargetMapping.backgrounds(result,plannedRects[i],g.spaceW,g.spaceH,patches.filterNotNull(),
+                                item.angle,item.centerX,item.centerY,check),bgColor)
+                        item.sourceIndices.forEach { proposed[it]=state }
+                    }
+                }
+                if(ids.any { proposed[it]==null || proposed[it]==EraseDisplayState.NOT_ERASED })continue
+                ids.forEach { states[it]=proposed.getValue(it) }
+                staged += ids to patches.filterNotNull()
+            }
+            // Failed transactions retain their original placement as well as their original ink.
+            sorted.forEachIndexed { i,item -> if(item.sourceIndices.any { states[it]==EraseDisplayState.NOT_ERASED }) {
+                plannedRects[i]=item.drawRect;layouts[i]=layout(item,item.drawRect)
+            } }
+            check()
+            staged.forEach { (_,patches) -> patches.forEach { EraseTargetMapping.commit(result,it,check) } }
+            // Processed base -> all readability backgrounds -> all text. No original is reblitted.
+            val bgPaint=Paint().apply { color=bgColor;style=Paint.Style.FILL }
+            sorted.forEachIndexed { i,item ->
+                check()
+                if(item.sourceIndices.any { states[it]!=EraseDisplayState.ERASED_NO_BG }) {
+                    canvas.save()
+                    if(kotlin.math.abs(item.angle)>.5f)canvas.rotate(item.angle,item.centerX,item.centerY)
+                    canvas.drawRect(plannedRects[i],bgPaint)
+                    canvas.restore()
+                }
+            }
+            sorted.forEachIndexed { i,item ->
+                check();canvas.save()
+                if(kotlin.math.abs(item.angle)>.5f)canvas.rotate(item.angle,item.centerX,item.centerY)
+                canvas.clipRect(plannedRects[i])
+                VerticalTextRenderer.draw(canvas,layouts[i],textColor,fontTypeface)
+                canvas.restore()
+            }
+        }
+
         return result
+        } catch(error:Throwable) {
+            result.recycle()
+            throw error
+        }
     }
 
     private fun hasTilt(region: TranslatedBubble): Boolean = kotlin.math.abs(region.angle) > 0.5f
@@ -551,7 +644,8 @@ object OverlayRenderer {
         )
         return DrawItem(
             drawRect, texts, direction, fontSize, merged = true,
-            balloonRects = members.mapNotNull { it.region.balloonRect }
+            balloonRects = members.mapNotNull { it.region.balloonRect },
+            sourceIndices=members.map { it.sourceIndex }
         )
     }
 

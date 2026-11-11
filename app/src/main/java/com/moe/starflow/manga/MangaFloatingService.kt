@@ -2317,8 +2317,8 @@ class MangaFloatingService : LifecycleService() {
                 } catch (e: TranslationCancelledException) {
                     throw e
                 } catch (e: Exception) {
-                    LogCollector.e(TAG, "incrementalTranslateFlow: 分批收尾失败，回退普通流程", e)
-                    false
+                    LogCollector.e(TAG, "incrementalTranslateFlow: 分批收尾失败，不重复 OCR", e)
+                    throw e
                 }
             }
         }
@@ -2530,7 +2530,7 @@ class MangaFloatingService : LifecycleService() {
                         val (mergedRegions, contentDiscarded) = PPOcrPostProcessing.filterMergedRegions(allMerged)
                         LogCollector.d(TAG, "PP-OCRv6 Debug: merged=${allMerged.size}, 内容丢弃=${contentDiscarded.size}, 输出=${mergedRegions.size}")
                         if (prefs.getBoolean(BubbleBoundaryDebugOverlay.KEY_ENABLED, false)) {
-                            showBubbleBoundaryDebug(bitmap, mergedRegions, DetEngine.PP_OCR_V6)
+                            showBubbleBoundaryDebug(bitmap, mergedRegions, DetEngine.PP_OCR_V6, debugDet.keptBoxes+debugDet.discardedBoxes)
                         } else showPPOcrV6DebugView(bitmap, ocrResult, mergedRegions, debugDet)
                     }
                     DetEngine.PP_OCR_V5 -> {
@@ -2624,7 +2624,7 @@ class MangaFloatingService : LifecycleService() {
                                 LogCollector.d(TAG, "PP-OCRv5 CONTENT_DISCARD: $reason [${r.left},${r.top},${r.right},${r.bottom}] \"${text.take(20)}\"")
                             }
                             if (prefs.getBoolean(BubbleBoundaryDebugOverlay.KEY_ENABLED, false)) {
-                                showBubbleBoundaryDebug(bitmap, mergedRegions, DetEngine.PP_OCR_V5)
+                                showBubbleBoundaryDebug(bitmap, mergedRegions, DetEngine.PP_OCR_V5, debugDet.keptBoxes+debugDet.discardedBoxes)
                             } else showPPOcrV5DebugView(bitmap, ocrResult, mergedRegions, debugDet)
                         } else {
                             LogCollector.w(TAG, "PP-OCRv5 Debug Mode: 不支持的语言 ${config.sourceLang}")
@@ -3001,6 +3001,7 @@ class MangaFloatingService : LifecycleService() {
         }
 
         // 渲染
+        val renderRequest=kotlinx.coroutines.currentCoroutineContext()
         val resultBitmap = withContext(Dispatchers.Default) {
             OverlayRenderer.renderOverlay(
                 original = original,
@@ -3023,7 +3024,9 @@ class MangaFloatingService : LifecycleService() {
                 // 原文擦除：现读设置（0=关 / 1=快速 / 2=精细）；关着时与旧渲染路径完全一致
                 eraser = com.moe.starflow.manga.render.erase.EraserFactory.fromPrefs(
                     prefs.getSharedPreferences()
-                )
+                ),
+                eraseContext = if(showCopyButton) com.moe.starflow.manga.render.erase.EraseRenderContext(original,
+                    check = { renderRequest.ensureActive();if(translationCancelled) throw CancellationException("Translation cancelled") }) else null
             )
         }
 
@@ -3595,6 +3598,7 @@ class MangaFloatingService : LifecycleService() {
         // 切换 overlay 图片：原文/译文都实时渲染（不再依赖预渲染的 currentTranslatedOverlay）
         renderToggleJob?.cancel()
         renderToggleJob = lifecycleScope.launch {
+            val renderRequest=kotlinx.coroutines.currentCoroutineContext()
             val mapping = shownMapping ?: return@launch
             val original = currentOriginalBitmap?.copy(Bitmap.Config.ARGB_8888, false) ?: return@launch
             val bubbles = currentShowBubbles
@@ -3626,7 +3630,9 @@ class MangaFloatingService : LifecycleService() {
                         density = resources.displayMetrics.density,
                         eraser = com.moe.starflow.manga.render.erase.EraserFactory.fromPrefs(
                             prefs.getSharedPreferences()
-                        )
+                        ),
+                        eraseContext = com.moe.starflow.manga.render.erase.EraseRenderContext(original,
+                            check = { renderRequest.ensureActive();if(translationCancelled) throw kotlinx.coroutines.CancellationException("Screenshot cancelled") })
                     )
                 }
                 withContext(Dispatchers.Main) {
@@ -4159,7 +4165,7 @@ class MangaFloatingService : LifecycleService() {
         boundaryDebugSession = null
     }
 
-    private suspend fun showBubbleBoundaryDebug(bitmap: Bitmap, mergedRegions: List<TextRegionGroup>, engine: DetEngine) {
+    private suspend fun showBubbleBoundaryDebug(bitmap: Bitmap, mergedRegions: List<TextRegionGroup>, engine: DetEngine, roster: List<FloatArray>) {
         // Clear existing windows before creating this session. Its first publication must not invalidate itself.
         dismissResultOverlay()
         val frame = boundaryDebugGeneration.get()
@@ -4190,7 +4196,19 @@ class MangaFloatingService : LifecycleService() {
                         IntArray(roi.area).also { source.getPixels(it, 0, roi.width, roi.left, roi.top, roi.width, roi.height) }
                     }, ::check)
                     page = result
-                    BoundaryDebugFrame(source, result)
+                    val geometry=OcrSourceGeometry.fromBoxes(source.width,source.height,roster)
+                    val debugRegions=mergedRegions.mapIndexed { index,group ->
+                        val ids=group.members.map { member ->
+                            val points=FloatArray(8) { j -> if(j%2==0)member.quad.pts[j/2].x else member.quad.pts[j/2].y }
+                            roster.indices.filter { roster[it].contentEquals(points) }.singleOrNull()
+                        }
+                        TranslatedBubble(group.rect,group.texts.joinToString(""),"debug",Color.WHITE,group.fontSize,group.direction,
+                            originalGeometry=if(ids.any { it==null }) null else geometry.group(index,ids.filterNotNull()))
+                    }
+                    val plan=com.moe.starflow.manga.render.erase.ErasePagePlanner.planFromBoundary(source.width,source.height,debugRegions,result,{ roi ->
+                        IntArray(roi.area).also { source.getPixels(it,0,roi.width,roi.left,roi.top,roi.width,roi.height) }
+                    },::check)
+                    BoundaryDebugFrame(source, result,plan)
                 } catch (e: Throwable) { source.recycle(); throw e }
             },
             render = { data, layer ->
@@ -4200,7 +4218,7 @@ class MangaFloatingService : LifecycleService() {
                     if (!current()) throw CancellationException("Boundary debug frame expired")
                 }
                 val started = System.nanoTime()
-                val overlay = BubbleBoundaryDebugOverlay.render(data.source, data.page, layer, options.get(), check)
+                val overlay = BubbleBoundaryDebugOverlay.render(data.source, data.page, layer, options.get(), data.erasePlan,check)
                 var display: Bitmap? = null
                 var completed = false
                 try {

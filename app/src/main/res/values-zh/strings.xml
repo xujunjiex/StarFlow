@@ -2142,7 +2142,7 @@
     <string name="manga_erase_mode_fine">精细（掩膜）</string>
     <string name="dev_boundary_debug">气泡边界（需同时开启 PP-OCR 调试）</string>
     <string name="dev_boundary_all">识别结果</string>
-    <string name="dev_boundary_geometry">文字位置</string>
+    <string name="dev_boundary_geometry">OCR 框</string>
     <string name="dev_boundary_interior">气泡内部</string>
     <string name="dev_boundary_protection">描边保护</string>
     <string name="dev_boundary_summary">边界 %1$d · 拒绝组 %2$d · %3$d ms</string>
@@ -2179,4 +2179,6 @@
     <string name="reader_debug_single_page">调试模式只分析当前页，请关闭菜单后点击翻译按钮</string>
     <string name="reader_debug_legacy_hint">当前 OCR 引擎调试结果，可双指缩放；关闭返回阅读。</string>
     <string name="dev_boundary_legend">黄：ROI · 青：OCR · 绿：内部 · 蓝：保护带 · 红：拒绝。点击图像关闭。</string>
+    <string name="dev_boundary_original">原图</string>
+    <string name="dev_boundary_text_mask">文字 Mask</string>
 </resources>

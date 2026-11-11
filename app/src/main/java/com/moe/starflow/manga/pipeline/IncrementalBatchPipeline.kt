@@ -69,7 +69,7 @@ class IncrementalBatchPipeline(
      * 尝试走分批路径。
      *
      * 返回 [BatchOutcome.NotApplicable] 时调用方应回退到普通单批流程
-     * （包含"气泡太少"与"中途出错"两种情况，与旧 `return false` 语义一致）。
+     * （PP 已检测的页面直接完成或抛出错误，绝不回退重复 DET）。
      */
     suspend fun run(bitmap: Bitmap): BatchOutcome = withContext(com.moe.starflow.manga.engine.OcrExecution.context { host.isCancelled() }) {
         runCancellable(bitmap)
@@ -309,9 +309,8 @@ class IncrementalBatchPipeline(
         }
 
         if (textLines.size <= INCREMENTAL_THRESHOLD) {
-            LogCollector.d(TAG, "ppOcrV5: ${textLines.size} <= $INCREMENTAL_THRESHOLD，不触发")
-            textLines.forEach { it.croppedBitmap.recycle() }
-            return BatchOutcome.NotApplicable
+            LogCollector.d(TAG, "ppOcrV5: ${textLines.size} 行复用本次 DET，单批识别")
+            return translateDetectedPp(recognizePpBatchV5(textLines, ppRecLang))
         }
 
         val groups = MangaSpatialGrouping.groupByProximity(textLines, { it.rect }, "PP-OCRv5")
@@ -366,7 +365,7 @@ class IncrementalBatchPipeline(
             cancelAndJoinQuietly(ocrJob)
             // 回收未处理的裁剪图片（firstBatch 已在 recognizePpBatchV5 内部回收，跳过）
             secondBatch.forEach { if (!it.croppedBitmap.isRecycled) it.croppedBitmap.recycle() }
-            return BatchOutcome.NotApplicable
+            throw e
         }
     }
 
@@ -387,9 +386,8 @@ class IncrementalBatchPipeline(
         }
 
         if (textLines.size <= INCREMENTAL_THRESHOLD) {
-            LogCollector.d(TAG, "ppOcrV6: ${textLines.size} <= $INCREMENTAL_THRESHOLD，不触发")
-            textLines.forEach { it.croppedBitmap.recycle() }
-            return BatchOutcome.NotApplicable
+            LogCollector.d(TAG, "ppOcrV6: ${textLines.size} 行复用本次 DET，单批识别")
+            return translateDetectedPp(recognizePpBatchV6(textLines))
         }
 
         val groups = MangaSpatialGrouping.groupByProximity(textLines, { it.rect }, "PP-OCRv6")
@@ -442,8 +440,24 @@ class IncrementalBatchPipeline(
             // 必须先 join 等第二批 OCR 真正退出，再回收它的裁剪图（见 cancelAndJoinQuietly）
             cancelAndJoinQuietly(ocrJob)
             secondBatch.forEach { if (!it.croppedBitmap.isRecycled) it.croppedBitmap.recycle() }
-            return BatchOutcome.NotApplicable
+            throw e
         }
+    }
+
+    /** DET has already run. Complete small pages without asking the host for ordinary OCR. */
+    private suspend fun translateDetectedPp(blocks: List<TextBlockInfo>): BatchOutcome {
+        if (blocks.isEmpty()) {
+            if (!config.isAutoTranslating) withContext(Dispatchers.Main) {
+                host.onToast(host.context.getString(R.string.no_text_found), true)
+            }
+            return BatchOutcome.HandledEmpty
+        }
+        val regions = MangaSpatialGrouping.textBlocksToBubbleRegions(blocks, config.textDirection)
+        withContext(Dispatchers.Main) {
+            host.onProgress(R.string.translating_do_not_tap)
+            host.onBallState(BallStateManager.State.Translating)
+        }
+        return BatchOutcome.Handled(translateWithCache(regions))
     }
 
     // ========== 单批识别（PP-OCRv5 / v6）==========

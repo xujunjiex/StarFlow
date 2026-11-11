@@ -1,0 +1,86 @@
+package com.moe.starflow.manga.render.erase
+
+import com.moe.starflow.manga.types.TranslatedBubble
+import kotlin.math.max
+import kotlin.math.min
+
+/** Physical overlap and render merges are one commit unit, including rejected members. */
+internal object EraseTransactions {
+    fun groups(plan:ErasePagePlan,regions:List<TranslatedBubble>,renderGroups:List<List<Int>>,check:()->Unit):List<List<Int>> {
+        val parent=IntArray(regions.size) { it }
+        fun root(n:Int):Int { var i=n;while(parent[i]!=i){parent[i]=parent[parent[i]];i=parent[i]};return i }
+        fun join(a:Int,b:Int){parent[root(a)]=root(b)}
+        renderGroups.forEach { ids -> ids.drop(1).forEach { join(ids[0],it) } }
+        for(a in plan.entries.indices) for(b in a+1 until plan.entries.size) {
+            check()
+            if(overlap(plan.entries[a],plan.entries[b]) || touches(plan.entries[a],regions[b]) || touches(plan.entries[b],regions[a])) join(a,b)
+        }
+        return regions.indices.groupBy { root(it) }.values.toList()
+    }
+
+    private fun overlap(a:ErasePlanEntry,b:ErasePlanEntry):Boolean {
+        val ar=a.roi ?: return false;val br=b.roi ?: return false
+        val ai=a.interior ?: return false;val bi=b.interior ?: return false
+        val ap=a.protection;val bp=b.protection
+        for(y in max(ar.top,br.top) until min(ar.bottom,br.bottom)) for(x in max(ar.left,br.left) until min(ar.right,br.right)) {
+            val i=(y-ar.top)*ar.width+x-ar.left;val j=(y-br.top)*br.width+x-br.left
+            if((ai[i].toInt()!=0 || (ap?.get(i)?.toInt() ?: 0)!=0) && (bi[j].toInt()!=0 || (bp?.get(j)?.toInt() ?: 0)!=0)) return true
+        }
+        return false
+    }
+    private fun touches(entry:ErasePlanEntry,region:TranslatedBubble):Boolean {
+        val roi=entry.roi ?: return false;val mask=entry.interior ?: return false
+        val members=region.originalGeometry?.members
+        if(members==null) {
+            // A layout rectangle may only veto erasure; it can never authorize a mask.
+            val r=region.rect
+            for(y in max(roi.top,r.top) until min(roi.bottom,r.bottom))
+                for(x in max(roi.left,r.left) until min(roi.right,r.right))
+                    if(mask[(y-roi.top)*roi.width+x-roi.left].toInt()!=0)return true
+            return false
+        }
+        for(member in members) {
+            val p=member.points;if(p.size!=8)continue
+            val quad=BoundaryQuad(p.toFloatArray())
+            val l=max(roi.left,kotlin.math.floor(p.filterIndexed { i,_ -> i%2==0 }.min()).toInt())
+            val r=min(roi.right,kotlin.math.ceil(p.filterIndexed { i,_ -> i%2==0 }.max()).toInt())
+            val t=max(roi.top,kotlin.math.floor(p.filterIndexed { i,_ -> i%2==1 }.min()).toInt())
+            val b=min(roi.bottom,kotlin.math.ceil(p.filterIndexed { i,_ -> i%2==1 }.max()).toInt())
+            for(y in t until b)for(x in l until r)if(mask[(y-roi.top)*roi.width+x-roi.left].toInt()!=0 && BoundaryGeometry.contains(quad,x+.5f,y+.5f))return true
+        }
+        return false
+    }
+}
+
+internal enum class EraseDisplayState { NOT_ERASED, ERASED_NO_BG, ERASED_NEEDS_BG }
+internal object EraseReadability {
+    private fun composite(front:Int,back:Int):Int {
+        val a=(front ushr 24)/255.0
+        fun c(shift:Int)=((((front ushr shift)and 255)*a+((back ushr shift)and 255)*(1-a)).toInt())
+        return 0xff000000.toInt() or (c(16)shl 16) or (c(8)shl 8) or c(0)
+    }
+    private fun lum(color:Int):Double {
+        fun c(shift:Int):Double {val v=((color ushr shift)and 255)/255.0;return if(v<=.04045)v/12.92 else Math.pow((v+.055)/1.055,2.4)}
+        return .2126*c(16)+.7152*c(8)+.0722*c(0)
+    }
+    private fun readable(text:Int,back:Int):Boolean {
+        val a=lum(composite(text,back));val b=lum(back)
+        return (maxOf(a,b)+.05)/(minOf(a,b)+.05)>=4.5
+    }
+    fun decide(text:Int,background:Int,configuredBackground:Int):EraseDisplayState = when {
+        readable(text,background)->EraseDisplayState.ERASED_NO_BG
+        readable(text,composite(configuredBackground,background))->EraseDisplayState.ERASED_NEEDS_BG
+        else->EraseDisplayState.NOT_ERASED
+    }
+    fun decidePixels(text:Int,backgrounds:IntArray,configuredBackground:Int):EraseDisplayState {
+        if(backgrounds.isEmpty())return EraseDisplayState.NOT_ERASED
+        var last=backgrounds[0];var verdict=decide(text,last,configuredBackground)
+        var needsBackground=false
+        for(color in backgrounds) {
+            if(color!=last) { last=color;verdict=decide(text,color,configuredBackground) }
+            if(verdict==EraseDisplayState.NOT_ERASED)return verdict
+            if(verdict==EraseDisplayState.ERASED_NEEDS_BG)needsBackground=true
+        }
+        return if(needsBackground) EraseDisplayState.ERASED_NEEDS_BG else EraseDisplayState.ERASED_NO_BG
+    }
+}

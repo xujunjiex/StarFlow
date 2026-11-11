@@ -74,6 +74,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -736,7 +737,7 @@ class MangaReaderActivity : AppCompatActivity() {
             jobFinishedListener?.let { l -> c.removeJobFinishedListener(l) }
             jobFinishedListener = null
             // ⚠️ 只停前台队列 + 解除 UI 绑定，**保留章节后台任务**（用户要求关掉阅读器也继续翻）
-            c.onReaderClosed()
+            c.onReaderClosed(recreating = isChangingConfigurations)
         }
         // ⚠️ 关闭后再问一次 hub 能不能回收：任务跑完就再也没有 `chapterJobs` 发射了，
         // 只靠那个收集协程等不到这次机会 → 控制器（renderLru 预算 100MB）+ 页图数据源常驻到进程结束。
@@ -3128,6 +3129,7 @@ class MangaReaderActivity : AppCompatActivity() {
     ): ExportOutcome {
         val display = displayNameFor(both)
         var outcome: ExportOutcome = ExportOutcome.Failed
+        val exportContext=kotlinx.coroutines.currentCoroutineContext()
         val ok = streamToDownloads(display, PDF_MIME) { out ->
             outcome = ReaderPdfExport.export(
                 pageCount = source.size,
@@ -3139,7 +3141,7 @@ class MangaReaderActivity : AppCompatActivity() {
                 },
                 renderTranslated = { page ->
                     val sr = if (preferSr) controller.loadSrForExport(page) else null
-                    try { controller.renderForExport(page, sr) } finally { sr?.recycle() }
+                    try { controller.renderForExport(page, sr) { exportContext.ensureActive() } } finally { sr?.recycle() }
                 },
                 both = both,
                 out = out,

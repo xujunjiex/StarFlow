@@ -8,7 +8,7 @@ import com.moe.starflow.manga.render.erase.*
 import com.moe.starflow.manga.types.TextRegionGroup
 import java.util.Locale
 
-internal data class BoundaryDebugFrame(val source: Bitmap, val page: BoundaryPage)
+internal data class BoundaryDebugFrame(val source: Bitmap, val page: BoundaryPage, val erasePlan: ErasePagePlan? = null)
 internal data class BoundaryDebugOptions(val selectedGroup: Int? = null, val showRejected: Boolean = false)
 
 internal object BubbleBoundaryDebugOverlay {
@@ -22,9 +22,31 @@ internal object BubbleBoundaryDebugOverlay {
 
     /** Changes a private copy only. Geometry already belongs to the source page, including tilted quads. */
     fun render(source: Bitmap, page: BoundaryPage, layer: BoundaryDebugLayer,
-               options: BoundaryDebugOptions = BoundaryDebugOptions(), check: () -> Unit): Bitmap {
+               options: BoundaryDebugOptions = BoundaryDebugOptions(), check: () -> Unit): Bitmap =
+        render(source,page,layer,options,null,check)
+
+    fun render(source: Bitmap, page: BoundaryPage, layer: BoundaryDebugLayer,
+               options: BoundaryDebugOptions, plan: ErasePagePlan?, check: () -> Unit): Bitmap {
         val output = source.copy(Bitmap.Config.ARGB_8888, true)
         try {
+            check()
+            if(layer == BoundaryDebugLayer.ORIGINAL) return output
+            if(layer == BoundaryDebugLayer.TEXT_MASK) {
+                for(entry in plan?.entries.orEmpty()) {
+                    check()
+                    if(!entry.accepted || (options.selectedGroup != null && entry.regionIndex != options.selectedGroup)) continue
+                    val roi=entry.roi ?: continue
+                    val mask=entry.textMask ?: continue
+                    val pixels=IntArray(roi.area)
+                    output.getPixels(pixels,0,roi.width,roi.left,roi.top,roi.width,roi.height)
+                    for(i in pixels.indices) {
+                        if(i%4096==0) check()
+                        if(mask[i].toInt()!=0) pixels[i]=tint(pixels[i],0xff20b0,190)
+                    }
+                    output.setPixels(pixels,0,roi.width,roi.left,roi.top,roi.width,roi.height)
+                }
+                check(); return output
+            }
             for (result in page.regions(options.selectedGroup)) {
                 check()
                 if (options.selectedGroup != null && result.group.id != options.selectedGroup) continue

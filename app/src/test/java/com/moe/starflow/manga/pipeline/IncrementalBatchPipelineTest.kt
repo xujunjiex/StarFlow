@@ -73,7 +73,7 @@ class IncrementalBatchPipelineTest {
         /** true 时**只有第一次识别**返回空白（= 首批无文字、次批有文字）。 */
         var blankFirstCallOnly = false
         private var recCallCount = 0
-        var recFailure: OcrMemoryException? = null
+        var recFailure: Exception? = null
         var failureOnCall = 0
         var onRecognizeV5: ((Int) -> Unit)? = null
         val ownedCrops = mutableListOf<Bitmap>()
@@ -349,10 +349,29 @@ class IncrementalBatchPipelineTest {
     }
 
     @Test
-    fun `行数等于阈值时不适用`() = runTest {
-        ops.lineCount = 6   // == INCREMENTAL_THRESHOLD，判定是 > 而非 >=
-        val host = FakeHost(ctx, FakeTranslator())
-        assertEquals(BatchOutcome.NotApplicable, pipeline(host, config(), this).run(bitmap()))
+    fun smallPpPagesReuseDetectionAndRecognizeOneBatch() = runTest {
+        for ((det, ocr) in listOf(DetEngine.PP_OCR_V5 to OcrEngine.PPOcrV5, DetEngine.PP_OCR_V6 to OcrEngine.PPOcrV6)) {
+            ops = FakeOps().apply { lineCount = 6 }
+            val host = FakeHost(ctx, FakeTranslator())
+            val outcome = pipeline(host, config(det = det, ocr = ocr), this).run(bitmap())
+            assertTrue("Already detected pages must not ask the host to run DET again", outcome is BatchOutcome.Handled)
+            assertEquals(1, ops.calls.count { it.name.startsWith("detectLines") })
+            assertEquals(listOf(6), ops.calls.filter { it.name.startsWith("recognizeV") }.map { it.count })
+            assertTrue(ops.ownedCrops.all { it.isRecycled })
+        }
+    }
+
+    @Test
+    fun ppRecognitionFailureAfterDetectionIsTerminal() = runTest {
+        for (count in listOf(3, 10)) for ((det, ocr) in listOf(DetEngine.PP_OCR_V5 to OcrEngine.PPOcrV5, DetEngine.PP_OCR_V6 to OcrEngine.PPOcrV6)) {
+            ops = FakeOps().apply { lineCount = count; recFailure = IllegalStateException("REC failed") }
+            try {
+                pipeline(FakeHost(ctx, FakeTranslator()), config(det = det, ocr = ocr), this).run(bitmap())
+                org.junit.Assert.fail("A failed REC must not request a second whole-page DET")
+            } catch (e: IllegalStateException) { assertEquals("REC failed", e.message) }
+            assertEquals(1, ops.calls.count { it.name.startsWith("detectLines") })
+            assertTrue(ops.ownedCrops.all { it.isRecycled })
+        }
     }
 
     @Test

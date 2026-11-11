@@ -42,6 +42,8 @@ class TranslationCacheManager(private val context: Context) {
                 append(config.trackingRatio).append('|')
                 append(config.leadingRatio).append('|')
                 append(config.mergeOverlap).append('|')
+                append(config.eraseMode).append('|')
+                append(com.moe.starflow.manga.render.erase.ErasePlanCache.POLICY_VERSION).append('|')
                 append(fontName)
             }
 

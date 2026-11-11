@@ -860,7 +860,8 @@ object DetectionBridge {
             LogCollector.d(TAG, "detectAndCropPPOcrV5Lines: 开始检测")
 
             // det 检测全部文字行框
-            val boxes = PPOcrV5Engine.runDetForBoxes(context, bitmap, PpRegionSizeFilter.read(context))
+            var roster=emptyList<FloatArray>()
+            val boxes = PPOcrV5Engine.runDetForBoxes(context, bitmap, PpRegionSizeFilter.read(context)) { roster=it }
             if (boxes.isEmpty()) {
                 LogCollector.d(TAG, "detectAndCropPPOcrV5Lines: 未检测到文字区域")
                 return@withContext emptyList()
@@ -868,7 +869,7 @@ object DetectionBridge {
             LogCollector.d(TAG, "detectAndCropPPOcrV5Lines: 检测到 ${boxes.size} 个文字行")
 
             // 逐行裁剪（透视校正）
-            val sourceGeometry = OcrSourceGeometry.fromBoxes(bitmap.width, bitmap.height, boxes)
+            val captured = captureOriginalGeometry(bitmap.width,bitmap.height,roster,boxes)
             val result = mutableListOf<CroppedTextLine>()
             try {
                 for ((sourceId, box) in boxes.withIndex()) {
@@ -899,7 +900,7 @@ object DetectionBridge {
                     val pts = PPOcrV5Engine.boxToQuadPointsPublic(box)
                     val crop = PPOcrDetGeometry.getRotateCropImage(bitmap, pts)
                     result.add(CroppedTextLine(crop, rect, angle, rect.exactCenterX(), rect.exactCenterY(),
-                        sourceGeometry.group(sourceId, listOf(sourceId))))
+                        captured[sourceId]))
                 }
 
                 // 按漫画阅读顺序排序（横排上→下恒左→右；竖排列序随设置）
@@ -937,7 +938,8 @@ object DetectionBridge {
             LogCollector.d(TAG, "detectAndCropPPOcrV6Lines: 开始检测")
 
             // det 检测全部文字行框
-            val boxes = PPOcrV6Engine.runDetForBoxes(context, bitmap, PpRegionSizeFilter.read(context))
+            var roster=emptyList<FloatArray>()
+            val boxes = PPOcrV6Engine.runDetForBoxes(context, bitmap, PpRegionSizeFilter.read(context)) { roster=it }
             if (boxes.isEmpty()) {
                 LogCollector.d(TAG, "detectAndCropPPOcrV6Lines: 未检测到文字区域")
                 return@withContext emptyList()
@@ -945,7 +947,7 @@ object DetectionBridge {
             LogCollector.d(TAG, "detectAndCropPPOcrV6Lines: 检测到 ${boxes.size} 个文字行")
 
             // 逐行裁剪（透视校正）
-            val sourceGeometry = OcrSourceGeometry.fromBoxes(bitmap.width, bitmap.height, boxes)
+            val captured = captureOriginalGeometry(bitmap.width,bitmap.height,roster,boxes)
             val result = mutableListOf<CroppedTextLine>()
             try {
                 for ((sourceId, box) in boxes.withIndex()) {
@@ -976,7 +978,7 @@ object DetectionBridge {
                     val pts = PPOcrV6Engine.boxToQuadPointsPublic(box)
                     val crop = PPOcrDetGeometry.getRotateCropImage(bitmap, pts)
                     result.add(CroppedTextLine(crop, rect, angle, rect.exactCenterX(), rect.exactCenterY(),
-                        sourceGeometry.group(sourceId, listOf(sourceId))))
+                        captured[sourceId]))
                 }
 
                 // 按漫画阅读顺序排序（横排上→下恒左→右；竖排列序随设置）
@@ -1019,7 +1021,7 @@ object DetectionBridge {
             }
 
             // 转换为 TextLine（识别后的文字行）
-            val sourceGeometry = OcrSourceGeometry.fromBoxes(bitmap.width, bitmap.height, result.boxes)
+            val sourceGeometry = result.originalGeometries.firstOrNull { it!=null }?.source
             val textLines = result.texts.indices.mapNotNull { i ->
                 val text = result.texts[i]
                 if (text.isBlank() || result.scores[i] < 0.5f) return@mapNotNull null
@@ -1071,7 +1073,7 @@ object DetectionBridge {
                     rect = rect, text = text, fontSize = fontSize,
                     isVertical = isVertical, score = result.scores[i],
                     angle = angle, quadPoints = quadPoints, center = center,
-                    originalGeometry = sourceGeometry.group(i, listOf(i))
+                    originalGeometry = result.originalGeometries.getOrNull(i)
                 )
             }
 
@@ -1105,7 +1107,7 @@ object DetectionBridge {
                     centerX = region.center.x,
                     centerY = region.center.y,
                     fontSize = region.fontSize,
-                    originalGeometry = region.originalGeometryFrom(sourceGeometry)
+                    originalGeometry = sourceGeometry?.let { region.originalGeometryFrom(it) }
                 )
             }
 
@@ -1146,7 +1148,7 @@ object DetectionBridge {
             }
 
             // 转换为 TextLine（识别后的文字行）
-            val sourceGeometry = OcrSourceGeometry.fromBoxes(bitmap.width, bitmap.height, result.boxes)
+            val sourceGeometry = result.originalGeometries.firstOrNull { it!=null }?.source
             val textLines = result.texts.indices.mapNotNull { i ->
                 val text = result.texts[i]
                 if (text.isBlank() || result.scores[i] < 0.5f) return@mapNotNull null
@@ -1198,7 +1200,7 @@ object DetectionBridge {
                     rect = rect, text = text, fontSize = fontSize,
                     isVertical = isVertical, score = result.scores[i],
                     angle = angle, quadPoints = quadPoints, center = center,
-                    originalGeometry = sourceGeometry.group(i, listOf(i))
+                    originalGeometry = result.originalGeometries.getOrNull(i)
                 )
             }
 
@@ -1232,7 +1234,7 @@ object DetectionBridge {
                     centerX = region.center.x,
                     centerY = region.center.y,
                     fontSize = region.fontSize,
-                    originalGeometry = region.originalGeometryFrom(sourceGeometry)
+                    originalGeometry = sourceGeometry?.let { region.originalGeometryFrom(it) }
                 )
             }
 

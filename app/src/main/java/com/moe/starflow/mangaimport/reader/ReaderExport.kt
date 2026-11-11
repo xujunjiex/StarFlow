@@ -135,15 +135,16 @@ internal object ReaderExport {
     ): ExportOutcome {
         // 已译页取**导出开始那一刻**的快照：用户完全可能在导出过程中删掉某页译文 / 清空本章
         val translated = controller.translatedPages()
+        val exportContext=currentCoroutineContext()
         return exportToZip(
             pageCount = source.size,
             isTranslated = { it in translated },
             isAvailable = source::pageAvailable,
             exportKey = source::exportKey,
             openOriginal = source::openEntry,
-            renderTranslated = { controller.renderForExport(it) },
+            renderTranslated = { controller.renderForExport(it,check={exportContext.ensureActive()}) },
             readSr = { if (preferSr) controller.loadSrForExport(it) else null },
-            renderTranslatedWithBase = { page, sr -> controller.renderForExport(page, sr) },
+            renderTranslatedWithBase = { page, sr -> controller.renderForExport(page, sr) {exportContext.ensureActive()} },
             both = both,
             includeUntranslated = includeUntranslated,
             translatedSuffix = translatedSuffix,

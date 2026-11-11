@@ -119,9 +119,9 @@ object PPOcrPrefs {
     fun textScoreV5(prefs: CustomPreference) =
         prefs.getFloat(PPOcrKey.TEXT_SCORE_THRESH, PPOcrDefault.TEXT_SCORE_THRESH)
     fun limitSideLen(prefs: CustomPreference) =
-        prefs.getInt(PPOcrKey.LIMIT_SIDE_LEN, PPOcrDefault.LIMIT_SIDE_LEN)
+        prefs.getInt(PPOcrKey.LIMIT_SIDE_LEN, PPOcrDefault.LIMIT_SIDE_LEN).coerceIn(PPOcrDefault.LIMIT_SIDE_MIN, PPOcrDefault.LIMIT_SIDE_MAX)
     fun limitSideLenV6(prefs: CustomPreference) =
-        prefs.getInt(PPOcrKey.V6_LIMIT_SIDE_LEN, PPOcrDefault.LIMIT_SIDE_LEN)
+        prefs.getInt(PPOcrKey.V6_LIMIT_SIDE_LEN, PPOcrDefault.LIMIT_SIDE_LEN).coerceIn(PPOcrDefault.LIMIT_SIDE_MIN, PPOcrDefault.LIMIT_SIDE_MAX)
     fun limitType(prefs: CustomPreference) =
         prefs.getString(PPOcrKey.LIMIT_TYPE, PPOcrDefault.LIMIT_TYPE) ?: PPOcrDefault.LIMIT_TYPE
     fun limitTypeV6(prefs: CustomPreference) =

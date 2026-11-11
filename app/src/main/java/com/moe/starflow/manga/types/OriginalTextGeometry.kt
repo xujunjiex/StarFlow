@@ -48,3 +48,11 @@ fun TextRegionGroup.originalGeometryFrom(source: OcrSourceGeometry): OriginalTex
     val ids = members.map { it.sourceMemberId ?: return null }
     return source.group(ids.minOrNull() ?: return null, ids)
 }
+
+/** Bind same-request native box objects before filtering; equal rectangles are not identities. */
+fun captureOriginalGeometry(width:Int,height:Int,detected:List<FloatArray>,retained:List<FloatArray>):List<OriginalTextGeometry?> {
+    val source=OcrSourceGeometry.fromBoxes(width,height,detected)
+    val ids=java.util.IdentityHashMap<FloatArray,Int>()
+    detected.forEachIndexed { i,box -> ids[box]=i }
+    return retained.map { box -> ids[box]?.let { source.group(it,listOf(it)) } }
+}

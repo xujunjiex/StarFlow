@@ -48,10 +48,19 @@ class PpWholePageDetectionTest {
             val debug = method("postprocessDetDebug").invoke(PPOcrV6Engine, *args) as PPOcrV6Engine.DebugDetResult
             assertEquals(file.name, normal.boxes.size, debug.keptBoxes.size)
             normal.boxes.forEach { box -> assertTrue(file.name, debug.keptBoxes.any { it.contentEquals(box) }) }
+            val output=java.io.File(root, file.nameWithoutExtension + "-boxes.json")
+            val previous=output.takeIf { it.exists() }?.let { org.json.JSONObject(it.readText()) }
+            row.put("detRoster",org.json.JSONArray((debug.keptBoxes+debug.discardedBoxes).map { org.json.JSONArray(it.toList()) }))
             row.put("boxes", org.json.JSONArray(normal.boxes.mapIndexed { i, quad ->
-                org.json.JSONObject().put("quad", org.json.JSONArray(quad.toList())).put("detScore", normal.scores[i])
+                val prior=previous?.getJSONArray("boxes")?.optJSONObject(i)
+                if(prior!=null)assertEquals(prior.getJSONArray("quad").toString(),org.json.JSONArray(quad.toList()).toString())
+                (prior ?: org.json.JSONObject()).put("quad", org.json.JSONArray(quad.toList())).put("detScore", normal.scores[i])
+                    .put("sourceId",debug.keptBoxes.indices.filter { debug.keptBoxes[it].contentEquals(quad) }.singleOrNull() ?: -1)
             }))
-            java.io.File(root, file.nameWithoutExtension + "-boxes.json").writeText(row.toString())
+            if(previous?.optBoolean("recComplete")==true) {
+                row.put("recComplete",true).put("recMs",previous.getDouble("recMs")).put("recModelSha256",previous.getString("recModelSha256"))
+            }
+            output.writeText(row.toString())
         }
     }
 

@@ -19,12 +19,14 @@ class BubbleBoundaryDebugIntegrationTest {
             List(30) { result.copy(group=result.group.copy(id=it)) },0,0,0)
         val selections = mutableListOf<BoundaryDebugOptions>()
         val controls = BubbleBoundaryDebugControls(activity,page,{ _, options -> selections += options },{})
-        val root = android.widget.FrameLayout(activity).apply { addView(controls) }
+        val root = android.widget.FrameLayout(activity).apply { addView(controls,android.widget.FrameLayout.LayoutParams(
+            android.view.ViewGroup.LayoutParams.MATCH_PARENT,android.view.ViewGroup.LayoutParams.WRAP_CONTENT)) }
         activity.setContentView(root)
         root.measure(android.view.View.MeasureSpec.makeMeasureSpec(400,android.view.View.MeasureSpec.EXACTLY),
             android.view.View.MeasureSpec.makeMeasureSpec(800,android.view.View.MeasureSpec.EXACTLY))
         root.layout(0,0,400,800)
         try {
+            assertTrue("Debug controls must occupy one compact floating row",controls.measuredHeight <= 52*activity.resources.displayMetrics.density)
             fun wholePage(v: android.view.View): android.view.View? {
                 if (v is android.widget.TextView && v.text.toString().contains(activity.getString(com.moe.starflow.R.string.dev_boundary_whole_page))) return v
                 if (v is android.view.ViewGroup) for (i in 0 until v.childCount) wholePage(v.getChildAt(i))?.let { return it }
@@ -99,7 +101,10 @@ class BubbleBoundaryDebugIntegrationTest {
             }
             assertFalse("Light reader must not contain a fixed dark slider surface",unsafeDarkPanel(tools.window!!.decorView))
             tools.dismiss()
-            find(decor,activity.getString(com.moe.starflow.R.string.dev_boundary_interior))!!.performClick()
+            val layerSelector = find(decor,activity.getString(com.moe.starflow.R.string.dev_boundary_all)+" ▾")!!
+            layerSelector.performClick()
+            val layerPopup=org.robolectric.Shadows.shadowOf(org.robolectric.RuntimeEnvironment.getApplication()).latestListPopupWindow
+            layerPopup.listView!!.performItemClick(null,2,2)
             find(decor,activity.getString(com.moe.starflow.R.string.reader_debug_ocr_layer))!!.performClick()
             assertTrue(original.get())
             find(decor,activity.getString(com.moe.starflow.R.string.reader_debug_boundary_layer))!!.performClick()
@@ -108,6 +113,38 @@ class BubbleBoundaryDebugIntegrationTest {
             controller.close();assertFalse(dialog.isShowing);assertFalse(tools.isShowing)
         } finally { controller.close();session.awaitClosed();source.recycle();activity.finish() }
     }
+    @Test fun originalLayerReturnsUnmodifiedCopyAndMaskLayerUsesOnlyAcceptedPlanPixels() {
+        val f=BoundaryFixture().apply { bubble() }
+        val page=f.analyze()
+        val source=Bitmap.createBitmap(f.pixels,f.w,f.h,Bitmap.Config.ARGB_8888)
+        val roi=com.moe.starflow.manga.render.erase.BoundaryRoi(10,10,20,20)
+        val mask=ByteArray(roi.area).apply { this[22]=1 }
+        val entry=com.moe.starflow.manga.render.erase.ErasePlanEntry(0,"frame",0,roi,
+            com.moe.starflow.manga.render.erase.EraseRefusal.ACCEPTED,textMask=mask)
+        val plan=com.moe.starflow.manga.render.erase.ErasePagePlan(f.w,f.h,listOf(entry),page)
+        val original=BubbleBoundaryDebugOverlay.render(source,page,BoundaryDebugLayer.ORIGINAL) {}
+        val output=BubbleBoundaryDebugOverlay.render(source,page,BoundaryDebugLayer.TEXT_MASK,BoundaryDebugOptions(),plan) {}
+        try {
+            val raw=IntArray(f.w*f.h); original.getPixels(raw,0,f.w,0,0,f.w,f.h)
+            assertArrayEquals(f.pixels,raw)
+            var changed=0
+            for(y in 0 until f.h) for(x in 0 until f.w) if(source.getPixel(x,y)!=output.getPixel(x,y)) {
+                changed++;assertEquals(12,x);assertEquals(12,y)
+            }
+            assertEquals(1,changed)
+        } finally { original.recycle();output.recycle();source.recycle() }
+    }
+
+    @Test fun ppDiagnosticsSeparatesEmptyRecognitionAndObservedFilterLosses() {
+        val box=floatArrayOf(0f,0f,10f,0f,10f,10f,0f,10f)
+        val rec=com.moe.starflow.manga.types.DebugRecResult(listOf(box),listOf("text"),listOf(1f),
+            listOf(box,box),listOf("","low"),listOf(0f,.1f))
+        val ocr=OcrResult(listOf(box),listOf("text"),listOf(1f),listOf(.1f,0f,0f,.2f),rec)
+        val text=PpPageDiagnostics.lines("v6","actual-medium","actual-small","100×200 → 96×192",3,2,ocr,1,1,null,3).joinToString("\n")
+        assertTrue(text.contains("REC inputs=3"));assertTrue(text.contains("REC-empty=1 REC-filter=1 group-filter=1"))
+        assertTrue(text.contains("render=not-run"));assertTrue(text.contains("actual-medium"))
+    }
+
     @Test fun everyReaderEngineUsesOnlyItsOwnDebugSwitch() {
         val context = org.robolectric.RuntimeEnvironment.getApplication()
         val prefs = context.getSharedPreferences("reader-debug-routing-test",0)

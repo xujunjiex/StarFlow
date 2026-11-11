@@ -143,6 +143,10 @@ object PPOcrV5Engine {
     private var ortEnv: OrtEnvironment? = null
     @Volatile
     private var detSession: OrtSession? = null
+    @Volatile var lastRecInputCount: Int = 0
+        private set
+    @Volatile var lastDetSize: String = ""
+        private set
     private val recSessions = EnumMap<RecLang, OrtSession>(RecLang::class.java)
 
     // 字典：blank(0) + dict_chars + space(end)
@@ -442,7 +446,7 @@ object PPOcrV5Engine {
         resizeW = PPOcrDetGeometry.alignTo32(resizeW)
 
         // 2a. 安全保护：防止极薄横屏框选 + 用户误调 limit_side_len 到很大值时爆 OOM
-        val absoluteMax = 4000
+        val absoluteMax = PPOcrDefault.LIMIT_SIDE_MAX
         if (resizeW > absoluteMax || resizeH > absoluteMax) {
             val capRatio = absoluteMax.toFloat() / max(resizeW, resizeH)
             resizeH = (resizeH * capRatio).roundToInt()
@@ -619,19 +623,21 @@ object PPOcrV5Engine {
         refreshParams(context)
         val t0 = System.currentTimeMillis()
 
-        // 1. Det
+        // 1. Det. This request's unfiltered roster is independent of REC output filtering.
+        var detectedMembers=emptyList<FloatArray>()
         val (boxes, detTime) = if (useDet && detSession != null) {
             val dt = System.currentTimeMillis()
-            val det = PpRegionSizeFilter.filterPage(runDet(bitmap, onDetection?.let { capture -> { debug ->
+            val det = PpRegionSizeFilter.filterPage(runDet(bitmap) { debug ->
+                detectedMembers=debug.keptBoxes+debug.discardedBoxes
                 val selection = PpRegionSizeFilter.selectPage(debug.keptBoxes, mangaSizeFilter, TAG)
-                capture(debug.copy(
+                onDetection?.invoke(debug.copy(
                     keptBoxes = selection.keptIndices.map { debug.keptBoxes[it] },
                     keptScores = selection.keptIndices.map { debug.keptScores[it] },
                     discardedBoxes = debug.discardedBoxes + selection.discarded.map { debug.keptBoxes[it.index] },
                     discardedScores = debug.discardedScores + selection.discarded.map { debug.keptScores[it.index] },
                     discardedReasons = debug.discardedReasons + selection.discarded.map { selection.reasonText(it) }
                 ))
-            } }), mangaSizeFilter, TAG)
+            }, mangaSizeFilter, TAG)
             Pair(det, System.currentTimeMillis() - dt)
         } else {
             onDetection?.invoke(DebugDetResult(emptyList(), emptyList(), emptyList(), emptyList(), emptyList()))
@@ -647,8 +653,8 @@ object PPOcrV5Engine {
         // 2. Crop + Cls + Rec
         val clsTime: Long
         val recTime: Long
-        val allTexts = mutableListOf<String>()
-        val allScores = mutableListOf<Float>()
+        val allTexts = MutableList(boxes.size) { "" }
+        val allScores = MutableList(boxes.size) { 0f }
 
         // 2a. 裁剪
         val cropT0 = System.currentTimeMillis()
@@ -674,6 +680,7 @@ object PPOcrV5Engine {
         clsTime = 0L
 
         // 2c. Rec
+        lastRecInputCount = cropResults.size
         val recT0 = System.currentTimeMillis()
         if (cropResults.isNotEmpty()) {
             val recResults = try {
@@ -683,11 +690,9 @@ object PPOcrV5Engine {
             }
             for (i in cropResults.indices) {
                 if (i < recResults.size) {
-                    allTexts.add(recResults[i].text)
-                    allScores.add(recResults[i].score)
-                } else {
-                    allTexts.add("")
-                    allScores.add(0f)
+                    val sourceIndex=cropResults[i].third
+                    allTexts[sourceIndex]=recResults[i].text
+                    allScores[sourceIndex]=recResults[i].score
                 }
             }
         }
@@ -724,7 +729,9 @@ object PPOcrV5Engine {
             texts = filtered.texts,
             scores = filtered.scores,
             elapseList = elapseList,
-            recDebug = recDebug
+            recDebug = recDebug,
+            originalGeometries = com.moe.starflow.manga.types.captureOriginalGeometry(
+                bitmap.width,bitmap.height,detectedMembers,filtered.boxes)
         )
     }
 
@@ -801,7 +808,8 @@ object PPOcrV5Engine {
             PPOcrTextLine(
                 rect = rect, text = text, fontSize = fontSize,
                 isVertical = isVertical, score = result.scores[i],
-                angle = angle, quadPoints = quadPoints, center = center
+                angle = angle, quadPoints = quadPoints, center = center,
+                originalGeometry = result.originalGeometries.getOrNull(i)
             )
         }
     }
@@ -881,11 +889,14 @@ object PPOcrV5Engine {
      * 用于增量渲染场景的 det 阶段。
      */
     fun runDetForBoxes(
-        context: Context, bitmap: Bitmap, mangaSizeFilter: PpRegionSizeFilter.Config? = null
+        context: Context, bitmap: Bitmap, mangaSizeFilter: PpRegionSizeFilter.Config? = null,
+        captureRoster: ((List<FloatArray>)->Unit)? = null
     ): List<FloatArray> = PpRecRecognizer.withMemoryGuard(context, TAG) {
         if (!isInitialized) throw IllegalStateException("PPOcrV5Engine 未初始化")
         refreshParams(context)
-        val boxes = PpRegionSizeFilter.filterPage(runDet(bitmap), mangaSizeFilter, TAG)
+        val boxes = PpRegionSizeFilter.filterPage(runDet(bitmap,captureRoster?.let { capture ->
+            { debug -> capture(debug.keptBoxes+debug.discardedBoxes) }
+        }), mangaSizeFilter, TAG)
         LogCollector.d(TAG, "runDetForBoxes: ${boxes.size} 个文字行")
         return boxes
     }
@@ -1022,7 +1033,9 @@ object PPOcrV5Engine {
         }
 
         // 5. 过滤保留的
-        val filtered = PPOcrDetGeometry.filterDetRes(keptBoxes, keptScores, srcH, srcW, DET_MIN_SIZE, largeBoxEnabled, largeBoxRatio)
+        val filtered = PPOcrDetGeometry.filterDetRes(keptBoxes, keptScores, srcH, srcW, DET_MIN_SIZE, largeBoxEnabled, largeBoxRatio) { box,score,reason ->
+            discBoxes.add(box);discScores.add(score);discReasons.add(reason)
+        }
 
         LogCollector.d(TAG, "det debug: 保留=${filtered.boxes.size}, 丢弃=${discBoxes.size} (连通域=${contours.size})")
         for (i in discBoxes.indices) {
@@ -1046,7 +1059,8 @@ object PPOcrV5Engine {
      */
     private fun runDet(bitmap: Bitmap, onDetection: ((DebugDetResult) -> Unit)? = null): List<FloatArray> = synchronized(lock) {
         val (input, detH, detW) = preprocessDet(bitmap)
-        LogCollector.d(TAG, "det input: ${bitmap.width}x${bitmap.height} → ${detW}x${detH}")
+        lastDetSize = "${bitmap.width}×${bitmap.height} → ${detW}×${detH}"
+        LogCollector.d(TAG, "det input: $lastDetSize")
 
         val buffer = FloatBuffer.wrap(input)
         val inputTensor = OnnxTensor.createTensor(

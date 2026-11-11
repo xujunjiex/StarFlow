@@ -2182,4 +2182,6 @@
     <string name="reader_debug_single_page">Debug analyzes one page. Close the menu and tap translate.</string>
     <string name="reader_debug_legacy_hint">Current OCR debug result. Pinch to zoom; close to return to reading.</string>
     <string name="dev_boundary_legend">Yellow: ROI · Cyan: OCR · Green: interior · Blue: protection · Red: rejected. Tap the image to close.</string>
+    <string name="dev_boundary_original">Original</string>
+    <string name="dev_boundary_text_mask">Text mask</string>
 </resources>

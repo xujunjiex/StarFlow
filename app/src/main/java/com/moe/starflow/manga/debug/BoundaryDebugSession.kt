@@ -2,7 +2,7 @@ package com.moe.starflow.manga.debug
 
 import kotlinx.coroutines.*
 
-internal enum class BoundaryDebugLayer { ALL, GEOMETRY, INTERIOR, BOUNDARY }
+internal enum class BoundaryDebugLayer { ALL, GEOMETRY, INTERIOR, BOUNDARY, ORIGINAL, TEXT_MASK }
 
 /** UI-confined session state. Workers may finish after cancellation; only the current ticket publishes. */
 internal class BoundaryDebugSession<D, T> private constructor(

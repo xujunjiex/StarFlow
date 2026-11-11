@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.view.ViewGroup
 import android.view.Window
 import android.view.Gravity
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.ScrollView
@@ -64,6 +65,7 @@ internal class ReaderMangaDebugController(
                         val token = OcrLock.acquire(currentCoroutineContext()[Job],"reader debug page=$target")
                         if (token == 0L) error(activity.getString(R.string.reader_translate_ocr_busy))
                         val heartbeat = OcrLock.startHeartbeat(token)
+                        var released=false
                         var source: Bitmap? = null
                         var transferred = false
                         try {
@@ -76,21 +78,23 @@ internal class ReaderMangaDebugController(
                             }
                             check()
                             val clean = source ?: error(activity.getString(R.string.reader_translate_load_failed))
-                            val prepared = OcrExecution.cancellable { MangaPageDebugRunner.prepare(activity,clean,engine,::check) }
+                            val prepared = OcrExecution.cancellable { MangaPageDebugRunner.prepare(activity,clean,engine,::check) {
+                                heartbeat.cancel();OcrLock.release(token);released=true
+                            } }
                             check()
                             frame = prepared
                             transferred = true
                             prepared
                         } finally {
                             if (!transferred) source?.recycle()
-                            heartbeat.cancel(); OcrLock.release(token)
+                            heartbeat.cancel(); if(!released) OcrLock.release(token)
                         }
                     },
                     render = { data, layer ->
                         val composeJob = currentCoroutineContext()[Job]
                         fun check() { composeJob?.ensureActive(); if (!current()) throw CancellationException("Reader debug frame expired") }
                         val start = System.nanoTime()
-                        val bitmap = if (data.boundary != null && !original.get()) BubbleBoundaryDebugOverlay.render(data.source,data.boundary,layer,options.get(),::check)
+                        val bitmap = if (data.boundary != null && !original.get()) BubbleBoundaryDebugOverlay.render(data.source,data.boundary,layer,options.get(),data.erasePlan,::check)
                             else data.legacy!!.invoke()
                         try { check() } catch(e: Throwable) { bitmap.recycle(); throw e }
                         LogCollector.d("ReaderDebug","compose ms=${(System.nanoTime()-start)/1e6}")
@@ -124,24 +128,27 @@ internal class ReaderMangaDebugController(
         val surface = context.obtainStyledAttributes(intArrayOf(android.R.attr.colorBackground)).let {
             try { it.getColor(0,android.graphics.Color.TRANSPARENT) } finally { it.recycle() }
         }
-        val root = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(surface) }
+        val root = FrameLayout(context).apply { setBackgroundColor(surface) }
+        image = ZoomableImageView(context)
+        root.addView(image,FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.MATCH_PARENT))
         root.addView(TextView(context).apply {
             text = activity.getString(R.string.reader_debug_title,target+1); textSize = 16f
             val pad = (16*resources.displayMetrics.density).toInt(); setPadding(pad,pad,pad,pad)
-        })
-        image = ZoomableImageView(context)
-        root.addView(image,LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,0,1f))
+        },FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,ViewGroup.LayoutParams.WRAP_CONTENT).apply { gravity=Gravity.TOP or Gravity.START })
         var rawToggle: TextView?=null
         var boundaryLayer=BoundaryDebugLayer.ALL
         if (data.boundary != null) root.addView(BubbleBoundaryDebugControls(context,data.boundary,
             { layer, selected -> boundaryLayer=layer;original.set(false);rawToggle?.setText(R.string.reader_debug_ocr_layer)
-                options.set(selected); session?.select(layer) },::close))
+                options.set(selected); session?.select(layer) },::close),
+            FrameLayout.LayoutParams((context.resources.displayMetrics.widthPixels-dp(16)).coerceAtMost(dp(360)),ViewGroup.LayoutParams.WRAP_CONTENT).apply { gravity=Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL; bottomMargin=dp(52); marginStart=dp(8);marginEnd=dp(8) })
         else root.addView(TextView(context).apply {
             text = activity.getString(R.string.reader_debug_legacy_hint)
             textSize = 14f; val p = (16*resources.displayMetrics.density).toInt(); setPadding(p,p,p,p)
         })
         val tools=LinearLayout(context).apply { gravity=Gravity.CENTER_VERTICAL;setPadding(dp(8),0,dp(8),dp(4)) }
-        root.addView(tools)
+        root.addView(tools,FrameLayout.LayoutParams((context.resources.displayMetrics.widthPixels-dp(16)).coerceAtMost(dp(360)),ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            gravity=Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL; marginStart=dp(8);marginEnd=dp(8)
+        })
         fun action(parent: LinearLayout,label: Int,click: ()->Unit): TextView {
             val button=TextView(context).apply {
                 text=activity.getString(label);textSize=12f;gravity=Gravity.CENTER;isClickable=true;isFocusable=true

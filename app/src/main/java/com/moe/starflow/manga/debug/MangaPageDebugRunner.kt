@@ -7,14 +7,17 @@ import androidx.preference.PreferenceManager
 import com.moe.starflow.manga.config.MangaModeConfig
 import com.moe.starflow.manga.engine.*
 import com.moe.starflow.manga.merge.PPOcrPostProcessing
-import com.moe.starflow.manga.render.erase.BoundaryPage
+import com.moe.starflow.manga.render.erase.*
+import com.moe.starflow.manga.types.OcrSourceGeometry
+import com.moe.starflow.manga.types.TranslatedBubble
+import android.graphics.Color
 import com.moe.starflow.manga.render.erase.BubbleBoundaryAnalyzer
 import com.moe.starflow.manga.types.DetEngine
 import com.moe.starflow.manga.types.VerticalFlow
 import com.moe.starflow.utils.CustomPreference
 
 /** Owns one original page and immutable analysis. No translation, history, or reader cache writes. */
-internal class MangaPageDebugFrame(val source: Bitmap, val boundary: BoundaryPage?, val info: List<String> = emptyList(), val legacy: (() -> Bitmap)?)
+internal class MangaPageDebugFrame(val source: Bitmap, val boundary: BoundaryPage?, val info: List<String> = emptyList(), val erasePlan: ErasePagePlan? = null, val legacy: (() -> Bitmap)?)
 
 internal object MangaPageDebugRunner {
     fun enabled(prefs: SharedPreferences, engine: DetEngine): Boolean = prefs.getBoolean(key(engine),false)
@@ -26,7 +29,8 @@ internal object MangaPageDebugRunner {
     }
 
     /** Caller owns source until this returns, then transfers it to the session. Called under OcrLock. */
-    suspend fun prepare(context: Context, source: Bitmap, engine: DetEngine, check: () -> Unit): MangaPageDebugFrame {
+    suspend fun prepare(context: Context, source: Bitmap, engine: DetEngine, check: () -> Unit,
+                        afterOcr:()->Unit={}): MangaPageDebugFrame {
         val prefs = PreferenceManager.getDefaultSharedPreferences(context)
         val lang = CustomPreference.getInstance(context).getString("Source_Language","ja")
         check()
@@ -59,8 +63,14 @@ internal object MangaPageDebugRunner {
         }
         check()
         val direction = VerticalFlow.fromPref(prefs.getString("Manga_Text_Direction","0")).toTextDirection()
-        val merged = PPOcrPostProcessing.filterMergedRegions(PPOcrPostProcessing.runTextLineMerge(context,ocr,source.width,source.height,
-            isV6=v6,textDirection=direction)).first
+        val (merged, groupDiscarded) = PPOcrPostProcessing.filterMergedRegions(PPOcrPostProcessing.runTextLineMerge(context,ocr,source.width,source.height,
+            isV6=v6,textDirection=direction))
+        val actualModels = if(v6) PPOcrV6Engine.loadedDetModel to PPOcrV6Engine.loadedRecModel
+            else "det_v5.onnx · mobile · downloaded" to "rec_${PPOcrV5Engine.resolveRecLang(context,lang).first?.let { if(it==PPOcrV5Engine.RecLang.JA) "zh" else it.code }}.onnx · downloaded"
+        val detSize=if(v6) PPOcrV6Engine.lastDetSize else PPOcrV5Engine.lastDetSize
+        val recCount=if(v6) PPOcrV6Engine.lastRecInputCount else PPOcrV5Engine.lastRecInputCount
+        // Native inference has exited. Boundary/glyph analysis must not block the next OCR page.
+        afterOcr()
         val page = if (prefs.getBoolean(BubbleBoundaryDebugOverlay.KEY_ENABLED,false)) {
             BubbleBoundaryAnalyzer.analyzePage(source.width,source.height,BubbleBoundaryDebugOverlay.groups(merged), { roi ->
                 IntArray(roi.area).also { source.getPixels(it,0,roi.width,roi.left,roi.top,roi.width,roi.height) }
@@ -80,13 +90,31 @@ internal object MangaPageDebugRunner {
             render = { MangaDebugOverlays.renderPPOcrV5DebugWithMerge(source,ocr,merged,det,threshold) }
             discarded=Triple(det.discardedBoxes,det.discardedScores,det.discardedReasons)
         }
+        // Preserve all observed DET members, including REC/content rejects, to protect untranslated ink.
+        val roster = (if(v6) v6Det.keptBoxes else v5Det.keptBoxes) + discarded.first
+        val geometry = OcrSourceGeometry.fromBoxes(source.width,source.height,roster)
+        val debugRegions = merged.mapIndexed { index, group ->
+            val ids = group.members.map { member ->
+                val points=FloatArray(8) { j -> if(j%2==0) member.quad.pts[j/2].x else member.quad.pts[j/2].y }
+                roster.indices.filter { roster[it].contentEquals(points) }.singleOrNull()
+            }
+            TranslatedBubble(group.rect,group.texts.joinToString(""),"debug",Color.WHITE,group.fontSize,group.direction,
+                originalGeometry=if(ids.any { it==null }) null else geometry.group(index,ids.filterNotNull()))
+        }
+        val plan = page?.let { ErasePagePlanner.planFromBoundary(source.width,source.height,debugRegions,it,{ roi ->
+            IntArray(roi.area).also { pixels -> source.getPixels(pixels,0,roi.width,roi.left,roi.top,roi.width,roi.height) }
+        },check) }
+        val diagnostics = PpPageDiagnostics.lines(if(v6) "PP-OCRv6" else "PP-OCRv5",actualModels.first,actualModels.second,
+            detSize,
+            if(v6) v6Det.keptBoxes.size else v5Det.keptBoxes.size,discarded.first.size,ocr,groupDiscarded.size,merged.size,page,
+            recCount)
         val info=MangaDebugOverlays.buildPPOcrInfoLines(
-            listOf("$engine ${source.width}×${source.height}","det=${ocr.boxes.size} discarded=${discarded.first.size} groups=${merged.size}"),
+            diagnostics,
             ocr,merged,discarded.first,discarded.second,discarded.third,CustomPreference.getInstance(context),
             if(v6) "ppocrv6_det_box_thresh" else "ppocr_det_box_thresh",if(v6) .5f else .3f,
             if(v6) "ppocrv6_det_unclip_ratio" else "ppocr_det_unclip_ratio",
             if(v6) "ppocrv6_text_score" else "ppocr_text_score_thresh",.5f)+
             (page?.let { BubbleBoundaryDebugOverlay.details(it) } ?: emptyList())
-        return MangaPageDebugFrame(source,page,info,render)
+        return MangaPageDebugFrame(source,page,info + (plan?.entries?.map { "erase-plan #${it.regionIndex+1} ${it.reason} mask=${it.textMask?.count { pixel -> pixel.toInt()!=0 } ?: 0}" } ?: emptyList()),plan,render)
     }
 }
