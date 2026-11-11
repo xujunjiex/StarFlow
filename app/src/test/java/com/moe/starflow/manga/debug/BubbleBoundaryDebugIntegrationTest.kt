@@ -11,6 +11,43 @@ import org.robolectric.RobolectricTestRunner
 
 @RunWith(RobolectricTestRunner::class)
 class BubbleBoundaryDebugIntegrationTest {
+    @Test fun groupPickerStaysCompactSelectsLastGroupAndClosesWithItsOwner() {
+        val activity = org.robolectric.Robolectric.buildActivity(androidx.appcompat.app.AppCompatActivity::class.java).setup().get()
+        val fixture = BoundaryFixture().apply { bubble() }
+        val result = fixture.analyze().results.single()
+        val page = com.moe.starflow.manga.render.erase.BoundaryPage(
+            List(30) { result.copy(group=result.group.copy(id=it)) },0,0,0)
+        val selections = mutableListOf<BoundaryDebugOptions>()
+        val controls = BubbleBoundaryDebugControls(activity,page,{ _, options -> selections += options },{})
+        val root = android.widget.FrameLayout(activity).apply { addView(controls) }
+        activity.setContentView(root)
+        root.measure(android.view.View.MeasureSpec.makeMeasureSpec(400,android.view.View.MeasureSpec.EXACTLY),
+            android.view.View.MeasureSpec.makeMeasureSpec(800,android.view.View.MeasureSpec.EXACTLY))
+        root.layout(0,0,400,800)
+        try {
+            fun wholePage(v: android.view.View): android.view.View? {
+                if (v is android.widget.TextView && v.text.toString().contains(activity.getString(com.moe.starflow.R.string.dev_boundary_whole_page))) return v
+                if (v is android.view.ViewGroup) for (i in 0 until v.childCount) wholePage(v.getChildAt(i))?.let { return it }
+                return null
+            }
+            val selector = wholePage(controls)
+            assertNotNull("Whole-page selector must be directly reachable",selector)
+            selector!!.performClick()
+            val popup = org.robolectric.Shadows.shadowOf(org.robolectric.RuntimeEnvironment.getApplication()).latestListPopupWindow
+            assertNotNull("Group picker must open an anchored list",popup)
+            assertTrue(popup.isShowing)
+            val density = activity.resources.displayMetrics.density
+            assertTrue("Long pages need a bounded, scrolling list",popup.height <= 264*density)
+            assertTrue("Picker must leave the page visible",popup.width <= 280*density)
+            popup.listView!!.performItemClick(null,30,30)
+            assertEquals(29,selections.single().selectedGroup)
+            assertFalse(popup.isShowing)
+            selector.performClick()
+            assertTrue(popup.isShowing)
+            root.removeView(controls)
+            assertFalse("Detached debug controls must dismiss their popup",popup.isShowing)
+        } finally { activity.finish() }
+    }
     @Test fun rejectedMergedGroupStillShowsItsIndependentBoundaryCandidates() {
         val f = BoundaryFixture(300,190)
         f.bubble(15,25,140,165); f.bubble(155,25,280,165)

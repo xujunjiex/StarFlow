@@ -129,14 +129,21 @@ internal object BubbleBoundaryAnalyzer {
             sizes += tail
         }
         val choices = members.map { member ->
-            val votes = IntArray(label + 1)
-            for ((j, i) in member.support.withIndex()) {
-                if (j % 4096 == 0) check()
-                val id = labels[i]
-                // A glyph counter cannot supply a page region, even when its tight OCR box
-                // contains more white pixels than the surrounding bubble does.
-                if (id != 0 && sizes[id] >= group.fontSize * group.fontSize) votes[id]++
+            fun votes(indices: IntArray): IntArray {
+                val counts = IntArray(label + 1)
+                for ((j, i) in indices.withIndex()) {
+                    if (j % 4096 == 0) check()
+                    val id = labels[i]
+                    // A glyph counter cannot supply a page region.
+                    if (id != 0 && sizes[id] >= group.fontSize * group.fontSize) counts[id]++
+                }
+                return counts
             }
+            // The margin provides seeds, but also reaches white exterior around small bubbles.
+            // Prefer evidence inside the original text core when it has usable background.
+            // Solid glyphs without core background still need the surrounding seed evidence.
+            val coreVotes = votes(member.core)
+            val votes = if (coreVotes.any { it > 0 }) coreVotes else votes(member.support)
             val bestLabel = (1..label).maxByOrNull { votes[it] } ?: 0
             val runnerUp = (1..label).filter { it != bestLabel }.maxOfOrNull { votes[it] } ?: 0
             val reason = when {

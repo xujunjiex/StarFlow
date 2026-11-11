@@ -56,14 +56,24 @@ internal object BubbleBoundaryDebugOverlay {
                     paint.pathEffect = null
                 }
                 if (layer == BoundaryDebugLayer.GEOMETRY || rejected || options.selectedGroup != null) {
-                    paint.color = if (rejected) Color.rgb(205, 78, 66) else Color.rgb(0, 165, 190)
-                    for (member in result.group.members) for (i in 0..3) {
-                        val j = (i + 1) % 4; val p = member.points
-                        canvas.drawLine(p[2 * i], p[2 * i + 1], p[2 * j], p[2 * j + 1], paint)
+                    for (member in result.group.members) {
+                        val supported = !rejected || result.candidates.any { candidate ->
+                            candidate.group.members.any { it.points.contentEquals(member.points) }
+                        }
+                        paint.color = if (supported) Color.rgb(0, 165, 190) else Color.rgb(205, 78, 66)
+                        for (i in 0..3) {
+                            val j = (i + 1) % 4; val p = member.points
+                            canvas.drawLine(p[2 * i], p[2 * i + 1], p[2 * j], p[2 * j + 1], paint)
+                        }
                     }
                 }
                 val p = result.group.members.firstOrNull()?.points ?: continue
-                paint.style = Paint.Style.FILL; paint.color = if (rejected) Color.rgb(205,78,66) else Color.rgb(0,120,90)
+                paint.style = Paint.Style.FILL
+                paint.color = when {
+                    !rejected -> Color.rgb(0,120,90)
+                    result.candidates.isNotEmpty() -> Color.rgb(185,110,10)
+                    else -> Color.rgb(205,78,66)
+                }
                 paint.textSize = 16f; paint.setShadowLayer(2f,0f,0f,Color.WHITE)
                 canvas.drawText("${result.group.id + 1}", p[0], maxOf(16f,p[1]-3f), paint)
                 paint.clearShadowLayer()
@@ -80,7 +90,7 @@ internal object BubbleBoundaryDebugOverlay {
         " analyze=${ms(page.elapsedNanos)}ms pixels=${page.analyzedPixels} peakRoi=${page.peakRoiPixels}"
 
     fun details(page: BoundaryPage): List<String> = listOf(summary(page)) + page.results.map {
-        "#${it.group.id} members=${it.group.memberIndices} ${it.confidence}/${it.reason} ${ms(it.elapsedNanos)}ms " +
+        "#${it.group.id+1} members=${it.group.memberIndices} ${it.confidence}/${it.reason} ${ms(it.elapsedNanos)}ms " +
             "coverage=${fmt(it.metrics.textCoverage)} edge=${fmt(it.metrics.edgeSupport)} spread=${fmt(it.metrics.colorSpread)} compact=${fmt(it.metrics.compactness)} candidates=${it.candidates.size}"
     }
     private fun fmt(v: Float) = String.format(Locale.ROOT, "%.2f", v)

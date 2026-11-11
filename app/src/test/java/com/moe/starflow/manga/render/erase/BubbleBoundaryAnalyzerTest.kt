@@ -5,6 +5,16 @@ import org.junit.Test
 import java.util.concurrent.CancellationException
 
 class BubbleBoundaryAnalyzerTest {
+    @Test fun whiteOutsideTheOcrMarginDoesNotCompeteWithAContainedTextCore() {
+        val f = BoundaryFixture()
+        f.box(0,0,f.w,f.h,f.background)
+        f.bubble(85,25,115,165)
+        val result = f.analyze(f.group(members=listOf(f.quad(85f,50f,115f,140f)),font=32f)).results.single()
+        assertNotEquals(result.reason.toString(),BoundaryConfidence.LOW,result.confidence)
+        assertEquals(1f,result.metrics.textCoverage,0f)
+        val roi = result.roi!!
+        assertEquals(0,result.interior!![(95-roi.top)*roi.width+80-roi.left].toInt())
+    }
     @Test fun sparseRegularHalftoneDotsAreNotMissedCharacters() {
         val f = BoundaryFixture(); f.bubble()
         for (y in 45 until 145 step 6) for (x in 50 until 170 step 6) f.box(x,y,x+2,y+2,f.ink)

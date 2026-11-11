@@ -100,7 +100,7 @@ internal object BoundaryGeometry {
 
 /** Versioned initial thresholds; rejection gates cannot be compensated by a score. */
 internal object BoundaryPolicy {
-    const val VERSION = "boundary-v3-bw"
+    const val VERSION = "boundary-v3.1-bw"
     const val MAX_ROI_PIXELS = EraseGeometry.MAX_ERASE_PIXELS
     const val MAX_PAGE_PIXELS = 6_000_000L
     // Fixed once per group: whitespace and connected lobes routinely exceed four text widths.

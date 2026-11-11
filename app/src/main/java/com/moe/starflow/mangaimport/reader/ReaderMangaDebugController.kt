@@ -4,9 +4,9 @@ import android.app.Dialog
 import android.graphics.Bitmap
 import android.view.ViewGroup
 import android.view.Window
+import android.view.Gravity
 import android.widget.LinearLayout
 import android.widget.TextView
-import android.widget.Button
 import android.widget.ScrollView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.preference.PreferenceManager
@@ -120,14 +120,18 @@ internal class ReaderMangaDebugController(
     private fun show(target: Int, engine: DetEngine, data: MangaPageDebugFrame, options: AtomicReference<BoundaryDebugOptions>,original: AtomicBoolean) {
         val context = ReaderDialogs.context(activity,dark())
         val window = Dialog(context).apply { requestWindowFeature(Window.FEATURE_NO_TITLE) }
-        val root = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        fun dp(n: Int) = (n*context.resources.displayMetrics.density).toInt()
+        val surface = context.obtainStyledAttributes(intArrayOf(android.R.attr.colorBackground)).let {
+            try { it.getColor(0,android.graphics.Color.TRANSPARENT) } finally { it.recycle() }
+        }
+        val root = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(surface) }
         root.addView(TextView(context).apply {
             text = activity.getString(R.string.reader_debug_title,target+1); textSize = 16f
             val pad = (16*resources.displayMetrics.density).toInt(); setPadding(pad,pad,pad,pad)
         })
         image = ZoomableImageView(context)
         root.addView(image,LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,0,1f))
-        var rawToggle: Button?=null
+        var rawToggle: TextView?=null
         var boundaryLayer=BoundaryDebugLayer.ALL
         if (data.boundary != null) root.addView(BubbleBoundaryDebugControls(context,data.boundary,
             { layer, selected -> boundaryLayer=layer;original.set(false);rawToggle?.setText(R.string.reader_debug_ocr_layer)
@@ -136,14 +140,19 @@ internal class ReaderMangaDebugController(
             text = activity.getString(R.string.reader_debug_legacy_hint)
             textSize = 14f; val p = (16*resources.displayMetrics.density).toInt(); setPadding(p,p,p,p)
         })
-        fun row()=LinearLayout(context).also { root.addView(it) }
-        fun action(parent: LinearLayout,label: Int,click: ()->Unit): Button {
-            val button=Button(context).apply { text=activity.getString(label);textSize=12f;isAllCaps=false;setOnClickListener { click() } }
+        val tools=LinearLayout(context).apply { gravity=Gravity.CENTER_VERTICAL;setPadding(dp(8),0,dp(8),dp(4)) }
+        root.addView(tools)
+        fun action(parent: LinearLayout,label: Int,click: ()->Unit): TextView {
+            val button=TextView(context).apply {
+                text=activity.getString(label);textSize=12f;gravity=Gravity.CENTER;isClickable=true;isFocusable=true
+                setOnClickListener { click() }
+                val attrs=context.obtainStyledAttributes(intArrayOf(android.R.attr.selectableItemBackground))
+                try { background=attrs.getDrawable(0) } finally { attrs.recycle() }
+            }
             parent.addView(button,
-                LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1f))
+                LinearLayout.LayoutParams(0,dp(44),1f))
             return button
         }
-        val tools=row()
         action(tools,R.string.reader_debug_details) {
             showTools(activity.getString(R.string.reader_debug_details),TextView(context).apply {
                 text=data.info.joinToString("\n");textSize=13f;setTextIsSelectable(true)
@@ -162,9 +171,8 @@ internal class ReaderMangaDebugController(
             original.set(!original.get());session?.select(boundaryLayer)
             rawToggle?.setText(if(original.get()) R.string.reader_debug_boundary_layer else R.string.reader_debug_ocr_layer)
         }
-        val actions=row()
-        action(actions,R.string.reader_debug_rerun) { close();toggle(target,engine) }
-        action(actions,R.string.dev_boundary_close,::close)
+        action(tools,R.string.reader_debug_rerun) { close();toggle(target,engine) }
+        if(data.boundary==null) action(tools,R.string.dev_boundary_close,::close)
         FontSync.applyToTree(root)
         ReaderDialogs.tintCustomView(root,dark())
         window.setContentView(root)

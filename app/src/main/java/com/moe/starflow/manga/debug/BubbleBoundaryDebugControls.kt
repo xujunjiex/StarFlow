@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
+import android.text.TextUtils
 import android.widget.*
 import androidx.core.content.ContextCompat
 import com.moe.starflow.R
@@ -22,6 +24,8 @@ internal class BubbleBoundaryDebugControls(
     private var rejected = false
     private val explanation = TextView(context)
     private val detail = TextView(context)
+    private val selector = TextView(context)
+    private var groupPopup: ListPopupWindow? = null
     private val buttons = mutableListOf<TextView>()
     private val primaryColor = ContextCompat.getColor(context, R.color.text_primary)
     private val secondary = ContextCompat.getColor(context, R.color.text_secondary)
@@ -61,17 +65,11 @@ internal class BubbleBoundaryDebugControls(
         explanation.apply { setTextColor(secondary); textSize = 12f; setPadding(0,dp(8),0,dp(4)) }
         addView(explanation)
         val selectionRow = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
-        val selector = Spinner(context)
-        val names = listOf(context.getString(R.string.dev_boundary_whole_page)) + page.results.map {
-            "${it.group.id + 1} · ${context.getString(reasonLabel(it.reason))}"
-        }
-        selector.adapter = ArrayAdapter(context,android.R.layout.simple_spinner_dropdown_item,names)
-        selector.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                val next = page.results.getOrNull(position-1)?.group?.id
-                if (selected != next) { selected = next; changed() }
-            }
-            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        selector.apply {
+            setTextColor(primaryColor); textSize = 14f; gravity = Gravity.CENTER_VERTICAL
+            setSingleLine(); ellipsize = TextUtils.TruncateAt.END
+            setPadding(0,0,dp(12),0)
+            setOnClickListener { showGroupPicker() }
         }
         selectionRow.addView(selector,LayoutParams(0,dp(44),1f))
         selectionRow.addView(CheckBox(context).apply {
@@ -84,6 +82,43 @@ internal class BubbleBoundaryDebugControls(
         refresh()
         FontSync.applyToTree(this)
     }
+    /** This view owns the anchored popup, including dismissal when its frame is removed. */
+    private fun showGroupPicker() {
+        val names = listOf(context.getString(R.string.dev_boundary_whole_page)) + page.results.map {
+            "${it.group.id + 1} · ${status(it)}"
+        }
+        val popup = groupPopup ?: ListPopupWindow(context).also { groupPopup = it }
+        popup.anchorView = selector
+        popup.isModal = true
+        popup.inputMethodMode = PopupWindow.INPUT_METHOD_NOT_NEEDED
+        popup.setBackgroundDrawable(GradientDrawable().apply {
+            setColor(surface); cornerRadius = dp(12).toFloat()
+        })
+        popup.width = minOf(dp(280), (width-paddingLeft-paddingRight).coerceAtLeast(dp(160)))
+        popup.height = minOf(dp(264),names.size*dp(44))
+        popup.setAdapter(object : ArrayAdapter<String>(context,android.R.layout.simple_list_item_1,names) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View =
+                (super.getView(position,convertView,parent) as TextView).apply {
+                    textSize = 13f; setTextColor(primaryColor); setSingleLine(); ellipsize = TextUtils.TruncateAt.END
+                    height = dp(44); setPadding(dp(12),0,dp(12),0); gravity = Gravity.CENTER_VERTICAL
+                    FontSync.applyToTree(this)
+                }
+        })
+        popup.setOnItemClickListener { _, _, position, _ ->
+            val next = page.results.getOrNull(position-1)?.group?.id
+            popup.dismiss()
+            if (selected != next) { selected = next; changed() }
+        }
+        popup.show()
+        popup.setSelection(page.results.indexOfFirst { it.group.id == selected }+1)
+    }
+    override fun onDetachedFromWindow() {
+        groupPopup?.dismiss()
+        groupPopup = null
+        super.onDetachedFromWindow()
+    }
+    private fun status(result: BoundaryResult): String = if (result.confidence == BoundaryConfidence.LOW && result.candidates.isNotEmpty())
+        context.getString(R.string.dev_boundary_partial) else context.getString(reasonLabel(result.reason))
     private fun changed() { refresh(); onSelection(layer,BoundaryDebugOptions(selected,rejected)) }
     private fun refresh() {
         buttons.forEachIndexed { index, button ->
@@ -102,9 +137,15 @@ internal class BubbleBoundaryDebugControls(
             BoundaryDebugLayer.BOUNDARY -> R.string.dev_boundary_desc_protection
         })
         val result = page.results.firstOrNull { it.group.id == selected }
+        selector.text = (result?.let { "${it.group.id+1} · ${status(it)}" }
+            ?: context.getString(R.string.dev_boundary_whole_page)) + " ▾"
         detail.text = if (result == null) context.getString(R.string.dev_boundary_select_hint) else
-            context.getString(R.string.dev_boundary_detail,result.group.id+1,context.getString(reasonLabel(result.reason)),
-                result.metrics.textCoverage*100,result.metrics.edgeSupport*100,result.elapsedNanos/1_000_000,page.regions(result.group.id).size)
+            context.getString(R.string.dev_boundary_detail,result.group.id+1,
+                if (result.candidates.isNotEmpty()) "${status(result)} · ${context.getString(reasonLabel(result.reason))}" else status(result),
+                if (result.metrics.interiorArea > 0 || result.reason == BoundaryReason.INSUFFICIENT_TEXT_COVERAGE)
+                    String.format("%.1f%%",result.metrics.textCoverage*100) else "—",
+                if (result.metrics.interiorArea > 0) String.format("%.1f%%",result.metrics.edgeSupport*100) else "—",
+                result.elapsedNanos/1_000_000,page.regions(result.group.id).size)
     }
     companion object {
         fun reasonLabel(reason: BoundaryReason): Int = when(reason) {
