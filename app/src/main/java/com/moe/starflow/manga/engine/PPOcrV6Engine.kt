@@ -403,7 +403,8 @@ object PPOcrV6Engine {
         predH: Int,
         predW: Int,
         srcH: Int,
-        srcW: Int
+        srcW: Int,
+        applyLargeFilter: Boolean = true
     ): PPOcrDetGeometry.BoxScoreResult {
         // 1. 阈值化 — 使用可调字段
         val cBitmap = Bitmap.createBitmap(predW, predH, Bitmap.Config.ARGB_8888)
@@ -471,7 +472,7 @@ object PPOcrV6Engine {
 
         // 5. 过滤 + 按阅读顺序重排（竖排列序随 Manga_Text_Direction；横排恒左→右）
         val filtered = PPOcrDetGeometry.filterDetRes(
-            boxes, scores, srcH, srcW, DET_MIN_SIZE, largeBoxEnabled, largeBoxRatio
+            boxes, scores, srcH, srcW, DET_MIN_SIZE, largeBoxEnabled && applyLargeFilter, largeBoxRatio
         )
         return PPOcrDetGeometry.sortDetCandidates(
             filtered.boxes, filtered.scores, PPOcrDetGeometry.verticalScanFlowIsLr
@@ -590,7 +591,7 @@ object PPOcrV6Engine {
         // 1. Det
         val (boxes, detTime) = if (effectiveUseDet && detSession != null) {
             val dt = System.currentTimeMillis()
-            val det = PpRegionSizeFilter.filterPage(runDet(bitmap), mangaSizeFilter, TAG)
+            val det = PpRegionSizeFilter.filterPage(runDet(bitmap, mangaSizeFilter != null), mangaSizeFilter, TAG)
             Pair(det, System.currentTimeMillis() - dt)
         } else {
             // 无检测：全图作为一个 box
@@ -841,7 +842,7 @@ object PPOcrV6Engine {
     ): List<FloatArray> = PpRecRecognizer.withMemoryGuard(context, TAG) {
         if (!isInitialized) throw IllegalStateException("PPOcrV6Engine 未初始化")
         refreshParams(context)
-        val boxes = PpRegionSizeFilter.filterPage(runDet(bitmap), mangaSizeFilter, TAG)
+        val boxes = PpRegionSizeFilter.filterPage(runDet(bitmap, mangaSizeFilter != null), mangaSizeFilter, TAG)
         LogCollector.d(TAG, "runDetForBoxes: ${boxes.size} 个文字行")
         return boxes
     }
@@ -855,6 +856,22 @@ object PPOcrV6Engine {
     ): DebugDetResult = PpRecRecognizer.withMemoryGuard(context, TAG) {
         if (!isInitialized) throw IllegalStateException("PPOcrV6Engine 未初始化")
         refreshParams(context)
+
+        val page = PpMangaDetection.run(bitmap,limitSideLen,mangaSizeFilter != null,
+            { PpMangaDetection.filterLargeBoxes(it,bitmap.width,bitmap.height,largeBoxEnabled,largeBoxRatio,DET_MIN_SIZE) }) { input ->
+            val debug = runDetDebugSingle(input)
+            PpMangaDetection.Pass(debug.keptBoxes,debug.keptScores,debug.discardedBoxes,debug.discardedScores,debug.discardedReasons)
+        }
+        if(mangaSizeFilter != null && max(bitmap.width,bitmap.height)>limitSideLen)
+            lastDetSize="${bitmap.width}×${bitmap.height} / overview + ${PpMangaDetection.tiles(bitmap.width,bitmap.height,limitSideLen).size} tiles (limit=$limitSideLen)"
+        val selection = PpRegionSizeFilter.selectPage(page.boxes,mangaSizeFilter,TAG)
+        return DebugDetResult(selection.keptIndices.map { page.boxes[it] },selection.keptIndices.map { page.scores[it] },
+            page.discarded+selection.discarded.map { page.boxes[it.index] },
+            page.discardedScores+selection.discarded.map { page.scores[it.index] },
+            page.reasons+selection.discarded.map { selection.reasonText(it) })
+    }
+
+    private fun runDetDebugSingle(bitmap: Bitmap): DebugDetResult {
 
         // min_height + width_height_ratio 预检查
         if (minHeight > 0 && bitmap.height < minHeight
@@ -891,22 +908,11 @@ object PPOcrV6Engine {
             val predW = outputShape[3].toInt()
             val pred = outputData
 
-            val debug = postprocessDetDebug(pred, predH, predW, bitmap.height, bitmap.width)
-            val selection = PpRegionSizeFilter.selectPage(debug.keptBoxes, mangaSizeFilter, TAG)
-            return debug.copy(
-                keptBoxes = selection.keptIndices.map { debug.keptBoxes[it] },
-                keptScores = selection.keptIndices.map { debug.keptScores[it] },
-                discardedBoxes = debug.discardedBoxes + selection.discarded.map { debug.keptBoxes[it.index] },
-                discardedScores = debug.discardedScores + selection.discarded.map { debug.keptScores[it.index] },
-                discardedReasons = debug.discardedReasons + selection.discarded.map { selection.reasonText(it) }
-            )
+            return postprocessDetDebug(pred, predH, predW, bitmap.height, bitmap.width, false)
         } finally {
             results.close()
         }
     }
-
-    // 调试模式阈值（与正常模式一致）
-    private const val DET_DEBUG_THRESH = DET_THRESH
 
     /**
      * 调试版后处理：用更低阈值捕获弱检测区域，同时返回被丢弃的候选框
@@ -916,12 +922,13 @@ object PPOcrV6Engine {
         predH: Int,
         predW: Int,
         srcH: Int,
-        srcW: Int
+        srcW: Int,
+        applyLargeFilter: Boolean = true
     ): DebugDetResult {
         // 1. 阈值化（使用调试阈值 0.3，与正常模式一致）
         val cBitmap = Bitmap.createBitmap(predW, predH, Bitmap.Config.ARGB_8888)
         for (i in 0 until predH * predW) {
-            val v = if (pred[i] > DET_DEBUG_THRESH) Color.WHITE else Color.BLACK
+            val v = if (pred[i] > detThresh) Color.WHITE else Color.BLACK
             cBitmap.setPixel(i % predW, i / predW, v)
         }
 
@@ -997,7 +1004,7 @@ object PPOcrV6Engine {
         }
 
         // 5. 过滤保留的
-        val filtered = PPOcrDetGeometry.filterDetRes(keptBoxes, keptScores, srcH, srcW, DET_MIN_SIZE, largeBoxEnabled, largeBoxRatio)
+        val filtered = PPOcrDetGeometry.filterDetRes(keptBoxes, keptScores, srcH, srcW, DET_MIN_SIZE, largeBoxEnabled && applyLargeFilter, largeBoxRatio)
 
         LogCollector.d(TAG, "det debug: 保留=${filtered.boxes.size}, 丢弃=${discBoxes.size} (连通域=${contours.size})")
         for (i in discBoxes.indices) {
@@ -1019,7 +1026,18 @@ object PPOcrV6Engine {
     /**
      * 运行检测，返回原始坐标系的 box 数组。
      */
-    private fun runDet(bitmap: Bitmap): List<FloatArray> = synchronized(lock) {
+    private fun runDet(bitmap: Bitmap, manga: Boolean): List<FloatArray> {
+        val page=PpMangaDetection.run(bitmap,limitSideLen,manga,
+            { PpMangaDetection.filterLargeBoxes(it,bitmap.width,bitmap.height,largeBoxEnabled,largeBoxRatio,DET_MIN_SIZE) }) { input ->
+            val result=runDetSingle(input)
+            PpMangaDetection.Pass(result.boxes,result.scores)
+        }
+        if(manga && max(bitmap.width,bitmap.height)>limitSideLen)
+            lastDetSize="${bitmap.width}×${bitmap.height} / overview + ${PpMangaDetection.tiles(bitmap.width,bitmap.height,limitSideLen).size} tiles (limit=$limitSideLen)"
+        return page.boxes
+    }
+
+    private fun runDetSingle(bitmap: Bitmap): PPOcrDetGeometry.BoxScoreResult = synchronized(lock) {
         val (input, detH, detW) = preprocessDet(bitmap)
         LogCollector.d(TAG, "det input: ${bitmap.width}x${bitmap.height} → ${detW}x${detH} (limit_side_len=$limitSideLen, $limitType)")
         lastDetSize = "${bitmap.width}×${bitmap.height} → ${detW}×${detH}"
@@ -1052,7 +1070,7 @@ object PPOcrV6Engine {
             val predW = outputShape[3].toInt()
             val pred = outputData
 
-            postprocessDet(pred, predH, predW, bitmap.height, bitmap.width).boxes
+            postprocessDet(pred, predH, predW, bitmap.height, bitmap.width, false)
         } finally {
             results.close()
         }

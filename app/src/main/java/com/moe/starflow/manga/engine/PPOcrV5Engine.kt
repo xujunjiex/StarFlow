@@ -490,7 +490,8 @@ object PPOcrV5Engine {
         predH: Int,
         predW: Int,
         srcH: Int,
-        srcW: Int
+        srcW: Int,
+        applyLargeFilter: Boolean = true
     ): PPOcrDetGeometry.BoxScoreResult {
         // 1. 阈值化
         val cBitmap = Bitmap.createBitmap(predW, predH, Bitmap.Config.ARGB_8888)
@@ -545,7 +546,7 @@ object PPOcrV5Engine {
 
         // 5. 过滤 + 按阅读顺序重排（竖排列序随 Manga_Text_Direction；横排恒左→右）
         val filtered = PPOcrDetGeometry.filterDetRes(
-            boxes, scores, srcH, srcW, DET_MIN_SIZE, largeBoxEnabled, largeBoxRatio
+            boxes, scores, srcH, srcW, DET_MIN_SIZE, largeBoxEnabled && applyLargeFilter, largeBoxRatio
         )
         return PPOcrDetGeometry.sortDetCandidates(
             filtered.boxes, filtered.scores, PPOcrDetGeometry.verticalScanFlowIsLr
@@ -620,7 +621,7 @@ object PPOcrV5Engine {
         // 1. Det
         val (boxes, detTime) = if (useDet && detSession != null) {
             val dt = System.currentTimeMillis()
-            val det = PpRegionSizeFilter.filterPage(runDet(bitmap), mangaSizeFilter, TAG)
+            val det = PpRegionSizeFilter.filterPage(runDet(bitmap, mangaSizeFilter != null), mangaSizeFilter, TAG)
             Pair(det, System.currentTimeMillis() - dt)
         } else {
             // 无检测：全图作为一个 box
@@ -871,7 +872,7 @@ object PPOcrV5Engine {
     ): List<FloatArray> = PpRecRecognizer.withMemoryGuard(context, TAG) {
         if (!isInitialized) throw IllegalStateException("PPOcrV5Engine 未初始化")
         refreshParams(context)
-        val boxes = PpRegionSizeFilter.filterPage(runDet(bitmap), mangaSizeFilter, TAG)
+        val boxes = PpRegionSizeFilter.filterPage(runDet(bitmap, mangaSizeFilter != null), mangaSizeFilter, TAG)
         LogCollector.d(TAG, "runDetForBoxes: ${boxes.size} 个文字行")
         return boxes
     }
@@ -886,6 +887,19 @@ object PPOcrV5Engine {
         if (!isInitialized) throw IllegalStateException("PPOcrV5Engine 未初始化")
         refreshParams(context)
 
+        val page = PpMangaDetection.run(bitmap,limitSideLen,mangaSizeFilter != null,
+            { PpMangaDetection.filterLargeBoxes(it,bitmap.width,bitmap.height,largeBoxEnabled,largeBoxRatio,DET_MIN_SIZE) }) { input ->
+            val debug = runDetDebugSingle(input)
+            PpMangaDetection.Pass(debug.keptBoxes,debug.keptScores,debug.discardedBoxes,debug.discardedScores,debug.discardedReasons)
+        }
+        val selection = PpRegionSizeFilter.selectPage(page.boxes,mangaSizeFilter,TAG)
+        return DebugDetResult(selection.keptIndices.map { page.boxes[it] },selection.keptIndices.map { page.scores[it] },
+            page.discarded+selection.discarded.map { page.boxes[it.index] },
+            page.discardedScores+selection.discarded.map { page.scores[it.index] },
+            page.reasons+selection.discarded.map { selection.reasonText(it) })
+    }
+
+    private fun runDetDebugSingle(bitmap: Bitmap): DebugDetResult {
         val (input, detH, detW) = preprocessDet(bitmap)
         val buffer = FloatBuffer.wrap(input)
         val inputTensor = OnnxTensor.createTensor(
@@ -914,15 +928,7 @@ object PPOcrV5Engine {
             val predW = outputShape[3].toInt()
             val pred = outputData
 
-            val debug = postprocessDetDebug(pred, predH, predW, bitmap.height, bitmap.width)
-            val selection = PpRegionSizeFilter.selectPage(debug.keptBoxes, mangaSizeFilter, TAG)
-            return debug.copy(
-                keptBoxes = selection.keptIndices.map { debug.keptBoxes[it] },
-                keptScores = selection.keptIndices.map { debug.keptScores[it] },
-                discardedBoxes = debug.discardedBoxes + selection.discarded.map { debug.keptBoxes[it.index] },
-                discardedScores = debug.discardedScores + selection.discarded.map { debug.keptScores[it.index] },
-                discardedReasons = debug.discardedReasons + selection.discarded.map { selection.reasonText(it) }
-            )
+            return postprocessDetDebug(pred, predH, predW, bitmap.height, bitmap.width, false)
         } finally {
             results.close()
         }
@@ -939,7 +945,8 @@ object PPOcrV5Engine {
         predH: Int,
         predW: Int,
         srcH: Int,
-        srcW: Int
+        srcW: Int,
+        applyLargeFilter: Boolean = true
     ): DebugDetResult {
         // 1. 阈值化（使用调试阈值 0.05，远低于正常 0.3）
         val cBitmap = Bitmap.createBitmap(predW, predH, Bitmap.Config.ARGB_8888)
@@ -1008,7 +1015,7 @@ object PPOcrV5Engine {
         }
 
         // 5. 过滤保留的
-        val filtered = PPOcrDetGeometry.filterDetRes(keptBoxes, keptScores, srcH, srcW, DET_MIN_SIZE, largeBoxEnabled, largeBoxRatio)
+        val filtered = PPOcrDetGeometry.filterDetRes(keptBoxes, keptScores, srcH, srcW, DET_MIN_SIZE, largeBoxEnabled && applyLargeFilter, largeBoxRatio)
 
         LogCollector.d(TAG, "det debug: 保留=${filtered.boxes.size}, 丢弃=${discBoxes.size} (连通域=${contours.size})")
         for (i in discBoxes.indices) {
@@ -1030,7 +1037,16 @@ object PPOcrV5Engine {
     /**
      * 运行检测，返回原始坐标系的 box 数组。
      */
-    private fun runDet(bitmap: Bitmap): List<FloatArray> = synchronized(lock) {
+    private fun runDet(bitmap: Bitmap, manga: Boolean): List<FloatArray> {
+        val page=PpMangaDetection.run(bitmap,limitSideLen,manga,
+            { PpMangaDetection.filterLargeBoxes(it,bitmap.width,bitmap.height,largeBoxEnabled,largeBoxRatio,DET_MIN_SIZE) }) { input ->
+            val result=runDetSingle(input)
+            PpMangaDetection.Pass(result.boxes,result.scores)
+        }
+        return page.boxes
+    }
+
+    private fun runDetSingle(bitmap: Bitmap): PPOcrDetGeometry.BoxScoreResult = synchronized(lock) {
         val (input, detH, detW) = preprocessDet(bitmap)
         LogCollector.d(TAG, "det input: ${bitmap.width}x${bitmap.height} → ${detW}x${detH}")
 
@@ -1062,7 +1078,7 @@ object PPOcrV5Engine {
             val predW = outputShape[3].toInt()
             val pred = outputData
 
-            postprocessDet(pred, predH, predW, bitmap.height, bitmap.width).boxes
+            postprocessDet(pred, predH, predW, bitmap.height, bitmap.width, false)
         } finally {
             results.close()
         }
