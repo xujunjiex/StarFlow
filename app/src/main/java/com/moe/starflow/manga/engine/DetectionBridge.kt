@@ -836,7 +836,8 @@ object DetectionBridge {
                 angle = block.angle,
                 centerX = block.centerX,
                 centerY = block.centerY,
-                balloonRect = block.balloonRect
+                balloonRect = block.balloonRect,
+                originalGeometry = block.originalGeometry
             )
         }
     }
@@ -867,9 +868,10 @@ object DetectionBridge {
             LogCollector.d(TAG, "detectAndCropPPOcrV5Lines: 检测到 ${boxes.size} 个文字行")
 
             // 逐行裁剪（透视校正）
+            val sourceGeometry = OcrSourceGeometry.fromBoxes(bitmap.width, bitmap.height, boxes)
             val result = mutableListOf<CroppedTextLine>()
             try {
-                for (box in boxes) {
+                for ((sourceId, box) in boxes.withIndex()) {
                     var xMin = Float.MAX_VALUE; var yMin = Float.MAX_VALUE
                     var xMax = Float.MIN_VALUE; var yMax = Float.MIN_VALUE
                     for (k in box.indices step 2) {
@@ -896,7 +898,8 @@ object DetectionBridge {
 
                     val pts = PPOcrV5Engine.boxToQuadPointsPublic(box)
                     val crop = PPOcrDetGeometry.getRotateCropImage(bitmap, pts)
-                    result.add(CroppedTextLine(crop, rect, angle, rect.exactCenterX(), rect.exactCenterY()))
+                    result.add(CroppedTextLine(crop, rect, angle, rect.exactCenterX(), rect.exactCenterY(),
+                        sourceGeometry.group(sourceId, listOf(sourceId))))
                 }
 
                 // 按漫画阅读顺序排序（横排上→下恒左→右；竖排列序随设置）
@@ -942,9 +945,10 @@ object DetectionBridge {
             LogCollector.d(TAG, "detectAndCropPPOcrV6Lines: 检测到 ${boxes.size} 个文字行")
 
             // 逐行裁剪（透视校正）
+            val sourceGeometry = OcrSourceGeometry.fromBoxes(bitmap.width, bitmap.height, boxes)
             val result = mutableListOf<CroppedTextLine>()
             try {
-                for (box in boxes) {
+                for ((sourceId, box) in boxes.withIndex()) {
                     var xMin = Float.MAX_VALUE; var yMin = Float.MAX_VALUE
                     var xMax = Float.MIN_VALUE; var yMax = Float.MIN_VALUE
                     for (k in box.indices step 2) {
@@ -971,7 +975,8 @@ object DetectionBridge {
 
                     val pts = PPOcrV6Engine.boxToQuadPointsPublic(box)
                     val crop = PPOcrDetGeometry.getRotateCropImage(bitmap, pts)
-                    result.add(CroppedTextLine(crop, rect, angle, rect.exactCenterX(), rect.exactCenterY()))
+                    result.add(CroppedTextLine(crop, rect, angle, rect.exactCenterX(), rect.exactCenterY(),
+                        sourceGeometry.group(sourceId, listOf(sourceId))))
                 }
 
                 // 按漫画阅读顺序排序（横排上→下恒左→右；竖排列序随设置）
@@ -1014,6 +1019,7 @@ object DetectionBridge {
             }
 
             // 转换为 TextLine（识别后的文字行）
+            val sourceGeometry = OcrSourceGeometry.fromBoxes(bitmap.width, bitmap.height, result.boxes)
             val textLines = result.texts.indices.mapNotNull { i ->
                 val text = result.texts[i]
                 if (text.isBlank() || result.scores[i] < 0.5f) return@mapNotNull null
@@ -1064,7 +1070,8 @@ object DetectionBridge {
                 PPOcrTextLine(
                     rect = rect, text = text, fontSize = fontSize,
                     isVertical = isVertical, score = result.scores[i],
-                    angle = angle, quadPoints = quadPoints, center = center
+                    angle = angle, quadPoints = quadPoints, center = center,
+                    originalGeometry = sourceGeometry.group(i, listOf(i))
                 )
             }
 
@@ -1074,7 +1081,8 @@ object DetectionBridge {
             val textDirection = VerticalFlow
                 .fromPref(com.moe.starflow.utils.CustomPreference.getInstance(context).getString("Manga_Text_Direction", "0"))
                 .toTextDirection()
-            val allMerged = TextRegionMerger.merge(textLines.map { TextRegion(quad = QuadBox(it.quadPoints), text = it.text, score = it.score) }, verticalDirection = textDirection)
+            val allMerged = TextRegionMerger.merge(textLines.map { TextRegion(quad = QuadBox(it.quadPoints), text = it.text, score = it.score,
+                sourceMemberId = it.originalGeometry?.memberIds?.singleOrNull()) }, verticalDirection = textDirection)
             // 合并后内容过滤：丢弃空白、单字符、纯符号、短数字
             val mergedRegions = allMerged.filter { region ->
                 val text = region.texts.joinToString("").trim()
@@ -1096,7 +1104,8 @@ object DetectionBridge {
                     angle = region.angle,
                     centerX = region.center.x,
                     centerY = region.center.y,
-                    fontSize = region.fontSize
+                    fontSize = region.fontSize,
+                    originalGeometry = region.originalGeometryFrom(sourceGeometry)
                 )
             }
 
@@ -1137,6 +1146,7 @@ object DetectionBridge {
             }
 
             // 转换为 TextLine（识别后的文字行）
+            val sourceGeometry = OcrSourceGeometry.fromBoxes(bitmap.width, bitmap.height, result.boxes)
             val textLines = result.texts.indices.mapNotNull { i ->
                 val text = result.texts[i]
                 if (text.isBlank() || result.scores[i] < 0.5f) return@mapNotNull null
@@ -1187,7 +1197,8 @@ object DetectionBridge {
                 PPOcrTextLine(
                     rect = rect, text = text, fontSize = fontSize,
                     isVertical = isVertical, score = result.scores[i],
-                    angle = angle, quadPoints = quadPoints, center = center
+                    angle = angle, quadPoints = quadPoints, center = center,
+                    originalGeometry = sourceGeometry.group(i, listOf(i))
                 )
             }
 
@@ -1197,7 +1208,8 @@ object DetectionBridge {
             val textDirection = VerticalFlow
                 .fromPref(com.moe.starflow.utils.CustomPreference.getInstance(context).getString("Manga_Text_Direction", "0"))
                 .toTextDirection()
-            val allMerged = TextRegionMerger.merge(textLines.map { TextRegion(quad = QuadBox(it.quadPoints), text = it.text, score = it.score) }, verticalDirection = textDirection)
+            val allMerged = TextRegionMerger.merge(textLines.map { TextRegion(quad = QuadBox(it.quadPoints), text = it.text, score = it.score,
+                sourceMemberId = it.originalGeometry?.memberIds?.singleOrNull()) }, verticalDirection = textDirection)
             // 合并后内容过滤：丢弃空白、单字符、纯符号、短数字
             val mergedRegions = allMerged.filter { region ->
                 val text = region.texts.joinToString("").trim()
@@ -1219,7 +1231,8 @@ object DetectionBridge {
                     angle = region.angle,
                     centerX = region.center.x,
                     centerY = region.center.y,
-                    fontSize = region.fontSize
+                    fontSize = region.fontSize,
+                    originalGeometry = region.originalGeometryFrom(sourceGeometry)
                 )
             }
 

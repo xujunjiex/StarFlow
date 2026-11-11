@@ -116,7 +116,7 @@ object TranslateUtils {
                         angle = bubble.angle,
                         centerX = bubble.centerX,
                         centerY = bubble.centerY,
-                        balloonRect = bubble.balloonRect
+                        originalGeometry = bubble.originalGeometry, balloonRect = bubble.balloonRect
                     ))
                 } else {
                     preparedBubbles.add(bubble to combinedText)
@@ -209,7 +209,7 @@ object TranslateUtils {
                     val (bubble, originalText) = bubbles.getOrNull(number - 1) ?: return@mapNotNull null
                     TranslatedBubble(bubble.rect, originalText, translated, Color.TRANSPARENT,
                         bubble.fontSize, bubble.direction, bubble.angle, bubble.centerX, bubble.centerY,
-                        balloonRect = bubble.balloonRect)
+                        originalGeometry = bubble.originalGeometry, balloonRect = bubble.balloonRect)
                 }
                 val now = System.nanoTime()
                 if (partialBubbles.isNotEmpty() && partialBubbles != lastRenderedBubbles &&
@@ -286,7 +286,7 @@ object TranslateUtils {
                 angle = bubble.angle,
                 centerX = bubble.centerX,
                 centerY = bubble.centerY,
-                balloonRect = bubble.balloonRect
+                originalGeometry = bubble.originalGeometry, balloonRect = bubble.balloonRect
             )
         }
     }
@@ -311,7 +311,7 @@ object TranslateUtils {
                 is TranslationResult.Success -> return TranslatedBubble(
                     bubble.rect, text, response.translatedText, Color.TRANSPARENT, bubble.fontSize,
                     bubble.direction, bubble.angle, bubble.centerX, bubble.centerY,
-                    balloonRect = bubble.balloonRect) to null
+                    originalGeometry = bubble.originalGeometry, balloonRect = bubble.balloonRect) to null
                 is TranslationResult.Error -> return null to response.error.message
             }
         }

@@ -788,7 +788,8 @@ object PPOcrV6Engine {
         recResults: List<RecResult>,
         rects: List<Rect>,
         angles: List<Float> = emptyList(),
-        centers: List<android.graphics.PointF> = emptyList()
+        centers: List<android.graphics.PointF> = emptyList(),
+        originalGeometries: List<OriginalTextGeometry?> = emptyList()
     ): List<PPOcrTextLine> {
         val mergedInput = mutableListOf<PPOcrTextLine>()
         for (i in recResults.indices) {
@@ -811,7 +812,8 @@ object PPOcrV6Engine {
                 mergedInput.add(PPOcrTextLine(
                     rect = rect, text = r.text, fontSize = fontSize,
                     isVertical = isVertical, score = r.score,
-                    angle = angle, quadPoints = quadPoints, center = center
+                    angle = angle, quadPoints = quadPoints, center = center,
+                    originalGeometry = originalGeometries.getOrNull(i)
                 ))
             }
         }

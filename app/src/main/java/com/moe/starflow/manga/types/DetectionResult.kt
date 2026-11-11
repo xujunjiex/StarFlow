@@ -76,5 +76,6 @@ data class CroppedTextLine(
     val rect: Rect,
     val angle: Float = 0f,
     val centerX: Float = -1f,
-    val centerY: Float = -1f
+    val centerY: Float = -1f,
+    val originalGeometry: OriginalTextGeometry? = null
 )

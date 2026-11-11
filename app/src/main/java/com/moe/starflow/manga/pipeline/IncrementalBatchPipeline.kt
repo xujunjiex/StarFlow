@@ -20,6 +20,8 @@ import com.moe.starflow.manga.types.DetEngine
 import com.moe.starflow.manga.types.OcrEngine
 import com.moe.starflow.manga.types.TextBlockInfo
 import com.moe.starflow.manga.types.TextDirection
+import com.moe.starflow.manga.types.originalGeometryFrom
+import com.moe.starflow.manga.types.OcrSourceGeometry
 import com.moe.starflow.manga.types.TextRegionGroup
 import com.moe.starflow.manga.types.TranslatedBubble
 import com.moe.starflow.translate.widget.BallStateManager
@@ -478,7 +480,7 @@ class IncrementalBatchPipeline(
             crops.forEach { if (!it.isRecycled) it.recycle() }
         }
         // TextRegionMerger 识别后合并
-        val mergedInput = PPOcrV5Engine.recResultsToTextLines(recResults, rects, angles, centers)
+        val mergedInput = PPOcrV5Engine.recResultsToTextLines(recResults, rects, angles, centers, batch.map { it.originalGeometry })
         TextRegionMerger.refreshParams(host.context)
         val allMerged = TextRegionMerger.merge(
             mergedInput.map { it.toTextRegion() }, verticalDirection = config.textDirection
@@ -489,7 +491,7 @@ class IncrementalBatchPipeline(
             TAG,
             "recognizePpBatchV5: ${mergedInput.size} 行 → ${allMerged.size} 合并 → 内容丢弃${contentDiscarded.size} → ${mergedRegions.size} 输出"
         )
-        return mergedRegions.map { it.toTextBlockInfo() }.filter { it.text.isNotBlank() }
+        return mergedRegions.map { it.toTextBlockInfo(batch.firstOrNull()?.originalGeometry?.source) }.filter { it.text.isNotBlank() }
     }
 
     /** 识别单批：OCR → TextRegionMerger 合并 → TextBlockInfo（原 `incrementalPPOcrV6.recognizeBatch`）。 */
@@ -519,7 +521,7 @@ class IncrementalBatchPipeline(
         } finally {
             crops.forEach { if (!it.isRecycled) it.recycle() }
         }
-        val mergedInput = PPOcrV6Engine.recResultsToTextLines(recResults, rects, angles, centers)
+        val mergedInput = PPOcrV6Engine.recResultsToTextLines(recResults, rects, angles, centers, batch.map { it.originalGeometry })
         TextRegionMerger.refreshParams(host.context)
         val allMerged = TextRegionMerger.merge(
             mergedInput.map { it.toTextRegion() }, verticalDirection = config.textDirection
@@ -529,7 +531,7 @@ class IncrementalBatchPipeline(
             TAG,
             "recognizePpBatchV6: ${mergedInput.size} 行 → ${allMerged.size} 合并 → 内容丢弃${contentDiscarded.size} → ${mergedRegions.size} 输出"
         )
-        return mergedRegions.map { it.toTextBlockInfo() }.filter { it.text.isNotBlank() }
+        return mergedRegions.map { it.toTextBlockInfo(batch.firstOrNull()?.originalGeometry?.source) }.filter { it.text.isNotBlank() }
     }
 
     /** 本次 [run] 的文本缓存累计统计（两条路线各自持有实例，由面板相加）。 */
@@ -690,10 +692,11 @@ class IncrementalBatchPipeline(
         fromCache = fromCache,
         isInMemoryCache = isInMemoryCache,
         balloonRect = balloonRect,
+        originalGeometry = originalGeometry,
     )
 
     /** TextRegionGroup → TextBlockInfo（原两条 PP 路线 `recognizeBatch` 末尾的映射，逐字保留）。 */
-    private fun TextRegionGroup.toTextBlockInfo(): TextBlockInfo = TextBlockInfo(
+    private fun TextRegionGroup.toTextBlockInfo(source: OcrSourceGeometry?): TextBlockInfo = TextBlockInfo(
         text = texts.joinToString("\n"),
         boundingBox = rect,
         cornerPoints = null,
@@ -701,6 +704,7 @@ class IncrementalBatchPipeline(
         angle = angle,
         centerX = center.x,
         centerY = center.y,
-        fontSize = fontSize
+        fontSize = fontSize,
+        originalGeometry = source?.let { originalGeometryFrom(it) }
     )
 }

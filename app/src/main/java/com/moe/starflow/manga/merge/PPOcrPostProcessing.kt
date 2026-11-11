@@ -69,6 +69,7 @@ fun PPOcrTextLine.toTextRegion(): TextRegion {
     return TextRegion(
         quad = QuadBox(quadPoints),
         text = text,
-        score = score
+        score = score,
+        sourceMemberId = originalGeometry?.memberIds?.singleOrNull()
     )
 }

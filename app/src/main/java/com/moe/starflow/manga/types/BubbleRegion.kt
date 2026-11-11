@@ -19,7 +19,8 @@ data class BubbleRegion(
     val centerX: Float = -1f,
     val centerY: Float = -1f,
     /** 检测器给出的气泡外框（class 0）；没有时为 null，擦除器回退到文字框外扩。 */
-    val balloonRect: Rect? = null
+    val balloonRect: Rect? = null,
+    val originalGeometry: OriginalTextGeometry? = null
 )
 
 /**

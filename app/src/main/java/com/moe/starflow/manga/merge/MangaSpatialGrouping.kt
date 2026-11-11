@@ -184,7 +184,8 @@ object MangaSpatialGrouping {
                 angle = block.angle,
                 centerX = block.centerX,
                 centerY = block.centerY,
-                balloonRect = block.balloonRect
+                balloonRect = block.balloonRect,
+                originalGeometry = block.originalGeometry
             )
         }
     }

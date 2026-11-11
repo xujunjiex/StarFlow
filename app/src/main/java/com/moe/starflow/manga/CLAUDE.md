@@ -4,6 +4,10 @@
 
 ## 结构与核心实现
 
+### 原始 OCR 几何（运行期）
+
+`types/OriginalTextGeometry.kt` 保存独立的源页四边形、全页成员 ID 和每次 OCR 的唯一帧身份。PP 完整与分批 REC 路线都从 DET 输出捕获，空识别和过滤成员仍保留在名册中；分批合并继续使用原有几何，增强擦除单独读取真实四边形。`TextBlockInfo → BubbleRegion → TranslatedBubble` 透传运行期引用，不写入 Room/JSON。缺失或退化几何不能授权增强擦除。
+
 **核心文件：** `MangaFloatingService.kt`（主服务）、`DetectionBridge.kt`（检测桥接，engine/）、`ComicBubbleDetector.kt`（RT-DETR-V2 检测，engine/）、`PPOcrV5Engine.kt`（PP-OCRv5 det+rec，engine/）、`MangaOcrRecognizer.kt`（manga-ocr 识别，engine/）、`TextRegionMerger.kt`（识别后合并，merge/）、`OverlayRenderer.kt`（渲染，render/）
 **工具类：** `engine/GeometryUtils.kt`（凸包、点在多边形等几何算法）、`engine/OnnxUtils.kt`（ONNX 张量提取、资源拷贝）
 **调试渲染子包 `manga/debug/`：** `MangaDebugOverlays.kt`（object：4 个 render*DebugOverlay 纯渲染函数 + applyCropDimming/createInfoPanelView/createToggleButton/MaxHeightScrollView 辅助）、`MangaDebugPanelController.kt`（全屏 debug overlay 窗口骨架 + 折叠状态机，4 个引擎共用的窗口管理）、`MangaDebugSliders.kt`（object：PP-OCRv5/v6 参数滑块面板构建器，注入 `CustomPreference` + `context`，无服务引用）。
