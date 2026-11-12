@@ -12,7 +12,9 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.Typeface
 import com.moe.starflow.manga.types.*
@@ -575,19 +577,25 @@ object OverlayRenderer {
                 "pixels=${plan?.boundaryPage?.analyzedPixels ?: 0}")
             // Processed base -> all readability backgrounds -> all text. No original is reblitted.
             val bgPaint=Paint().apply { color=bgColor;style=Paint.Style.FILL }
-            val coverPaint=Paint().apply { color=TranslationCover.background(textColor,bgColor);style=Paint.Style.FILL }
+            // One winding fill for the union: intersecting source members and translated layouts
+            // must not compound the configured alpha. This path belongs only to this render.
+            val background=Path().apply { fillType=Path.FillType.WINDING }
             sorted.forEachIndexed { i,item ->
                 check()
                 if(fallback[i])TranslationCover.sourceRects(effectiveRegions,item.sourceIndices,g.spaceW,g.spaceH)
-                    .forEach { canvas.drawRect(it,coverPaint) }
+                    .forEach { background.addRect(it.left.toFloat(),it.top.toFloat(),it.right.toFloat(),it.bottom.toFloat(),Path.Direction.CW) }
                 if(fallback[i] || item.sourceIndices.any { states[it]==EraseDisplayState.ERASED_NEEDS_BG }) {
-                    canvas.save()
-                    canvas.translate((placed[i].left-desired[i].left).toFloat(),(placed[i].top-desired[i].top).toFloat())
-                    if(kotlin.math.abs(item.angle)>.5f)canvas.rotate(item.angle,item.centerX,item.centerY)
-                    canvas.drawRect(plannedRects[i],if(fallback[i])coverPaint else bgPaint)
-                    canvas.restore()
+                    val rect=plannedRects[i]
+                    val layoutBackground=Path().apply { addRect(rect.left.toFloat(),rect.top.toFloat(),
+                        rect.right.toFloat(),rect.bottom.toFloat(),Path.Direction.CW) }
+                    val transform=Matrix().apply {
+                        if(kotlin.math.abs(item.angle)>.5f)setRotate(item.angle,item.centerX,item.centerY)
+                        postTranslate((placed[i].left-desired[i].left).toFloat(),(placed[i].top-desired[i].top).toFloat())
+                    }
+                    background.addPath(layoutBackground,transform)
                 }
             }
+            canvas.drawPath(background,bgPaint)
             sorted.forEachIndexed { i,item ->
                 check();canvas.save()
                 canvas.translate((placed[i].left-desired[i].left).toFloat(),(placed[i].top-desired[i].top).toFloat())

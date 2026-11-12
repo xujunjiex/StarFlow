@@ -246,7 +246,7 @@
         <com.jaredrummler.android.colorpicker.ColorPreferenceCompat
             android:key="manga_bg_color"
             app:iconSpaceReserved="false"
-            android:defaultValue="-1"
+            android:defaultValue="-922746881"
             app:cpv_dialogTitle="@string/manga_bg_color"
             android:title="@string/manga_bg_color"
             android:summary="@string/manga_bg_color_summary"
@@ -266,8 +266,8 @@
             android:title="@string/manga_keep_text_free_title"
             android:summary="@string/manga_keep_text_free_summary" />
 
-        <!-- 原文擦除：快速=按气泡底色整块覆盖（瞬时）；精细=只替换笔画像素（保留渐变/网点）。
-             ⚠️ 两档不自动切换：精细档分不开字底时该气泡保持原渲染。 -->
+        <!-- 两档共享文字 Mask：快速填入验证底色，精细用邻近背景修补。
+             两档不自动切换；拒绝擦除时仍按用户设置的背景颜色与透明度显示译文。 -->
         <ListPreference
             android:key="Manga_Erase_Mode"
             app:iconSpaceReserved="false"

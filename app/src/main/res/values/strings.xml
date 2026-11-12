@@ -687,7 +687,7 @@
     <string name="manga_text_color">Manga Text Color</string>
     <string name="manga_bg_color">Manga Background Color</string>
     <string name="manga_text_color_summary">Text color for manga translation results</string>
-    <string name="manga_bg_color_summary">Background color for manga translation results</string>
+    <string name="manga_bg_color_summary">Translation background color and opacity, also used when erasure is refused</string>
     <string name="game_text_direction_title">Vertical read direction</string>
     <string name="game_text_direction_summary">Which column vertical subtitles are read first; PP-OCRv5/v6 only</string>
     <string name="manga_text_direction_title">Vertical Text Direction</string>
@@ -2139,7 +2139,7 @@
     <string name="import_desc_saved">Description saved</string>
     <string name="import_desc_too_long">Description is too long to save.</string>
     <string name="manga_erase_mode_title">Erase original text</string>
-    <string name="manga_erase_mode_summary">Off keeps the current look. Fast covers the bubble with its background color; Fine replaces only the glyph pixels and keeps gradients.</string>
+    <string name="manga_erase_mode_summary">Fast fills text pixels with a verified background color; Fine repairs them from nearby background. Unsupported areas use your configured translation background and opacity.</string>
     <string name="manga_erase_mode_off">Off</string>
     <string name="manga_erase_mode_fast">Fast (solid)</string>
     <string name="manga_erase_mode_fine">Fine (mask)</string>

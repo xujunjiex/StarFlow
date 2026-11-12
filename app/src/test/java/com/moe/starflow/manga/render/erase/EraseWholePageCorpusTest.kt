@@ -72,7 +72,7 @@ class EraseWholePageCorpusTest {
                 val rendered=OverlayRenderer.renderOverlay(image,regions.map { it.copy(translatedText=".") },
                     bgColor=Color.TRANSPARENT,fontSize=8f,autoFit=false,eraser=eraser,eraseContext=EraseRenderContext(image))
                 val output=IntArray(w*h).also { rendered.getPixels(it,0,w,0,0,w,h) }
-                // The final display intentionally includes opaque fallback covers outside erase
+                // The final display may include configured fallback backgrounds outside erase
                 // masks. Mask-only writes are asserted on both fills above, before display layers.
                 val log=org.robolectric.shadows.ShadowLog.getLogsForTag("MangaErase").last().msg
                 val committed=Regex("committed=(\\d+)").find(log)!!.groupValues[1].toInt()

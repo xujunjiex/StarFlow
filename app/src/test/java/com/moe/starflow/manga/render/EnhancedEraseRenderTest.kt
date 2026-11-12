@@ -7,6 +7,7 @@ import com.moe.starflow.data.TranslationCacheManager
 import com.moe.starflow.manga.render.erase.*
 import com.moe.starflow.manga.types.*
 import org.junit.Assert.*
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -15,6 +16,17 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(shadows=[RecordingCanvasFixture::class])
 class EnhancedEraseRenderTest {
+    @Before fun resetCanvasRecording() {
+        RecordingCanvasFixture.texts.clear()
+        RecordingCanvasFixture.textPaints.clear()
+        RecordingCanvasFixture.operations.clear()
+        RecordingCanvasFixture.backgrounds.clear()
+    }
+    private fun assertCoverAt(x:Int,y:Int,color:Int) {
+        val draws=RecordingCanvasFixture.backgrounds.filter { it.covers(x,y) }
+        assertEquals("A background pixel must be painted once, including overlapping members and text layout",1,draws.size)
+        assertEquals("Configured RGB and alpha must reach Canvas unchanged",color,draws.single().color)
+    }
     private fun image()=Bitmap.createBitmap(180,180,Bitmap.Config.ARGB_8888).apply {
         eraseColor(Color.GRAY)
         for(y in 20..159) for(x in 20..159) setPixel(x,y,if(x<23||x>156||y<23||y>156) Color.BLACK else Color.WHITE)
@@ -34,11 +46,11 @@ class EnhancedEraseRenderTest {
     @Test fun missingOrPartialGeometryNeverUsesOldEllipseFallback() {
         val source=image();val before=pixels(source)
         for(context in listOf(null,EraseRenderContext(source),EraseRenderContext(source,complete=false))) {
-            RecordingCanvasFixture.texts.clear()
+            resetCanvasRecording()
             val result=OverlayRenderer.renderOverlay(source,listOf(bubble().copy(originalGeometry=null,
-                translatedText="OK",direction=TextDirection.HORIZONTAL)),eraser=SolidFillEraser(),eraseContext=context,bgColor=Color.TRANSPARENT)
+                translatedText="OK",direction=TextDirection.HORIZONTAL)),eraser=SolidFillEraser(),eraseContext=context,bgColor=Color.WHITE)
             assertEquals("Missing/partial geometry must not hide translation","OK",RecordingCanvasFixture.texts.joinToString(""))
-            assertEquals("Original ink must be covered even without erasure permission",Color.WHITE,result.getPixel(77,100))
+            assertCoverAt(77,100,Color.WHITE)
             assertEquals("Fallback must stay local",Color.BLACK,result.getPixel(21,90))
             result.recycle()
         }
@@ -46,17 +58,17 @@ class EnhancedEraseRenderTest {
     }
 
     @Test fun refusedErasureShowsTranslationAndCoversOriginalBeyondShortTextLayout() {
-        for(background in listOf(Color.TRANSPARENT,Color.argb(200,255,255,255),Color.WHITE)) {
+        for(background in listOf(Color.WHITE)) {
             val source=image()
             for(y in 45..55)for(x in 115..122)source.setPixel(x,y,Color.BLACK)
             val before=pixels(source)
             for(eraser in listOf(SolidFillEraser(),OtsuMaskEraser())) {
-                RecordingCanvasFixture.texts.clear()
+                resetCanvasRecording()
                 val result=OverlayRenderer.renderOverlay(source,listOf(bubble().copy(translatedText="OK",direction=TextDirection.HORIZONTAL)),bgColor=background,
                     fontSize=8f,autoFit=false,
                     eraser=eraser,eraseContext=EraseRenderContext(source))
                 assertEquals("A rejected erase plan must still draw translation","OK",RecordingCanvasFixture.texts.joinToString(""))
-                assertEquals("Short text layout must not expose bottom original ink",Color.WHITE,result.getPixel(77,103))
+                assertCoverAt(77,103,background)
                 assertEquals("Unknown ink outside the cover must survive",Color.BLACK,result.getPixel(118,48))
                 assertEquals(Color.BLACK,result.getPixel(21,90))
                 result.recycle()
@@ -66,15 +78,62 @@ class EnhancedEraseRenderTest {
         }
     }
 
-    @Test fun fallbackChoosesOpaqueContrastForActualTextColor() {
+    @Test fun fallbackPreservesConfiguredColorAndAlphaInBothEraseModes() {
         val source=image()
-        for((text,bg,want) in listOf(Triple(Color.BLACK,Color.BLACK,Color.WHITE),Triple(Color.WHITE,Color.WHITE,Color.BLACK),
-            Triple(Color.BLACK,Color.TRANSPARENT,Color.WHITE))) {
-            RecordingCanvasFixture.texts.clear()
+        for(eraser in listOf(SolidFillEraser(),OtsuMaskEraser()))
+        for(text in listOf(Color.BLACK,Color.WHITE))
+        for(bg in listOf(Color.TRANSPARENT,Color.argb(64,40,100,180),Color.argb(128,255,255,255),Color.argb(200,180,80,40),Color.WHITE,Color.BLACK)) {
+            resetCanvasRecording()
             val result=OverlayRenderer.renderOverlay(source,listOf(bubble().copy(originalGeometry=null,
-                translatedText="OK",direction=TextDirection.HORIZONTAL)),eraser=SolidFillEraser(),bgColor=bg,textColor=text)
-            assertEquals("Fallback must obscure source ink and contrast with text",want,result.getPixel(77,100))
+                translatedText="OK",direction=TextDirection.HORIZONTAL)),eraser=eraser,bgColor=bg,textColor=text,fontSize=8f,autoFit=false)
+            assertCoverAt(77,103,bg)
             assertEquals("OK",RecordingCanvasFixture.texts.joinToString(""))
+            assertTrue(RecordingCanvasFixture.textPaints.all { it.color==text })
+            result.recycle()
+        }
+        source.recycle()
+    }
+
+    @Test fun overlappingSourceMembersAndTextUseOneBackgroundLayer() {
+        val source=image()
+        val geometry=OcrSourceGeometry.fromBoxes(180,180,listOf(
+            floatArrayOf(67f,63f,100f,63f,100f,115f,67f,115f),
+            floatArrayOf(75f,63f,110f,63f,110f,115f,75f,115f))).group(0,listOf(0,1))
+        val result=OverlayRenderer.renderOverlay(source,listOf(bubble().copy(originalGeometry=geometry,
+            translatedText="OK",direction=TextDirection.HORIZONTAL)),eraser=SolidFillEraser(),bgColor=0x8066aa44.toInt())
+        assertCoverAt(80,89,0x8066aa44.toInt())
+        assertCoverAt(80,103,0x8066aa44.toInt())
+        assertEquals(Color.BLACK,source.getPixel(80,103))
+        result.recycle();source.recycle()
+    }
+
+    @Test fun tiltedFallbackKeepsBackgroundInSourceCoordinatesAtBothRenderScales() {
+        val source=image()
+        for(scale in listOf(1f,2f)) {
+            resetCanvasRecording()
+            val result=OverlayRenderer.renderOverlay(source,listOf(bubble().copy(originalGeometry=null,
+                translatedText="OK",direction=TextDirection.HORIZONTAL,angle=30f,centerX=88.5f,centerY=89f)),
+                mergeOverlap=true,bgColor=0x8088aa66.toInt(),eraser=SolidFillEraser(),renderScale=scale)
+            // (63.5,90.5) is outside the source AABB but inside its 30-degree rotation.
+            assertCoverAt(63,90,0x8088aa66.toInt())
+            assertCoverAt(77,103,0x8088aa66.toInt())
+            assertTrue(RecordingCanvasFixture.backgrounds.none { it.covers(63,65) })
+            assertEquals((180*scale).toInt(),result.width)
+            result.recycle()
+        }
+        source.recycle()
+    }
+
+    @Test fun acceptedErasureUsesConfiguredReadabilityBackgroundWithoutChangingItsAlpha() {
+        val source=image()
+        for(eraser in listOf(SolidFillEraser(),OtsuMaskEraser())) {
+            resetCanvasRecording()
+            val result=OverlayRenderer.renderOverlay(source,listOf(bubble().copy(translatedText="OK",direction=TextDirection.HORIZONTAL)),
+                textColor=Color.WHITE,bgColor=0xc8000000.toInt(),eraser=eraser,eraseContext=EraseRenderContext(source))
+            val log=org.robolectric.shadows.ShadowLog.getLogsForTag("MangaErase").last().msg
+            assertTrue(log,log.contains("committed=1") && log.contains("covered=0"))
+            assertCoverAt(80,89,0xc8000000.toInt())
+            assertTrue(RecordingCanvasFixture.textPaints.all { it.color==Color.WHITE })
             result.recycle()
         }
         source.recycle()
@@ -91,7 +150,7 @@ class EnhancedEraseRenderTest {
         val regions=listOf(bubble().copy(translatedText="A",direction=TextDirection.HORIZONTAL,originalGeometry=geo.group(0,listOf(0))),
             bubble().copy(rect=Rect(247,63,290,115),translatedText="B",direction=TextDirection.HORIZONTAL,originalGeometry=geo.group(1,listOf(1))))
         RecordingCanvasFixture.texts.clear();RecordingCanvasFixture.operations.clear()
-        val result=OverlayRenderer.renderOverlay(source,regions,mergeOverlap=false,bgColor=Color.TRANSPARENT,
+        val result=OverlayRenderer.renderOverlay(source,regions,mergeOverlap=false,bgColor=Color.WHITE,
             eraser=SolidFillEraser(),eraseContext=EraseRenderContext(source))
         val log=org.robolectric.shadows.ShadowLog.getLogsForTag("MangaErase").last().msg
         assertTrue(log,log.contains("committed=1") && log.contains("covered=1"))
@@ -99,7 +158,7 @@ class EnhancedEraseRenderTest {
         assertTrue("Later backgrounds must never overwrite earlier translated glyphs",
             RecordingCanvasFixture.operations.indexOfLast { it=="background" }<RecordingCanvasFixture.operations.indexOfFirst { it=="text" })
         assertEquals("Erasure and covering both obscure old ink",Color.WHITE,result.getPixel(77,100))
-        assertEquals(Color.WHITE,result.getPixel(257,100))
+        assertCoverAt(257,100,Color.WHITE)
         assertEquals("Original page remains intact",Color.BLACK,source.getPixel(257,100))
         result.recycle();source.recycle()
     }
@@ -146,6 +205,54 @@ class EnhancedEraseRenderTest {
     @Test fun eraseModeChangesRenderFingerprint() {
         val c=TranslationCacheManager.OverlayConfig()
         assertNotEquals(TranslationCacheManager.overlayRenderFingerprint(c),TranslationCacheManager.overlayRenderFingerprint(c.copy(eraseMode=1)))
+    }
+
+    @Test fun everyBasicStyleChangeInvalidatesTheRenderedImageFingerprint() {
+        val c=TranslationCacheManager.OverlayConfig()
+        val original=TranslationCacheManager.overlayRenderFingerprint(c,"font-a")
+        val changed=listOf(c.copy(bgColor=Color.argb(128,255,255,255)),c.copy(bgColor=Color.BLUE),
+            c.copy(textColor=Color.RED),c.copy(fontSize=30f),c.copy(autoFit=false),
+            c.copy(textDirection=TextDirection.VERTICAL_LR),c.copy(horizontalAlign=TextAlign.LEFT),
+            c.copy(trackingRatio=.7f),c.copy(leadingRatio=.8f),c.copy(mergeOverlap=!c.mergeOverlap),
+            c.copy(eraseMode=1),c.copy(eraseMode=2))
+        changed.forEach { assertNotEquals("A style-only change must not reuse stale pixels",original,
+            TranslationCacheManager.overlayRenderFingerprint(it,"font-a")) }
+        assertNotEquals(original,TranslationCacheManager.overlayRenderFingerprint(c,"font-b"))
+    }
+
+    @Test fun persistedStyleChangesAreRereadAndReachFallbackDrawingWithoutGeometry() {
+        val context=org.robolectric.RuntimeEnvironment.getApplication()
+        val prefs=context.getSharedPreferences("erase-style-test",android.content.Context.MODE_PRIVATE)
+        val manager=TranslationCacheManager(context)
+        val source=image()
+        for(alpha in listOf(0,64,128,200,255)) {
+            val background=Color.argb(alpha,40,100,180)
+            prefs.edit().clear().putInt("Manga_BG_Color",background).putInt("Manga_Text_Color",Color.RED)
+                .putFloat("Manga_Font_Size",30f).putBoolean("Manga_Auto_Font_Size",false)
+                .putString("Manga_Text_Direction","1").putString("manga_horizontal_align","2")
+                .putInt("manga_tracking",70).putInt("manga_leading",80)
+                .putBoolean("Manga_Overlap_Merge",false).putString("Manga_Erase_Mode","2").commit()
+            val cfg=manager.getOverlayConfig(prefs)
+            assertEquals(background,cfg.bgColor);assertEquals(Color.RED,cfg.textColor)
+            assertEquals(30f,cfg.fontSize);assertFalse(cfg.autoFit)
+            assertEquals(TextDirection.VERTICAL_LR,cfg.textDirection);assertEquals(TextAlign.RIGHT,cfg.horizontalAlign)
+            assertEquals(.7f,cfg.trackingRatio);assertEquals(.8f,cfg.leadingRatio)
+            assertFalse(cfg.mergeOverlap);assertEquals(2,cfg.eraseMode)
+            resetCanvasRecording()
+            val result=OverlayRenderer.renderOverlay(source,listOf(bubble().copy(originalGeometry=null,
+                translatedText="OK",direction=TextDirection.HORIZONTAL)),fontSize=cfg.fontSize,autoFit=cfg.autoFit,
+                textColor=cfg.textColor,bgColor=cfg.bgColor,align=cfg.horizontalAlign,trackingRatio=cfg.trackingRatio,
+                leadingRatio=cfg.leadingRatio,mergeOverlap=cfg.mergeOverlap,eraser=EraserFactory.fromMode(cfg.eraseMode))
+            assertTrue(RecordingCanvasFixture.backgrounds.isNotEmpty())
+            assertTrue(RecordingCanvasFixture.backgrounds.all { it.color==background })
+            assertEquals("OK",RecordingCanvasFixture.texts.joinToString(""))
+            RecordingCanvasFixture.textPaints.forEach {
+                assertEquals("Configured text color must reach drawing",Color.RED,it.color)
+                assertEquals("Fixed font size must reach drawing",30f,it.textSize,.001f)
+            }
+            result.recycle()
+        }
+        source.recycle()
     }
 
     @Test fun missingGeometryInsideAcceptedBubbleJoinsRefusalTransaction() {

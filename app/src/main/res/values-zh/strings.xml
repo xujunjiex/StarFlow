@@ -624,7 +624,7 @@
     <string name="manga_text_color">漫画翻译文字颜色</string>
     <string name="manga_bg_color">漫画翻译背景颜色</string>
     <string name="manga_text_color_summary">当前漫画翻译结果的文字颜色</string>
-    <string name="manga_bg_color_summary">当前漫画翻译结果的背景颜色</string>
+    <string name="manga_bg_color_summary">译文背景颜色与透明度，擦除失败时也按此设置显示</string>
     <string name="game_text_direction_title">竖排读取方向</string>
     <string name="game_text_direction_summary">竖排字幕先读右列还是左列；仅 PP-OCRv5/v6 适用</string>
     <string name="manga_text_direction_title">竖排方向</string>
@@ -2136,7 +2136,7 @@
     <string name="import_desc_saved">简介已保存</string>
     <string name="import_desc_too_long">简介过长，无法保存。</string>
     <string name="manga_erase_mode_title">原文擦除</string>
-    <string name="manga_erase_mode_summary">关闭保持现状；快速按气泡底色整块覆盖；精细只替换笔画像素，保留渐变与网点（分不开时该气泡不擦）。</string>
+    <string name="manga_erase_mode_summary">快速按验证底色填补文字；精细用邻近背景修补文字。无法安全擦除时使用设定的译文背景，透明度仍生效。</string>
     <string name="manga_erase_mode_off">关闭</string>
     <string name="manga_erase_mode_fast">快速（纯色）</string>
     <string name="manga_erase_mode_fine">精细（掩膜）</string>

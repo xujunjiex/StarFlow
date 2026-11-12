@@ -1,8 +1,6 @@
 package com.moe.starflow.manga.render
 
-import android.graphics.Color
 import android.graphics.Rect
-import com.moe.starflow.manga.render.erase.EraseReadability
 import com.moe.starflow.manga.types.TranslatedBubble
 
 /** Display-only fallback. It never authorizes an erase mask or changes the borrowed source. */
@@ -47,12 +45,6 @@ internal object TranslationCover {
             assigned[i]=true
         }
         return placed
-    }
-
-    fun background(textColor:Int,configured:Int):Int {
-        val opaque=configured or Color.BLACK
-        if(EraseReadability.contrast(textColor,opaque)>=4.5)return opaque
-        return listOf(Color.WHITE,Color.BLACK).maxBy { EraseReadability.contrast(textColor,it) }
     }
 
     fun sourceRects(regions:List<TranslatedBubble>,indices:List<Int>,width:Int,height:Int):List<Rect> =
