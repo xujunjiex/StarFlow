@@ -304,7 +304,9 @@ object LlamaCppModelStore {
         var changed = 0
         for (i in list.indices) {
             val p = list[i].params
-            if (p.promptTemplate == LlamaCppParams.LEGACY_DEFAULT_PROMPT) {
+            if (p.promptTemplate == LlamaCppParams.LEGACY_DEFAULT_PROMPT ||
+                p.promptTemplate == LlamaCppParams.PREVIOUS_DEFAULT_PROMPT
+            ) {
                 list[i] = list[i].copy(params = p.copy(promptTemplate = LlamaCppParams.DEFAULT_PROMPT))
                 changed++
             }

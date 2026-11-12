@@ -204,7 +204,7 @@ object OverlayRenderer {
         fontSize: Float = 16f,
         autoFit: Boolean = true,
         textColor: Int = Color.BLACK,
-        bgColor: Int = Color.argb(200, 255, 255, 255),
+        bgColor: Int = Color.argb(240, 255, 255, 255),
         useOriginalText: Boolean = false,
         verticalDirection: TextDirection? = null,
         fontTypeface: Typeface? = null,
