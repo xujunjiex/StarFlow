@@ -226,13 +226,13 @@ PP 全量、REC 分批和调试合并借用当前干净源图。`SourceMergeBarr
 `Manga_Erase_Mode`：0=关（默认）、1=快速、2=精细，禁止自动切档。正式擦除由档位控制，开发者开关只控制调试。`useOriginalText` 和关闭档位均不创建擦除 Mask、不调用边界分析；OCR 合并的原图分隔检查与擦除档位无关，只在本次 OCR 合并中运行。
 
 - `ErasePagePlanner` 在干净源图上规划内部、描边保护和文字三个独立 Mask，使用真实原始 OCR 成员及完整 DET 名册；空识别、低分、尺寸过滤和裁剪失败成员仍可否决同一气泡。仅同次调用的原生框对象绑定成员身份，不按文本或矩形猜测。冷缓存缺几何或半成品结果不授权增强擦除，但已有译文仍通过显示覆盖回退呈现，不重新 OCR、不用旧形状假造增强擦除许可。关闭擦除仍使用普通覆盖显示。
-- `boundary-v3.3-bw` 保持源分辨率分析与 600k ROI / 6m 页面预算，硬拒绝不被评分抵消。`erase-v5-configured-cover-alpha` 要求黑白/灰度、背景与字迹证据；低等级父组的调试候选不能授权生产。M3 四边背景证明已实现，但正式 `allowUnframed` 默认关闭，等待整页 M2 安全验收。
+- `boundary-v3.3-bw` 保持源分辨率分析与 600k ROI / 6m 页面预算，硬拒绝不被评分抵消。`erase-v6-readable-layout` 要求黑白/灰度、背景与字迹证据；低等级父组的调试候选不能授权生产。M3 四边背景证明已实现，但正式 `allowUnframed` 默认关闭，等待整页 M2 安全验收。
 - Quick/Fine 共享同一文字 Mask，分别局部底色填充和受限 BFS/平滑；只提交 Mask 内像素。`GlyphMasker` 极值滤波使用线性滑动窗口。旧 `BubbleEraser` 实现保留兼容类型，正式增强路径不调用旧形状回退。
 - `EraseTransactions` 连接相同物理内部、保护带相交和渲染合并成员；缺几何成员的布局框只能否决事务，不能授权。任一缺失、未译、失败则整事务不擦；互不相交事务独立。`OverlayRenderer` 在私有底图上先计划排版、准备所有补丁并判断实际目标底图/旋转排版范围的文字对比度，再完成擦除、背景、译文三阶段；异常或取消释放未交付结果，不重铺原图覆盖已擦区。
 - 可读性三态 `NOT_ERASED` / `ERASED_NO_BG` / `ERASED_NEEDS_BG` 只决定增强擦除权限，不能决定译文是否显示。实际文字 ARGB、目标背景和配置背景透明度决定最低对比度 4.5；补背景仍不足则整事务不擦。`NOT_ERASED` 由 `TranslationCover` 提供原始成员范围与回退位置，`OverlayRenderer` 在私有结果上按 `Manga_BG_Color` 的完整 ARGB 绘制背景，禁止强制不透明或替换用户底色。原字覆盖与旋转／平移后的译文背景组成同向 WINDING Path，一次填充，交叠处不重复叠加 alpha；Path 只属本次渲染，不增加位图或会话资源。全部背景先画，全部译文最后画，禁止重铺原图和跳过非空译文。用户选半透明／透明背景会透出原字；增强擦除成功且不需可读性背景时继续显示真实底色。显示覆盖不能计为擦除成功；`MangaErase.covered` 与 `committed` 分别统计。
-- 自动排版对单个、不倾斜、未合并的认证内部选择最多八个安全内接矩形，复用 `LayoutEngine`。`BubbleLayoutAllocation` 同时为全部绘制项分配位置，候选不得侵入其他源组；同气泡多个组先使用候选与各自源框的交集，不能都占最大内部。原文框另作占位，短译文收缩不能释放原字区域；无译文成员也保留占位。剩余碰撞（含旋转后的保守外接框）否决相关擦除事务，但译文进入覆盖回退。`TranslationCover.place` 按页面空位移动回退项，不改变字号、文本或成功项位置；屏幕平移同时应用于背景和译文，源文字覆盖保持原坐标。极端手动大字／无剩余空间时仍提交译文并报告 `coverCollisions`，不能通过隐藏译文假装冲突已解决。分配数据只由本次渲染持有，不保存 Bitmap 或会话状态。
+- 自动排版对单个、不倾斜、未合并的认证内部选择最多八个安全内接矩形，复用 `LayoutEngine`。先按旧路径绘制框测量基准字号，只有不小于基准且至少 8px 的候选可参与分配；候选不能侵入其他源组。`BubbleLayoutAllocation` 同时分配全部绘制项，候选冲突时回退已测量的完整基准框，禁止事后取交集把文字挤成窄条。同气泡多个组不能都占最大内部；原文框和无译文成员另作占位。剩余碰撞（含旋转后的保守外接框）否决相关擦除事务，但译文进入覆盖回退。`TranslationCover.place` 按页面空位移动回退项，不改变字号、文本或成功项位置；屏幕平移同时应用于背景和译文，源文字覆盖保持原坐标。极端手动大字／无剩余空间时仍提交译文并报告 `coverCollisions`，不能通过隐藏译文假装冲突已解决。分配数据只由本次渲染持有，不保存 Bitmap 或会话状态。
 - `EraseTargetMapping` 从源坐标按实际目标尺寸映射像素中心，供 1x/2x、SR、导出和 Webtoon 采样底图共用；导出不预缩放 `TranslatedBubble`。目标补丁超过 6m 像素时安全拒绝。`ErasePlanCache` 有界且不持有 Bitmap，键含 OCR 帧、组、成员与策略；渲染指纹包含擦除档位和策略。
-- 阅读器 `ReaderEraseSession` 按精确持久化载荷和源像素 SHA256 恢复运行期几何；epoch 阻止取消/重识别后的迟到提交。`ReaderTranslationHub` 在 Activity 重建期间保留控制器，真正关闭时清除；进程退出后不会恢复增强权限。完整最终结果才擦除，半成品只显示进度。
+- 阅读器 `ReaderEraseSession` 按精确区域载荷和源像素 SHA256 绑定几何，`ReaderEraseGeometryStore` 单独保存完整原始名册与同代次组关系，使重开/重启后的已保存页仍可擦除，不修改 Room/JSON schema。epoch 阻止取消/重识别后的迟到提交；关闭仅清内存，新 OCR、失败、取消及删除记录使相关持久证据失效。没有私有几何的旧缓存继续显示译文但不授权增强擦除，也不重新 OCR。完整最终结果才擦除，半成品只显示进度。
 - 聚焦行为验证见 `ErasePagePlannerTest`、`GlyphMaskerTest`、`EnhancedEraseRenderTest`、`ReaderEraseSessionTest`。可选 `EraseWholePageCorpusTest` 消费本地单次整页模型输出，检查生产 Mask/保护不变式；数量不代表召回，Robolectric 不代表 Android 视觉和性能通过。
 
 ### 气泡边界调试（M1）

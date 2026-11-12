@@ -61,6 +61,7 @@ object LibraryDeletion {
                             val key = BookRef(session.locationId, kind, book.uuid).key
                             if (kind == "manga") {
                                 ReaderTranslationHub.shutdownBook(key)
+                                com.moe.starflow.mangaimport.translate.ReaderEraseGeometryStore.deleteBook(pinned,key)
                                 SrProcessor.stopManga(id, key)
                                 session.importedPageTranslationDao().deleteMangaScoped(id, key)
                                 session.importedPageSrDao().deleteMangaScoped(id, key)

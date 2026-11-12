@@ -6,11 +6,14 @@ import android.graphics.Rect
 import com.moe.starflow.manga.types.*
 import org.junit.Assert.*
 import org.junit.Test
+import org.junit.Rule
+import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 
 @RunWith(RobolectricTestRunner::class)
 class ReaderEraseSessionTest {
+    @get:Rule val temporary=TemporaryFolder()
     private fun source() = Bitmap.createBitmap(20,20,Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
     private fun bubble() = TranslatedBubble(Rect(3,3,12,15),"原文","译文",Color.WHITE,
         originalGeometry=OcrSourceGeometry.fromBoxes(20,20,listOf(floatArrayOf(3f,3f,12f,3f,12f,15f,3f,15f))).group(0,listOf(0)))
@@ -43,7 +46,143 @@ class ReaderEraseSessionTest {
         assertNull(store.restore(1,"late",listOf(bubble()),image)[0].originalGeometry)
         val next=store.begin(1)
         assertTrue(store.commit(1,"new",listOf(bubble()),image,next))
+        store.invalidate(1)
         store.clear()
         assertFalse(store.commit(1,"late",listOf(bubble()),image,next))
+    }
+
+    @Test fun reopeningAReaderRestoresExactOriginalGeometryWithoutOcr() {
+        val directory=temporary.newFolder()
+        val source=source();val b=bubble();val payload=PageTranslationCodec.bubbleRects(listOf(b))
+        val first=ReaderEraseSession(directory)
+        assertTrue(first.commit(1,payload,listOf(b),source))
+        first.clear()
+        val cold=ReaderEraseSession(directory)
+        assertTrue("Webtoon must be able to discover persisted geometry before loading the source",cold.hasGeometry(1))
+        val restored=cold.restore(1,payload,listOf(b.copy(originalGeometry=null)),source).single().originalGeometry
+        assertNotNull("Closing the reader or restarting the process must not discard successful erasure evidence",restored)
+        val original=b.originalGeometry!!
+        assertEquals(original.source.frameId,restored!!.source.frameId)
+        assertEquals(original.memberIds,restored.memberIds)
+        assertEquals(original.members.single().points,restored.members.single().points)
+        assertEquals(original.source.members.size,restored.source.members.size)
+        source.recycle()
+    }
+
+    @Test fun persistedGeometryRequiresExactPayloadPixelsPageAndBook() {
+        val directory=temporary.newFolder();val image=source();val b=bubble()
+        ReaderEraseSession(directory).commit(1,"saved",listOf(b),image)
+        val cold=ReaderEraseSession(directory)
+        assertNull(cold.restore(1,"different",listOf(b),image).single().originalGeometry)
+        assertNull(cold.restore(2,"saved",listOf(b),image).single().originalGeometry)
+        assertNull(ReaderEraseSession(temporary.newFolder()).restore(1,"saved",listOf(b),image).single().originalGeometry)
+        image.setPixel(0,0,Color.BLACK)
+        assertNull(cold.restore(1,"saved",listOf(b),image).single().originalGeometry)
+        image.setPixel(0,0,Color.WHITE)
+        assertNotNull(cold.restore(1,"saved",listOf(b),image).single().originalGeometry)
+        image.recycle()
+    }
+
+    @Test fun persistentRoundTripKeepsUntranslatedMembersAndSharedOcrGeneration() {
+        val directory=temporary.newFolder();val image=source()
+        val geometry=OcrSourceGeometry.fromBoxes(20,20,listOf(
+            floatArrayOf(3f,3f,7f,3f,7f,15f,3f,15f),
+            floatArrayOf(9f,3f,13f,3f,13f,15f,9f,15f),
+            floatArrayOf(14f,3f,18f,3f,18f,15f,14f,15f)))
+        val bubbles=listOf(bubble().copy(originalGeometry=geometry.group(7,listOf(0))),
+            bubble().copy(originalGeometry=geometry.group(8,listOf(1))))
+        assertTrue(ReaderEraseSession(directory).commit(1,"saved",bubbles,image))
+        val restored=ReaderEraseSession(directory).restore(1,"saved",bubbles.map { it.copy(originalGeometry=null) },image)
+        val a=restored[0].originalGeometry!!;val b=restored[1].originalGeometry!!
+        assertSame(a.source,b.source)
+        assertEquals(geometry.frameId,a.source.frameId)
+        assertEquals(listOf(0,1,2),a.source.members.map { it.id })
+        assertEquals(7,a.groupId);assertEquals(listOf(0),a.memberIds)
+        assertEquals(8,b.groupId);assertEquals(listOf(1),b.memberIds)
+        image.recycle()
+    }
+
+    @Test fun cancellationAndNewOcrCannotRevivePersistedOldEvidence() {
+        val directory=temporary.newFolder();val image=source();val b=bubble()
+        val session=ReaderEraseSession(directory)
+        session.commit(1,"old",listOf(b),image)
+        val epoch=session.begin(1)
+        assertFalse(ReaderEraseSession(directory).hasGeometry(1))
+        var checks=0
+        try {
+            session.commit(1,"cancelled",listOf(b),image,epoch) {
+                if(++checks==24)throw java.util.concurrent.CancellationException()
+            }
+            fail("The write must observe cancellation")
+        } catch(_:java.util.concurrent.CancellationException) { }
+        assertNull(ReaderEraseSession(directory).restore(1,"cancelled",listOf(b),image).single().originalGeometry)
+        session.invalidate(1)
+        assertFalse(session.commit(1,"late",listOf(b),image,epoch))
+        assertFalse(ReaderEraseSession(directory).hasGeometry(1))
+        assertTrue(session.commit(1,"new",listOf(b),image))
+        session.clear()
+        assertNotNull(ReaderEraseSession(directory).restore(1,"new",listOf(b),image).single().originalGeometry)
+        image.recycle()
+    }
+
+    @Test fun corruptPrivateEvidenceFallsBackWithoutLosingTranslation() {
+        val directory=temporary.newFolder();val image=source();val b=bubble()
+        ReaderEraseSession(directory).commit(1,"saved",listOf(b),image)
+        directory.resolve("1.bin").writeBytes(byteArrayOf(1,2,3))
+        val cold=ReaderEraseSession(directory)
+        val restored=cold.restore(1,"saved",listOf(b),image).single()
+        assertNull(restored.originalGeometry)
+        assertEquals("译文",restored.translatedText)
+        assertFalse(cold.hasGeometry(1))
+        image.recycle()
+    }
+
+    @Test fun closingReaderReleasesMemoryButAllowsAuthorizedChapterToFinish() {
+        val directory=temporary.newFolder();val image=source();val b=bubble()
+        val session=ReaderEraseSession(directory)
+        val epoch=session.begin(1)
+        assertTrue(session.commit(1,"ocr-only",listOf(b.copy(translatedText="")),image,epoch))
+        session.clear() // Reader closes; chapter translation still owns this epoch.
+        assertTrue("Reader close must not revoke ongoing background chapter work",
+            session.commit(1,"final-translation",listOf(b),image,epoch))
+        val cold=ReaderEraseSession(directory)
+        assertNotNull(cold.restore(1,"final-translation",listOf(b),image).single().originalGeometry)
+        assertNull(cold.restore(1,"ocr-only",listOf(b),image).single().originalGeometry)
+        image.recycle()
+    }
+
+    @Test fun validFormatCoordinateCorruptionCannotAuthorizeErasure() {
+        val directory=temporary.newFolder();val image=source();val b=bubble()
+        ReaderEraseSession(directory).commit(1,"saved",listOf(b),image)
+        val file=directory.resolve("1.bin");val bytes=file.readBytes()
+        // Change a finite coordinate from 3f to 3.25f, keeping format, hashes and geometry valid.
+        val coordinate=java.nio.ByteBuffer.allocate(4).putFloat(3f).array()
+        val offset=(0..bytes.size-4).first { i -> coordinate.indices.all { bytes[i+it]==coordinate[it] } }
+        bytes[offset+1]=0x50.toByte()
+        file.writeBytes(bytes)
+        val restored=ReaderEraseSession(directory).restore(1,"saved",listOf(b),image).single()
+        assertNull("Even valid-format evidence must be covered by an integrity digest",restored.originalGeometry)
+        assertEquals("译文",restored.translatedText)
+        image.recycle()
+    }
+
+    @Test fun unavailableEvidenceDirectoryDoesNotDiscardSuccessfulTranslation() {
+        val directory=temporary.newFile();val image=source();val b=bubble()
+        val session=ReaderEraseSession(directory)
+        assertTrue(session.commit(1,"saved",listOf(b),image))
+        assertNotNull(session.restore(1,"saved",listOf(b),image).single().originalGeometry)
+        assertNull(ReaderEraseSession(directory).restore(1,"saved",listOf(b),image).single().originalGeometry)
+        assertEquals("译文",b.translatedText)
+        image.recycle()
+    }
+
+    @Test fun controllerShutdownRejectsLateChapterCommitWithoutDeletingSavedPage() {
+        val directory=temporary.newFolder();val image=source();val b=bubble()
+        val session=ReaderEraseSession(directory);val epoch=session.begin(1)
+        assertTrue(session.commit(1,"saved",listOf(b),image,epoch))
+        session.revokeAll()
+        assertFalse(session.commit(1,"late",listOf(b),image,epoch))
+        assertNotNull(ReaderEraseSession(directory).restore(1,"saved",listOf(b),image).single().originalGeometry)
+        image.recycle()
     }
 }

@@ -144,6 +144,13 @@ class BubbleCompositionTest {
         assertTrue("Do not shrink the user's font or stack translations",result.all { it==null })
     }
 
+    @Test fun blockedCandidateFallsBackToTheMeasuredAnchorWithoutIntersectingIt() {
+        val anchors=listOf(Rect(30,40,80,100),Rect(100,40,150,100))
+        val result=BubbleLayoutAllocation.choose(anchors,listOf(listOf(Rect(70,10,155,130)),emptyList()))
+        assertEquals("A rejected candidate must not squeeze the original 50px frame into a 10px strip",anchors[0],result[0])
+        assertEquals(anchors[1],result[1])
+    }
+
     @Test fun refusedOverlappingLayoutsKeepEveryTranslationInSeparateVisibleCovers() {
         val desired=listOf(Rect(20,20,100,100),Rect(70,20,150,100),Rect(180,20,230,90))
         val placed=TranslationCover.place(desired,listOf(true,true,false),desired,300,260)

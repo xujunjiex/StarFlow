@@ -5,7 +5,7 @@ import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.hypot
 
-/** Runtime only. No Android mutable Point/Rect and no cache serialization. */
+/** Immutable OCR evidence. No Android mutable Point/Rect and no Room/JSON cache fields. */
 class SourceTextMember(val id: Int, points: List<Float>, val fontSize: Float, val direction: TextDirection) {
     val points: List<Float> = Collections.unmodifiableList(points.toList())
     val isReliable: Boolean get() {

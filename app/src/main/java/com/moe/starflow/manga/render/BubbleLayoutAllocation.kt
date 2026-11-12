@@ -11,9 +11,10 @@ internal object BubbleLayoutAllocation {
             return unowned.any { Rect.intersects(area,it) } || anchors.indices.any { j -> i!=j &&
                 (Rect.intersects(area,reservations[j]) || Rect.intersects(area,occupied(j,anchors[j]))) }
         }
-        fun local(i:Int):Rect? = if(ranked[i].isEmpty()) Rect(anchors[i]) else
-            ranked[i].firstNotNullOfOrNull { candidate -> Rect(candidate).takeIf { it.intersect(anchors[i]) && !it.isEmpty } }
-        val result=anchors.indices.map { i ->
+        // Candidates have already been measured by the renderer. Intersecting them afterwards
+        // invalidates that font measurement and can turn a readable paragraph into a thin strip.
+        fun local(i:Int):Rect = Rect(anchors[i])
+        val result:MutableList<Rect?> = anchors.indices.map { i ->
             ranked[i].firstOrNull { candidate -> !blocked(i,candidate) }
                 ?.let(::Rect) ?: local(i)
         }.toMutableList()

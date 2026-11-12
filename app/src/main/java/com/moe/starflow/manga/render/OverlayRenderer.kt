@@ -510,16 +510,15 @@ object OverlayRenderer {
                 if(item.direction==TextDirection.HORIZONTAL) HORIZONTAL_SEPARATOR else VERTICAL_SEPARATOR) else item.displayTexts[0]
             fun layout(item:DrawItem,rect:Rect)=LayoutEngine.plan(textMeasurer,text(item),Box.from(rect),item.direction,
                 item.fitFontSize,autoFit,align,trackingRatio,leadingRatio,LayoutEngine.MIN_PADDING_DP*density)
-            val anchors=sorted.map { item ->
-                if(!autoFit || item.merged) item.drawRect else effectiveRegions[item.sourceIndices.single()].rect
-            }
-            val ranked=sorted.map { item ->
+            val anchors=sorted.map { Rect(it.drawRect) }
+            val ranked=sorted.mapIndexed { i,item ->
                 if(!autoFit || item.merged || kotlin.math.abs(item.angle)>.5f || item.sourceIndices.size!=1) emptyList()
                 else {
                     val entry=plan?.entries?.get(item.sourceIndices.single())
                     val candidates=if(entry?.accepted==true && !entry.unframed) entry.layoutCandidates else emptyList()
+                    val baseline=layout(item,anchors[i])
                     candidates.map { Rect(it.left,it.top,it.right,it.bottom) }.map { it to layout(item,it) }
-                        .filter { !it.second.isEmpty && it.second.fontSize>=8f }
+                        .filter { !it.second.isEmpty && it.second.fontSize>=maxOf(8f,baseline.fontSize) }
                         .sortedWith(compareByDescending<Pair<Rect,TextLayout>> { it.second.fontSize }.thenByDescending { it.first.width()*it.first.height() })
                         .map { it.first }
                 }

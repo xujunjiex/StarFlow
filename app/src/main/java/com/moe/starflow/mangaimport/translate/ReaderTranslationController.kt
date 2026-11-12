@@ -748,7 +748,7 @@ class ReaderTranslationController(
     }
 
     fun shutdownAll() {
-        eraseSession.clear()
+        eraseSession.revokeAll()
         superResolution.stopPageWork()
         closed = true
         picTranslator?.release()
@@ -1932,6 +1932,7 @@ class ReaderTranslationController(
             return@withContext false
         }
         rows.update { it - pageIndex }
+        eraseSession.invalidate(pageIndex)
         evictPageCaches(pageIndex)
         version.value += 1
         withContext(Dispatchers.Main) { onVisual() }
@@ -1952,7 +1953,7 @@ class ReaderTranslationController(
             return@withContext 0
         }
         rows.update { it.filterKeys { page -> page !in from..to } }
-        affected.keys.forEach { evictPageCaches(it) }
+        affected.keys.forEach { eraseSession.invalidate(it);evictPageCaches(it) }
         version.value += 1
         withContext(Dispatchers.Main) { onVisual() }
         affected.size
@@ -2780,7 +2781,7 @@ class ReaderTranslationController(
     /** 阅读器侧上下文历史（分批的批次间上下文用；阅读器按页翻译，正常不跨页复用）。 */
     private val readerContextHistory = LinkedList<Pair<String, String>>()
     private val readerTextCache = RegionCacheManager()
-    private val eraseSession = ReaderEraseSession()
+    private val eraseSession = ReaderEraseSession(ReaderEraseGeometryStore.directory(context,mangaKey))
 
     /**
      * 一次翻译（管线路线 + 普通路线）的产物：气泡 + 缓存统计。

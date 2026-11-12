@@ -9,6 +9,8 @@ import com.moe.starflow.manga.types.*
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
+import org.junit.Rule
+import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
@@ -16,6 +18,7 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(shadows=[RecordingCanvasFixture::class])
 class EnhancedEraseRenderTest {
+    @get:Rule val temporary=TemporaryFolder()
     @Before fun resetCanvasRecording() {
         RecordingCanvasFixture.texts.clear()
         RecordingCanvasFixture.textPaints.clear()
@@ -134,6 +137,52 @@ class EnhancedEraseRenderTest {
             assertTrue(log,log.contains("committed=1") && log.contains("covered=0"))
             assertCoverAt(80,89,0xc8000000.toInt())
             assertTrue(RecordingCanvasFixture.textPaints.all { it.color==Color.WHITE })
+            result.recycle()
+        }
+        source.recycle()
+    }
+
+    @Test fun narrowCertifiedCandidateMustNotShrinkAnOtherwiseReadableTranslation() {
+        val source=image()
+        val geometry=OcrSourceGeometry.fromBoxes(180,180,listOf(floatArrayOf(55f,40f,130f,40f,130f,140f,55f,140f))).group(0,listOf(0))
+        val b=bubble().copy(rect=Rect(55,40,130,140),translatedText="夏帆酱，你怎么看？",originalGeometry=geometry)
+        val baseline=OverlayRenderer.renderOverlay(source,listOf(b),mergeOverlap=true)
+        val originalSize=RecordingCanvasFixture.textPaints.first().textSize
+        baseline.recycle()
+        val plan=ErasePagePlanner.plan(180,180,listOf(b),{ roi ->
+            IntArray(roi.area).also { source.getPixels(it,0,roi.width,roi.left,roi.top,roi.width,roi.height) }
+        })
+        assertTrue(plan.entries.single().reason.name,plan.entries.single().accepted)
+        val narrow=plan.copy(entries=listOf(plan.entries.single().copy(layoutCandidates=listOf(BoundaryRoi(70,35,85,145)))))
+        // Reuse a real accepted plan and supply the troublesome certified narrow strip.
+        val key="${geometry.source.frameId}:${geometry.groupId}:${geometry.memberIds}:true|${ErasePlanCache.POLICY_VERSION}"
+        ErasePlanCache.put(key,narrow)
+        for(eraser in listOf(SolidFillEraser(),OtsuMaskEraser())) {
+            resetCanvasRecording()
+            val result=OverlayRenderer.renderOverlay(source,listOf(b),mergeOverlap=true,eraser=eraser,eraseContext=EraseRenderContext(source))
+            assertTrue("Boundary layout must not reduce readable $originalSize text to ${RecordingCanvasFixture.textPaints.first().textSize}",
+                RecordingCanvasFixture.textPaints.all { it.textSize>=originalSize-.01f })
+            assertEquals(b.translatedText,RecordingCanvasFixture.texts.joinToString(""))
+            result.recycle()
+        }
+        source.recycle()
+    }
+
+    @Test fun reopeningPersistedPageStillErasesInBothModesWithoutRerecognition() {
+        val source=image();val b=bubble();val directory=temporary.newFolder()
+        val payload=com.moe.starflow.mangaimport.translate.PageTranslationCodec.bubbleRects(listOf(b))
+        val session=com.moe.starflow.mangaimport.translate.ReaderEraseSession(directory)
+        assertTrue(session.commit(1,payload,listOf(b),source))
+        session.clear()
+        val restored=com.moe.starflow.mangaimport.translate.ReaderEraseSession(directory)
+            .restore(1,payload,listOf(b.copy(originalGeometry=null)),source)
+        for(eraser in listOf(SolidFillEraser(),OtsuMaskEraser())) {
+            val result=OverlayRenderer.renderOverlay(source,restored,bgColor=Color.TRANSPARENT,
+                eraser=eraser,eraseContext=EraseRenderContext(source))
+            val log=org.robolectric.shadows.ShadowLog.getLogsForTag("MangaErase").last().msg
+            assertTrue(log,log.contains("committed=1"))
+            assertEquals("Restored evidence must remove ink, independently of overlay background",Color.WHITE,result.getPixel(77,100))
+            assertEquals(Color.BLACK,source.getPixel(77,100))
             result.recycle()
         }
         source.recycle()
