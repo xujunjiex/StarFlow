@@ -208,13 +208,50 @@ internal object BubbleBoundaryAnalyzer {
         }
         val radius = ceil(group.fontSize * BoundaryPolicy.BOUNDARY_RADIUS_FONT_FACTOR).toInt()
             .coerceIn(BoundaryPolicy.MIN_BOUNDARY_RADIUS, BoundaryPolicy.MAX_BOUNDARY_RADIUS)
-        val geometryEligible = members.indices.filter { coverages[it] >= BoundaryPolicy.MIN_TEXT_COVERAGE }
+        val geometryEligible = members.indices.filter { index ->
+            if(coverages[index]>=BoundaryPolicy.MIN_TEXT_COVERAGE)true else {
+                // A rectangular DET margin can cross a curved contour while every glyph is
+                // inside. Require an internal member center AND actual enclosed ink instead
+                // of allowing empty rectangle corners to veto the region. The full original
+                // quad's external ink is still checked below; no mask is clipped to pass.
+                val p=group.members[index].points
+                val cx=floor((p[0]+p[2]+p[4]+p[6])/4f).toInt()-roi.left
+                val cy=floor((p[1]+p[3]+p[5]+p[7])/4f).toInt()-roi.top
+                cx in 0 until w && cy in 0 until h && inside[cy*w+cx].toInt()!=0 &&
+                    members[index].full.withIndex().any { (j,i) ->
+                        if(j%4096==0)check()
+                        inside[i].toInt()!=0 && distance(pixels[i],background)>=BoundaryPolicy.STRONG_EDGE
+                    }
+            }
+        }
+        // The alternative proof may exempt real contour ink, never an isolated outside
+        // character merely close to it. Trace only exterior foreground connected to the
+        // actual internal contour; reuse the page-owned queue and honor cancellation.
+        val contourInk=if(geometryEligible.any { coverages[it]<BoundaryPolicy.MIN_TEXT_COVERAGE })ByteArray(n).also { mask ->
+            var front=0;var end=0
+            fun push(i:Int) {
+                if(mask[i].toInt()==0 && inside[i].toInt()==0 && distance(pixels[i],background)>BoundaryPolicy.COLOR_DISTANCE) {
+                    mask[i]=1;queue[end++]=i
+                }
+            }
+            for(y in 1 until h-1) { check(); for(x in 1 until w-1) {
+                val i=y*w+x
+                if(inside[i].toInt()==0 && (inside[i-1].toInt()!=0 || inside[i+1].toInt()!=0 ||
+                    inside[i-w].toInt()!=0 || inside[i+w].toInt()!=0))push(i)
+            } }
+            while(front<end) {
+                if(front%4096==0)check()
+                val i=queue[front++];val x=i%w;val y=i/w
+                for(yy in max(0,y-1)..min(h-1,y+1))for(xx in max(0,x-1)..min(w-1,x+1))push(yy*w+xx)
+            }
+        } else null
         val eligible = geometryEligible.filter { index ->
             // Removing recognition whitespace must not hide actual ink outside the region's
             // protected outline. Check the original quad, including every excluded margin.
             members[index].full.withIndex().none { (j, i) ->
                 if (j % 4096 == 0) check()
                 if (inside[i].toInt() != 0 || distance(pixels[i],background) <= BoundaryPolicy.COLOR_DISTANCE) false
+                else if(coverages[index]<BoundaryPolicy.MIN_TEXT_COVERAGE && contourInk?.get(i)?.toInt()!=1)true
                 else {
                     val x=i%w; val y=i/w
                     var protected=false

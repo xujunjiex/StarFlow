@@ -16,7 +16,7 @@ import org.robolectric.RobolectricTestRunner
 @RunWith(RobolectricTestRunner::class)
 @org.robolectric.annotation.Config(shadows=[RecordingCanvasFixture::class])
 class BubbleCompositionTest {
-    @Test fun refusedOutsideTranslationMovesAfterCertifiedParagraphAllocation() {
+    @Test fun refusedOutsideTranslationReservesItsSourceFrameDuringCertifiedAllocation() {
         val anchors=listOf(Rect(789,66,837,223),Rect(770,40,1120,240))
         val reservations=listOf(Rect(789,66,837,223),Rect(833,54,1119,213))
         val candidates=BubbleLayoutAllocation.localCandidates(listOf(Rect(780,77,862,213)),
@@ -29,7 +29,7 @@ class BubbleCompositionTest {
             listOf(candidates,emptyList()),reservations,
             deferred=setOf(1))
         assertEquals(Rect(780,77,833,213),selected[0])
-        assertNull("Rejected translation is placed by the visible-cover pass",selected[1])
+        assertNull("Rejected translation uses its local fallback after certified allocation",selected[1])
     }
     @Test fun candidateObstacleClippingHappensBeforeFontMeasurementAndStaysWithItsOwner() {
         val candidates=BubbleLayoutAllocation.localCandidates(listOf(Rect(760,45,862,240)),
@@ -171,26 +171,6 @@ class BubbleCompositionTest {
         val result=BubbleLayoutAllocation.choose(anchors,listOf(listOf(Rect(70,10,155,130)),emptyList()))
         assertEquals("A rejected candidate must not squeeze the original 50px frame into a 10px strip",anchors[0],result[0])
         assertEquals(anchors[1],result[1])
-    }
-
-    @Test fun refusedOverlappingLayoutsKeepEveryTranslationInSeparateVisibleCovers() {
-        val desired=listOf(Rect(20,20,100,100),Rect(70,20,150,100),Rect(180,20,230,90))
-        val placed=TranslationCover.place(desired,listOf(true,true,false),desired,300,260)
-        assertEquals(3,placed.size)
-        assertEquals(desired[2],placed[2])
-        placed.forEachIndexed { i,r ->
-            assertEquals("Moving fallback must preserve manual font capacity",desired[i].width(),r.width())
-            assertEquals(desired[i].height(),r.height())
-            assertTrue(Rect(0,0,300,260).contains(r))
-            placed.indices.filter { it!=i }.forEach { j -> assertFalse("Fallback text must not collide",Rect.intersects(r,placed[j])) }
-        }
-    }
-
-    @Test fun twoMovableCoversCanReleaseEachOthersOldPositions() {
-        val desired=listOf(Rect(25,10,65,90),Rect(35,10,75,90))
-        val placed=TranslationCover.place(desired,listOf(true,true),listOf(Rect(42,48,48,52),Rect(52,48,58,52)),100,100)
-        assertFalse("A feasible packing must not get stuck reserving unplaced translations",Rect.intersects(placed[0],placed[1]))
-        placed.forEach { assertEquals(40,it.width());assertEquals(80,it.height());assertTrue(Rect(0,0,100,100).contains(it)) }
     }
 
     @Test fun rotatedPlacementsCannotOverlapAfterAllocation() {

@@ -5,6 +5,30 @@ import org.junit.Test
 import java.util.concurrent.CancellationException
 
 class BubbleBoundaryAnalyzerTest {
+    @Test fun tightEllipseRecognitionWhitespaceMayCrossContourWhileAllGlyphsStayInside() {
+        val f=BoundaryFixture(240,220)
+        f.box(0,0,f.w,f.h,f.background)
+        for(y in 15..205)for(x in 30..210) {
+            val d=(x-120)*(x-120)/8100.0+(y-110)*(y-110)/9025.0
+            if(d<=1.0)f.pixels[y*f.w+x]=if(d>.92)f.ink else f.background
+        }
+        for(y in 45..175 step 20)f.box(114,y,126,y+9,f.ink)
+        val original=f.quad(44f,0f,196f,220f)
+        val result=f.analyze(f.group(members=listOf(original),font=48f)).results.single()
+        assertNotEquals("OCR whitespace is not text outside: ${result.reason}/${result.metrics}",BoundaryConfidence.LOW,result.confidence)
+        assertTrue("Measured rectangle coverage must remain visible, not forged",result.metrics.textCoverage<.95f)
+        assertArrayEquals(original.points,result.group.members.single().points,0f)
+    }
+    @Test fun lowRectangleCoverageCannotIgnoreDetachedInkJustOutsideTheOutline() {
+        val f=BoundaryFixture(220,190)
+        f.box(0,0,f.w,f.h,f.background)
+        f.bubble(80,25,120,165,border=2)
+        f.box(97,65,104,125,f.ink)
+        f.box(76,80,78,90,f.ink)
+        val result=f.analyze(f.group(members=listOf(f.quad(74f,50f,126f,150f)),font=52f)).results.single()
+        assertEquals("Detached original ink is not the bubble's protected outline",BoundaryConfidence.LOW,result.confidence)
+        assertNull(result.interior)
+    }
     @Test fun antialiasedSinglePixelHalftoneStillCountsAsInternalTexture() {
         val f=BoundaryFixture()
         f.box(0,0,f.w,f.h,f.background); f.bubble()

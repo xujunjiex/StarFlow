@@ -510,11 +510,15 @@ object OverlayRenderer {
                 if(item.direction==TextDirection.HORIZONTAL) HORIZONTAL_SEPARATOR else VERTICAL_SEPARATOR) else item.displayTexts[0]
             fun layout(item:DrawItem,rect:Rect)=LayoutEngine.plan(textMeasurer,text(item),Box.from(rect),item.direction,
                 item.fitFontSize,autoFit,align,trackingRatio,leadingRatio,LayoutEngine.MIN_PADDING_DP*density)
-            val anchors=sorted.map { Rect(it.drawRect) }
             val visible=sorted.flatMap { it.sourceIndices }.toSet()
             val reservations=sorted.map { item ->
                 val rects=item.sourceIndices.map { effectiveRegions[it].rect }
                 Rect(rects.minOf { it.left },rects.minOf { it.top },rects.maxOf { it.right },rects.maxOf { it.bottom })
+            }
+            // Rejected automatic erasure keeps the original paragraph frame. Expanding it
+            // and then searching other panels for space breaks the source/translation link.
+            val anchors=sorted.mapIndexed { i,item ->
+                Rect(if(autoFit && item.sourceIndices.any { plan?.entries?.get(it)?.accepted!=true }) reservations[i] else item.drawRect)
             }
             val unowned=effectiveRegions.indices.filter { it !in visible }.map { effectiveRegions[it].rect }
             val deferred=sorted.indices.filter { i -> sorted[i].sourceIndices.any { plan?.entries?.get(it)?.accepted!=true } }.toSet()
@@ -584,13 +588,11 @@ object OverlayRenderer {
             staged.forEach { (_,patches) -> patches.forEach { EraseTargetMapping.commit(result,it,check) } }
             val fallback=sorted.map { item -> item.sourceIndices.any { states[it]==EraseDisplayState.NOT_ERASED } }
             val desired=sorted.mapIndexed { i,item -> BubbleLayoutAllocation.rotatedBounds(plannedRects[i],item.angle,item.centerX,item.centerY) }
-            val placed=TranslationCover.place(desired,fallback,reservations,g.spaceW,g.spaceH,
-                effectiveRegions.indices.filter { it !in visible }.map { effectiveRegions[it].rect },check)
             LogCollector.d("MangaErase","mode=$mode regions=${effectiveRegions.size} " +
                 "geometry=${effectiveRegions.count { it.originalGeometry!=null }} accepted=${plan?.entries?.count { it.accepted } ?: 0} " +
                 "committed=${states.count { it!=EraseDisplayState.NOT_ERASED }} transactions=${staged.size}/${transactions.size} " +
                 "covered=${visible.count { states[it]==EraseDisplayState.NOT_ERASED }} " +
-                "coverCollisions=${placed.indices.sumOf { i -> (i+1 until placed.size).count { j -> Rect.intersects(placed[i],placed[j]) } }} " +
+                "coverCollisions=${desired.indices.sumOf { i -> (i+1 until desired.size).count { j -> Rect.intersects(desired[i],desired[j]) } }} " +
                 "plan=${plan?.entries?.groupingBy { it.reason.name }?.eachCount() ?: emptyMap<String,Int>()} refused=$transactionRefusals refusedGroups=$refusedGroups " +
                 "pixels=${plan?.boundaryPage?.analyzedPixels ?: 0}")
             // Processed base -> all readability backgrounds -> all text. No original is reblitted.
@@ -608,7 +610,6 @@ object OverlayRenderer {
                         rect.right.toFloat(),rect.bottom.toFloat(),Path.Direction.CW) }
                     val transform=Matrix().apply {
                         if(kotlin.math.abs(item.angle)>.5f)setRotate(item.angle,item.centerX,item.centerY)
-                        postTranslate((placed[i].left-desired[i].left).toFloat(),(placed[i].top-desired[i].top).toFloat())
                     }
                     background.addPath(layoutBackground,transform)
                 }
@@ -616,7 +617,6 @@ object OverlayRenderer {
             canvas.drawPath(background,bgPaint)
             sorted.forEachIndexed { i,item ->
                 check();canvas.save()
-                canvas.translate((placed[i].left-desired[i].left).toFloat(),(placed[i].top-desired[i].top).toFloat())
                 if(kotlin.math.abs(item.angle)>.5f)canvas.rotate(item.angle,item.centerX,item.centerY)
                 canvas.clipRect(plannedRects[i])
                 VerticalTextRenderer.draw(canvas,layouts[i],textColor,fontTypeface)

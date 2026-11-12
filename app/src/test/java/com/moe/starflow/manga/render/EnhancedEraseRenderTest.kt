@@ -23,6 +23,7 @@ class EnhancedEraseRenderTest {
         RecordingCanvasFixture.texts.clear()
         RecordingCanvasFixture.textPaints.clear()
         RecordingCanvasFixture.textPositions.clear()
+        RecordingCanvasFixture.translations.clear()
         RecordingCanvasFixture.operations.clear()
         RecordingCanvasFixture.backgrounds.clear()
     }
@@ -180,6 +181,33 @@ class EnhancedEraseRenderTest {
             assertArrayEquals(before,pixels(source))
             source.recycle()
         }
+    }
+    @Test fun rejectedAutomaticTranslationKeepsItsSourceFrameWithoutExtraExpansion() {
+        val source=image();val original=bubble().copy(originalGeometry=null,translatedText="完整的长篇测试译文")
+        val result=OverlayRenderer.renderOverlay(source,listOf(original),mergeOverlap=false,autoFit=true,
+            bgColor=Color.WHITE,eraser=SolidFillEraser())
+        assertTrue(RecordingCanvasFixture.texts.isNotEmpty())
+        assertTrue("Failed erase must not enlarge a local fallback over adjacent source text",
+            RecordingCanvasFixture.backgrounds.none { it.covers(original.rect.left-1,original.rect.centerY()) })
+        assertCoverAt(original.rect.centerX(),original.rect.centerY(),Color.WHITE)
+        result.recycle();source.recycle()
+    }
+
+    @Test fun overlappingRejectedTranslationsStayAtTheirSourceInsteadOfMovingToPageWhitespace() {
+        val source=image()
+        val regions=listOf(bubble().copy(rect=Rect(30,30,80,90),translatedText="甲",originalGeometry=null),
+            bubble().copy(rect=Rect(60,40,110,100),translatedText="乙",originalGeometry=null))
+        for(eraser in listOf(SolidFillEraser(),OtsuMaskEraser())) {
+            resetCanvasRecording()
+            val result=OverlayRenderer.renderOverlay(source,regions,mergeOverlap=false,autoFit=true,
+                bgColor=0x80ffffff.toInt(),eraser=eraser)
+            assertEquals("Every translation must stay visible","甲乙",RecordingCanvasFixture.texts.joinToString(""))
+            assertEquals(regions.size,RecordingCanvasFixture.translations.size)
+            assertTrue("Fallback cannot shift a paragraph into an unrelated panel",
+                RecordingCanvasFixture.translations.all { it.first==0f && it.second==0f })
+            result.recycle()
+        }
+        source.recycle()
     }
 
     @Test fun fallbackPreservesConfiguredColorAndAlphaInBothEraseModes() {

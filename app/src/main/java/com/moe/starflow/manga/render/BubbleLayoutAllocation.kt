@@ -4,7 +4,7 @@ import android.graphics.Rect
 
 /** Source-space placements for one composition; no bitmap or session resources are retained. */
 internal object BubbleLayoutAllocation {
-    /** Retain every original reservation; refused translations move in the later cover pass. */
+    /** Retain original reservations, including translations deferred to their local fallback. */
     fun obstaclesFor(index:Int,anchors:List<Rect>,reservations:List<Rect>,unowned:List<Rect>,deferred:Set<Int>):List<Rect> =
         unowned+anchors.indices.filter { it!=index }.flatMap {
             if(it in deferred)listOf(reservations[it]) else listOf(reservations[it],anchors[it])
