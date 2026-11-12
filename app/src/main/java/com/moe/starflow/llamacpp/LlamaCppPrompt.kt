@@ -22,10 +22,10 @@ object LlamaCppPrompt {
      * 在调用时换成短模板；用户自己改过的提示词一律不动，保留完整长模板。
      */
     fun translationTemplate(template: String): String =
-        if (template == LlamaCppParams.DEFAULT_PROMPT ||
-            template == LlamaCppParams.PREVIOUS_DEFAULT_PROMPT
+        if (template == LlamaCppParams.VERBOSE_DEFAULT_PROMPT ||
+            template == LlamaCppParams.VERBOSE_DEFAULT_PROMPT_V2
         ) {
-            LlamaCppParams.LEGACY_DEFAULT_PROMPT
+            LlamaCppParams.DEFAULT_PROMPT
         } else {
             template
         }
