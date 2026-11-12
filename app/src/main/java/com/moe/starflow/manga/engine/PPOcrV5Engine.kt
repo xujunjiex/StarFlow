@@ -565,7 +565,9 @@ object PPOcrV5Engine {
         val keptScores: List<Float>,
         val discardedBoxes: List<FloatArray>,
         val discardedScores: List<Float>,
-        val discardedReasons: List<String>
+        val discardedReasons: List<String>,
+        /** Same DET run before REC/page-size filtering; debug proposals are separate. */
+        val sourceMembers: List<FloatArray> = keptBoxes
     )
 
 
@@ -628,7 +630,7 @@ object PPOcrV5Engine {
         val (boxes, detTime) = if (useDet && detSession != null) {
             val dt = System.currentTimeMillis()
             val det = PpRegionSizeFilter.filterPage(runDet(bitmap) { debug ->
-                detectedMembers=debug.keptBoxes+debug.discardedBoxes
+                detectedMembers=debug.sourceMembers
                 val selection = PpRegionSizeFilter.selectPage(debug.keptBoxes, mangaSizeFilter, TAG)
                 onDetection?.invoke(debug.copy(
                     keptBoxes = selection.keptIndices.map { debug.keptBoxes[it] },
@@ -895,7 +897,7 @@ object PPOcrV5Engine {
         if (!isInitialized) throw IllegalStateException("PPOcrV5Engine 未初始化")
         refreshParams(context)
         val boxes = PpRegionSizeFilter.filterPage(runDet(bitmap,captureRoster?.let { capture ->
-            { debug -> capture(debug.keptBoxes+debug.discardedBoxes) }
+            { debug -> capture(debug.sourceMembers) }
         }), mangaSizeFilter, TAG)
         LogCollector.d(TAG, "runDetForBoxes: ${boxes.size} 个文字行")
         return boxes
@@ -1033,7 +1035,11 @@ object PPOcrV5Engine {
         }
 
         // 5. 过滤保留的
+        // Only candidates that passed the DET probability/unclip gates are OCR members.
+        // Keep later size rejects as veto evidence, without promoting weak debug proposals.
+        val sizeRejectedMembers = mutableListOf<FloatArray>()
         val filtered = PPOcrDetGeometry.filterDetRes(keptBoxes, keptScores, srcH, srcW, DET_MIN_SIZE, largeBoxEnabled, largeBoxRatio) { box,score,reason ->
+            sizeRejectedMembers.add(box)
             discBoxes.add(box);discScores.add(score);discReasons.add(reason)
         }
 
@@ -1045,7 +1051,7 @@ object PPOcrV5Engine {
 
         return DebugDetResult(
             filtered.boxes, filtered.scores,
-            discBoxes, discScores, discReasons
+            discBoxes, discScores, discReasons, filtered.boxes + sizeRejectedMembers
         )
     }
 

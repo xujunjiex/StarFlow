@@ -2530,7 +2530,7 @@ class MangaFloatingService : LifecycleService() {
                         val (mergedRegions, contentDiscarded) = PPOcrPostProcessing.filterMergedRegions(allMerged)
                         LogCollector.d(TAG, "PP-OCRv6 Debug: merged=${allMerged.size}, 内容丢弃=${contentDiscarded.size}, 输出=${mergedRegions.size}")
                         if (prefs.getBoolean(BubbleBoundaryDebugOverlay.KEY_ENABLED, false)) {
-                            showBubbleBoundaryDebug(bitmap, mergedRegions, DetEngine.PP_OCR_V6, debugDet.keptBoxes+debugDet.discardedBoxes)
+                            showBubbleBoundaryDebug(bitmap, mergedRegions, DetEngine.PP_OCR_V6, ocrResult.originalGeometries.firstNotNullOfOrNull { it?.source })
                         } else showPPOcrV6DebugView(bitmap, ocrResult, mergedRegions, debugDet)
                     }
                     DetEngine.PP_OCR_V5 -> {
@@ -2624,7 +2624,7 @@ class MangaFloatingService : LifecycleService() {
                                 LogCollector.d(TAG, "PP-OCRv5 CONTENT_DISCARD: $reason [${r.left},${r.top},${r.right},${r.bottom}] \"${text.take(20)}\"")
                             }
                             if (prefs.getBoolean(BubbleBoundaryDebugOverlay.KEY_ENABLED, false)) {
-                                showBubbleBoundaryDebug(bitmap, mergedRegions, DetEngine.PP_OCR_V5, debugDet.keptBoxes+debugDet.discardedBoxes)
+                                showBubbleBoundaryDebug(bitmap, mergedRegions, DetEngine.PP_OCR_V5, ocrResult.originalGeometries.firstNotNullOfOrNull { it?.source })
                             } else showPPOcrV5DebugView(bitmap, ocrResult, mergedRegions, debugDet)
                         } else {
                             LogCollector.w(TAG, "PP-OCRv5 Debug Mode: 不支持的语言 ${config.sourceLang}")
@@ -4165,7 +4165,7 @@ class MangaFloatingService : LifecycleService() {
         boundaryDebugSession = null
     }
 
-    private suspend fun showBubbleBoundaryDebug(bitmap: Bitmap, mergedRegions: List<TextRegionGroup>, engine: DetEngine, roster: List<FloatArray>) {
+    private suspend fun showBubbleBoundaryDebug(bitmap: Bitmap, mergedRegions: List<TextRegionGroup>, engine: DetEngine, geometry: OcrSourceGeometry?) {
         // Clear existing windows before creating this session. Its first publication must not invalidate itself.
         dismissResultOverlay()
         val frame = boundaryDebugGeneration.get()
@@ -4196,14 +4196,9 @@ class MangaFloatingService : LifecycleService() {
                         IntArray(roi.area).also { source.getPixels(it, 0, roi.width, roi.left, roi.top, roi.width, roi.height) }
                     }, ::check)
                     page = result
-                    val geometry=OcrSourceGeometry.fromBoxes(source.width,source.height,roster)
-                    val debugRegions=mergedRegions.mapIndexed { index,group ->
-                        val ids=group.members.map { member ->
-                            val points=FloatArray(8) { j -> if(j%2==0)member.quad.pts[j/2].x else member.quad.pts[j/2].y }
-                            roster.indices.filter { roster[it].contentEquals(points) }.singleOrNull()
-                        }
+                    val debugRegions=mergedRegions.map { group ->
                         TranslatedBubble(group.rect,group.texts.joinToString(""),"debug",Color.WHITE,group.fontSize,group.direction,
-                            originalGeometry=if(ids.any { it==null }) null else geometry.group(index,ids.filterNotNull()))
+                            originalGeometry=geometry?.let { group.originalGeometryFrom(it) })
                     }
                     val plan=com.moe.starflow.manga.render.erase.ErasePagePlanner.planFromBoundary(source.width,source.height,debugRegions,result,{ roi ->
                         IntArray(roi.area).also { source.getPixels(it,0,roi.width,roi.left,roi.top,roi.width,roi.height) }

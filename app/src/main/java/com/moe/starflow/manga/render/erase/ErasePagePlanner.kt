@@ -55,7 +55,7 @@ internal data class ErasePagePlan(val sourceWidth: Int, val sourceHeight: Int,
 
 /** Pure analysis/fill. The caller owns source reads, cancellation, target mapping and atomic commit. */
 internal object ErasePagePlanner {
-    const val POLICY_VERSION = "erase-v1-bw-roster"
+    const val POLICY_VERSION = "erase-v2-bw-det-members"
     fun plan(width: Int, height: Int, regions: List<TranslatedBubble>, read: (BoundaryRoi) -> IntArray,
              check: () -> Unit = {}, allowUnframed: Boolean = false): ErasePagePlan {
         val groups = regions.mapIndexedNotNull { i, r -> boundaryGroup(i,r.originalGeometry) }

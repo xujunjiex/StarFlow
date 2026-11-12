@@ -83,10 +83,29 @@ class EnhancedEraseRenderTest {
 
     @Test fun productionRenderingActuallyRemovesOriginalInk() {
         val source=image();val before=pixels(source)
-        val result=OverlayRenderer.renderOverlay(source,listOf(bubble().copy(translatedText=".")),
-            eraser=SolidFillEraser(),eraseContext=EraseRenderContext(source),fontSize=8f,autoFit=false)
-        assertTrue((70..105).sumOf { y -> (75..83).count { x -> result.getPixel(x,y)==Color.WHITE } }>100)
+        for(eraser in listOf(SolidFillEraser(),OtsuMaskEraser())) for(automatic in listOf(false,true)) {
+            val result=OverlayRenderer.renderOverlay(source,listOf(bubble().copy(translatedText=".")),
+                bgColor=Color.TRANSPARENT,eraser=eraser,eraseContext=EraseRenderContext(source),fontSize=8f,autoFit=automatic)
+            assertTrue("${eraser.javaClass.simpleName} must remove original ink with no overlay background",
+                (70..105).sumOf { y -> (75..83).count { x -> result.getPixel(x,y)==Color.WHITE } }>100)
+            result.recycle()
+        }
         assertArrayEquals(before,pixels(source))
+    }
+
+    @Test fun untranslatedRealDetectionAndUnknownInkStillPreventErasure() {
+        for(includeInRoster in listOf(false,true)) {
+            val source=image()
+            for(y in 45..55) for(x in 115..122) source.setPixel(x,y,Color.BLACK)
+            val quads=mutableListOf(floatArrayOf(67f,63f,110f,63f,110f,115f,67f,115f))
+            if(includeInRoster)quads+=floatArrayOf(112f,42f,130f,42f,130f,58f,112f,58f)
+            val geometry=OcrSourceGeometry.fromBoxes(180,180,quads).group(0,listOf(0))
+            val result=OverlayRenderer.renderOverlay(source,listOf(bubble().copy(translatedText=".",originalGeometry=geometry)),
+                bgColor=Color.TRANSPARENT,fontSize=8f,autoFit=false,eraser=SolidFillEraser(),eraseContext=EraseRenderContext(source))
+            assertEquals("Untranslated ink must veto the transaction (in roster=$includeInRoster)",
+                Color.BLACK,result.getPixel(77,75))
+            result.recycle();source.recycle()
+        }
     }
 
     @Test fun ocrWhitespaceOverOutlineIsNotTextCrossingTheProtectionBand() {

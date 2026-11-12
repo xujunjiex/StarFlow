@@ -1,5 +1,7 @@
 package com.moe.starflow.manga.debug
 
+import com.moe.starflow.manga.types.originalGeometryFrom
+
 import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.Bitmap
@@ -8,7 +10,6 @@ import com.moe.starflow.manga.config.MangaModeConfig
 import com.moe.starflow.manga.engine.*
 import com.moe.starflow.manga.merge.PPOcrPostProcessing
 import com.moe.starflow.manga.render.erase.*
-import com.moe.starflow.manga.types.OcrSourceGeometry
 import com.moe.starflow.manga.types.TranslatedBubble
 import android.graphics.Color
 import com.moe.starflow.manga.render.erase.BubbleBoundaryAnalyzer
@@ -90,16 +91,11 @@ internal object MangaPageDebugRunner {
             render = { MangaDebugOverlays.renderPPOcrV5DebugWithMerge(source,ocr,merged,det,threshold) }
             discarded=Triple(det.discardedBoxes,det.discardedScores,det.discardedReasons)
         }
-        // Preserve all observed DET members, including REC/content rejects, to protect untranslated ink.
-        val roster = (if(v6) v6Det.keptBoxes else v5Det.keptBoxes) + discarded.first
-        val geometry = OcrSourceGeometry.fromBoxes(source.width,source.height,roster)
-        val debugRegions = merged.mapIndexed { index, group ->
-            val ids = group.members.map { member ->
-                val points=FloatArray(8) { j -> if(j%2==0) member.quad.pts[j/2].x else member.quad.pts[j/2].y }
-                roster.indices.filter { roster[it].contentEquals(points) }.singleOrNull()
-            }
+        // Reuse the production roster/IDs; weak debug proposals never become OCR members.
+        val geometry = ocr.originalGeometries.firstNotNullOfOrNull { it?.source }
+        val debugRegions = merged.map { group ->
             TranslatedBubble(group.rect,group.texts.joinToString(""),"debug",Color.WHITE,group.fontSize,group.direction,
-                originalGeometry=if(ids.any { it==null }) null else geometry.group(index,ids.filterNotNull()))
+                originalGeometry=geometry?.let { group.originalGeometryFrom(it) })
         }
         val plan = page?.let { ErasePagePlanner.planFromBoundary(source.width,source.height,debugRegions,it,{ roi ->
             IntArray(roi.area).also { pixels -> source.getPixels(pixels,0,roi.width,roi.left,roi.top,roi.width,roi.height) }

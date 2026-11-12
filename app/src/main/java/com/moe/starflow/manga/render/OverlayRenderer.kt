@@ -19,6 +19,7 @@ import com.moe.starflow.manga.types.*
 import com.moe.starflow.manga.types.TextDirection
 import com.moe.starflow.manga.types.TextAlign
 import com.moe.starflow.utils.CustomPreference
+import com.moe.starflow.utils.LogCollector
 
 private const val MAX_RENDER_SCALE = 2f
 
@@ -259,8 +260,8 @@ object OverlayRenderer {
         /**
          * 原文擦除器（**默认 null = 完全保持原行为**）。
          *
-         * 传入后，每个绘制单元在落笔前先尝试擦除：返回 `true` 就跳过"重铺原图 + 半透明白块"，
-         * 译文直接写在擦干净的底色上；返回 `false` 时按原样渲染，不替上层猜。
+         * 选择快速或精细填充；只有完整源图与真实 OCR 成员才允许生成擦除事务。
+         * 先提交获准文字 Mask，再绘制可读性背景和译文；拒绝的事务保留原字。
          */
         eraser: com.moe.starflow.manga.render.erase.BubbleEraser? = null,
         eraseContext: EraseRenderContext? = null,
@@ -402,6 +403,17 @@ object OverlayRenderer {
             eraseContext.source.width == g.spaceW && eraseContext.source.height == g.spaceH &&
             effectiveRegions.any { it.originalGeometry != null }
         if (!production) {
+        if(eraser!=null) {
+            val reason=when {
+                useOriginalText -> "ORIGINAL_MODE"
+                eraseContext==null -> "CONTEXT_MISSING"
+                !eraseContext.complete -> "PARTIAL_RESULT"
+                eraseContext.source.width!=g.spaceW || eraseContext.source.height!=g.spaceH -> "SOURCE_SIZE_MISMATCH"
+                else -> "MISSING_RUNTIME_GEOMETRY"
+            }
+            LogCollector.d("MangaErase","skip=$reason regions=${effectiveRegions.size} " +
+                "geometry=${effectiveRegions.count { it.originalGeometry!=null }} source=${g.spaceW}x${g.spaceH}")
+        }
         // 绘制（面积降序，避免小单元被大单元的白块覆盖）
         val bgPaint = Paint().apply {
             color = bgColor
@@ -509,11 +521,13 @@ object OverlayRenderer {
             val states=Array(effectiveRegions.size) { EraseDisplayState.NOT_ERASED }
             val transactions=EraseTransactions.groups(plan,effectiveRegions,sorted.map { it.sourceIndices },check)
             val staged=mutableListOf<Pair<List<Int>,List<EraseTargetPatch>>>()
+            val transactionRefusals=linkedMapOf<String,Int>()
+            fun refused(reason:String) { transactionRefusals[reason]=(transactionRefusals[reason] ?: 0)+1 }
             for(ids in transactions) {
                 check()
-                if(ids.any { it !in visible || !plan.entries[it].accepted })continue
+                if(ids.any { it !in visible || !plan.entries[it].accepted }) { refused("PLAN_OR_INCOMPLETE");continue }
                 val patches=ids.map { EraseTargetMapping.prepare(plan.entries[it],result,g.spaceW,g.spaceH,mode,check) }
-                if(patches.any { it==null })continue
+                if(patches.any { it==null }) { refused("TARGET_FILL");continue }
                 val proposed=mutableMapOf<Int,EraseDisplayState>()
                 sorted.forEachIndexed { i,item ->
                     if(item.sourceIndices.any { it in ids }) {
@@ -523,7 +537,7 @@ object OverlayRenderer {
                         item.sourceIndices.forEach { proposed[it]=state }
                     }
                 }
-                if(ids.any { proposed[it]==null || proposed[it]==EraseDisplayState.NOT_ERASED })continue
+                if(ids.any { proposed[it]==null || proposed[it]==EraseDisplayState.NOT_ERASED }) { refused("LAYOUT_OR_CONTRAST");continue }
                 ids.forEach { states[it]=proposed.getValue(it) }
                 staged += ids to patches.filterNotNull()
             }
@@ -533,6 +547,11 @@ object OverlayRenderer {
             } }
             check()
             staged.forEach { (_,patches) -> patches.forEach { EraseTargetMapping.commit(result,it,check) } }
+            LogCollector.d("MangaErase","mode=$mode regions=${effectiveRegions.size} " +
+                "geometry=${effectiveRegions.count { it.originalGeometry!=null }} accepted=${plan.entries.count { it.accepted }} " +
+                "committed=${states.count { it!=EraseDisplayState.NOT_ERASED }} transactions=${staged.size}/${transactions.size} " +
+                "plan=${plan.entries.groupingBy { it.reason.name }.eachCount()} refused=$transactionRefusals " +
+                "pixels=${plan.boundaryPage.analyzedPixels}")
             // Processed base -> all readability backgrounds -> all text. No original is reblitted.
             val bgPaint=Paint().apply { color=bgColor;style=Paint.Style.FILL }
             sorted.forEachIndexed { i,item ->

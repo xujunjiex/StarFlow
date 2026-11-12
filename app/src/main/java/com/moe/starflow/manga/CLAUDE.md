@@ -6,7 +6,9 @@
 
 ### 原始 OCR 几何（运行期）
 
-`types/OriginalTextGeometry.kt` 保存独立的源页四边形、全页成员 ID 和每次 OCR 的唯一帧身份。PP 完整与分批 REC 路线都从 DET 输出捕获，空识别和过滤成员仍保留在名册中；分批合并继续使用原有几何，增强擦除单独读取真实四边形。`TextBlockInfo → BubbleRegion → TranslatedBubble` 透传运行期引用，不写入 Room/JSON。缺失或退化几何不能授权增强擦除。
+`types/OriginalTextGeometry.kt` 保存独立的源页四边形、全页成员 ID 和每次 OCR 的唯一帧身份。PP 完整与分批 REC 路线都从 DET 输出捕获：`DebugDetResult.sourceMembers` 只包含通过概率与 unclip 检查的检测成员，后续尺寸过滤、空识别和内容过滤成员仍保留；未达到检测门槛的调试候选只供展示，不能加入待翻译成员名册。分批合并继续使用原有几何，增强擦除单独读取真实四边形。`TextBlockInfo → BubbleRegion → TranslatedBubble` 透传运行期引用，不写入 Room/JSON；两个调试入口也复用该名册与成员 ID。缺失或退化几何不能授权增强擦除。
+
+正式渲染在启用擦除时输出 `MangaErase` 统计：跳过原因、几何数、计划通过数、实际提交数和事务拒绝原因。不记录原文、译文或文件路径；关闭擦除时不新增分析或该统计。验证擦除必须使用透明背景检查原字像素，不能把普通背景覆盖块当成成功。
 
 **核心文件：** `MangaFloatingService.kt`（主服务）、`DetectionBridge.kt`（检测桥接，engine/）、`ComicBubbleDetector.kt`（RT-DETR-V2 检测，engine/）、`PPOcrV5Engine.kt`（PP-OCRv5 det+rec，engine/）、`MangaOcrRecognizer.kt`（manga-ocr 识别，engine/）、`TextRegionMerger.kt`（识别后合并，merge/）、`OverlayRenderer.kt`（渲染，render/）
 **工具类：** `engine/GeometryUtils.kt`（凸包、点在多边形等几何算法）、`engine/OnnxUtils.kt`（ONNX 张量提取、资源拷贝）

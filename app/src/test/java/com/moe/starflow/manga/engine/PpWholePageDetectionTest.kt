@@ -29,6 +29,45 @@ class PpWholePageDetectionTest {
         for (box in normal.boxes) assertTrue(debug.keptBoxes.any { it.contentEquals(box) })
     }
 
+    @Test fun rejectedProbabilityProposalsCannotVetoTranslatedBubbleErasure() {
+        val context=RuntimeEnvironment.getApplication()
+        val prefs=CustomPreference.getInstance(context)
+        for(v6 in listOf(true,false)) {
+            val prefix=if(v6) "ppocrv6" else "ppocr"
+            prefs.setFloat("${prefix}_det_thresh",.3f)
+            prefs.setFloat("${prefix}_det_box_thresh",.5f)
+            if(v6) PPOcrV6Engine.refreshParams(context) else PPOcrV5Engine.refreshParams(context)
+            val pred=FloatArray(180*180)
+            for(y in 70..105) for(x in 73..85) pred[y*180+x]=.95f
+            for(y in 45..55) for(x in 115..130) pred[y*180+x]=.35f
+            val engine:Any=if(v6) PPOcrV6Engine else PPOcrV5Engine
+            val debug=method("postprocessDetDebug",engine).invoke(engine,pred,180,180,180,180)
+            val (kept,discarded,roster)=when(debug) {
+                is PPOcrV6Engine.DebugDetResult -> Triple(debug.keptBoxes,debug.discardedBoxes,debug.sourceMembers)
+                is PPOcrV5Engine.DebugDetResult -> Triple(debug.keptBoxes,debug.discardedBoxes,debug.sourceMembers)
+                else -> error("Unexpected DET result")
+            }
+            assertEquals(1,kept.size)
+            assertEquals(1,discarded.size)
+            val source=android.graphics.Bitmap.createBitmap(180,180,android.graphics.Bitmap.Config.ARGB_8888).apply {
+                eraseColor(android.graphics.Color.GRAY)
+                for(y in 20..159) for(x in 20..159) setPixel(x,y,
+                    if(x<23||x>156||y<23||y>156) android.graphics.Color.BLACK else android.graphics.Color.WHITE)
+                for(y in 70..105) for(x in 75..83) setPixel(x,y,android.graphics.Color.BLACK)
+            }
+            val captured=com.moe.starflow.manga.types.captureOriginalGeometry(180,180,roster,kept)
+            val bubble=com.moe.starflow.manga.types.TranslatedBubble(android.graphics.Rect(65,60,110,120),"原文",".",
+                android.graphics.Color.WHITE,20f,originalGeometry=captured.single())
+            val result=com.moe.starflow.manga.render.OverlayRenderer.renderOverlay(source,listOf(bubble),
+                bgColor=android.graphics.Color.TRANSPARENT,fontSize=8f,autoFit=false,
+                eraser=com.moe.starflow.manga.render.erase.SolidFillEraser(),
+                eraseContext=com.moe.starflow.manga.render.erase.EraseRenderContext(source))
+            assertTrue("A score-rejected diagnostic proposal over blank background must not block actual ink removal",
+                (70..105).sumOf { y -> (75..83).count { x -> result.getPixel(x,y)==android.graphics.Color.WHITE } }>100)
+            result.recycle();source.recycle()
+        }
+    }
+
     /** Desktop inference stays local; the app's actual Kotlin postprocessor consumes the full-page probabilities. */
     @Test fun wholePageModelComparisonUsesProductionPostprocessing() {
         val directory = System.getenv("PP_DESKTOP_PROBES")
@@ -50,7 +89,7 @@ class PpWholePageDetectionTest {
             normal.boxes.forEach { box -> assertTrue(file.name, debug.keptBoxes.any { it.contentEquals(box) }) }
             val output=java.io.File(root, file.nameWithoutExtension + "-boxes.json")
             val previous=output.takeIf { it.exists() }?.let { org.json.JSONObject(it.readText()) }
-            row.put("detRoster",org.json.JSONArray((debug.keptBoxes+debug.discardedBoxes).map { org.json.JSONArray(it.toList()) }))
+            row.put("detRoster",org.json.JSONArray(debug.sourceMembers.map { org.json.JSONArray(it.toList()) }))
             row.put("boxes", org.json.JSONArray(normal.boxes.mapIndexed { i, quad ->
                 val prior=previous?.getJSONArray("boxes")?.optJSONObject(i)
                 if(prior!=null)assertEquals(prior.getJSONArray("quad").toString(),org.json.JSONArray(quad.toList()).toString())
@@ -64,7 +103,7 @@ class PpWholePageDetectionTest {
         }
     }
 
-    private fun method(name: String) = PPOcrV6Engine.javaClass.getDeclaredMethod(name,
+    private fun method(name: String, engine:Any=PPOcrV6Engine) = engine.javaClass.getDeclaredMethod(name,
         FloatArray::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
         Int::class.javaPrimitiveType, Int::class.javaPrimitiveType).apply { isAccessible = true }
 }
