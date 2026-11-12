@@ -6,6 +6,14 @@ import kotlin.math.min
 
 /** Physical overlap and render merges are one commit unit, including rejected members. */
 internal object EraseTransactions {
+    fun sameInterior(a:ErasePlanEntry,b:ErasePlanEntry):Boolean {
+        if(!a.accepted || !b.accepted)return false
+        val ar=a.roi ?: return false;val br=b.roi ?: return false
+        val ai=a.interior ?: return false;val bi=b.interior ?: return false
+        for(y in max(ar.top,br.top) until min(ar.bottom,br.bottom)) for(x in max(ar.left,br.left) until min(ar.right,br.right))
+            if(ai[(y-ar.top)*ar.width+x-ar.left].toInt()!=0 && bi[(y-br.top)*br.width+x-br.left].toInt()!=0)return true
+        return false
+    }
     fun groups(plan:ErasePagePlan,regions:List<TranslatedBubble>,renderGroups:List<List<Int>>,check:()->Unit):List<List<Int>> {
         val parent=IntArray(regions.size) { it }
         fun root(n:Int):Int { var i=n;while(parent[i]!=i){parent[i]=parent[parent[i]];i=parent[i]};return i }

@@ -1084,7 +1084,7 @@ object DetectionBridge {
                 .fromPref(com.moe.starflow.utils.CustomPreference.getInstance(context).getString("Manga_Text_Direction", "0"))
                 .toTextDirection()
             val allMerged = TextRegionMerger.merge(textLines.map { TextRegion(quad = QuadBox(it.quadPoints), text = it.text, score = it.score,
-                sourceMemberId = it.originalGeometry?.memberIds?.singleOrNull()) }, verticalDirection = textDirection)
+                sourceMemberId = it.originalGeometry?.memberIds?.singleOrNull()) }, verticalDirection = textDirection,source=bitmap)
             // 合并后内容过滤：丢弃空白、单字符、纯符号、短数字
             val mergedRegions = allMerged.filter { region ->
                 val text = region.texts.joinToString("").trim()
@@ -1211,7 +1211,7 @@ object DetectionBridge {
                 .fromPref(com.moe.starflow.utils.CustomPreference.getInstance(context).getString("Manga_Text_Direction", "0"))
                 .toTextDirection()
             val allMerged = TextRegionMerger.merge(textLines.map { TextRegion(quad = QuadBox(it.quadPoints), text = it.text, score = it.score,
-                sourceMemberId = it.originalGeometry?.memberIds?.singleOrNull()) }, verticalDirection = textDirection)
+                sourceMemberId = it.originalGeometry?.memberIds?.singleOrNull()) }, verticalDirection = textDirection,source=bitmap)
             // 合并后内容过滤：丢弃空白、单字符、纯符号、短数字
             val mergedRegions = allMerged.filter { region ->
                 val text = region.texts.joinToString("").trim()

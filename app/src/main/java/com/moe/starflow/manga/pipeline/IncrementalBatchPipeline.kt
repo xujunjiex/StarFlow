@@ -310,7 +310,7 @@ class IncrementalBatchPipeline(
 
         if (textLines.size <= INCREMENTAL_THRESHOLD) {
             LogCollector.d(TAG, "ppOcrV5: ${textLines.size} 行复用本次 DET，单批识别")
-            return translateDetectedPp(recognizePpBatchV5(textLines, ppRecLang))
+            return translateDetectedPp(recognizePpBatchV5(textLines, ppRecLang, bitmap))
         }
 
         val groups = MangaSpatialGrouping.groupByProximity(textLines, { it.rect }, "PP-OCRv5")
@@ -320,7 +320,7 @@ class IncrementalBatchPipeline(
         var ocrJob: Deferred<List<TextBlockInfo>>? = null
         try {
             host.onProgress(R.string.recognizing_half)
-            val firstTextBlocks = recognizePpBatchV5(firstBatch, ppRecLang)
+            val firstTextBlocks = recognizePpBatchV5(firstBatch, ppRecLang, bitmap)
             LogCollector.d(TAG, "ppOcrV5: 第一批 OCR ${firstTextBlocks.size} 个文字块")
 
             val firstBubbleRegions = if (firstTextBlocks.isEmpty()) {
@@ -328,7 +328,7 @@ class IncrementalBatchPipeline(
             } else {
                 MangaSpatialGrouping.textBlocksToBubbleRegions(firstTextBlocks, config.textDirection)
             }
-            val ocr = scope.async(Dispatchers.IO + com.moe.starflow.manga.engine.OcrExecution.context()) { recognizePpBatchV5(secondBatch, ppRecLang) }
+            val ocr = scope.async(Dispatchers.IO + com.moe.starflow.manga.engine.OcrExecution.context()) { recognizePpBatchV5(secondBatch, ppRecLang, bitmap) }
             ocrJob = ocr
             val batch = translateFirstThenSecondBatch(firstBubbleRegions, ocr)
 
@@ -387,7 +387,7 @@ class IncrementalBatchPipeline(
 
         if (textLines.size <= INCREMENTAL_THRESHOLD) {
             LogCollector.d(TAG, "ppOcrV6: ${textLines.size} 行复用本次 DET，单批识别")
-            return translateDetectedPp(recognizePpBatchV6(textLines))
+            return translateDetectedPp(recognizePpBatchV6(textLines, bitmap))
         }
 
         val groups = MangaSpatialGrouping.groupByProximity(textLines, { it.rect }, "PP-OCRv6")
@@ -397,7 +397,7 @@ class IncrementalBatchPipeline(
         var ocrJob: Deferred<List<TextBlockInfo>>? = null
         try {
             host.onProgress(R.string.recognizing_half)
-            val firstTextBlocks = recognizePpBatchV6(firstBatch)
+            val firstTextBlocks = recognizePpBatchV6(firstBatch, bitmap)
             LogCollector.d(TAG, "ppOcrV6: 第一批 OCR ${firstTextBlocks.size} 个文字块")
 
             val firstBubbleRegions = if (firstTextBlocks.isEmpty()) {
@@ -405,7 +405,7 @@ class IncrementalBatchPipeline(
             } else {
                 MangaSpatialGrouping.textBlocksToBubbleRegions(firstTextBlocks, config.textDirection)
             }
-            val ocr = scope.async(Dispatchers.IO + com.moe.starflow.manga.engine.OcrExecution.context()) { recognizePpBatchV6(secondBatch) }
+            val ocr = scope.async(Dispatchers.IO + com.moe.starflow.manga.engine.OcrExecution.context()) { recognizePpBatchV6(secondBatch, bitmap) }
             ocrJob = ocr
             val batch = translateFirstThenSecondBatch(firstBubbleRegions, ocr)
 
@@ -466,6 +466,7 @@ class IncrementalBatchPipeline(
     private suspend fun recognizePpBatchV5(
         batch: List<CroppedTextLine>,
         lang: PPOcrV5Engine.RecLang,
+        source: Bitmap,
     ): List<TextBlockInfo> {
         val crops = batch.map { it.croppedBitmap }
         val rects = batch.map { it.rect }
@@ -497,7 +498,7 @@ class IncrementalBatchPipeline(
         val mergedInput = PPOcrV5Engine.recResultsToTextLines(recResults, rects, angles, centers, batch.map { it.originalGeometry })
         TextRegionMerger.refreshParams(host.context)
         val allMerged = TextRegionMerger.merge(
-            mergedInput.map { it.toTextRegion() }, verticalDirection = config.textDirection
+            mergedInput.map { it.toTextRegion() }, verticalDirection = config.textDirection, source=source
         )
         // 合并后内容过滤
         val (mergedRegions, contentDiscarded) = PPOcrPostProcessing.filterMergedRegions(allMerged)
@@ -509,7 +510,7 @@ class IncrementalBatchPipeline(
     }
 
     /** 识别单批：OCR → TextRegionMerger 合并 → TextBlockInfo（原 `incrementalPPOcrV6.recognizeBatch`）。 */
-    private suspend fun recognizePpBatchV6(batch: List<CroppedTextLine>): List<TextBlockInfo> {
+    private suspend fun recognizePpBatchV6(batch: List<CroppedTextLine>,source: Bitmap): List<TextBlockInfo> {
         val crops = batch.map { it.croppedBitmap }
         val rects = batch.map { it.rect }
         val angles = batch.map { it.angle }
@@ -538,7 +539,7 @@ class IncrementalBatchPipeline(
         val mergedInput = PPOcrV6Engine.recResultsToTextLines(recResults, rects, angles, centers, batch.map { it.originalGeometry })
         TextRegionMerger.refreshParams(host.context)
         val allMerged = TextRegionMerger.merge(
-            mergedInput.map { it.toTextRegion() }, verticalDirection = config.textDirection
+            mergedInput.map { it.toTextRegion() }, verticalDirection = config.textDirection, source=source
         )
         val (mergedRegions, contentDiscarded) = PPOcrPostProcessing.filterMergedRegions(allMerged)
         LogCollector.d(

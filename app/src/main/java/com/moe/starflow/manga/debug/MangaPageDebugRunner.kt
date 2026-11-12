@@ -65,7 +65,7 @@ internal object MangaPageDebugRunner {
         check()
         val direction = VerticalFlow.fromPref(prefs.getString("Manga_Text_Direction","0")).toTextDirection()
         val (merged, groupDiscarded) = PPOcrPostProcessing.filterMergedRegions(PPOcrPostProcessing.runTextLineMerge(context,ocr,source.width,source.height,
-            isV6=v6,textDirection=direction))
+            isV6=v6,textDirection=direction,source=source))
         val actualModels = if(v6) PPOcrV6Engine.loadedDetModel to PPOcrV6Engine.loadedRecModel
             else "det_v5.onnx · mobile · downloaded" to "rec_${PPOcrV5Engine.resolveRecLang(context,lang).first?.let { if(it==PPOcrV5Engine.RecLang.JA) "zh" else it.code }}.onnx · downloaded"
         val detSize=if(v6) PPOcrV6Engine.lastDetSize else PPOcrV5Engine.lastDetSize

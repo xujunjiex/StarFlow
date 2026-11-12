@@ -429,7 +429,8 @@ object TextRegionMerger {
     fun merge(
         regions: List<TextRegion>,
         params: MergeParams = MergeParams(discardConnectionGap, charGapTolerance2),
-        verticalDirection: TextDirection = TextDirection.VERTICAL_RL
+        verticalDirection: TextDirection = TextDirection.VERTICAL_RL,
+        source: android.graphics.Bitmap? = null
     ): List<TextRegionGroup> {
         if (regions.isEmpty()) return emptyList()
 
@@ -495,12 +496,14 @@ object TextRegionMerger {
                 }
             }
 
+            // The source can veto an edge; geometric proximity alone cannot cross an outline.
+            val barrier=source?.let { SourceMergeBarrier(it,regions) }
             // Step 1: canMergeRegion 建图 → 连通分量
             val n = regions.size
             val adjacency = Array(n) { mutableSetOf<Int>() }
             for (i in 0 until n) {
                 for (j in i + 1 until n) {
-                    if (canMergeRegion(regions[i], regions[j], i, j)) {
+                    if (canMergeRegion(regions[i], regions[j], i, j) && barrier?.allows(i,j)!=false) {
                         adjacency[i].add(j)
                         adjacency[j].add(i)
                     }
@@ -529,10 +532,20 @@ object TextRegionMerger {
             }
             if (debugEnabled) LogCollector.d(TAG, "merge: 连通分量 ${connectedComponents.size} 个")
 
-            // Step 2: splitTextRegion MST 拆分
+            // Step 2: ordered splitting. A third member must not bridge an image veto.
             val regionIndices = mutableListOf<Set<Int>>()
             for (component in connectedComponents) {
-                regionIndices.addAll(splitTextRegion(regions, component, verticalDirection))
+                for(segment in splitTextRegion(regions, component, verticalDirection)) {
+                    var current=linkedSetOf<Int>()
+                    for(index in segment) {
+                        if(current.any { barrier?.allows(it,index)==false }) {
+                            regionIndices+=current
+                            current=linkedSetOf()
+                        }
+                        current+=index
+                    }
+                    if(current.isNotEmpty())regionIndices+=current
+                }
             }
             if (debugEnabled) LogCollector.d(TAG, "merge: 拆分后 ${regionIndices.size} 个区域")
 

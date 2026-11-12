@@ -27,12 +27,13 @@ object PPOcrPostProcessing {
         bitmapWidth: Int,
         bitmapHeight: Int,
         isV6: Boolean = false,
-        textDirection: TextDirection
+        textDirection: TextDirection,
+        source: android.graphics.Bitmap? = null
     ): List<TextRegionGroup> {
         val textLines = if (isV6) PPOcrV6Engine.ocrResultToTextLines(ocrResult, bitmapWidth, bitmapHeight)
         else PPOcrV5Engine.ocrResultToTextLines(ocrResult, bitmapWidth, bitmapHeight)
         TextRegionMerger.refreshParams(context)
-        return TextRegionMerger.merge(textLines.map { it.toTextRegion() }, verticalDirection = textDirection)
+        return TextRegionMerger.merge(textLines.map { it.toTextRegion() }, verticalDirection = textDirection,source=source)
     }
 
     /**

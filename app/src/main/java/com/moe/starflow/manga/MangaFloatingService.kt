@@ -2523,7 +2523,7 @@ class MangaFloatingService : LifecycleService() {
                         LogCollector.d(TAG, "PP-OCRv6 Debug: det=${ocrResult.boxes.size}, rec=${ocrResult.texts.size}, det丢弃=${debugDet.discardedBoxes.size}, 识别丢弃=$scoreDisc, 内容丢弃=$contentDisc")
                         val allMerged = try {
                             TextRegionMerger.enableDebugLogging(true)  // 合并判定详细日志（debug 模式）
-                            PPOcrPostProcessing.runTextLineMerge(this, ocrResult, bitmap.width, bitmap.height, isV6 = true, textDirection = config.textDirection)
+                            PPOcrPostProcessing.runTextLineMerge(this, ocrResult, bitmap.width, bitmap.height, isV6 = true, textDirection = config.textDirection,source=bitmap)
                         } finally {
                             TextRegionMerger.enableDebugLogging(false)
                         }
@@ -2602,7 +2602,7 @@ class MangaFloatingService : LifecycleService() {
                             // 运行 TextLineMerger 合并（debug 模式开详细判定日志）
                             val allMerged = try {
                                 TextRegionMerger.enableDebugLogging(true)
-                                PPOcrPostProcessing.runTextLineMerge(this, ocrResult, bitmap.width, bitmap.height, textDirection = config.textDirection)
+                                PPOcrPostProcessing.runTextLineMerge(this, ocrResult, bitmap.width, bitmap.height, textDirection = config.textDirection,source=bitmap)
                             } finally {
                                 TextRegionMerger.enableDebugLogging(false)
                             }

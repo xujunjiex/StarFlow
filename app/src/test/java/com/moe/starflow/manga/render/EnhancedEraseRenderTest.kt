@@ -31,12 +31,44 @@ class EnhancedEraseRenderTest {
 
     @Test fun missingOrPartialGeometryNeverUsesOldEllipseFallback() {
         val source=image();val b=listOf(bubble().copy(originalGeometry=null))
-        val ordinary=OverlayRenderer.renderOverlay(source,b)
         val result=OverlayRenderer.renderOverlay(source,b,eraser=SolidFillEraser(),eraseContext=EraseRenderContext(source))
-        assertArrayEquals(pixels(ordinary),pixels(result))
+        assertArrayEquals("Missing geometry must retain the page without a translated overlay",pixels(source),pixels(result))
         val partial=OverlayRenderer.renderOverlay(source,listOf(bubble()),eraser=SolidFillEraser(),eraseContext=EraseRenderContext(source,complete=false))
-        val baseline=OverlayRenderer.renderOverlay(source,listOf(bubble()))
-        assertArrayEquals(pixels(baseline),pixels(partial))
+        assertArrayEquals(pixels(source),pixels(partial))
+    }
+
+    @Test fun refusedErasureRetainsOriginalWithoutWhiteboardOrOverlappingTranslation() {
+        for(background in listOf(Color.TRANSPARENT,Color.argb(200,255,255,255),Color.WHITE)) {
+            val source=image()
+            for(y in 45..55)for(x in 115..122)source.setPixel(x,y,Color.BLACK)
+            for(eraser in listOf(SolidFillEraser(),OtsuMaskEraser())) {
+                val result=OverlayRenderer.renderOverlay(source,listOf(bubble()),bgColor=background,
+                    eraser=eraser,eraseContext=EraseRenderContext(source))
+                assertArrayEquals("A refused transaction must not draw any background or translation",pixels(source),pixels(result))
+                result.recycle()
+            }
+            source.recycle()
+        }
+    }
+
+    @Test fun multipleGroupsInOneBubbleEraseTogetherWithoutRequiringRenderMerge() {
+        val source=image()
+        for(y in 70..105)for(x in 75..83)source.setPixel(x,y,Color.WHITE)
+        for(y in 70..105)for(x in listOf(62,63,64,65,66,109,110,111,112,113))source.setPixel(x,y,Color.BLACK)
+        val geo=OcrSourceGeometry.fromBoxes(180,180,listOf(
+            floatArrayOf(55f,62f,82f,62f,82f,115f,55f,115f),
+            floatArrayOf(100f,62f,125f,62f,125f,115f,100f,115f)))
+        val bubbles=listOf(bubble().copy(rect=Rect(55,62,82,115),originalGeometry=geo.group(0,listOf(0))),
+            bubble().copy(rect=Rect(100,62,125,115),originalGeometry=geo.group(1,listOf(1))))
+        for(merge in listOf(false,true))for(eraser in listOf(SolidFillEraser(),OtsuMaskEraser())) {
+            val result=OverlayRenderer.renderOverlay(source,bubbles,bgColor=Color.TRANSPARENT,
+                eraser=eraser,eraseContext=EraseRenderContext(source),mergeOverlap=merge)
+            val log=org.robolectric.shadows.ShadowLog.getLogsForTag("MangaErase").last().msg
+            assertTrue(log,log.contains("committed=2"))
+            assertEquals(Color.WHITE,result.getPixel(64,80));assertEquals(Color.WHITE,result.getPixel(111,80))
+            result.recycle()
+        }
+        source.recycle()
     }
 
     @Test fun actualBaseMappingChangesOnlyScaledTextMaskAndNeverOutline() {

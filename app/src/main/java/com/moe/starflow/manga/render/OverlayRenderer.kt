@@ -361,8 +361,21 @@ object OverlayRenderer {
             Param(region, displayText, fitFontSize, drawRect,sourceIndex)
         }
 
-        // Phase 2: neededRect 重叠的气泡合并成组（union-find 传递闭包）
-        val groupOf = if (mergeOverlap) mergeOverlapping(params) else IntArray(params.size) { it }
+        val production = !useOriginalText && eraser != null && eraseContext?.complete == true &&
+            eraseContext.source.width == g.spaceW && eraseContext.source.height == g.spaceH &&
+            effectiveRegions.any { it.originalGeometry != null }
+        val erasePlan=if(production) {
+            val context=eraseContext!!
+            val frameKey=effectiveRegions.joinToString(";") {
+                val geo=it.originalGeometry
+                "${geo?.source?.frameId}:${geo?.groupId}:${geo?.memberIds}:${it.translatedText.isNotBlank()}"
+            }+"|"+ErasePlanCache.POLICY_VERSION
+            ErasePlanCache.get(frameKey) ?: ErasePagePlanner.plan(g.spaceW,g.spaceH,effectiveRegions,{ roi ->
+                IntArray(roi.area).also { context.source.getPixels(it,0,roi.width,roi.left,roi.top,roi.width,roi.height) }
+            },check=context.check).also { ErasePlanCache.put(frameKey,it) }
+        } else null
+        // Expansion is layout only. It cannot authorize merging independent source groups.
+        val groupOf = if (mergeOverlap) mergeOverlapping(params,erasePlan) else IntArray(params.size) { it }
 
         // Phase 3: 构建绘制单元。同方向合并组 → 一个大白块 + 记号分隔；异方向/倾斜/字号不一致 → 独立绘制
         val drawItems = mutableListOf<DrawItem>()
@@ -399,9 +412,6 @@ object OverlayRenderer {
             }
         }
 
-        val production = !useOriginalText && eraser != null && eraseContext?.complete == true &&
-            eraseContext.source.width == g.spaceW && eraseContext.source.height == g.spaceH &&
-            effectiveRegions.any { it.originalGeometry != null }
         if (!production) {
         if(eraser!=null) {
             val reason=when {
@@ -414,6 +424,9 @@ object OverlayRenderer {
             LogCollector.d("MangaErase","skip=$reason regions=${effectiveRegions.size} " +
                 "geometry=${effectiveRegions.count { it.originalGeometry!=null }} source=${g.spaceW}x${g.spaceH}")
         }
+        // An enabled eraser never falls through to the legacy translucent overlay.
+        // Without trustworthy complete geometry, retain the original page.
+        if(eraser!=null && !useOriginalText)return result
         // 绘制（面积降序，避免小单元被大单元的白块覆盖）
         val bgPaint = Paint().apply {
             color = bgColor
@@ -492,32 +505,39 @@ object OverlayRenderer {
         } else {
             val context=eraseContext!!
             val check=context.check
-            val frameKey=effectiveRegions.joinToString(";") {
-                val geo=it.originalGeometry
-                "${geo?.source?.frameId}:${geo?.groupId}:${geo?.memberIds}:${it.translatedText.isNotBlank()}"
-            }+"|"+ErasePlanCache.POLICY_VERSION
-            val plan=ErasePlanCache.get(frameKey) ?: ErasePagePlanner.plan(g.spaceW,g.spaceH,effectiveRegions,{ roi ->
-                IntArray(roi.area).also { context.source.getPixels(it,0,roi.width,roi.left,roi.top,roi.width,roi.height) }
-            },check=check).also { ErasePlanCache.put(frameKey,it) }
+            val plan=erasePlan!!
             val mode=if(eraser is SolidFillEraser) EraserFactory.MODE_SOLID else EraserFactory.MODE_MASK
             val sorted=drawItems.sortedByDescending { it.drawRect.width().toLong()*it.drawRect.height() }
             fun text(item:DrawItem):String=if(item.merged) item.displayTexts.joinToString(
                 if(item.direction==TextDirection.HORIZONTAL) HORIZONTAL_SEPARATOR else VERTICAL_SEPARATOR) else item.displayTexts[0]
             fun layout(item:DrawItem,rect:Rect)=LayoutEngine.plan(textMeasurer,text(item),Box.from(rect),item.direction,
                 item.fitFontSize,autoFit,align,trackingRatio,leadingRatio,LayoutEngine.MIN_PADDING_DP*density)
-            // Only a single, unrotated, certified physical bubble can change automatic placement.
-            val plannedRects=sorted.map { item ->
-                if(!autoFit || item.merged || kotlin.math.abs(item.angle)>.5f || item.sourceIndices.size!=1) item.drawRect
+            val anchors=sorted.map { item ->
+                if(!autoFit || item.merged) item.drawRect else effectiveRegions[item.sourceIndices.single()].rect
+            }
+            val ranked=sorted.map { item ->
+                if(!autoFit || item.merged || kotlin.math.abs(item.angle)>.5f || item.sourceIndices.size!=1) emptyList()
                 else {
                     val entry=plan.entries[item.sourceIndices.single()]
                     val candidates=if(entry.accepted && !entry.unframed) entry.layoutCandidates else emptyList()
                     candidates.map { Rect(it.left,it.top,it.right,it.bottom) }.map { it to layout(item,it) }
                         .filter { !it.second.isEmpty && it.second.fontSize>=8f }
-                        .maxWithOrNull(compareBy<Pair<Rect,TextLayout>> { it.second.fontSize }.thenBy { it.first.width()*it.first.height() })?.first ?: item.drawRect
+                        .sortedWith(compareByDescending<Pair<Rect,TextLayout>> { it.second.fontSize }.thenByDescending { it.first.width()*it.first.height() })
+                        .map { it.first }
                 }
-            }.toMutableList()
-            val layouts=sorted.mapIndexed { i,item -> layout(item,plannedRects[i]) }.toMutableList()
+            }
             val visible=sorted.flatMap { it.sourceIndices }.toSet()
+            val reservations=sorted.map { item ->
+                val rects=item.sourceIndices.map { effectiveRegions[it].rect }
+                Rect(rects.minOf { it.left },rects.minOf { it.top },rects.maxOf { it.right },rects.maxOf { it.bottom })
+            }
+            val allocated=BubbleLayoutAllocation.choose(anchors,ranked,reservations,
+                effectiveRegions.indices.filter { it !in visible }.map { effectiveRegions[it].rect }) { i,rect ->
+                val item=sorted[i]
+                BubbleLayoutAllocation.rotatedBounds(rect,item.angle,item.centerX,item.centerY)
+            }
+            val plannedRects=allocated.mapIndexed { i,rect -> rect ?: anchors[i] }
+            val layouts=sorted.mapIndexed { i,item -> layout(item,plannedRects[i]) }
             val states=Array(effectiveRegions.size) { EraseDisplayState.NOT_ERASED }
             val transactions=EraseTransactions.groups(plan,effectiveRegions,sorted.map { it.sourceIndices },check)
             val staged=mutableListOf<Pair<List<Int>,List<EraseTargetPatch>>>()
@@ -526,6 +546,9 @@ object OverlayRenderer {
             for(ids in transactions) {
                 check()
                 if(ids.any { it !in visible || !plan.entries[it].accepted }) { refused("PLAN_OR_INCOMPLETE");continue }
+                if(sorted.indices.any { i -> allocated[i]==null && sorted[i].sourceIndices.any { it in ids } }) {
+                    refused("LAYOUT_COLLISION");continue
+                }
                 val patches=ids.map { EraseTargetMapping.prepare(plan.entries[it],result,g.spaceW,g.spaceH,mode,check) }
                 if(patches.any { it==null }) { refused("TARGET_FILL");continue }
                 val proposed=mutableMapOf<Int,EraseDisplayState>()
@@ -541,22 +564,20 @@ object OverlayRenderer {
                 ids.forEach { states[it]=proposed.getValue(it) }
                 staged += ids to patches.filterNotNull()
             }
-            // Failed transactions retain their original placement as well as their original ink.
-            sorted.forEachIndexed { i,item -> if(item.sourceIndices.any { states[it]==EraseDisplayState.NOT_ERASED }) {
-                plannedRects[i]=item.drawRect;layouts[i]=layout(item,item.drawRect)
-            } }
             check()
             staged.forEach { (_,patches) -> patches.forEach { EraseTargetMapping.commit(result,it,check) } }
             LogCollector.d("MangaErase","mode=$mode regions=${effectiveRegions.size} " +
                 "geometry=${effectiveRegions.count { it.originalGeometry!=null }} accepted=${plan.entries.count { it.accepted }} " +
                 "committed=${states.count { it!=EraseDisplayState.NOT_ERASED }} transactions=${staged.size}/${transactions.size} " +
+                "withheld=${states.count { it==EraseDisplayState.NOT_ERASED }} " +
                 "plan=${plan.entries.groupingBy { it.reason.name }.eachCount()} refused=$transactionRefusals " +
                 "pixels=${plan.boundaryPage.analyzedPixels}")
             // Processed base -> all readability backgrounds -> all text. No original is reblitted.
             val bgPaint=Paint().apply { color=bgColor;style=Paint.Style.FILL }
             sorted.forEachIndexed { i,item ->
                 check()
-                if(item.sourceIndices.any { states[it]!=EraseDisplayState.ERASED_NO_BG }) {
+                if(item.sourceIndices.all { states[it]!=EraseDisplayState.NOT_ERASED } &&
+                    item.sourceIndices.any { states[it]==EraseDisplayState.ERASED_NEEDS_BG }) {
                     canvas.save()
                     if(kotlin.math.abs(item.angle)>.5f)canvas.rotate(item.angle,item.centerX,item.centerY)
                     canvas.drawRect(plannedRects[i],bgPaint)
@@ -564,6 +585,7 @@ object OverlayRenderer {
                 }
             }
             sorted.forEachIndexed { i,item ->
+                if(item.sourceIndices.any { states[it]==EraseDisplayState.NOT_ERASED })return@forEachIndexed
                 check();canvas.save()
                 if(kotlin.math.abs(item.angle)>.5f)canvas.rotate(item.angle,item.centerX,item.centerY)
                 canvas.clipRect(plannedRects[i])
@@ -602,8 +624,8 @@ object OverlayRenderer {
         }
     }
 
-    /** union-find：neededRect 两两相交 → 归为同一合并组 */
-    private fun mergeOverlapping(params: List<Param>): IntArray {
+    /** Original groups must overlap; enhanced merges must also share a certified interior. */
+    private fun mergeOverlapping(params: List<Param>,plan:ErasePagePlan?): IntArray {
         val n = params.size
         val parent = IntArray(n) { it }
         fun find(x: Int): Int {
@@ -612,7 +634,9 @@ object OverlayRenderer {
         }
         for (i in 0 until n) {
             for (j in i + 1 until n) {
-                if (Rect.intersects(params[i].neededRect, params[j].neededRect)) {
+                if (BubbleLayoutAllocation.mergeAllowed(params[i].region.rect,params[j].region.rect,
+                        params[i].neededRect,params[j].neededRect) &&
+                    (plan==null || EraseTransactions.sameInterior(plan.entries[i],plan.entries[j]))) {
                     val ri = find(i)
                     val rj = find(j)
                     if (ri != rj) parent[rj] = ri
