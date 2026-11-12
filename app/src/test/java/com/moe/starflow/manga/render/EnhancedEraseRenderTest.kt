@@ -95,7 +95,7 @@ class EnhancedEraseRenderTest {
             } })
             assertTrue("Valid sibling analysis must remain available",plan.entries[0].accepted)
             assertEquals(EraseRefusal.INVALID_GEOMETRY,plan.entries[1].reason)
-            assertEquals("Invalid nearby evidence can veto, never authorize partial erasure",listOf(listOf(0,1)),
+            assertEquals("An unrelated invalid paragraph cannot veto a proven write mask",listOf(listOf(0),listOf(1)),
                 EraseTransactions.groups(plan,listOf(good,invalid.copy(rect=good.rect)),listOf(listOf(0),listOf(1)),{}))
         }
         source.recycle()
@@ -133,8 +133,13 @@ class EnhancedEraseRenderTest {
             val plan=ErasePagePlanner.plan(180,180,listOf(translated),{ roi ->
                 IntArray(roi.area).also { source.getPixels(it,0,roi.width,roi.left,roi.top,roi.width,roi.height) }
             })
-            assertEquals("Actual unrepresented ink must still veto; empty OCR padding must not: ${plan.entries.single().reason}",
-                !inkInside,plan.entries.single().accepted)
+            val entry=plan.entries.single()
+            assertTrue("A separate unrepresented member cannot veto this paragraph: ${entry.reason}",entry.accepted)
+            if(inkInside) {
+                val i=(80-entry.roi!!.top)*entry.roi.width+143-entry.roi.left
+                assertEquals(0,entry.textMask!![i].toInt())
+                assertEquals(Color.BLACK,ErasePagePlanner.fill(entry,EraserFactory.MODE_MASK)!![i])
+            }
         }
         source.recycle()
     }
@@ -210,6 +215,8 @@ class EnhancedEraseRenderTest {
         for(background in listOf(Color.WHITE)) {
             val source=image()
             for(y in 45..55)for(x in 115..122)source.setPixel(x,y,Color.BLACK)
+            // An actually open contour still uses the configured local fallback.
+            for(y in 65..120)for(x in 156 until 180)source.setPixel(x,y,Color.WHITE)
             val before=pixels(source)
             for(eraser in listOf(SolidFillEraser(),OtsuMaskEraser())) {
                 resetCanvasRecording()
@@ -383,6 +390,7 @@ class EnhancedEraseRenderTest {
         val source=Bitmap.createBitmap(360,180,Bitmap.Config.ARGB_8888)
         for(y in 0 until 180)for(x in 0 until 360)source.setPixel(x,y,tile.getPixel(x%180,y))
         for(y in 45..55)for(x in 295..302)source.setPixel(x,y,Color.BLACK)
+        for(y in 65..120)for(x in 336 until 360)source.setPixel(x,y,Color.WHITE)
         tile.recycle()
         val geo=OcrSourceGeometry.fromBoxes(360,180,listOf(
             floatArrayOf(67f,63f,110f,63f,110f,115f,67f,115f),floatArrayOf(247f,63f,290f,63f,290f,115f,247f,115f)))
@@ -494,7 +502,7 @@ class EnhancedEraseRenderTest {
         source.recycle()
     }
 
-    @Test fun missingGeometryInsideAcceptedBubbleJoinsRefusalTransaction() {
+    @Test fun missingGeometryElsewhereInSameInteriorDoesNotJoinEraseTransaction() {
         val source=image();val first=bubble()
         val plan=ErasePagePlanner.plan(180,180,listOf(first),{ roi ->
             IntArray(roi.area).also { source.getPixels(it,0,roi.width,roi.left,roi.top,roi.width,roi.height) }
@@ -502,14 +510,44 @@ class EnhancedEraseRenderTest {
         assertTrue(plan.entries.single().accepted)
         val missing=first.copy(rect=Rect(105,60,130,100),originalGeometry=null)
         val full=plan.copy(entries=plan.entries+ErasePlanEntry(1,null,null,null,EraseRefusal.MISSING_GEOMETRY))
-        assertEquals(listOf(listOf(0,1)),EraseTransactions.groups(full,listOf(first,missing),listOf(listOf(0),listOf(1)),{}))
+        assertEquals(listOf(listOf(0),listOf(1)),EraseTransactions.groups(full,listOf(first,missing),listOf(listOf(0),listOf(1)),{}))
     }
 
-    @Test fun readabilityRequiresAllActualProcessedBackgroundPixels() {
-        assertEquals(EraseDisplayState.NOT_ERASED,EraseReadability.decidePixels(Color.BLACK,
-            intArrayOf(Color.WHITE,Color.DKGRAY),Color.TRANSPARENT))
+    @Test fun poorDisplayContrastRequestsBackgroundInsteadOfRestoringOriginalInk() {
         assertEquals(EraseDisplayState.ERASED_NEEDS_BG,EraseReadability.decidePixels(Color.BLACK,
-            intArrayOf(Color.WHITE,Color.DKGRAY),Color.WHITE))
+            intArrayOf(Color.WHITE,Color.DKGRAY)))
+        assertEquals(EraseDisplayState.ERASED_NO_BG,EraseReadability.decidePixels(Color.BLACK,
+            intArrayOf(Color.WHITE)))
+    }
+
+    @Test fun configuredTextAndBackgroundColorsCannotVetoProvenErasure() {
+        val source=image();val before=pixels(source)
+        for(eraser in listOf(SolidFillEraser(),OtsuMaskEraser()))
+        for(bg in listOf(Color.TRANSPARENT,0x40ffffff,0x80337755.toInt())) {
+            resetCanvasRecording()
+            val result=OverlayRenderer.renderOverlay(source,listOf(bubble().copy(translatedText="OK",direction=TextDirection.HORIZONTAL)),
+                textColor=Color.WHITE,bgColor=bg,eraser=eraser,eraseContext=EraseRenderContext(source))
+            val log=org.robolectric.shadows.ShadowLog.getLogsForTag("MangaErase").last().msg
+            assertTrue("Display styling cannot undo pixel-proven erasure: $log",log.contains("committed=1") && log.contains("covered=0"))
+            assertEquals(Color.WHITE,result.getPixel(80,90))
+            assertEquals("OK",RecordingCanvasFixture.texts.joinToString(""))
+            assertTrue(RecordingCanvasFixture.textPaints.all { it.color==Color.WHITE })
+            assertCoverAt(80,89,bg)
+            result.recycle()
+        }
+        assertArrayEquals(before,pixels(source));source.recycle()
+    }
+
+    @Test fun sameOriginalMembersAndOverlappingWriteMasksRemainAtomic() {
+        val source=image();val b=bubble()
+        val plan=ErasePagePlanner.plan(180,180,listOf(b,b.copy(translatedText="另一句")),{ roi ->
+            IntArray(roi.area).also { source.getPixels(it,0,roi.width,roi.left,roi.top,roi.width,roi.height) }
+        })
+        assertEquals(listOf(listOf(0,1)),EraseTransactions.groups(plan,listOf(b,b),listOf(listOf(0),listOf(1)),{}))
+        val failed=plan.copy(entries=listOf(plan.entries[0],plan.entries[1].copy(reason=EraseRefusal.PROTECTION_CROSSING,textMask=null)))
+        assertEquals("The same OCR member remains indivisible even if one plan fails",listOf(listOf(0,1)),
+            EraseTransactions.groups(failed,listOf(b,b),listOf(listOf(0),listOf(1)),{}))
+        source.recycle()
     }
 
     @Test fun productionRenderingActuallyRemovesOriginalInk() {
@@ -524,7 +562,7 @@ class EnhancedEraseRenderTest {
         assertArrayEquals(before,pixels(source))
     }
 
-    @Test fun untranslatedRealDetectionAndUnknownInkStillPreventErasure() {
+    @Test fun untranslatedIndependentInkIsPreservedWhileOwnParagraphErases() {
         for(includeInRoster in listOf(false,true)) {
             val source=image()
             for(y in 45..55) for(x in 115..122) source.setPixel(x,y,Color.BLACK)
@@ -534,7 +572,9 @@ class EnhancedEraseRenderTest {
             val result=OverlayRenderer.renderOverlay(source,listOf(bubble().copy(translatedText=".",originalGeometry=geometry)),
                 bgColor=Color.TRANSPARENT,fontSize=8f,autoFit=false,eraser=SolidFillEraser(),eraseContext=EraseRenderContext(source))
             val log=org.robolectric.shadows.ShadowLog.getLogsForTag("MangaErase").last().msg
-            assertTrue("Untranslated ink must veto erasure, independently of display covering: $log",log.contains("committed=0"))
+            assertTrue("Independent ink must not veto the translated paragraph: $log",log.contains("committed=1"))
+            assertEquals(Color.WHITE,result.getPixel(77,75))
+            assertEquals("Untranslated or unknown ink remains intact",Color.BLACK,result.getPixel(117,50))
             assertEquals("Display covering must not modify the borrowed source",Color.BLACK,source.getPixel(77,75))
             result.recycle();source.recycle()
         }

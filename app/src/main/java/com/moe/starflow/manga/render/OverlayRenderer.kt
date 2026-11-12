@@ -569,17 +569,19 @@ object OverlayRenderer {
                 val proposed=mutableMapOf<Int,EraseDisplayState>()
                 sorted.forEachIndexed { i,item ->
                     if(item.sourceIndices.any { it in ids }) {
-                        val state=if(layouts[i].isEmpty) EraseDisplayState.NOT_ERASED else EraseReadability.decidePixels(textColor,
+                        val state=EraseReadability.decidePixels(textColor,
                             EraseTargetMapping.backgrounds(result,plannedRects[i],g.spaceW,g.spaceH,patches.filterNotNull(),
-                                item.angle,item.centerX,item.centerY,check),bgColor)
+                                item.angle,item.centerX,item.centerY,check))
                         item.sourceIndices.forEach { proposed[it]=state }
                     }
                 }
+                /* 停用规则（保留备查）：排版/对比度失败不再回滚已通过的文字像素擦除；背景颜色和透明度仍由用户配置。
                 if(ids.any { proposed[it]==null || proposed[it]==EraseDisplayState.NOT_ERASED }) {
                     LogCollector.d("MangaEraseLayout","refused groups=$ids layouts="+sorted.indices.filter { sorted[it].sourceIndices.any { id -> id in ids } }
                         .map { "${sorted[it].sourceIndices}:${plannedRects[it]}:${layouts[it].fontSize}:${layouts[it].isEmpty}" })
                     refused(ids,"LAYOUT_OR_CONTRAST");continue
                 }
+                */
                 ids.forEach { states[it]=proposed.getValue(it) }
                 staged += ids to patches.filterNotNull()
             }

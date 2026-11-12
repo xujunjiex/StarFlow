@@ -13,18 +13,23 @@ import kotlin.math.min
 internal object ErasePolicy {
     const val BACKGROUND_P95 = 8
     const val BACKGROUND_MAX = 18
-    const val MIN_INK_CONTRAST = 32
-    const val MIN_GLYPH_SUPPORT = .95f
+    /* 停用规则（保留备查）：粗体墨迹占比与低对比度碎点不再作为整组否决。
     const val MAX_INK_OCCUPANCY = .65f
-    const val HIGH_INK_RATIO = .8f
     const val PRESERVED_AA_COMPONENT_PIXELS = 2
+    */
+    const val MIN_INK_CONTRAST = 32
+    // 停用：不再要求整泡连通块有 95% 位于本组 OCR 四边形。
+    // const val MIN_GLYPH_SUPPORT = .95f
+    const val HIGH_INK_RATIO = .8f
 }
 
 /** A refusal is terminal for this group; callers may never substitute diagnostic children. */
 internal enum class EraseRefusal {
     ACCEPTED, MISSING_GEOMETRY, INVALID_GEOMETRY, FRAME_MISMATCH, UNTRANSLATED,
     BOUNDARY_REJECTED, INCOMPLETE_ROSTER, BACKGROUND_UNPROVEN, TEXTURE_OR_GRADIENT,
-    NO_GLYPH, UNSUPPORTED_INK, PROTECTION_CROSSING, LOW_CONFIDENCE, NO_BACKGROUND,
+    NO_GLYPH, UNSUPPORTED_INK, PROTECTION_CROSSING,
+    // LOW_CONFIDENCE, // 置信组合的额外否决已停用。
+    NO_BACKGROUND,
     ROI_TOO_LARGE, PAGE_BUDGET_EXCEEDED
 }
 
@@ -55,7 +60,7 @@ internal data class ErasePagePlan(val sourceWidth: Int, val sourceHeight: Int,
 
 /** Pure analysis/fill. The caller owns source reads, cancellation, target mapping and atomic commit. */
 internal object ErasePagePlanner {
-    const val POLICY_VERSION = "erase-v9-layout-independent"
+    const val POLICY_VERSION = "erase-v10-local-ink"
     fun plan(width: Int, height: Int, regions: List<TranslatedBubble>, read: (BoundaryRoi) -> IntArray,
              check: () -> Unit = {}, allowUnframed: Boolean = false): ErasePagePlan {
         val groups = regions.mapIndexedNotNull { i, r -> boundaryGroup(i,r.originalGeometry) }
@@ -125,8 +130,10 @@ internal object ErasePagePlanner {
         geometry.members.forEach { raster(it,roi,check) { i -> own[i]=1 } }
         val allText=ByteArray(roi.area)
         geometry.source.members.forEach { raster(it,roi,check) { i -> allText[i]=1 } }
+        /* 停用规则（保留备查）：不再扫描其他 OCR 框来否决本段，原始四边形本身界定文字权限。
         val otherText=ByteArray(roi.area)
         geometry.source.members.filter { it.id !in geometry.memberIds }.forEach { raster(it,roi,check) { i -> otherText[i]=1 } }
+        */
         var interior=result.interior
         var protection=result.boundary
         if (unframed) {
@@ -136,9 +143,12 @@ internal object ErasePagePlanner {
         }
         if(interior==null || protection==null || interior.size!=roi.area || protection.size!=roi.area)
             return base.copy(reason=EraseRefusal.BOUNDARY_REJECTED)
+        /* 停用规则（保留备查）：完整 OCR 已结束；未译/过滤成员不撤销其他已识别四边形的权限。
         val represented=regions.filter { it.translatedText.isNotBlank() && it.originalGeometry?.source?.frameId==geometry.source.frameId }
             .flatMap { it.originalGeometry!!.memberIds }.toSet()
-        // Every DET member touching this physical interior must have a ready translation.
+        */
+        // Only evidence overlapping this paragraph's original quads can veto its pixels.
+        // Other paragraphs sharing a physical interior retain their own erasure decision.
         for (member in geometry.source.members) {
             check()
             if(!member.isReliable) {
@@ -149,7 +159,7 @@ internal object ErasePagePlanner {
                 val t=max(roi.top,floor(p.filterIndexed { i,_ -> i%2==1 }.min()).toInt())
                 val b=min(roi.bottom,ceil(p.filterIndexed { i,_ -> i%2==1 }.max()).toInt()+1)
                 for(y in t until b) { check();for(x in l until r)
-                    if(interior[(y-roi.top)*w+x-roi.left].toInt()!=0)return base.copy(reason=EraseRefusal.INVALID_GEOMETRY) }
+                    if(own[(y-roi.top)*w+x-roi.left].toInt()!=0)return base.copy(reason=EraseRefusal.INVALID_GEOMETRY) }
                 continue
             }
         }
@@ -158,10 +168,10 @@ internal object ErasePagePlanner {
             if(i%4096==0) check()
             if(interior[i].toInt()!=0 && protection[i].toInt()==0 && allText[i].toInt()==0) samples[sampleCount++]=pixels[i]
         }
-        // Background proof excludes foreground components. Every excluded foreground pixel is
-        // still checked below for OCR support/crossing; it cannot disappear as a sample outlier.
+        // Reuse the accepted interior to estimate fill color, excluding all OCR foreground.
         val bg=if(unframed) uniform(samples,sampleCount) else grownBackground(samples,sampleCount)
         if(bg==null)return base.copy(reason=EraseRefusal.TEXTURE_OR_GRADIENT)
+        /* 停用规则（保留备查）：未译框及其中心/墨迹不再对其他已识别四边形触发整段否决。
         // A DET quad includes whitespace. An outside, filtered member's empty corner is not
         // missing text in this bubble. Every actual ink pixel under that corner still vetoes;
         // the contour itself remains protected and can never become a fill permission.
@@ -178,11 +188,13 @@ internal object ErasePagePlanner {
             }
             if(ink)return base.copy(reason=EraseRefusal.INCOMPLETE_ROSTER,detail="untranslated ink member=${member.id}")
         }
+        */
         val raw=ByteArray(roi.area)
         for(i in pixels.indices) {
             if(i%4096==0) check()
-            if(interior[i].toInt()!=0 && protection[i].toInt()==0 && distance(pixels[i],bg)>ErasePolicy.BACKGROUND_P95) raw[i]=1
+            if(own[i].toInt()!=0 && interior[i].toInt()!=0 && protection[i].toInt()==0 && distance(pixels[i],bg)>ErasePolicy.BACKGROUND_P95) raw[i]=1
         }
+        /* 停用规则（保留备查）：整泡连通块 95% 归属、粗体占比和连接保护带不再重复否决；当前直接由三个像素 Mask 限制写入。
         // Reject a drawing/unknown stroke rather than hiding it in a large OCR rectangle.
         val seen=ByteArray(roi.area); val queue=IntArray(roi.area)
         var glyphPixels=0; var outsideOwn=0
@@ -216,7 +228,11 @@ internal object ErasePagePlanner {
         }
         if(glyphPixels==0) return base.copy(reason=EraseRefusal.NO_GLYPH)
         if(glyphPixels>own.count { it.toInt()!=0 }*ErasePolicy.MAX_INK_OCCUPANCY) return base.copy(reason=EraseRefusal.UNSUPPORTED_INK,detail="ink occupancy too high")
+        */
+        val glyphPixels=raw.count { it.toInt()!=0 }
+        if(glyphPixels==0)return base.copy(reason=EraseRefusal.NO_GLYPH)
         val textMask=raw.copyOf()
+        /* 停用规则（保留备查）：一像素边缘扩展直接限制在原始四边形、内部与非保护带交集，不再因边缘相邻字迹整段否决。
         // One source pixel includes low contrast AA; never clip a crossing mask to protection.
         for(y in 0 until h) {
             check()
@@ -231,6 +247,17 @@ internal object ErasePagePlanner {
                 }
             }
         }
+        */
+        // The accepted interior protects the contour; exact DET quads bound text ownership.
+        // Include one pixel of AA padding without granting any pixels outside those masks.
+        for(y in 0 until h) {
+            check()
+            for(x in 0 until w) if(raw[y*w+x].toInt()!=0)
+                for(yy in max(0,y-1)..min(h-1,y+1)) for(xx in max(0,x-1)..min(w-1,x+1)) {
+                    val i=yy*w+xx
+                    if(own[i].toInt()!=0 && interior[i].toInt()!=0 && protection[i].toInt()==0)textMask[i]=1
+                }
+        }
         val safe=ByteArray(roi.area) { if(interior[it].toInt()!=0 && protection[it].toInt()==0 && textMask[it].toInt()==0 && distance(pixels[it],bg)<=ErasePolicy.BACKGROUND_P95) 1 else 0 }
         var strongInk=0; var maximumContrast=0
         for(i in raw.indices) if(raw[i].toInt()!=0) {
@@ -239,11 +266,15 @@ internal object ErasePagePlanner {
         }
         if(maximumContrast<ErasePolicy.MIN_INK_CONTRAST) return base.copy(reason=EraseRefusal.NO_GLYPH)
         val boundaryConfidence=if(unframed) BoundaryConfidence.HIGH else result.confidence
-        val glyphConfidence=if(outsideOwn==0 && strongInk>=glyphPixels*ErasePolicy.HIGH_INK_RATIO) BoundaryConfidence.HIGH else BoundaryConfidence.MEDIUM
+        val glyphConfidence=if(strongInk>=glyphPixels*ErasePolicy.HIGH_INK_RATIO) BoundaryConfidence.HIGH else BoundaryConfidence.MEDIUM
+        /* 停用规则（保留备查）：边界已通过，等级组合和逐像素四向支撑不再重复否决。
         if(boundaryConfidence==BoundaryConfidence.MEDIUM && glyphConfidence==BoundaryConfidence.MEDIUM)
             return base.copy(reason=EraseRefusal.LOW_CONFIDENCE)
         if((boundaryConfidence==BoundaryConfidence.MEDIUM || glyphConfidence==BoundaryConfidence.MEDIUM) &&
             !oppositeSupport(textMask,safe,w,h,check)) return base.copy(reason=EraseRefusal.LOW_CONFIDENCE)
+        */
+        // Confidence grades describe already-checked evidence. They cannot override a
+        // passed boundary and local ink proof with another global confidence veto.
         return base.copy(reason=EraseRefusal.ACCEPTED,boundaryConfidence=boundaryConfidence,glyphConfidence=glyphConfidence,
             interior=interior,protection=protection,textMask=textMask,safeBackground=safe,sourcePixels=pixels,
             backgroundColor=bg,metrics=if(unframed) BoundaryMetrics(interiorArea=interior.count { it.toInt()!=0 },textCoverage=1f,
@@ -362,6 +393,7 @@ internal object ErasePagePlanner {
         for(y in t until b) { check(); for(x in l until r) if(BoundaryGeometry.contains(q,roi.left+x+.5f,roi.top+y+.5f)) put(y*roi.width+x) }
     }
 
+    /* 停用规则（保留备查）：逐像素四向背景检查会被同泡的其他字迹打断；填充仍只使用已证明背景。
     private fun oppositeSupport(mask:ByteArray,safe:ByteArray,w:Int,h:Int,check:()->Unit):Boolean {
         val left=ByteArray(mask.size); val right=ByteArray(mask.size); val up=ByteArray(mask.size); val down=ByteArray(mask.size)
         for(y in 0 until h) { check(); var yes=false; for(x in 0 until w) { val i=y*w+x; if(safe[i].toInt()!=0) yes=true else if(mask[i].toInt()==0) yes=false; left[i]=if(yes) 1 else 0 }; yes=false
@@ -370,7 +402,7 @@ internal object ErasePagePlanner {
             for(y in h-1 downTo 0) { val i=y*w+x; if(safe[i].toInt()!=0) yes=true else if(mask[i].toInt()==0) yes=false; down[i]=if(yes) 1 else 0 } }
         return mask.indices.all { mask[it].toInt()==0 || (left[it].toInt()!=0 && right[it].toInt()!=0 && up[it].toInt()!=0 && down[it].toInt()!=0) }
     }
-
+    */
     /** Maximal histogram rectangles are certified pixel by pixel, with one extra pixel of padding. */
     fun certifiedRectangles(roi:BoundaryRoi,interior:ByteArray,protection:ByteArray,check:()->Unit={},
                             centers:List<Pair<Float,Float>> = emptyList(),layoutBounds:BoundaryRoi=roi):List<BoundaryRoi> {

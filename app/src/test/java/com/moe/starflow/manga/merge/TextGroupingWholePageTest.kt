@@ -120,7 +120,7 @@ class TextGroupingWholePageTest {
             val layoutLogs=org.robolectric.shadows.ShadowLog.getLogsForTag("MangaEraseLayout").map { it.msg }
             org.robolectric.shadows.ShadowLog.clear()
             assertArrayEquals(sourceBefore,IntArray(image.width*image.height).also { image.getPixels(it,0,image.width,0,0,image.width,image.height) })
-            if(row.optString("book")=="647063")File(root,file.nameWithoutExtension+"-erase-base.png").outputStream().use {
+            if(row.optString("book")=="647063" || row.optBoolean("exportEraseBase"))File(root,file.nameWithoutExtension+"-erase-base.png").outputStream().use {
                 rendered.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it)
             }
             rendered.recycle()

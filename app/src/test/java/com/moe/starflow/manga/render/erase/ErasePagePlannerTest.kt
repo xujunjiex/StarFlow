@@ -55,11 +55,14 @@ class ErasePagePlannerTest {
         assertEquals(-1,quick[center]); assertEquals(-1,fine[center])
     }
 
-    @Test fun completeRosterPreventsErasingOnlyTranslatedHalfOfSameBubble() {
+    @Test fun untranslatedIndependentHalfDoesNotVetoOrGetErased() {
         val f=BoundaryFixture(); f.bubble(); f.box(80,70,95,110,-16777216); f.box(115,70,130,110,-16777216)
         val boxes=listOf(f.quad(75f,65f,100f,120f).points,f.quad(110f,65f,135f,120f).points)
         val entry=plan(f,regions(f,boxes,1)).entries.single()
-        assertFalse(entry.accepted); assertEquals(EraseRefusal.INCOMPLETE_ROSTER,entry.reason)
+        assertTrue(entry.reason.name,entry.accepted)
+        val out=ErasePagePlanner.fill(entry,EraserFactory.MODE_SOLID)!!;val roi=entry.roi!!
+        assertEquals(-1,out[(90-roi.top)*roi.width+85-roi.left])
+        assertEquals(-16777216,out[(90-roi.top)*roi.width+120-roi.left])
     }
 
     @Test fun translatedSiblingInkIsPreservedByEachIndividualGroupMask() {
@@ -136,7 +139,7 @@ class ErasePagePlannerTest {
         assertEquals(-1,out[7]); assertEquals(-16777216,out[2]); assertArrayEquals(IntArray(15) { if(it==6 || it==8) -1 else -16777216 },colors)
     }
 
-    @Test fun mediumPairRefusesWhileOneHighSideRequiresOppositeBackgroundSupport() {
+    @Test fun acceptedBoundaryAndProvenInkDoNotNeedASecondConfidenceGate() {
         val f=BoundaryFixture(); f.bubble(); f.box(92,75,128,95,0xffeeeeee.toInt()); f.box(92,95,128,115,-16777216)
         val regions=regions(f)
         val group=BoundaryGroup(0,listOf(f.quad()),50f,"VERTICAL_RL",listOf(0))
@@ -144,10 +147,70 @@ class ErasePagePlannerTest {
         val highMedium=ErasePagePlanner.planFromBoundary(f.w,f.h,regions,page,f::read).entries.single()
         assertTrue("${highMedium.reason}",highMedium.accepted); assertEquals(BoundaryConfidence.MEDIUM,highMedium.glyphConfidence)
         val mediumPage=page.copy(results=page.results.map { it.copy(confidence=BoundaryConfidence.MEDIUM) })
-        assertEquals(EraseRefusal.LOW_CONFIDENCE,ErasePagePlanner.planFromBoundary(f.w,f.h,regions,mediumPage,f::read).entries.single().reason)
+        val medium=ErasePagePlanner.planFromBoundary(f.w,f.h,regions,mediumPage,f::read).entries.single()
+        assertTrue("Hard pixel evidence must authorize even two medium diagnostic scores: ${medium.reason}",medium.accepted)
+        assertEquals(BoundaryConfidence.MEDIUM,medium.glyphConfidence)
         f.box(92,75,128,115,-16777216)
         val mediumHigh=ErasePagePlanner.planFromBoundary(f.w,f.h,regions,mediumPage,f::read).entries.single()
         assertTrue("${mediumHigh.reason}",mediumHigh.accepted); assertEquals(BoundaryConfidence.HIGH,mediumHigh.glyphConfidence)
+        val rejected=page.copy(results=page.results.map { it.copy(confidence=BoundaryConfidence.LOW) })
+        assertFalse("A rejected boundary still cannot authorize erasure",
+            ErasePagePlanner.planFromBoundary(f.w,f.h,regions,rejected,f::read).entries.single().accepted)
+    }
+
+    @Test fun unrelatedInkAndUntranslatedParagraphsStayUntouchedWithoutVetoingOwnText() {
+        for(inRoster in listOf(false,true)) {
+            val f=BoundaryFixture();f.bubble();f.box(92,75,128,115,-16777216)
+            f.box(145,45,155,58,-16777216)
+            val boxes=listOf(f.quad().points)+if(inRoster)listOf(f.quad(140f,40f,160f,60f).points) else emptyList()
+            val entry=plan(f,regions(f,boxes,translated=1)).entries.single()
+            assertTrue("A different paragraph must not veto certified own ink: ${entry.reason}",entry.accepted)
+            val roi=entry.roi!!
+            for(mode in listOf(EraserFactory.MODE_SOLID,EraserFactory.MODE_MASK)) {
+                val filled=ErasePagePlanner.fill(entry,mode)!!
+                assertEquals(-1,filled[(90-roi.top)*roi.width+100-roi.left])
+                assertEquals(-16777216,filled[(50-roi.top)*roi.width+150-roi.left])
+            }
+        }
+    }
+
+    @Test fun thickSupportedInkDoesNotFailAnArbitraryQuadOccupancyLimit() {
+        val f=BoundaryFixture();f.bubble();f.box(89,69,131,121,-16777216)
+        val entry=plan(f).entries.single()
+        assertTrue("Supported thick text with a proven background must remain erasable: ${entry.reason}",entry.accepted)
+        assertEquals(-1,ErasePagePlanner.fill(entry,EraserFactory.MODE_SOLID)!![
+            (95-entry.roi!!.top)*entry.roi.width+110-entry.roi.left])
+    }
+
+    @Test fun acceptedInteriorLimitsInkToTheRealQuadWithoutAComponentCoverageVeto() {
+        val f=BoundaryFixture();f.bubble()
+        val accepted=f.analyze()
+        assertEquals(BoundaryReason.ACCEPTED,accepted.results.single().reason)
+        f.box(80,75,175,115,-16777216)
+        val entry=ErasePagePlanner.planFromBoundary(f.w,f.h,regions(f),accepted,f::read).entries.single()
+        assertTrue("Accepted interior plus exact DET geometry must produce a local mask: ${entry.reason}",entry.accepted)
+        val roi=entry.roi!!
+        for(mode in listOf(EraserFactory.MODE_SOLID,EraserFactory.MODE_MASK)) {
+            val out=ErasePagePlanner.fill(entry,mode)!!
+            assertEquals(-1,out[(90-roi.top)*roi.width+110-roi.left])
+            assertEquals("Outside the original quad is not authorized",-16777216,out[(90-roi.top)*roi.width+160-roi.left])
+            for(i in out.indices)if(out[i]!=entry.sourcePixels!![i]) {
+                val x=roi.left+i%roi.width;val y=roi.top+i/roi.width
+                assertTrue(x in 85 until 135 && y in 65 until 125)
+                assertEquals(0,entry.protection!![i].toInt())
+            }
+        }
+    }
+
+    @Test fun untranslatedOverlappingDetectionDoesNotWithdrawRecognizedTextPermission() {
+        val f=BoundaryFixture();f.bubble();f.box(92,75,128,115,-16777216)
+        f.box(145,80,155,110,-16777216)
+        val boxes=listOf(f.quad().points,f.quad(115f,65f,165f,125f).points)
+        val entry=plan(f,regions(f,boxes,translated=1)).entries.single()
+        assertTrue("An overlapping detector proposal cannot veto recognized text: ${entry.reason}",entry.accepted)
+        val out=ErasePagePlanner.fill(entry,EraserFactory.MODE_MASK)!!;val roi=entry.roi!!
+        assertEquals(-1,out[(90-roi.top)*roi.width+120-roi.left])
+        assertEquals(-16777216,out[(90-roi.top)*roi.width+150-roi.left])
     }
 
     @Test(expected=CancellationException::class) fun fillCancellationLeavesInputUntouched() {

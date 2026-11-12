@@ -4,7 +4,7 @@ import com.moe.starflow.manga.types.TranslatedBubble
 import kotlin.math.max
 import kotlin.math.min
 
-/** Physical overlap and render merges are one commit unit, including rejected members. */
+/** Shared OCR members, actual write overlaps and render merges are indivisible commit units. */
 internal object EraseTransactions {
     fun sameInterior(a:ErasePlanEntry,b:ErasePlanEntry):Boolean {
         if(!a.accepted || !b.accepted)return false
@@ -21,11 +21,16 @@ internal object EraseTransactions {
         renderGroups.forEach { ids -> ids.drop(1).forEach { join(ids[0],it) } }
         for(a in plan.entries.indices) for(b in a+1 until plan.entries.size) {
             check()
-            if(overlap(plan.entries[a],plan.entries[b]) || touches(plan.entries[a],regions[b]) || touches(plan.entries[b],regions[a])) join(a,b)
+            // 停用：物理内部/保护带连通不能绑定独立段落。
+            // if(overlap(plan.entries[a],plan.entries[b]) || touches(plan.entries[a],regions[b]) || touches(plan.entries[b],regions[a])) join(a,b)
+            val ag=regions[a].originalGeometry;val bg=regions[b].originalGeometry
+            val shared=ag!=null && bg!=null && ag.source.frameId==bg.source.frameId && ag.memberIds.any { it in bg.memberIds }
+            if(shared || overlap(plan.entries[a],plan.entries[b])) join(a,b)
         }
         return regions.indices.groupBy { root(it) }.values.toList()
     }
 
+    /* 停用规则（保留备查）：物理内部、保护带或缺几何的排版框相交不再绑定独立段落。事务仍绑定共享 OCR 成员及实际写入相交。
     private fun overlap(a:ErasePlanEntry,b:ErasePlanEntry):Boolean {
         val ar=a.roi ?: return false;val br=b.roi ?: return false
         val ai=a.interior ?: return false;val bi=b.interior ?: return false
@@ -66,6 +71,16 @@ internal object EraseTransactions {
         }
         return false
     }
+    */
+    private fun overlap(a:ErasePlanEntry,b:ErasePlanEntry):Boolean {
+        val ar=a.roi ?: return false;val br=b.roi ?: return false
+        val ai=a.textMask ?: return false;val bi=b.textMask ?: return false
+        for(y in max(ar.top,br.top) until min(ar.bottom,br.bottom)) for(x in max(ar.left,br.left) until min(ar.right,br.right)) {
+            val i=(y-ar.top)*ar.width+x-ar.left;val j=(y-br.top)*br.width+x-br.left
+            if(ai[i].toInt()!=0 && bi[j].toInt()!=0) return true
+        }
+        return false
+    }
 }
 
 internal enum class EraseDisplayState { NOT_ERASED, ERASED_NO_BG, ERASED_NEEDS_BG }
@@ -84,6 +99,7 @@ internal object EraseReadability {
         return (maxOf(a,b)+.05)/(minOf(a,b)+.05)
     }
     private fun readable(text:Int,back:Int)=contrast(text,back)>=4.5
+    /* 停用规则（保留备查）：对比度只决定是否绘制用户背景，不再因背景颜色/透明度不足而撤销擦除。
     fun decide(text:Int,background:Int,configuredBackground:Int):EraseDisplayState = when {
         readable(text,background)->EraseDisplayState.ERASED_NO_BG
         readable(text,composite(configuredBackground,background))->EraseDisplayState.ERASED_NEEDS_BG
@@ -96,6 +112,21 @@ internal object EraseReadability {
         for(color in backgrounds) {
             if(color!=last) { last=color;verdict=decide(text,color,configuredBackground) }
             if(verdict==EraseDisplayState.NOT_ERASED)return verdict
+            if(verdict==EraseDisplayState.ERASED_NEEDS_BG)needsBackground=true
+        }
+        return if(needsBackground) EraseDisplayState.ERASED_NEEDS_BG else EraseDisplayState.ERASED_NO_BG
+    }
+    */
+    fun decide(text:Int,background:Int):EraseDisplayState = when {
+        readable(text,background)->EraseDisplayState.ERASED_NO_BG
+        else->EraseDisplayState.ERASED_NEEDS_BG
+    }
+    fun decidePixels(text:Int,backgrounds:IntArray):EraseDisplayState {
+        if(backgrounds.isEmpty())return EraseDisplayState.ERASED_NEEDS_BG
+        var last=backgrounds[0];var verdict=decide(text,last)
+        var needsBackground=false
+        for(color in backgrounds) {
+            if(color!=last) { last=color;verdict=decide(text,color) }
             if(verdict==EraseDisplayState.ERASED_NEEDS_BG)needsBackground=true
         }
         return if(needsBackground) EraseDisplayState.ERASED_NEEDS_BG else EraseDisplayState.ERASED_NO_BG
