@@ -60,7 +60,7 @@ internal data class ErasePagePlan(val sourceWidth: Int, val sourceHeight: Int,
 
 /** Pure analysis/fill. The caller owns source reads, cancellation, target mapping and atomic commit. */
 internal object ErasePagePlanner {
-    const val POLICY_VERSION = "erase-v10-local-ink"
+    const val POLICY_VERSION = "erase-v11-enclosed-text"
     fun plan(width: Int, height: Int, regions: List<TranslatedBubble>, read: (BoundaryRoi) -> IntArray,
              check: () -> Unit = {}, allowUnframed: Boolean = false): ErasePagePlan {
         val groups = regions.mapIndexedNotNull { i, r -> boundaryGroup(i,r.originalGeometry) }
@@ -190,9 +190,13 @@ internal object ErasePagePlanner {
         }
         */
         val raw=ByteArray(roi.area)
+        val enclosed=result.enclosedText?.takeIf { !unframed && it.size==roi.area }
         for(i in pixels.indices) {
             if(i%4096==0) check()
-            if(own[i].toInt()!=0 && interior[i].toInt()!=0 && protection[i].toInt()==0 && distance(pixels[i],bg)>ErasePolicy.BACKGROUND_P95) raw[i]=1
+            // 停用规则（保留备查）：仅本组保留的 REC 四边形授权会留下已认证同泡中的漏检/过滤文字。
+            // if(own[i].toInt()!=0 && interior[i].toInt()!=0 && protection[i].toInt()==0 && distance(pixels[i],bg)>ErasePolicy.BACKGROUND_P95) raw[i]=1
+            if((own[i].toInt()!=0 || enclosed?.get(i)?.toInt()==1) && interior[i].toInt()!=0 &&
+                protection[i].toInt()==0 && distance(pixels[i],bg)>ErasePolicy.BACKGROUND_P95) raw[i]=1
         }
         /* 停用规则（保留备查）：整泡连通块 95% 归属、粗体占比和连接保护带不再重复否决；当前直接由三个像素 Mask 限制写入。
         // Reject a drawing/unknown stroke rather than hiding it in a large OCR rectangle.
@@ -248,14 +252,16 @@ internal object ErasePagePlanner {
             }
         }
         */
-        // The accepted interior protects the contour; exact DET quads bound text ownership.
-        // Include one pixel of AA padding without granting any pixels outside those masks.
+        // The boundary pass has already certified enclosed glyph holes, independently of
+        // REC retention. Include their AA fringe; interior/protection still bound every write.
         for(y in 0 until h) {
             check()
             for(x in 0 until w) if(raw[y*w+x].toInt()!=0)
                 for(yy in max(0,y-1)..min(h-1,y+1)) for(xx in max(0,x-1)..min(w-1,x+1)) {
                     val i=yy*w+xx
-                    if(own[i].toInt()!=0 && interior[i].toInt()!=0 && protection[i].toInt()==0)textMask[i]=1
+                    // if(own[i].toInt()!=0 && interior[i].toInt()!=0 && protection[i].toInt()==0)textMask[i]=1
+                    if(interior[i].toInt()!=0 && protection[i].toInt()==0 &&
+                        (own[i].toInt()!=0 || enclosed?.get(y*w+x)?.toInt()==1))textMask[i]=1
                 }
         }
         val safe=ByteArray(roi.area) { if(interior[it].toInt()!=0 && protection[it].toInt()==0 && textMask[it].toInt()==0 && distance(pixels[it],bg)<=ErasePolicy.BACKGROUND_P95) 1 else 0 }

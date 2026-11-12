@@ -11,6 +11,54 @@ import java.util.concurrent.CancellationException
 
 @RunWith(RobolectricTestRunner::class)
 class ErasePagePlannerTest {
+    @Test fun localContourRepairCannotEscapeTheOriginalDet() {
+        val f=BoundaryFixture();f.bubble()
+        f.box(100,25,104,60,f.ink);f.box(101,0,103,58,0xff888888.toInt())
+        f.box(92,75,128,115,f.ink)
+        val entry=plan(f,regions(f,listOf(f.quad(85f,40f,135f,125f).points))).entries.single()
+        assertTrue(entry.reason.toString(),entry.accepted)
+        val roi=entry.roi!!
+        for(mode in listOf(EraserFactory.MODE_SOLID,EraserFactory.MODE_MASK)) {
+            val filled=ErasePagePlanner.fill(entry,mode)!!
+            // Local line loss is accepted to remove attached text. The permitted repair
+            // remains bounded to high-contrast pixels inside the original DET.
+            for(y in 27 until 40)for(x in 99 until 105)assertEquals("No repair outside the source DET",
+                f.pixels[y*f.w+x],filled[(y-roi.top)*roi.width+x-roi.left])
+        }
+    }
+
+    @Test fun glyphAttachedToAStraightOutlineIsSeparatedWithoutErasingTheOutline() {
+        val f=BoundaryFixture();f.bubble();f.box(92,75,128,115,f.ink)
+        f.box(36,77,52,89,f.ink)
+        val boxes=listOf(f.quad().points,f.quad(34f,68f,58f,100f).points)
+        val entry=plan(f,regions(f,boxes,translated=1)).entries.single()
+        assertTrue(entry.reason.toString(),entry.accepted)
+        val roi=entry.roi!!
+        for(mode in listOf(EraserFactory.MODE_SOLID,EraserFactory.MODE_MASK)) {
+            val filled=ErasePagePlanner.fill(entry,mode)!!
+            for(y in 77 until 89)for(x in 37 until 52)assertEquals("Attached interior glyph",f.background,
+                filled[(y-roi.top)*roi.width+x-roi.left])
+            for(y in 30 until 160)for(x in 35..36)assertEquals("Continuous original contour",f.ink,
+                filled[(y-roi.top)*roi.width+x-roi.left])
+        }
+    }
+
+    @Test fun acceptedBubbleErasesEnclosedFilteredAndUndetectedGlyphs() {
+        val f=BoundaryFixture();f.bubble();f.box(92,75,128,115,f.ink)
+        // The first extra glyph has a DET quad but no retained REC. The second has no DET.
+        f.box(145,75,155,90,f.ink);f.box(145,100,155,115,f.ink)
+        val boxes=listOf(f.quad().points,f.quad(140f,70f,160f,95f).points)
+        val entry=plan(f,regions(f,boxes,translated=1)).entries.single()
+        assertTrue(entry.reason.toString(),entry.accepted)
+        val roi=entry.roi!!
+        for(mode in listOf(EraserFactory.MODE_SOLID,EraserFactory.MODE_MASK)) {
+            val filled=ErasePagePlanner.fill(entry,mode)!!
+            for(y in listOf(80,105))assertEquals("Enclosed text must not survive a passed bubble",f.background,
+                filled[(y-roi.top)*roi.width+150-roi.left])
+            assertEquals("The real outline stays intact",f.ink,filled[(90-roi.top)*roi.width+35-roi.left])
+        }
+    }
+
     @Test fun invalidUnrelatedDetMemberCannotInvalidateEveryOtherBubble() {
         val f=BoundaryFixture();f.bubble();f.box(92,75,128,115,-16777216)
         val own=f.quad().points
@@ -55,24 +103,24 @@ class ErasePagePlannerTest {
         assertEquals(-1,quick[center]); assertEquals(-1,fine[center])
     }
 
-    @Test fun untranslatedIndependentHalfDoesNotVetoOrGetErased() {
+    @Test fun filteredIndependentHalfInACertifiedBubbleIsAlsoErased() {
         val f=BoundaryFixture(); f.bubble(); f.box(80,70,95,110,-16777216); f.box(115,70,130,110,-16777216)
         val boxes=listOf(f.quad(75f,65f,100f,120f).points,f.quad(110f,65f,135f,120f).points)
         val entry=plan(f,regions(f,boxes,1)).entries.single()
         assertTrue(entry.reason.name,entry.accepted)
         val out=ErasePagePlanner.fill(entry,EraserFactory.MODE_SOLID)!!;val roi=entry.roi!!
         assertEquals(-1,out[(90-roi.top)*roi.width+85-roi.left])
-        assertEquals(-16777216,out[(90-roi.top)*roi.width+120-roi.left])
+        assertEquals(-1,out[(90-roi.top)*roi.width+120-roi.left])
     }
 
-    @Test fun translatedSiblingInkIsPreservedByEachIndividualGroupMask() {
+    @Test fun certifiedSiblingInkUsesTheSamePhysicalBubbleMask() {
         val f=BoundaryFixture(); f.bubble(); f.box(80,70,95,110,-16777216); f.box(115,70,130,110,-16777216)
         val boxes=listOf(f.quad(75f,65f,100f,120f).points,f.quad(110f,65f,135f,120f).points)
         val entries=plan(f,regions(f,boxes)).entries
         assertTrue(entries.all { it.accepted })
         val first=entries.first(); val i=(80-first.roi!!.top)*first.roi.width+120-first.roi.left
-        assertEquals(0,first.textMask!![i].toInt())
-        assertEquals(-16777216,ErasePagePlanner.fill(first,EraserFactory.MODE_MASK)!![i])
+        assertEquals(1,first.textMask!![i].toInt())
+        assertEquals(-1,ErasePagePlanner.fill(first,EraserFactory.MODE_MASK)!![i])
     }
 
     @Test fun productionReadsEachPlannedRoiOnlyOnce() {
@@ -158,7 +206,7 @@ class ErasePagePlannerTest {
             ErasePagePlanner.planFromBoundary(f.w,f.h,regions,rejected,f::read).entries.single().accepted)
     }
 
-    @Test fun unrelatedInkAndUntranslatedParagraphsStayUntouchedWithoutVetoingOwnText() {
+    @Test fun certifiedSmallGlyphHolesAreErasedWithOrWithoutDetRosterEntries() {
         for(inRoster in listOf(false,true)) {
             val f=BoundaryFixture();f.bubble();f.box(92,75,128,115,-16777216)
             f.box(145,45,155,58,-16777216)
@@ -169,7 +217,7 @@ class ErasePagePlannerTest {
             for(mode in listOf(EraserFactory.MODE_SOLID,EraserFactory.MODE_MASK)) {
                 val filled=ErasePagePlanner.fill(entry,mode)!!
                 assertEquals(-1,filled[(90-roi.top)*roi.width+100-roi.left])
-                assertEquals(-16777216,filled[(50-roi.top)*roi.width+150-roi.left])
+                assertEquals(-1,filled[(50-roi.top)*roi.width+150-roi.left])
             }
         }
     }
@@ -210,7 +258,7 @@ class ErasePagePlannerTest {
         assertTrue("An overlapping detector proposal cannot veto recognized text: ${entry.reason}",entry.accepted)
         val out=ErasePagePlanner.fill(entry,EraserFactory.MODE_MASK)!!;val roi=entry.roi!!
         assertEquals(-1,out[(90-roi.top)*roi.width+120-roi.left])
-        assertEquals(-16777216,out[(90-roi.top)*roi.width+150-roi.left])
+        assertEquals(-1,out[(90-roi.top)*roi.width+150-roi.left])
     }
 
     @Test(expected=CancellationException::class) fun fillCancellationLeavesInputUntouched() {

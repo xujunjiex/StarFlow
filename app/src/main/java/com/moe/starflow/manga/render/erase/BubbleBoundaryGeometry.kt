@@ -44,7 +44,10 @@ internal data class BoundaryResult(
     val elapsedNanos: Long = 0,
     // Diagnostic candidates are independent of the whole-group safety decision. They are
     // never an erasure permission, and contain only members individually inside that region.
-    val candidates: List<BoundaryResult> = emptyList()
+    val candidates: List<BoundaryResult> = emptyList(),
+    // Foreground holes already certified by this boundary pass, including filtered/missed
+    // glyphs. Owned by this result in ROI coordinates; never inferred from a layout box.
+    val enclosedText: ByteArray? = null
 )
 internal data class BoundaryPage(
     val results: List<BoundaryResult>,
@@ -136,7 +139,7 @@ internal object BoundaryGeometry {
 
 /** Versioned initial thresholds; rejection gates cannot be compensated by a score. */
 internal object BoundaryPolicy {
-    const val VERSION = "boundary-v3.4-ink-coverage"
+    const val VERSION = "boundary-v3.5-enclosed-text"
     const val MAX_ROI_PIXELS = EraseGeometry.MAX_ERASE_PIXELS
     const val MAX_PAGE_PIXELS = 6_000_000L
     // Search upper bound, fitted once to MAX_ROI_PIXELS before reading source pixels.
@@ -156,6 +159,8 @@ internal object BoundaryPolicy {
     const val MISSED_TEXT_REACH_FONT_FACTOR = 2f
     const val MAX_MISSED_GLYPH_SIDE_FONT_FACTOR = 2f
     const val MAX_MISSED_GLYPH_AREA_FONT_FACTOR = 1f
+    const val ATTACHED_TEXT_GAP_FONT_FACTOR = 1f
+    // const val ATTACHED_CONTOUR_COLOR_DISTANCE = 64 // 停用的墙线同色限制。
     const val MAX_UNSUPPORTED_HOLE_AREA_RATIO = .12f
     const val MAX_INTERIOR_TO_TEXT_RATIO = 20f
     const val MIN_COMPACTNESS = .2f

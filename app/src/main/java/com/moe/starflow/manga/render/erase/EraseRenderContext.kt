@@ -100,7 +100,7 @@ internal object ErasePlanCache {
     private fun cost(p:ErasePagePlan):Long {
         val seen=java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Any,Boolean>())
         fun array(a:ByteArray?)=if(a!=null && seen.add(a))a.size.toLong() else 0L
-        fun result(r:BoundaryResult):Long=array(r.interior)+array(r.boundary)+r.candidates.sumOf { result(it) }
+        fun result(r:BoundaryResult):Long=array(r.interior)+array(r.boundary)+array(r.enclosedText)+r.candidates.sumOf { result(it) }
         return p.entries.sumOf { e ->
             (if(e.sourcePixels!=null && seen.add(e.sourcePixels))e.sourcePixels.size*4L else 0L)+
                 array(e.interior)+array(e.protection)+array(e.textMask)+array(e.safeBackground)

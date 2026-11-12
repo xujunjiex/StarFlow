@@ -5,6 +5,24 @@ import org.junit.Test
 import java.util.concurrent.CancellationException
 
 class BubbleBoundaryAnalyzerTest {
+    @Test fun openPagePanelTouchingThreeSourceEdgesIsNotAClippedBubble() {
+        val f=BoundaryFixture();f.pixels.fill(f.background)
+        f.box(105,0,108,f.h,f.ink);f.box(35,75,55,115,f.ink);f.box(75,85,82,98,f.ink)
+        val result=f.analyze(f.group(members=listOf(f.quad(25f,65f,65f,125f)))).results.single()
+        assertEquals(BoundaryReason.LEAKED_TO_ROI,result.reason)
+        assertNull(result.interior)
+    }
+
+    @Test fun bubbleClippedBySourcePageCanUseRealContourWithoutInventingAnRoiWall() {
+        val f=BoundaryFixture();f.box(35,25,185,f.h,f.ink);f.box(37,27,183,f.h,f.background)
+        f.box(92,75,128,115,f.ink)
+        assertEquals("A source page crop is not an opening into artwork",BoundaryReason.ACCEPTED,
+            f.analyze().results.single().reason)
+        val large=BoundaryFixture(1000,1000);large.bubble(35,25,185,950);large.box(92,75,128,115,large.ink)
+        assertEquals("An artificial search-window edge still cannot close a bubble",BoundaryReason.LEAKED_TO_ROI,
+            large.analyze().results.single().reason)
+    }
+
     @Test fun tightEllipseRecognitionWhitespaceMayCrossContourWhileAllGlyphsStayInside() {
         val f=BoundaryFixture(240,220)
         f.box(0,0,f.w,f.h,f.background)

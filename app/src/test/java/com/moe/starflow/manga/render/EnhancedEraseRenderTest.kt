@@ -137,8 +137,8 @@ class EnhancedEraseRenderTest {
             assertTrue("A separate unrepresented member cannot veto this paragraph: ${entry.reason}",entry.accepted)
             if(inkInside) {
                 val i=(80-entry.roi!!.top)*entry.roi.width+143-entry.roi.left
-                assertEquals(0,entry.textMask!![i].toInt())
-                assertEquals(Color.BLACK,ErasePagePlanner.fill(entry,EraserFactory.MODE_MASK)!![i])
+                assertEquals(1,entry.textMask!![i].toInt())
+                assertEquals(Color.WHITE,ErasePagePlanner.fill(entry,EraserFactory.MODE_MASK)!![i])
             }
         }
         source.recycle()
@@ -215,8 +215,9 @@ class EnhancedEraseRenderTest {
         for(background in listOf(Color.WHITE)) {
             val source=image()
             for(y in 45..55)for(x in 115..122)source.setPixel(x,y,Color.BLACK)
-            // An actually open contour still uses the configured local fallback.
-            for(y in 65..120)for(x in 156 until 180)source.setPixel(x,y,Color.WHITE)
+            // A genuinely open page background reaches three sides, distinct from a
+            // bubble clipped by one source edge. It still uses configured local covering.
+            for(y in 0 until 180)for(x in 156 until 180)source.setPixel(x,y,Color.WHITE)
             val before=pixels(source)
             for(eraser in listOf(SolidFillEraser(),OtsuMaskEraser())) {
                 resetCanvasRecording()
@@ -390,7 +391,7 @@ class EnhancedEraseRenderTest {
         val source=Bitmap.createBitmap(360,180,Bitmap.Config.ARGB_8888)
         for(y in 0 until 180)for(x in 0 until 360)source.setPixel(x,y,tile.getPixel(x%180,y))
         for(y in 45..55)for(x in 295..302)source.setPixel(x,y,Color.BLACK)
-        for(y in 65..120)for(x in 336 until 360)source.setPixel(x,y,Color.WHITE)
+        for(y in 0 until 180)for(x in 336 until 360)source.setPixel(x,y,Color.WHITE)
         tile.recycle()
         val geo=OcrSourceGeometry.fromBoxes(360,180,listOf(
             floatArrayOf(67f,63f,110f,63f,110f,115f,67f,115f),floatArrayOf(247f,63f,290f,63f,290f,115f,247f,115f)))
@@ -562,7 +563,7 @@ class EnhancedEraseRenderTest {
         assertArrayEquals(before,pixels(source))
     }
 
-    @Test fun untranslatedIndependentInkIsPreservedWhileOwnParagraphErases() {
+    @Test fun enclosedFilteredOrMissedInkAlsoErasesWhileEveryTranslationRemainsVisible() {
         for(includeInRoster in listOf(false,true)) {
             val source=image()
             for(y in 45..55) for(x in 115..122) source.setPixel(x,y,Color.BLACK)
@@ -574,7 +575,8 @@ class EnhancedEraseRenderTest {
             val log=org.robolectric.shadows.ShadowLog.getLogsForTag("MangaErase").last().msg
             assertTrue("Independent ink must not veto the translated paragraph: $log",log.contains("committed=1"))
             assertEquals(Color.WHITE,result.getPixel(77,75))
-            assertEquals("Untranslated or unknown ink remains intact",Color.BLACK,result.getPixel(117,50))
+            assertEquals("Certified same-bubble ink must not remain after REC filtering",Color.WHITE,result.getPixel(117,50))
+            assertEquals("Every retained translation still reaches Canvas",".",RecordingCanvasFixture.texts.last())
             assertEquals("Display covering must not modify the borrowed source",Color.BLACK,source.getPixel(77,75))
             result.recycle();source.recycle()
         }

@@ -34,7 +34,7 @@ internal object BubbleBoundaryAnalyzer {
                 used += roi.longArea; peak = max(peak, roi.area)
                 val pixels = read(roi)
                 require(pixels.size == roi.area) { "ROI pixel count must match its geometry" }
-                analyze(group, roi, pixels, pageMembers, check).also { onAnalyzed?.invoke(it,pixels) }
+                analyze(group, roi, pixels, pageMembers, width, height, check).also { onAnalyzed?.invoke(it,pixels) }
             }
             check()
             result.copy(elapsedNanos = System.nanoTime() - blockStart)
@@ -42,7 +42,8 @@ internal object BubbleBoundaryAnalyzer {
         return BoundaryPage(results, used, peak, System.nanoTime() - start)
     }
 
-    private fun analyze(group: BoundaryGroup, roi: BoundaryRoi, pixels: IntArray, pageMembers: List<BoundaryQuad>, check: () -> Unit): BoundaryResult {
+    private fun analyze(group: BoundaryGroup, roi: BoundaryRoi, pixels: IntArray, pageMembers: List<BoundaryQuad>,
+                        pageWidth: Int, pageHeight: Int, check: () -> Unit): BoundaryResult {
         val w = roi.width; val h = roi.height; val n = pixels.size
         fun rejected(reason: BoundaryReason, metrics: BoundaryMetrics = BoundaryMetrics()) =
             BoundaryResult(group, roi, BoundaryConfidence.LOW, reason, metrics = metrics)
@@ -116,17 +117,26 @@ internal object BubbleBoundaryAnalyzer {
                     labels[j] = label; queue[tail++] = j
                 }
             }
-            var touches = false
+            var touches = false; var pageSides = 0
             while (head < tail) {
                 if (head % 4096 == 0) check()
                 val i = queue[head++]; val x = i % w; val y = i / w
-                if (x == 0 || x == w - 1 || y == 0 || y == h - 1) touches = true
+                // 停用规则（保留备查）：真实源页裁切也一律当成泄漏，会拒绝跨页边的正常气泡。
+                // if (x == 0 || x == w - 1 || y == 0 || y == h - 1) touches = true
+                // Only an artificial ROI edge is a leak. Reaching every side of the page
+                // still cannot pass the real contour/perimeter and area evidence below.
+                if ((x == 0 && roi.left > 0) || (x == w - 1 && roi.right < pageWidth) ||
+                    (y == 0 && roi.top > 0) || (y == h - 1 && roi.bottom < pageHeight)) touches = true
+                if(x==0 && roi.left==0)pageSides=pageSides or 1
+                if(x==w-1 && roi.right==pageWidth)pageSides=pageSides or 2
+                if(y==0 && roi.top==0)pageSides=pageSides or 4
+                if(y==h-1 && roi.bottom==pageHeight)pageSides=pageSides or 8
                 if (x > 0) visit(i - 1)
                 if (x + 1 < w) visit(i + 1)
                 if (y > 0) visit(i - w)
                 if (y + 1 < h) visit(i + w)
             }
-            touchesBoundary += touches
+            touchesBoundary += touches || Integer.bitCount(pageSides) >= 3
             sizes += tail
         }
         val choices = members.map { member ->
@@ -197,7 +207,14 @@ internal object BubbleBoundaryAnalyzer {
         }
         if (!supportedHoles(inside, outside, pageText, members, roi, group.fontSize, queue, check))
             return rejected(BoundaryReason.TEXTURE_OR_GRADIENT)
-        for (i in 0 until n) if (outside[i].toInt() == 0) inside[i] = 1
+        val enclosedText = ByteArray(n)
+        for (i in 0 until n) {
+            if (i % 4096 == 0) check()
+            if (outside[i].toInt() == 0) {
+                if (inside[i].toInt() == 0) enclosedText[i] = 1
+                inside[i] = 1
+            }
+        }
         val coverages = members.map { member ->
             var covered = 0
             for ((j, i) in member.core.withIndex()) {
@@ -313,6 +330,93 @@ internal object BubbleBoundaryAnalyzer {
             return rejected(BoundaryReason.UNSUPPORTED_BOUNDARY,metrics)
         if (compactness < BoundaryPolicy.MIN_COMPACTNESS)
             return rejected(BoundaryReason.UNSUPPORTED_BOUNDARY,metrics)
+        // A glyph can touch the contour in the source pixels. Separate only short gaps
+        // inside actual DET quads with certified interior on both ends of the same scanline.
+        // Keep both passes on the original mask: repaired pixels cannot grow another repair.
+        val attached = ByteArray(n)
+        val gapLimit = ceil(group.fontSize*BoundaryPolicy.ATTACHED_TEXT_GAP_FONT_FACTOR).toInt()
+        /* 停用规则（保留备查）：逐段墙线同色/连续证据会保留贴边文字。用户接受真实 DET 内少量线损，
+         * 不再以该证据阻断已认证气泡的局部字迹恢复。
+        fun straightWall(start: Int, step: Int, begin: Int, end: Int): Boolean {
+            val crossStep=if(step==1)w else 1
+            val first=start+(begin-1)*step;val last=start+end*step
+            val firstPosition=if(step==1)first/w else first%w
+            val crossLength=if(step==1)h else w
+            for(direction in listOf(-1,1)) {
+                fun wall(at: Int): Int? {
+                    var offset=direction
+                    while(firstPosition+offset in 0 until crossLength && abs(offset)<=gapLimit) {
+                        val i=at+offset*crossStep
+                        if(inside[i].toInt()==0) {
+                            // The first non-interior pixel can be contour AA. Locate actual
+                            // original foreground, preserving it rather than fitting a line.
+                            var strongest: Int?=null;var contrast=BoundaryPolicy.COLOR_DISTANCE
+                            for(extra in 0..2) {
+                                val d=offset+direction*extra
+                                if(firstPosition+d !in 0 until crossLength)break
+                                val value=distance(pixels[at+d*crossStep],background)
+                                if(value>contrast) { contrast=value;strongest=d }
+                            }
+                            return strongest
+                        }
+                        offset+=direction
+                    }
+                    return null
+                }
+                val a=wall(first) ?: continue;val b=wall(last) ?: continue
+                if(abs(a-b)>1)continue
+                var continuous=true
+                val wallColor=pixels[first+a*crossStep]
+                for(k in begin-1..end) {
+                    if(k%4096==0)check()
+                    val expected=kotlin.math.round(a+(b-a)*(k-begin+1).toFloat()/(end-begin+1)).toInt()
+                    val observed=(expected-1..expected+1).filter { d ->
+                        val position=firstPosition+d;val i=start+k*step+d*crossStep
+                        position in 1 until crossLength-1 && d*direction>0 &&
+                            distance(pixels[i],background)>BoundaryPolicy.COLOR_DISTANCE &&
+                            distance(pixels[i],wallColor)<=BoundaryPolicy.ATTACHED_CONTOUR_COLOR_DISTANCE &&
+                            outside[i+direction*crossStep].toInt()!=0
+                    }
+                    if(observed.isEmpty()) {
+                        continuous=false;break
+                    }
+                }
+                // Real exterior white/gray gaps in a concave contour cannot become text.
+                if(continuous && (begin until end).all { k ->
+                    val p=pixels[start+k*step]
+                    distance(p,background)>BoundaryPolicy.COLOR_DISTANCE &&
+                        distance(p,wallColor)<=BoundaryPolicy.ATTACHED_CONTOUR_COLOR_DISTANCE
+                })return true
+            }
+            return false
+        }
+        */
+        fun scan(start: Int, step: Int, length: Int) {
+            var at=0
+            while(at<length) {
+                if(inside[start+at*step].toInt()!=0) { at++;continue }
+                val begin=at
+                var supported=true
+                while(at<length && inside[start+at*step].toInt()==0) {
+                    if(at%4096==0)check()
+                    if(pageText[start+at*step].toInt()==0)supported=false
+                    at++
+                }
+                if(begin>0 && at<length && at-begin<=gapLimit && supported)
+                    for(k in begin until at) {
+                        val i=start+k*step
+                        // Favor removing high-contrast remnants, accepting local line loss.
+                        // Real DET ownership and the original short gap bound this repair.
+                        if(distance(pixels[i],background)>BoundaryPolicy.COLOR_DISTANCE)attached[i]=1
+                    }
+            }
+        }
+        for(y in 0 until h) { check();scan(y*w,1,w) }
+        for(x in 0 until w) { check();scan(x,w,h) }
+        for(i in 0 until n) {
+            if(i%4096==0)check()
+            if(attached[i].toInt()!=0) { inside[i]=1;outside[i]=0;enclosedText[i]=1 }
+        }
         val band = ByteArray(n)
         for (y in 0 until h) {
             check()
@@ -321,10 +425,24 @@ internal object BubbleBoundaryAnalyzer {
                     for (xx in max(0, x - radius)..min(w - 1, x + radius)) band[yy * w + xx] = 1
             }
         }
+        // A fixed-width geometric band can overlap a nearby isolated glyph. The exterior
+        // flood has already separated that glyph from actual contour ink; protect the real
+        // contour, not an empty margin that would preserve half of the original character.
+        for (y in 0 until h) {
+            check()
+            for (x in 0 until w) if (enclosedText[y*w+x].toInt() != 0)
+                for (yy in max(0,y-2)..min(h-1,y+2)) for (xx in max(0,x-2)..min(w-1,x+2)) {
+                    val i=yy*w+xx
+                    // One AA pixel plus one clean sampling pixel. Unrelated exterior stays
+                    // protected; locally repaired DET foreground can include contour ink.
+                    if (inside[i].toInt()!=0) band[i]=0
+                }
+        }
         val confidence = if (spread <= BoundaryPolicy.HIGH_COLOR_SPREAD && compactness >= BoundaryPolicy.HIGH_COMPACTNESS) BoundaryConfidence.HIGH else BoundaryConfidence.MEDIUM
         val candidateGroup = if (eligible.size == members.size) group else group.copy(
             members=eligible.map { group.members[it] },memberIndices=emptyList())
-        val result = BoundaryResult(candidateGroup,roi,confidence,BoundaryReason.ACCEPTED,inside,band,metrics)
+        val result = BoundaryResult(candidateGroup,roi,confidence,BoundaryReason.ACCEPTED,inside,band,metrics,
+            enclosedText=enclosedText)
         return if (eligible.size == members.size) result else
             rejected(coverageReason,metrics.copy(textCoverage=coverage)).copy(candidates=listOf(compactCandidate(result,check)))
     }
@@ -347,7 +465,8 @@ internal object BubbleBoundaryAnalyzer {
                     (local.top-roi.top+y)*roi.width+local.right-roi.left)
             }
         }
-        return result.copy(roi=local,interior=crop(result.interior!!),boundary=crop(result.boundary!!))
+        return result.copy(roi=local,interior=crop(result.interior!!),boundary=crop(result.boundary!!),
+            enclosedText=result.enclosedText?.let(::crop))
     }
 
     private data class MemberRaster(val full: IntArray, val core: IntArray, val support: IntArray,

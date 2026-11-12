@@ -82,7 +82,9 @@ class TextGroupingWholePageTest {
             var changed=0
             for(entry in plan.entries.filter { it.accepted }) {
                 val quick=ErasePagePlanner.fill(entry,EraserFactory.MODE_SOLID)!!
-                val fine=ErasePagePlanner.fill(entry,EraserFactory.MODE_MASK)!!
+                val fine=ErasePagePlanner.fill(entry,EraserFactory.MODE_MASK)
+                assertNotNull("${file.name} group=${entry.regionIndex} fine fill must have reachable background",fine)
+                fine!!
                 for(i in quick.indices) {
                     if(entry.textMask!![i].toInt()==0) {
                         assertEquals(entry.sourcePixels!![i],quick[i]);assertEquals(entry.sourcePixels[i],fine[i])
@@ -105,6 +107,34 @@ class TextGroupingWholePageTest {
             assertEquals("Fine mode must keep every translated paragraph",bubbles.size,
                 com.moe.starflow.manga.render.RecordingCanvasFixture.texts.sumOf { text -> text.count { it=='译' } })
             val fineRenderLog=org.robolectric.shadows.ShadowLog.getLogsForTag("MangaErase").last().msg
+            if(row.optBoolean("exportEraseBase"))File(root,file.nameWithoutExtension+"-erase-base.png").outputStream().use {
+                rendered.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it)
+            }
+            val lineChanges=JSONArray()
+            row.optJSONArray("lineChecks")?.let { checks -> for(c in 0 until checks.length()) {
+                val keep=checks.getJSONObject(c);val rect=keep.getJSONArray("rect")
+                var changed=0
+                for(y in rect.getInt(1) until rect.getInt(3))for(x in rect.getInt(0) until rect.getInt(2)) {
+                    if(image.getPixel(x,y)!=rendered.getPixel(x,y))changed++
+                }
+                lineChanges.put(JSONObject().put("name",keep.getString("name")).put("changedPixels",changed))
+            } }
+            val eraseChecks=JSONArray()
+            row.optJSONArray("eraseChecks")?.let { checks -> for(c in 0 until checks.length()) {
+                val expectedInk=checks.getJSONObject(c);val rect=expectedInk.getJSONArray("rect")
+                var ink=0;var quickRemoved=0;var fineRemoved=0
+                for(y in rect.getInt(1) until rect.getInt(3))for(x in rect.getInt(0) until rect.getInt(2)) {
+                    if((image.getPixel(x,y) and 255)>=180)continue
+                    ink++
+                    if((rendered.getPixel(x,y) and 255)>230)quickRemoved++
+                    if((fineRendered.getPixel(x,y) and 255)>230)fineRemoved++
+                }
+                assertTrue("A manually selected real text region must contain ink",ink>20)
+                val name=expectedInk.getString("name")
+                eraseChecks.put(JSONObject().put("name",name).put("ink",ink).put("quickRemoved",quickRemoved).put("fineRemoved",fineRemoved))
+                assertTrue("${file.name} $name remains: quick=$quickRemoved/$ink fine=$fineRemoved/$ink",
+                    quickRemoved>=ink*.98 && fineRemoved>=ink*.98)
+            } }
             val expected=expectations?.optJSONArray(file.name)
             if(expected!=null)for(i in 0 until expected.length()) {
                 val a=expected.getJSONArray(i)
@@ -120,16 +150,13 @@ class TextGroupingWholePageTest {
             val layoutLogs=org.robolectric.shadows.ShadowLog.getLogsForTag("MangaEraseLayout").map { it.msg }
             org.robolectric.shadows.ShadowLog.clear()
             assertArrayEquals(sourceBefore,IntArray(image.width*image.height).also { image.getPixels(it,0,image.width,0,0,image.width,image.height) })
-            if(row.optString("book")=="647063" || row.optBoolean("exportEraseBase"))File(root,file.nameWithoutExtension+"-erase-base.png").outputStream().use {
-                rendered.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it)
-            }
             rendered.recycle()
             fineRendered.recycle()
             reports.put(JSONObject().put("file",file.name).put("source",original.path)
                 .put("lines",JSONArray(lines.mapIndexed { i,l -> JSONObject().put("id",i).put("text",l.text)
                     .put("quad",JSONArray(l.quad.pts.flatMap { listOf(it.x,it.y) })).put("font",l.quad.fontSize) }))
                 .put("groups",details).put("render",renderLog).put("fineRender",fineRenderLog).put("density",3.25).put("layoutRefusals",JSONArray(layoutLogs))
-                .put("changedInkPixels",changed).put("outsideMaskChanges",0).put("protectedChanges",0))
+                .put("changedInkPixels",changed).put("outsideMaskChanges",0).put("protectedChanges",0).put("eraseChecks",eraseChecks).put("lineChanges",lineChanges))
             image.recycle()
         }
         assertTrue(reports.length()>0)
