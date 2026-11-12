@@ -296,15 +296,16 @@ object LlamaCppModelStore {
     }
 
     /**
-     * 默认提示词回退：0.12.0 的长模板会被翻译模型当成待翻译正文（文本翻译回显提示词），
-     * 这里把**仍是 App 长默认值**的条目还原成短模板；用户自己改过的提示词一律不动。
+     * 默认提示词升级：新默认值自带完整要求（原来只有内置 Hy-MT2 的 system 段里有要求，
+     * 导入模型和隐藏了 system 输入框的内置模型都拿不到）。只改**仍是旧默认值**的条目 ——
+     * 用户自己改过的提示词一律尊重，不动。
      */
     private fun migrateLegacyDefaultPrompt(list: MutableList<LlamaCppModel>) {
         var changed = 0
         for (i in list.indices) {
             val p = list[i].params
-            if (p.promptTemplate == LlamaCppParams.VERBOSE_DEFAULT_PROMPT ||
-                p.promptTemplate == LlamaCppParams.VERBOSE_DEFAULT_PROMPT_V2
+            if (p.promptTemplate == LlamaCppParams.LEGACY_DEFAULT_PROMPT ||
+                p.promptTemplate == LlamaCppParams.PREVIOUS_DEFAULT_PROMPT
             ) {
                 list[i] = list[i].copy(params = p.copy(promptTemplate = LlamaCppParams.DEFAULT_PROMPT))
                 changed++

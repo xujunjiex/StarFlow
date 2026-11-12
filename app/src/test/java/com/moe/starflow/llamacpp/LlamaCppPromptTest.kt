@@ -65,18 +65,14 @@ class LlamaCppPromptTest {
      * 用户自定义模板必须原样保留。
      */
     @Test
-    fun translationTemplate_revertsOnlyAppLongDefaultToShortPrompt() {
+    fun translationTemplate_revertsOnlyAppDefaultToShortPrompt() {
         assertEquals(
-            LlamaCppParams.DEFAULT_PROMPT,
-            LlamaCppPrompt.translationTemplate(LlamaCppParams.VERBOSE_DEFAULT_PROMPT),
-        )
-        assertEquals(
-            LlamaCppParams.DEFAULT_PROMPT,
-            LlamaCppPrompt.translationTemplate(LlamaCppParams.VERBOSE_DEFAULT_PROMPT_V2),
-        )
-        assertEquals(
-            LlamaCppParams.DEFAULT_PROMPT,
+            LlamaCppParams.LEGACY_DEFAULT_PROMPT,
             LlamaCppPrompt.translationTemplate(LlamaCppParams.DEFAULT_PROMPT),
+        )
+        assertEquals(
+            LlamaCppParams.LEGACY_DEFAULT_PROMPT,
+            LlamaCppPrompt.translationTemplate(LlamaCppParams.PREVIOUS_DEFAULT_PROMPT),
         )
         val custom = "只翻译成{target_lang}：\n{source_text}"
         assertEquals(custom, LlamaCppPrompt.translationTemplate(custom))
