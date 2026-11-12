@@ -58,4 +58,39 @@ class LlamaCppPromptTest {
         val s = LlamaCppPrompt.chatmlFallback("  ", intArrayOf(0), arrayOf("hi"), enableThinking = true)
         assertTrue(!s.contains("<|im_start|>system"))
     }
+
+    private fun params(
+        template: String = LlamaCppParams.DEFAULT_PROMPT,
+        system: String = LlamaCppParams.DEFAULT_SYSTEM_PROMPT,
+    ) = LlamaCppParams(
+        promptTemplate = template,
+        systemPrompt = system,
+        temperature = 0.2f, topP = 0.9f, topK = 40, repetitionPenalty = 1.1f,
+        maxTokens = 512, contextSize = 4096, threads = 4, batchThreads = 4,
+        enableThinking = false,
+    )
+
+    /**
+     * 官方翻译模型能区分指令与正文；之前把 `{source_text}` 之前的指令拼进 user，
+     * 模型才会把「要求：1…4…」当正文整段译回。指令必须进 system，user 只放原文。
+     */
+    @Test
+    fun genericMessages_instructionInSystem_sourceOnlyInUser() {
+        val (system, user) = LlamaCppPrompt.genericMessages(params(), "中文", "こんにちは")
+        assertEquals("こんにちは", user)
+        assertTrue(system.contains("要求："))
+        assertTrue(system.contains("只输出译文"))
+        assertTrue(!system.contains("{source_text}"))
+        assertTrue(!user.contains("要求："))
+    }
+
+    @Test
+    fun genericMessages_customSystemIsMergedBeforeInstruction() {
+        val (system, user) = LlamaCppPrompt.genericMessages(
+            params(system = "自定义角色"), "中文", "x",
+        )
+        assertEquals("x", user)
+        assertTrue(system.startsWith("自定义角色"))
+        assertTrue(system.contains("要求："))
+    }
 }

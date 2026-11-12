@@ -35,25 +35,47 @@ object LlamaCppPrompt {
      * 单段翻译的通用 prompt：system = 模型参数里的 systemPrompt；user = 指令 + 原文。
      * prefix = 渲染结果里原文之前的部分（原文在渲染结果中出现时才有值）。
      */
+    /**
+     * 通用通道的消息切分：**指令进 system，user 只放原文**。
+     *
+     * 之前把 `{source_text}` 之前的指令和原文一起塞进 user，官方翻译模型会把
+     * `要求：1…4…` 当成待翻译正文（0.12.6 实机：文本翻译整段回显请求）。
+     * system 已带角色句时不再重复（默认模板本身以「你是一名专业翻译。」开头）。
+     */
+    internal fun genericMessages(
+        params: LlamaCppParams,
+        targetName: String,
+        sourceText: String,
+    ): Pair<String, String> {
+        val instr = params.promptTemplate
+            .replace("{target_lang}", targetName)
+            .substringBefore("{source_text}")
+            .trim()
+        val role = params.systemPrompt.trim()
+        val system = when {
+            instr.isEmpty() -> role
+            role.isEmpty() || instr.startsWith(role) -> instr
+            else -> "$role\n\n$instr"
+        }
+        return system to sourceText
+    }
+
     fun buildGeneric(
         handle: Long,
         params: LlamaCppParams,
         targetName: String,
         sourceText: String,
     ): Rendered {
-        val instr = params.promptTemplate
-            .replace("{target_lang}", targetName)
-            .substringBefore("{source_text}")
-        val userText = (instr + sourceText).trim()
+        val (system, userText) = genericMessages(params, targetName, sourceText)
         val rendered = renderChat(
             handle = handle,
-            systemPrompt = params.systemPrompt,
+            systemPrompt = system,
             roles = intArrayOf(0),
             contents = arrayOf(userText),
             enableThinking = params.enableThinking,
         )
-        val prefix = if (sourceText.isNotEmpty() && rendered.contains(sourceText)) {
-            rendered.substringBefore(sourceText)
+        val prefix = if (userText.isNotEmpty() && rendered.contains(userText)) {
+            rendered.substringBefore(userText)
         } else ""
         return Rendered(rendered, prefix)
     }
