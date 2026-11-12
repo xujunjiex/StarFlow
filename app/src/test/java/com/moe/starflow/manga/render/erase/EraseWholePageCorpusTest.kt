@@ -46,7 +46,7 @@ class EraseWholePageCorpusTest {
                 ?.let { geometry.group(it,listOf(it)) } }
             val ocr=OcrResult(quads,(0 until boxes.length()).map { boxes.getJSONObject(it).getString("text") },
                 (0 until boxes.length()).map { boxes.getJSONObject(it).getDouble("score").toFloat() },emptyList(),originalGeometries=captured)
-            val (groups,_)=PPOcrPostProcessing.filterMergedRegions(PPOcrPostProcessing.runTextLineMerge(context,ocr,w,h,true,TextDirection.VERTICAL_RL))
+            val (groups,_)=PPOcrPostProcessing.filterMergedRegions(PPOcrPostProcessing.runTextLineMerge(context,ocr,w,h,true,TextDirection.VERTICAL_RL,source=image))
             val source=captured.firstOrNull()?.source
             val regions=groups.map { group -> TranslatedBubble(group.rect,group.texts.joinToString(""),"译文",Color.WHITE,
                 group.fontSize,group.direction,originalGeometry=source?.let { group.originalGeometryFrom(it) }) }
@@ -67,26 +67,20 @@ class EraseWholePageCorpusTest {
                     }
                 }
             }
-            val ordinary=OverlayRenderer.renderOverlay(image,regions.map { it.copy(translatedText=".") },
-                bgColor=Color.TRANSPARENT,fontSize=8f,autoFit=false)
-            val ordinaryPixels=IntArray(w*h).also { ordinary.getPixels(it,0,w,0,0,w,h) }
-            ordinary.recycle()
             val renderedChanges=JSONObject()
-            val allowedChanges=ByteArray(w*h)
-            plan.entries.filter { it.accepted }.forEach { entry ->
-                val roi=entry.roi!!
-                for(i in entry.textMask!!.indices) if(entry.textMask[i].toInt()!=0)
-                    allowedChanges[(roi.top+i/roi.width)*w+roi.left+i%roi.width]=1
-            }
             for((name,eraser) in listOf("quick" to SolidFillEraser(),"fine" to OtsuMaskEraser())) {
                 val rendered=OverlayRenderer.renderOverlay(image,regions.map { it.copy(translatedText=".") },
                     bgColor=Color.TRANSPARENT,fontSize=8f,autoFit=false,eraser=eraser,eraseContext=EraseRenderContext(image))
                 val output=IntArray(w*h).also { rendered.getPixels(it,0,w,0,0,w,h) }
-                // Legacy Canvas clears transparent drawRect pixels in the ordinary path. A pixel
-                // merely preserved from the source is not ink removal or an erasure-stage write.
-                renderedChanges.put(name,output.indices.count { output[it]!=ordinaryPixels[it] && output[it]!=pixels[it] })
-                for(i in output.indices) if(output[i]!=ordinaryPixels[i] && output[i]!=pixels[i])
-                    assertEquals("${file.name}/$name pixel=${i%w},${i/w} before=${ordinaryPixels[i]} after=${output[i]} source=${pixels[i]} changed a pixel outside the text masks",1,allowedChanges[i].toInt())
+                // The final display intentionally includes opaque fallback covers outside erase
+                // masks. Mask-only writes are asserted on both fills above, before display layers.
+                val log=org.robolectric.shadows.ShadowLog.getLogsForTag("MangaErase").last().msg
+                val committed=Regex("committed=(\\d+)").find(log)!!.groupValues[1].toInt()
+                val covered=Regex("covered=(\\d+)").find(log)!!.groupValues[1].toInt()
+                assertEquals("Every nonempty translated group is erased or display-covered",regions.size,committed+covered)
+                renderedChanges.put(name,JSONObject().put("displayChangedPixels",output.indices.count { output[it]!=pixels[it] })
+                    .put("eraseCommitted",committed).put("displayCovered",covered))
+                assertArrayEquals("Rendering never modifies borrowed source",pixels,IntArray(w*h).also { image.getPixels(it,0,w,0,0,w,h) })
                 rendered.recycle()
             }
             image.recycle()
@@ -104,7 +98,7 @@ class EraseWholePageCorpusTest {
                 .put("groups",groups.size).put("boundaryAccepted",plan.boundaryPage.results.count { it.reason==BoundaryReason.ACCEPTED })
                 .put("eraseAccepted",plan.entries.count { it.accepted }).put("reasons",reasons).put("pixels",plan.boundaryPage.analyzedPixels)
                 .put("analysisMs",ms).put("changedInkPixels",changed).put("outsideMaskChanges",0).put("protectedChanges",0)
-                .put("productionRenderChangedPixels",renderedChanges)
+                .put("productionDisplay",renderedChanges)
                 .put("interiors",interiors)
                 .put("details",JSONArray(plan.entries.map { entry -> JSONObject().put("group",entry.regionIndex).put("reason",entry.reason)
                     .put("detail",entry.detail).put("invalidMembers",JSONArray(source?.members?.filter { !it.isReliable }?.map { it.points } ?: emptyList<List<Float>>())) }))

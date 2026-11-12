@@ -412,8 +412,7 @@ object OverlayRenderer {
             }
         }
 
-        if (!production) {
-        if(eraser!=null) {
+        if(!production && eraser!=null) {
             val reason=when {
                 useOriginalText -> "ORIGINAL_MODE"
                 eraseContext==null -> "CONTEXT_MISSING"
@@ -424,9 +423,7 @@ object OverlayRenderer {
             LogCollector.d("MangaErase","skip=$reason regions=${effectiveRegions.size} " +
                 "geometry=${effectiveRegions.count { it.originalGeometry!=null }} source=${g.spaceW}x${g.spaceH}")
         }
-        // An enabled eraser never falls through to the legacy translucent overlay.
-        // Without trustworthy complete geometry, retain the original page.
-        if(eraser!=null && !useOriginalText)return result
+        if(eraser==null || useOriginalText) {
         // 绘制（面积降序，避免小单元被大单元的白块覆盖）
         val bgPaint = Paint().apply {
             color = bgColor
@@ -503,9 +500,8 @@ object OverlayRenderer {
         }
 
         } else {
-            val context=eraseContext!!
-            val check=context.check
-            val plan=erasePlan!!
+            val check=eraseContext?.check ?: {}
+            val plan=erasePlan
             val mode=if(eraser is SolidFillEraser) EraserFactory.MODE_SOLID else EraserFactory.MODE_MASK
             val sorted=drawItems.sortedByDescending { it.drawRect.width().toLong()*it.drawRect.height() }
             fun text(item:DrawItem):String=if(item.merged) item.displayTexts.joinToString(
@@ -518,8 +514,8 @@ object OverlayRenderer {
             val ranked=sorted.map { item ->
                 if(!autoFit || item.merged || kotlin.math.abs(item.angle)>.5f || item.sourceIndices.size!=1) emptyList()
                 else {
-                    val entry=plan.entries[item.sourceIndices.single()]
-                    val candidates=if(entry.accepted && !entry.unframed) entry.layoutCandidates else emptyList()
+                    val entry=plan?.entries?.get(item.sourceIndices.single())
+                    val candidates=if(entry?.accepted==true && !entry.unframed) entry.layoutCandidates else emptyList()
                     candidates.map { Rect(it.left,it.top,it.right,it.bottom) }.map { it to layout(item,it) }
                         .filter { !it.second.isEmpty && it.second.fontSize>=8f }
                         .sortedWith(compareByDescending<Pair<Rect,TextLayout>> { it.second.fontSize }.thenByDescending { it.first.width()*it.first.height() })
@@ -539,17 +535,17 @@ object OverlayRenderer {
             val plannedRects=allocated.mapIndexed { i,rect -> rect ?: anchors[i] }
             val layouts=sorted.mapIndexed { i,item -> layout(item,plannedRects[i]) }
             val states=Array(effectiveRegions.size) { EraseDisplayState.NOT_ERASED }
-            val transactions=EraseTransactions.groups(plan,effectiveRegions,sorted.map { it.sourceIndices },check)
+            val transactions=plan?.let { EraseTransactions.groups(it,effectiveRegions,sorted.map { item -> item.sourceIndices },check) } ?: emptyList()
             val staged=mutableListOf<Pair<List<Int>,List<EraseTargetPatch>>>()
             val transactionRefusals=linkedMapOf<String,Int>()
             fun refused(reason:String) { transactionRefusals[reason]=(transactionRefusals[reason] ?: 0)+1 }
             for(ids in transactions) {
                 check()
-                if(ids.any { it !in visible || !plan.entries[it].accepted }) { refused("PLAN_OR_INCOMPLETE");continue }
+                if(ids.any { it !in visible || !plan!!.entries[it].accepted }) { refused("PLAN_OR_INCOMPLETE");continue }
                 if(sorted.indices.any { i -> allocated[i]==null && sorted[i].sourceIndices.any { it in ids } }) {
                     refused("LAYOUT_COLLISION");continue
                 }
-                val patches=ids.map { EraseTargetMapping.prepare(plan.entries[it],result,g.spaceW,g.spaceH,mode,check) }
+                val patches=ids.map { EraseTargetMapping.prepare(plan!!.entries[it],result,g.spaceW,g.spaceH,mode,check) }
                 if(patches.any { it==null }) { refused("TARGET_FILL");continue }
                 val proposed=mutableMapOf<Int,EraseDisplayState>()
                 sorted.forEachIndexed { i,item ->
@@ -566,27 +562,35 @@ object OverlayRenderer {
             }
             check()
             staged.forEach { (_,patches) -> patches.forEach { EraseTargetMapping.commit(result,it,check) } }
+            val fallback=sorted.map { item -> item.sourceIndices.any { states[it]==EraseDisplayState.NOT_ERASED } }
+            val desired=sorted.mapIndexed { i,item -> BubbleLayoutAllocation.rotatedBounds(plannedRects[i],item.angle,item.centerX,item.centerY) }
+            val placed=TranslationCover.place(desired,fallback,reservations,g.spaceW,g.spaceH,
+                effectiveRegions.indices.filter { it !in visible }.map { effectiveRegions[it].rect },check)
             LogCollector.d("MangaErase","mode=$mode regions=${effectiveRegions.size} " +
-                "geometry=${effectiveRegions.count { it.originalGeometry!=null }} accepted=${plan.entries.count { it.accepted }} " +
+                "geometry=${effectiveRegions.count { it.originalGeometry!=null }} accepted=${plan?.entries?.count { it.accepted } ?: 0} " +
                 "committed=${states.count { it!=EraseDisplayState.NOT_ERASED }} transactions=${staged.size}/${transactions.size} " +
-                "withheld=${states.count { it==EraseDisplayState.NOT_ERASED }} " +
-                "plan=${plan.entries.groupingBy { it.reason.name }.eachCount()} refused=$transactionRefusals " +
-                "pixels=${plan.boundaryPage.analyzedPixels}")
+                "covered=${visible.count { states[it]==EraseDisplayState.NOT_ERASED }} " +
+                "coverCollisions=${placed.indices.sumOf { i -> (i+1 until placed.size).count { j -> Rect.intersects(placed[i],placed[j]) } }} " +
+                "plan=${plan?.entries?.groupingBy { it.reason.name }?.eachCount() ?: emptyMap<String,Int>()} refused=$transactionRefusals " +
+                "pixels=${plan?.boundaryPage?.analyzedPixels ?: 0}")
             // Processed base -> all readability backgrounds -> all text. No original is reblitted.
             val bgPaint=Paint().apply { color=bgColor;style=Paint.Style.FILL }
+            val coverPaint=Paint().apply { color=TranslationCover.background(textColor,bgColor);style=Paint.Style.FILL }
             sorted.forEachIndexed { i,item ->
                 check()
-                if(item.sourceIndices.all { states[it]!=EraseDisplayState.NOT_ERASED } &&
-                    item.sourceIndices.any { states[it]==EraseDisplayState.ERASED_NEEDS_BG }) {
+                if(fallback[i])TranslationCover.sourceRects(effectiveRegions,item.sourceIndices,g.spaceW,g.spaceH)
+                    .forEach { canvas.drawRect(it,coverPaint) }
+                if(fallback[i] || item.sourceIndices.any { states[it]==EraseDisplayState.ERASED_NEEDS_BG }) {
                     canvas.save()
+                    canvas.translate((placed[i].left-desired[i].left).toFloat(),(placed[i].top-desired[i].top).toFloat())
                     if(kotlin.math.abs(item.angle)>.5f)canvas.rotate(item.angle,item.centerX,item.centerY)
-                    canvas.drawRect(plannedRects[i],bgPaint)
+                    canvas.drawRect(plannedRects[i],if(fallback[i])coverPaint else bgPaint)
                     canvas.restore()
                 }
             }
             sorted.forEachIndexed { i,item ->
-                if(item.sourceIndices.any { states[it]==EraseDisplayState.NOT_ERASED })return@forEachIndexed
                 check();canvas.save()
+                canvas.translate((placed[i].left-desired[i].left).toFloat(),(placed[i].top-desired[i].top).toFloat())
                 if(kotlin.math.abs(item.angle)>.5f)canvas.rotate(item.angle,item.centerX,item.centerY)
                 canvas.clipRect(plannedRects[i])
                 VerticalTextRenderer.draw(canvas,layouts[i],textColor,fontTypeface)

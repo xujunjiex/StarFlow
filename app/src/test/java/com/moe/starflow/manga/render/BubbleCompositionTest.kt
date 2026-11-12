@@ -14,6 +14,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 
 @RunWith(RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(shadows=[RecordingCanvasFixture::class])
 class BubbleCompositionTest {
     private fun line(top:Int)=TextRegion(QuadBox(arrayOf(PointF(50f,top.toFloat()),
         PointF(150f,top.toFloat()),PointF(150f,top+20f),PointF(50f,top+20f))),text="sample")
@@ -103,12 +104,17 @@ class BubbleCompositionTest {
                 var quickCommitted:Int?=null
                 for((mode,eraser) in listOf("quick" to com.moe.starflow.manga.render.erase.SolidFillEraser(),
                     "fine" to com.moe.starflow.manga.render.erase.OtsuMaskEraser())) {
+                    RecordingCanvasFixture.texts.clear()
                     val result=OverlayRenderer.renderOverlay(source,bubbles,autoFit=true,bgColor=Color.TRANSPARENT,
                         mergeOverlap=merge,eraser=eraser,eraseContext=com.moe.starflow.manga.render.erase.EraseRenderContext(source))
                     val log=org.robolectric.shadows.ShadowLog.getLogsForTag("MangaErase").last().msg
                     val committed=Regex("committed=(\\d+)").find(log)!!.groupValues[1].toInt()
                     if(quickCommitted==null)quickCommitted=committed else assertEquals("Fill mode must not change allocation",quickCommitted,committed)
+                    assertEquals("Every translation must reach Canvas, including rejected erasure groups",bubbles.size,
+                        RecordingCanvasFixture.texts.sumOf { text -> text.count { it=='译' } })
                     renderCounts.put("$mode-merge=$merge",committed)
+                    renderCounts.put("$mode-merge=$merge-covered",Regex("covered=(\\d+)").find(log)!!.groupValues[1].toInt())
+                    renderCounts.put("$mode-merge=$merge-collisions",Regex("coverCollisions=(\\d+)").find(log)!!.groupValues[1].toInt())
                     assertEquals(source.width,result.width);assertEquals(source.height,result.height)
                     result.recycle()
                 }
@@ -136,6 +142,26 @@ class BubbleCompositionTest {
     @Test fun incompatibleManualPlacementsAreRefusedTogether() {
         val result=BubbleLayoutAllocation.choose(listOf(Rect(20,20,100,100),Rect(70,20,150,100)),listOf(emptyList(),emptyList()))
         assertTrue("Do not shrink the user's font or stack translations",result.all { it==null })
+    }
+
+    @Test fun refusedOverlappingLayoutsKeepEveryTranslationInSeparateVisibleCovers() {
+        val desired=listOf(Rect(20,20,100,100),Rect(70,20,150,100),Rect(180,20,230,90))
+        val placed=TranslationCover.place(desired,listOf(true,true,false),desired,300,260)
+        assertEquals(3,placed.size)
+        assertEquals(desired[2],placed[2])
+        placed.forEachIndexed { i,r ->
+            assertEquals("Moving fallback must preserve manual font capacity",desired[i].width(),r.width())
+            assertEquals(desired[i].height(),r.height())
+            assertTrue(Rect(0,0,300,260).contains(r))
+            placed.indices.filter { it!=i }.forEach { j -> assertFalse("Fallback text must not collide",Rect.intersects(r,placed[j])) }
+        }
+    }
+
+    @Test fun twoMovableCoversCanReleaseEachOthersOldPositions() {
+        val desired=listOf(Rect(25,10,65,90),Rect(35,10,75,90))
+        val placed=TranslationCover.place(desired,listOf(true,true),listOf(Rect(42,48,48,52),Rect(52,48,58,52)),100,100)
+        assertFalse("A feasible packing must not get stuck reserving unplaced translations",Rect.intersects(placed[0],placed[1]))
+        placed.forEach { assertEquals(40,it.width());assertEquals(80,it.height());assertTrue(Rect(0,0,100,100).contains(it)) }
     }
 
     @Test fun rotatedPlacementsCannotOverlapAfterAllocation() {

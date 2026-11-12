@@ -71,10 +71,11 @@ internal object EraseReadability {
         fun c(shift:Int):Double {val v=((color ushr shift)and 255)/255.0;return if(v<=.04045)v/12.92 else Math.pow((v+.055)/1.055,2.4)}
         return .2126*c(16)+.7152*c(8)+.0722*c(0)
     }
-    private fun readable(text:Int,back:Int):Boolean {
+    fun contrast(text:Int,back:Int):Double {
         val a=lum(composite(text,back));val b=lum(back)
-        return (maxOf(a,b)+.05)/(minOf(a,b)+.05)>=4.5
+        return (maxOf(a,b)+.05)/(minOf(a,b)+.05)
     }
+    private fun readable(text:Int,back:Int)=contrast(text,back)>=4.5
     fun decide(text:Int,background:Int,configuredBackground:Int):EraseDisplayState = when {
         readable(text,background)->EraseDisplayState.ERASED_NO_BG
         readable(text,composite(configuredBackground,background))->EraseDisplayState.ERASED_NEEDS_BG
