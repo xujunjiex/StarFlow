@@ -38,7 +38,7 @@ internal object EraseTransactions {
     }
     private fun touches(entry:ErasePlanEntry,region:TranslatedBubble):Boolean {
         val roi=entry.roi ?: return false;val mask=entry.interior ?: return false
-        val members=region.originalGeometry?.members
+        val members=region.originalGeometry?.takeIf { it.isReliable }?.members
         if(members==null) {
             // A layout rectangle may only veto erasure; it can never authorize a mask.
             val r=region.rect
@@ -54,7 +54,15 @@ internal object EraseTransactions {
             val r=min(roi.right,kotlin.math.ceil(p.filterIndexed { i,_ -> i%2==0 }.max()).toInt())
             val t=max(roi.top,kotlin.math.floor(p.filterIndexed { i,_ -> i%2==1 }.min()).toInt())
             val b=min(roi.bottom,kotlin.math.ceil(p.filterIndexed { i,_ -> i%2==1 }.max()).toInt())
-            for(y in t until b)for(x in l until r)if(mask[(y-roi.top)*roi.width+x-roi.left].toInt()!=0 && BoundaryGeometry.contains(quad,x+.5f,y+.5f))return true
+            for(y in t until b)for(x in l until r) {
+                val i=(y-roi.top)*roi.width+x-roi.left
+                if(mask[i].toInt()==0 || !BoundaryGeometry.contains(quad,x+.5f,y+.5f))continue
+                val pixel=entry.sourcePixels?.get(i) ?: return true
+                val bg=entry.backgroundColor
+                val contrast=maxOf(kotlin.math.abs(((pixel ushr 16)and 255)-((bg ushr 16)and 255)),
+                    kotlin.math.abs(((pixel ushr 8)and 255)-((bg ushr 8)and 255)),kotlin.math.abs((pixel and 255)-(bg and 255)))
+                if(entry.protection?.get(i)?.toInt()!=1 && contrast>ErasePolicy.BACKGROUND_P95)return true
+            }
         }
         return false
     }

@@ -511,25 +511,36 @@ object OverlayRenderer {
             fun layout(item:DrawItem,rect:Rect)=LayoutEngine.plan(textMeasurer,text(item),Box.from(rect),item.direction,
                 item.fitFontSize,autoFit,align,trackingRatio,leadingRatio,LayoutEngine.MIN_PADDING_DP*density)
             val anchors=sorted.map { Rect(it.drawRect) }
+            val visible=sorted.flatMap { it.sourceIndices }.toSet()
+            val reservations=sorted.map { item ->
+                val rects=item.sourceIndices.map { effectiveRegions[it].rect }
+                Rect(rects.minOf { it.left },rects.minOf { it.top },rects.maxOf { it.right },rects.maxOf { it.bottom })
+            }
+            val unowned=effectiveRegions.indices.filter { it !in visible }.map { effectiveRegions[it].rect }
+            val deferred=sorted.indices.filter { i -> sorted[i].sourceIndices.any { plan?.entries?.get(it)?.accepted!=true } }.toSet()
+            val occupiedAnchors=anchors.mapIndexed { i,rect -> sorted[i].let {
+                BubbleLayoutAllocation.rotatedBounds(rect,it.angle,it.centerX,it.centerY)
+            } }
             val ranked=sorted.mapIndexed { i,item ->
                 if(!autoFit || item.merged || kotlin.math.abs(item.angle)>.5f || item.sourceIndices.size!=1) emptyList()
                 else {
                     val entry=plan?.entries?.get(item.sourceIndices.single())
                     val candidates=if(entry?.accepted==true && !entry.unframed) entry.layoutCandidates else emptyList()
                     val baseline=layout(item,anchors[i])
-                    candidates.map { Rect(it.left,it.top,it.right,it.bottom) }.map { it to layout(item,it) }
-                        .filter { !it.second.isEmpty && it.second.fontSize>=maxOf(8f,baseline.fontSize) }
+                    val members=effectiveRegions[item.sourceIndices.single()].originalGeometry?.takeIf { it.isReliable }?.members.orEmpty()
+                    val centers=members.map { member -> member.points.let { p ->
+                        android.graphics.PointF((p[0]+p[2]+p[4]+p[6])/4f,(p[1]+p[3]+p[5]+p[7])/4f)
+                    } }
+                    BubbleLayoutAllocation.localCandidates(candidates.map { Rect(it.left,it.top,it.right,it.bottom) },
+                        BubbleLayoutAllocation.obstaclesFor(i,occupiedAnchors,reservations,unowned,deferred),centers)
+                        .map { it to layout(item,it) }
+                        .filter { !it.second.isEmpty && it.second.fontSize>=maxOf(8f,baseline.fontSize*.85f) }
                         .sortedWith(compareByDescending<Pair<Rect,TextLayout>> { it.second.fontSize }.thenByDescending { it.first.width()*it.first.height() })
                         .map { it.first }
                 }
             }
-            val visible=sorted.flatMap { it.sourceIndices }.toSet()
-            val reservations=sorted.map { item ->
-                val rects=item.sourceIndices.map { effectiveRegions[it].rect }
-                Rect(rects.minOf { it.left },rects.minOf { it.top },rects.maxOf { it.right },rects.maxOf { it.bottom })
-            }
             val allocated=BubbleLayoutAllocation.choose(anchors,ranked,reservations,
-                effectiveRegions.indices.filter { it !in visible }.map { effectiveRegions[it].rect }) { i,rect ->
+                unowned,deferred=deferred) { i,rect ->
                 val item=sorted[i]
                 BubbleLayoutAllocation.rotatedBounds(rect,item.angle,item.centerX,item.centerY)
             }
@@ -539,15 +550,19 @@ object OverlayRenderer {
             val transactions=plan?.let { EraseTransactions.groups(it,effectiveRegions,sorted.map { item -> item.sourceIndices },check) } ?: emptyList()
             val staged=mutableListOf<Pair<List<Int>,List<EraseTargetPatch>>>()
             val transactionRefusals=linkedMapOf<String,Int>()
-            fun refused(reason:String) { transactionRefusals[reason]=(transactionRefusals[reason] ?: 0)+1 }
+            val refusedGroups=linkedMapOf<Int,String>()
+            fun refused(ids:List<Int>,reason:String) {
+                transactionRefusals[reason]=(transactionRefusals[reason] ?: 0)+1
+                ids.forEach { refusedGroups[it]=reason }
+            }
             for(ids in transactions) {
                 check()
-                if(ids.any { it !in visible || !plan!!.entries[it].accepted }) { refused("PLAN_OR_INCOMPLETE");continue }
+                if(ids.any { it !in visible || !plan!!.entries[it].accepted }) { refused(ids,"PLAN_OR_INCOMPLETE");continue }
                 if(sorted.indices.any { i -> allocated[i]==null && sorted[i].sourceIndices.any { it in ids } }) {
-                    refused("LAYOUT_COLLISION");continue
+                    refused(ids,"LAYOUT_COLLISION");continue
                 }
                 val patches=ids.map { EraseTargetMapping.prepare(plan!!.entries[it],result,g.spaceW,g.spaceH,mode,check) }
-                if(patches.any { it==null }) { refused("TARGET_FILL");continue }
+                if(patches.any { it==null }) { refused(ids,"TARGET_FILL");continue }
                 val proposed=mutableMapOf<Int,EraseDisplayState>()
                 sorted.forEachIndexed { i,item ->
                     if(item.sourceIndices.any { it in ids }) {
@@ -557,7 +572,11 @@ object OverlayRenderer {
                         item.sourceIndices.forEach { proposed[it]=state }
                     }
                 }
-                if(ids.any { proposed[it]==null || proposed[it]==EraseDisplayState.NOT_ERASED }) { refused("LAYOUT_OR_CONTRAST");continue }
+                if(ids.any { proposed[it]==null || proposed[it]==EraseDisplayState.NOT_ERASED }) {
+                    LogCollector.d("MangaEraseLayout","refused groups=$ids layouts="+sorted.indices.filter { sorted[it].sourceIndices.any { id -> id in ids } }
+                        .map { "${sorted[it].sourceIndices}:${plannedRects[it]}:${layouts[it].fontSize}:${layouts[it].isEmpty}" })
+                    refused(ids,"LAYOUT_OR_CONTRAST");continue
+                }
                 ids.forEach { states[it]=proposed.getValue(it) }
                 staged += ids to patches.filterNotNull()
             }
@@ -572,7 +591,7 @@ object OverlayRenderer {
                 "committed=${states.count { it!=EraseDisplayState.NOT_ERASED }} transactions=${staged.size}/${transactions.size} " +
                 "covered=${visible.count { states[it]==EraseDisplayState.NOT_ERASED }} " +
                 "coverCollisions=${placed.indices.sumOf { i -> (i+1 until placed.size).count { j -> Rect.intersects(placed[i],placed[j]) } }} " +
-                "plan=${plan?.entries?.groupingBy { it.reason.name }?.eachCount() ?: emptyMap<String,Int>()} refused=$transactionRefusals " +
+                "plan=${plan?.entries?.groupingBy { it.reason.name }?.eachCount() ?: emptyMap<String,Int>()} refused=$transactionRefusals refusedGroups=$refusedGroups " +
                 "pixels=${plan?.boundaryPage?.analyzedPixels ?: 0}")
             // Processed base -> all readability backgrounds -> all text. No original is reblitted.
             val bgPaint=Paint().apply { color=bgColor;style=Paint.Style.FILL }
@@ -635,7 +654,7 @@ object OverlayRenderer {
         }
     }
 
-    /** Original groups must overlap; enhanced merges must also share a certified interior. */
+    /** Physical connection authorizes an erase transaction, never a second paragraph merge. */
     private fun mergeOverlapping(params: List<Param>,plan:ErasePagePlan?): IntArray {
         val n = params.size
         val parent = IntArray(n) { it }
@@ -645,6 +664,10 @@ object OverlayRenderer {
         }
         for (i in 0 until n) {
             for (j in i + 1 until n) {
+                val a=params[i].region.originalGeometry
+                val b=params[j].region.originalGeometry
+                if(plan!=null && a?.isReliable==true && b?.isReliable==true &&
+                    a.source.frameId==b.source.frameId && a.memberIds.none { it in b.memberIds })continue
                 if (BubbleLayoutAllocation.mergeAllowed(params[i].region.rect,params[j].region.rect,
                         params[i].neededRect,params[j].neededRect) &&
                     (plan==null || EraseTransactions.sameInterior(plan.entries[i],plan.entries[j]))) {

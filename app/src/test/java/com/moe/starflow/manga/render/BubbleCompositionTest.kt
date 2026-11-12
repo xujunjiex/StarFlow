@@ -16,6 +16,28 @@ import org.robolectric.RobolectricTestRunner
 @RunWith(RobolectricTestRunner::class)
 @org.robolectric.annotation.Config(shadows=[RecordingCanvasFixture::class])
 class BubbleCompositionTest {
+    @Test fun refusedOutsideTranslationMovesAfterCertifiedParagraphAllocation() {
+        val anchors=listOf(Rect(789,66,837,223),Rect(770,40,1120,240))
+        val reservations=listOf(Rect(789,66,837,223),Rect(833,54,1119,213))
+        val candidates=BubbleLayoutAllocation.localCandidates(listOf(Rect(780,77,862,213)),
+            BubbleLayoutAllocation.obstaclesFor(0,anchors,reservations,emptyList(),setOf(1)),listOf(PointF(813f,144f)))
+        assertTrue("Deferred oversized layout must not delete the safe paragraph's candidates",candidates.isNotEmpty())
+        assertTrue("An active translation must still reserve its measured layout",BubbleLayoutAllocation.localCandidates(
+            listOf(Rect(780,77,862,213)),BubbleLayoutAllocation.obstaclesFor(0,anchors,reservations,emptyList(),emptySet()),
+            listOf(PointF(813f,144f))).isEmpty())
+        val selected=BubbleLayoutAllocation.choose(anchors,
+            listOf(candidates,emptyList()),reservations,
+            deferred=setOf(1))
+        assertEquals(Rect(780,77,833,213),selected[0])
+        assertNull("Rejected translation is placed by the visible-cover pass",selected[1])
+    }
+    @Test fun candidateObstacleClippingHappensBeforeFontMeasurementAndStaysWithItsOwner() {
+        val candidates=BubbleLayoutAllocation.localCandidates(listOf(Rect(760,45,862,240)),
+            listOf(Rect(833,54,1119,213)),listOf(android.graphics.PointF(813f,144f)))
+        assertTrue(candidates.isNotEmpty())
+        assertTrue(candidates.all { it.contains(813,144) && !Rect.intersects(it,Rect(833,54,1119,213)) })
+        assertTrue(candidates.all { Rect(760,45,862,240).contains(it) })
+    }
     private fun line(top:Int)=TextRegion(QuadBox(arrayOf(PointF(50f,top.toFloat()),
         PointF(150f,top.toFloat()),PointF(150f,top+20f),PointF(50f,top+20f))),text="sample")
 
@@ -56,7 +78,7 @@ class BubbleCompositionTest {
         val source=Bitmap.createBitmap(140,140,Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
         fun square(x:Float)=TextRegion(QuadBox(arrayOf(PointF(x,x),PointF(x+20,x),PointF(x+20,x+20),PointF(x,x+20))),text="sample")
         val lines=listOf(square(40f),square(65f))
-        assertEquals(1,TextRegionMerger.merge(lines,source=source).size)
+        assertEquals("Diagonal proximity is insufficient even on a blank background",2,TextRegionMerger.merge(lines,source=source).size)
         for(x in 0..125)source.setPixel(x,125-x,Color.BLACK)
         assertEquals("A diagonal outline is still a physical divider",2,TextRegionMerger.merge(lines,source=source).size)
         source.recycle()

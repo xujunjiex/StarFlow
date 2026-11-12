@@ -20,12 +20,10 @@ import kotlin.math.min
 import kotlin.math.sqrt
 
 /**
- * PP-OCRv5 文字行/区域合并器。
+ * PP-OCRv5/v6 文字行/区域合并器。
  *
- * 对齐 manga-image-translator textline_merge 算法：
- * - quadrilateral_can_merge_region()（generic.py:653-698）
- * - merge_bboxes_text_region()（textline_merge/__init__.py:110-182）
- * - split_text_region()（textline_merge/__init__.py:10-83）
+ * 使用原始四边形的文字轴对齐、相邻间隙和整段一致性分组。
+ * 来源于 textline_merge；安全分段规则按本项目漫画输入维护。
  *
  * **统一入口**：OCR 前/后都通过 merge() 入口；text 字段决定是否拼接文字。
  *
@@ -36,9 +34,9 @@ object TextRegionMerger {
     private const val TAG = "TextRegionMerger"
 
     // ========== 硬编码参数（对齐 manga 调用值） ==========
-    private const val RATIO = 1.9f                   // 方向判断阈值
     private const val ASPECT_RATIO_TOL = 1.3f        // 长宽比交叉阈值（manga 调用 1.3）
     private const val CHAR_GAP_TOLERANCE = 1f        // AA 分支 char gap（manga 调用 1）
+    private const val ALIGNMENT_FONT_FACTOR = .55f
     private const val FONT_SIZE_RATIO_AA = 2.0f      // AA 分支字号比（manga 调用 2.0）
     private const val TILTED_ANGLE_DIFF_MAX = 15f    // 15° 倾斜角度差
     private const val TILTED_FS_DIFF_MAX = 0.25f     // 字号差比
@@ -144,7 +142,7 @@ object TextRegionMerger {
 
     /**
      * 判断两个 TextRegion 是否应合并。
-     * 完整对齐 manga generic.py:653-698 quadrilateral_can_merge_region。
+     * 原始四边形在共同文字轴上验证相邻与对齐；倾斜不能绕过对齐。
      *
      * @return true 表示应合并
      */
@@ -174,16 +172,6 @@ object TextRegionMerger {
             return false
         }
 
-        // 宽高比交叉检查（AA + Tilted 共用）
-        if (a.quad.aspectRatio > ASPECT_RATIO_TOL && b.quad.aspectRatio < 1f / ASPECT_RATIO_TOL) {
-            if (debugEnabled) LogCollector.d(TAG, "canMerge $tagA + $tagB → REJECT aspectRatio cross")
-            return false
-        }
-        if (b.quad.aspectRatio > ASPECT_RATIO_TOL && a.quad.aspectRatio < 1f / ASPECT_RATIO_TOL) {
-            if (debugEnabled) LogCollector.d(TAG, "canMerge $tagA + $tagB → REJECT aspectRatio cross")
-            return false
-        }
-
         // 方向一致性（AA + Tilted 共用）
         // 近似正方形的框方向不可靠（对角线结构向量无意义），跳过方向检查
         val aSquare = a.quad.aspectRatio < ASPECT_RATIO_TOL
@@ -193,95 +181,49 @@ object TextRegionMerger {
             return false
         }
 
-        // ========== AA 分支（manga L671-687）==========
-        if (aAA && bAA) {
-            // char_gap_tolerance（manga 调用 1.0）
-            if (dist >= charSize * CHAR_GAP_TOLERANCE) {
-                if (debugEnabled) LogCollector.d(TAG, "canMerge $tagA + $tagB → AA REJECT dist=${String.format("%.1f", dist)} >= ${charSize * CHAR_GAP_TOLERANCE}")
-                return false
-            }
-            val x1 = a.quad.aabb.left.toFloat()
-            val w1 = a.quad.aabb.width().toFloat()
-            val h1 = a.quad.aabb.height().toFloat()
-            val x2 = b.quad.aabb.left.toFloat()
-            val w2 = b.quad.aabb.width().toFloat()
-            val h2 = b.quad.aabb.height().toFloat()
-            val y1 = a.quad.aabb.top.toFloat()
-            val y2 = b.quad.aabb.top.toFloat()
-
-            // 三个阈值分工：
-            //  - gapTol（间隔，管「相邻」）：宽松 2×字号，容纳行距（竖排同气泡行距实测 68-75px≈1.5×字号）
-            //  - centerTol（中心对齐，管「同一句/同列」）：宽松 2×字号，最后一行 1-2 字也能合
-            //  - edgeTol（边缘对齐，管「起始位置对齐」）：严格 1×字号，错位（起始点不同）就分
-            // 优先级：中心对齐（最强）> 边缘对齐（次强）。中心距失败不兜底，错位绝不合并。
-            val gapTol = max(charGapTolerance2, charSize * 2f)
-            val centerTol = max(charGapTolerance2, charSize * 2f)
-            val edgeTol = max(charGapTolerance2, charSize * 1f)
-
-            val cx1 = x1 + w1 / 2f
-            val cy1 = y1 + h1 / 2f
-            val cx2 = x2 + w2 / 2f
-            val cy2 = y2 + h2 / 2f
-
-            // ① 中心对齐（2D）：x、y 中心都接近 → 同一位置的最紧密碎片，最强
-            if (abs(cx1 - cx2) < centerTol && abs(cy1 - cy2) < centerTol) {
-                if (debugEnabled) LogCollector.d(TAG, "canMerge $tagA + $tagB → AA ACCEPT center aligned (2D)")
-                return true
-            }
-
-            // ② 横排文字（宽 > 高）：多行上下堆叠 → 垂直行距小 && 左/右/中心任一对齐
-            if (w1 > h1 * RATIO || w2 > h2 * RATIO) {
-                // 垂直行距（上下是否紧挨）
-                val vGap = max(0f, max(y1 - (y2 + h2), y2 - (y1 + h1)))
-                // 左边缘 / 右边缘 / 水平中心 对齐
-                val leftAligned = abs(x1 - x2) < edgeTol
-                val rightAligned = abs((x1 + w1) - (x2 + w2)) < edgeTol
-                val centerXAligned = abs(cx1 - cx2) < centerTol
-                val accept = vGap < gapTol && (leftAligned || rightAligned || centerXAligned)
-                if (debugEnabled) LogCollector.d(TAG, "canMerge $tagA + $tagB → AA h-merge=$accept (vGap=${String.format("%.0f", vGap)}, L=$leftAligned R=$rightAligned C=$centerXAligned)")
-                return accept
-            }
-            // ③ 竖排文字（高 > 宽）：多段左右排列 → 水平列距小 && 上边缘/垂直中心任一对齐
-            if (h1 > w1 * RATIO || h2 > w2 * RATIO) {
-                // 水平列距（左右是否紧挨）
-                val hGap = max(0f, max(x1 - (x2 + w2), x2 - (x1 + w1)))
-                // 上边缘（竖排列从顶部同一高度开始）或 垂直中心对齐
-                val topAligned = abs(y1 - y2) < edgeTol
-                val centerYAligned = abs(cy1 - cy2) < centerTol
-                val accept = hGap < gapTol && (topAligned || centerYAligned)
-                if (debugEnabled) LogCollector.d(TAG, "canMerge $tagA + $tagB → AA v-merge=$accept (hGap=${String.format("%.0f", hGap)}, T=$topAligned C=$centerYAligned)")
-                return accept
-            }
-            if (debugEnabled) LogCollector.d(TAG, "canMerge $tagA + $tagB → AA REJECT no direction match")
-            return false
+        // Slight rotation must not bypass paragraph alignment. Project the original quads
+        // into one text coordinate system; an AABB changes both alignment and gaps under tilt.
+        if (!aAA || !bAA) {
+            val angleDiff = abs(quadTopEdgeAngle(a.quad) - quadTopEdgeAngle(b.quad)) * 180f / PI.toFloat()
+            if (angleDiff > TILTED_ANGLE_DIFF_MAX ||
+                abs(a.quad.fontSize-b.quad.fontSize)/charSize > TILTED_FS_DIFF_MAX) return false
         }
-
-        // ========== Tilted 分支（manga L688-697）==========
-        val angleDiff = abs(quadTopEdgeAngle(a.quad) - quadTopEdgeAngle(b.quad)) * 180f / PI.toFloat()
-        if (angleDiff > TILTED_ANGLE_DIFF_MAX) {
-            if (debugEnabled) LogCollector.d(TAG, "canMerge $tagA + $tagB → TILTED REJECT angleDiff=${String.format("%.1f", angleDiff)} > $TILTED_ANGLE_DIFF_MAX")
-            return false
-        }
-        val fsA = a.quad.fontSize
-        val fsB = b.quad.fontSize
-        val fsMin = min(fsA, fsB)
-        val fsDiff = abs(fsA - fsB) / fsMin
-        if (fsDiff > TILTED_FS_DIFF_MAX) {
-            if (debugEnabled) LogCollector.d(TAG, "canMerge $tagA + $tagB → TILTED REJECT fsDiff=${String.format("%.2f", fsDiff)} > $TILTED_FS_DIFF_MAX")
-            return false
-        }
-        // 距离阈值：TILTED 倾斜文字同样必须紧邻——1.5×字号（与 AA 粗筛 discardConnectionGap 一致）。
-        // 曾用 fsMin * charGapTolerance2（3×字号=135px）→ 相距很远但角度接近的倾斜气泡被误连
-        // （用户日志：[9]+[11] TILTED ACCEPT 误合，9 与 11 分属不同气泡）。
-        if (dist > fsMin * 1.5f) {
-            if (debugEnabled) LogCollector.d(TAG, "canMerge $tagA + $tagB → TILTED REJECT dist=${String.format("%.1f", dist)} > ${fsMin * 1.5f}")
-            return false
-        }
-        if (debugEnabled) LogCollector.d(TAG, "canMerge $tagA + $tagB → TILTED ACCEPT")
-        return true
+        val vertical = if (!aSquare) a.quad.isVertical else b.quad.isVertical
+        val angle = (quadTopEdgeAngle(a.quad)+quadTopEdgeAngle(b.quad))/2f
+        val pa = projected(a,vertical,angle)
+        val pb = projected(b,vertical,angle)
+        if(rubyOf(a,b,pa,pb) || rubyOf(b,a,pb,pa))return true
+        val lineGap = max(0f,max(pa.crossStart-pb.crossEnd,pb.crossStart-pa.crossEnd))
+        val aligned = aligned(listOf(pa,pb),charSize,vertical)
+        val accepted = lineGap < charSize*CHAR_GAP_TOLERANCE && aligned
+        if (debugEnabled) LogCollector.d(TAG,"canMerge $tagA + $tagB → projected=$accepted gap=$lineGap aligned=$aligned")
+        return accepted
     }
 
-    // ========== splitTextRegion（对齐 textline_merge/__init__.py L10-83） ==========
+    /** Major axis is along the text; cross axis advances to the next line/column. */
+    private data class Projection(val start:Float,val end:Float,val crossStart:Float,val crossEnd:Float) {
+        val center get()=(start+end)/2f
+    }
+    private fun projected(region:TextRegion,vertical:Boolean,angle:Float):Projection {
+        val c=kotlin.math.cos(angle);val s=kotlin.math.sin(angle)
+        val xs=region.quad.pts.map { it.x*c+it.y*s }
+        val ys=region.quad.pts.map { -it.x*s+it.y*c }
+        val major=if(vertical)ys else xs;val cross=if(vertical)xs else ys
+        return Projection(major.min(),major.max(),cross.min(),cross.max())
+    }
+    private fun aligned(lines:List<Projection>,font:Float,vertical:Boolean):Boolean {
+        // One common alignment must hold for the ENTIRE paragraph, not just every graph edge.
+        // 2-character center proximity previously joined offset lobes and allowed gradual drift.
+        val tolerance=max(charGapTolerance2,font*ALIGNMENT_FONT_FACTOR)
+        fun range(value:(Projection)->Float)=lines.maxOf(value)-lines.minOf(value)
+        return range { it.start }<=tolerance || range { it.center }<=tolerance ||
+            (!vertical && range { it.end }<=tolerance)
+    }
+    private fun rubyOf(small:TextRegion,large:TextRegion,s:Projection,l:Projection):Boolean =
+        small.quad.fontSize<large.quad.fontSize*.7f && s.start>=l.start && s.end<=l.end &&
+            min(s.crossEnd,l.crossEnd)-max(s.crossStart,l.crossStart)>=(s.crossEnd-s.crossStart)*.25f
+
+    // ========== splitTextRegion：连续阅读顺序与整段对齐 ==========
 
     /**
      * 拆分过大的文本区域。
@@ -296,9 +238,7 @@ object TextRegionMerger {
     private fun splitTextRegion(
         regions: List<TextRegion>,
         connectedIndices: Set<Int>,
-        verticalDirection: TextDirection = TextDirection.VERTICAL_RL,
-        gamma: Float = 0.5f,
-        sigma: Float = 2f
+        verticalDirection: TextDirection = TextDirection.VERTICAL_RL
     ): List<Set<Int>> {
         val indices = connectedIndices.toList()
         if (indices.size == 1) return listOf(setOf(indices[0]))
@@ -337,83 +277,26 @@ object TextRegionMerger {
             })
         }
 
-        // 相邻行/列的间隙（合并方向上的真实分离度）
-        // 核心度量：垂直间隙 + 水平不重叠惩罚。
-        // - 同一视觉行/列（垂直相邻 + 水平重叠）→ gap 小 → 合并
-        // - 垂直相距远（不同气泡）→ 垂直间隙大 → gap 大 → 断开
-        // - 水平不重叠（跨列/两栏）→ 水平惩罚大 → gap 大 → 断开
-        // 修复背景：竖排曾用纯水平间隙（a.left-b.right），同列内垂直远离的元素水平间隙=0
-        // → 被误判相邻合并（用户报"相距极远的两个气泡被合并"）。
-        val gaps = mutableListOf<Float>()
-        for (i in 0 until sorted.size - 1) {
-            val a = regions[sorted[i]].quad.aabb
-            val b = regions[sorted[i + 1]].quad.aabb
-            // 垂直间隙：b 在 a 下方（排序后同列内 b 在 a 下）
-            val vGap = max(0, b.top - a.bottom).toFloat()
-            // 水平投影重叠：两行水平方向重叠多少（负数=完全分离）
-            val hOverlap = min(a.right, b.right) - max(a.left, b.left)
-            // 水平不重叠惩罚：重叠不足 2×charSize 时惩罚（跨列/两栏 → 大 gap 断开）
-            val charSize = min(regions[sorted[i]].quad.fontSize, regions[sorted[i + 1]].quad.fontSize)
-            val hPenalty = if (charSize > 0) max(0f, 2f * charSize - hOverlap) else 0f
-            gaps.add(vGap + hPenalty)
-        }
-
-        val avgFontSize = indices.map { regions[it].quad.fontSize }.average().toFloat()
-        // 断点检测：用「局部显著跳变」，不用全局 mean+std。
-        // 全局 mean+std 会把大间隙计入均值/方差，阈值被抬高到覆盖该间隙（用户日志：
-        // gaps=[67,64,129,70,71] threshold=129.3，129 被 0.3px 放过没断开）。
-        // 正确：某间隙显著大于「相邻间隙的中位数/均值」（孤立大跳变）才断。
-        val breakAt = BooleanArray(gaps.size)
-        for (i in gaps.indices) {
-            // 邻近窗口（最多 3 个邻居）的中位数
-            val neighbors = ArrayList<Float>()
-            for (k in (i - 2)..(i + 2)) {
-                if (k in gaps.indices && k != i) neighbors.add(gaps[k])
+        val angle=indices.map { quadTopEdgeAngle(regions[it].quad) }.average().toFloat()
+        val projections=sorted.associateWith { projected(regions[it],isVertical,angle) }
+        val result=mutableListOf<Set<Int>>()
+        var current=linkedSetOf<Int>()
+        for(index in sorted) {
+            val candidate=current+index
+            val minFont=candidate.minOf { regions[it].quad.fontSize }
+            val maxFont=candidate.maxOf { regions[it].quad.fontSize }
+            val previous=current.lastOrNull()
+            val linked=previous==null || canMergeRegion(regions[previous],regions[index],previous,index)
+            val body=candidate.filter { small -> candidate.none { large -> small!=large &&
+                rubyOf(regions[small],regions[large],projections.getValue(small),projections.getValue(large)) } }
+            if(current.isNotEmpty() && (!linked || minFont<=0f || maxFont/minFont>FONT_SIZE_RATIO_AA ||
+                !aligned(body.map { projections.getValue(it) },body.minOf { regions[it].quad.fontSize },isVertical))) {
+                result+=current
+                current=linkedSetOf()
             }
-            if (neighbors.isEmpty()) continue
-            val sortedNb = neighbors.sorted()
-            val medianNb = if (sortedNb.size % 2 == 1) sortedNb[sortedNb.size / 2]
-            else (sortedNb[sortedNb.size / 2 - 1] + sortedNb[sortedNb.size / 2]) / 2f
-            // 间隙 > 中位数 × 1.6 且 > 字号 × 1.2 → 断开（孤立大跳变）
-            // 用户日志组6 gaps=[67,64,129,70,71]：129 是组间间隙（该断），邻居中位 68.5，
-            // 系数 2.0 时阈值 137 放过了（差 8px）；1.6 时阈值 109.6 → 129 断开 ✓。
-            // 中位数 0 时（全紧贴）用字号兜底。
-            val ratioThresh = if (medianNb > 1f) medianNb * 1.6f else avgFontSize * 1.2f
-            if (gaps[i] > ratioThresh && gaps[i] > avgFontSize * 1.2f) {
-                breakAt[i] = true
-            }
+            current+=index
         }
-
-        if (debugEnabled) {
-            val gapsStr = gaps.joinToString(",") { String.format("%.0f", it) }
-            val breaksStr = breakAt.map { if (it) "X" else "." }.joinToString("")
-            LogCollector.d(TAG, "splitTextRegion[${indices.size}] dir=${if (isVertical) "v" else "h"} " +
-                "gaps=[$gapsStr] breaks=[$breaksStr] fontSize=${String.format("%.1f", avgFontSize)}")
-        }
-
-        // 从前往后找断点，把序列切成连续段
-        val result = mutableListOf<Set<Int>>()
-        var segStart = 0
-        var segMinFont = regions[sorted[0]].quad.fontSize
-        var segMaxFont = segMinFont
-        for (i in 0 until gaps.size) {
-            val nextFont = regions[sorted[i + 1]].quad.fontSize
-            val nextMin = min(segMinFont, nextFont)
-            val nextMax = max(segMaxFont, nextFont)
-            // 成对兼容不具传递性：80↔50、50↔30 都能连边，但 80↔30 已超 2 倍。
-            // 每个连续段也须遵循同一字号比，不能靠中间字号把不兼容成员串进整组。
-            val incompatibleSize = nextMin <= 0f || nextMax / nextMin > FONT_SIZE_RATIO_AA
-            if (breakAt[i] || incompatibleSize) {
-                result.add(sorted.subList(segStart, i + 1).toSet())
-                segStart = i + 1
-                segMinFont = nextFont
-                segMaxFont = nextFont
-            } else {
-                segMinFont = nextMin
-                segMaxFont = nextMax
-            }
-        }
-        result.add(sorted.subList(segStart, sorted.size).toSet())
+        if(current.isNotEmpty())result+=current
         return result
     }
 

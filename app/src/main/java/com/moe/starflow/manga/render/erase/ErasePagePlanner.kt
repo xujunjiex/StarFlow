@@ -55,7 +55,7 @@ internal data class ErasePagePlan(val sourceWidth: Int, val sourceHeight: Int,
 
 /** Pure analysis/fill. The caller owns source reads, cancellation, target mapping and atomic commit. */
 internal object ErasePagePlanner {
-    const val POLICY_VERSION = "erase-v6-readable-layout"
+    const val POLICY_VERSION = "erase-v7-local-paragraphs"
     fun plan(width: Int, height: Int, regions: List<TranslatedBubble>, read: (BoundaryRoi) -> IntArray,
              check: () -> Unit = {}, allowUnframed: Boolean = false): ErasePagePlan {
         val groups = regions.mapIndexedNotNull { i, r -> boundaryGroup(i,r.originalGeometry) }
@@ -152,10 +152,6 @@ internal object ErasePagePlanner {
                     if(interior[(y-roi.top)*w+x-roi.left].toInt()!=0)return base.copy(reason=EraseRefusal.INVALID_GEOMETRY) }
                 continue
             }
-            if (member.id in represented) continue
-            var touching=false
-            raster(member,roi,check) { i -> if(interior[i].toInt()!=0) touching=true }
-            if(touching) return base.copy(reason=EraseRefusal.INCOMPLETE_ROSTER)
         }
         val samples=IntArray(roi.area); var sampleCount=0
         for(i in pixels.indices) {
@@ -166,6 +162,22 @@ internal object ErasePagePlanner {
         // still checked below for OCR support/crossing; it cannot disappear as a sample outlier.
         val bg=if(unframed) uniform(samples,sampleCount) else grownBackground(samples,sampleCount)
         if(bg==null)return base.copy(reason=EraseRefusal.TEXTURE_OR_GRADIENT)
+        // A DET quad includes whitespace. An outside, filtered member's empty corner is not
+        // missing text in this bubble. Every actual ink pixel under that corner still vetoes;
+        // the contour itself remains protected and can never become a fill permission.
+        for(member in geometry.source.members.filter { it.isReliable && it.id !in represented }) {
+            check()
+            val p=member.points
+            val cx=floor((p[0]+p[2]+p[4]+p[6])/4f).toInt();val cy=floor((p[1]+p[3]+p[5]+p[7])/4f).toInt()
+            if(cx in roi.left until roi.right && cy in roi.top until roi.bottom && interior[(cy-roi.top)*w+cx-roi.left].toInt()!=0)
+                return base.copy(reason=EraseRefusal.INCOMPLETE_ROSTER,detail="untranslated core member=${member.id}")
+            var ink=false
+            raster(member,roi,check) { i ->
+                if(interior[i].toInt()!=0 && protection[i].toInt()==0 &&
+                    distance(pixels[i],bg)>ErasePolicy.BACKGROUND_P95) ink=true
+            }
+            if(ink)return base.copy(reason=EraseRefusal.INCOMPLETE_ROSTER,detail="untranslated ink member=${member.id}")
+        }
         val raw=ByteArray(roi.area)
         for(i in pixels.indices) {
             if(i%4096==0) check()
@@ -236,7 +248,34 @@ internal object ErasePagePlanner {
             interior=interior,protection=protection,textMask=textMask,safeBackground=safe,sourcePixels=pixels,
             backgroundColor=bg,metrics=if(unframed) BoundaryMetrics(interiorArea=interior.count { it.toInt()!=0 },textCoverage=1f,
                 sourceBounds=maskBounds(roi,interior)) else base.metrics,
-            layoutCandidates=if(unframed) emptyList() else certifiedRectangles(roi,interior,protection,check),unframed=unframed)
+            layoutCandidates=if(unframed) emptyList() else certifiedRectangles(roi,interior,protection,check,
+                geometry.members.map { m -> m.points.let { p -> (p[0]+p[2]+p[4]+p[6])/4f to (p[1]+p[3]+p[5]+p[7])/4f } },
+                paragraphBounds(geometry,regions,roi,interior)),unframed=unframed)
+    }
+
+    /** A physical interior can contain several independent paragraphs. Allocate local search
+     * space before retaining rectangles, so the largest cross-lobe strip cannot win every slot. */
+    private fun paragraphBounds(own:OriginalTextGeometry,regions:List<TranslatedBubble>,roi:BoundaryRoi,inside:ByteArray):BoundaryRoi {
+        fun bounds(members:List<SourceTextMember>):BoundaryRoi {
+            val x=members.flatMap { m -> m.points.filterIndexed { i,_ -> i%2==0 } }
+            val y=members.flatMap { m -> m.points.filterIndexed { i,_ -> i%2==1 } }
+            return BoundaryRoi(floor(x.min()).toInt(),floor(y.min()).toInt(),ceil(x.max()).toInt(),ceil(y.max()).toInt())
+        }
+        val a=bounds(own.members)
+        var l=roi.left;var t=roi.top;var r=roi.right;var b=roi.bottom
+        for(region in regions) {
+            val other=region.originalGeometry ?: continue
+            if(!other.isReliable || other.source.frameId!=own.source.frameId || other.memberIds.any { it in own.memberIds })continue
+            val c=bounds(other.members);val cx=(c.left+c.right)/2;val cy=(c.top+c.bottom)/2
+            if(cx !in roi.left until roi.right || cy !in roi.top until roi.bottom || inside[(cy-roi.top)*roi.width+cx-roi.left].toInt()==0)continue
+            when {
+                c.right<=a.left -> l=max(l,(c.right+a.left)/2)
+                a.right<=c.left -> r=min(r,(a.right+c.left)/2)
+                c.bottom<=a.top -> t=max(t,(c.bottom+a.top)/2)
+                a.bottom<=c.top -> b=min(b,(a.bottom+c.top)/2)
+            }
+        }
+        return BoundaryRoi(l,t,r,b)
     }
 
     /** Four independent collars, all neutral, uniform and agreeing; no tolerated strong edge. */
@@ -333,14 +372,16 @@ internal object ErasePagePlanner {
     }
 
     /** Maximal histogram rectangles are certified pixel by pixel, with one extra pixel of padding. */
-    fun certifiedRectangles(roi:BoundaryRoi,interior:ByteArray,protection:ByteArray,check:()->Unit={}):List<BoundaryRoi> {
+    fun certifiedRectangles(roi:BoundaryRoi,interior:ByteArray,protection:ByteArray,check:()->Unit={},
+                            centers:List<Pair<Float,Float>> = emptyList(),layoutBounds:BoundaryRoi=roi):List<BoundaryRoi> {
         val w=roi.width; val h=roi.height
         if(interior.size!=roi.area || protection.size!=roi.area) return emptyList()
         val safe=ByteArray(roi.area)
         for(y in 1 until h-1) { check(); for(x in 1 until w-1) {
             var ok=true
             for(yy in y-1..y+1) for(xx in x-1..x+1) if(interior[yy*w+xx].toInt()==0 || protection[yy*w+xx].toInt()!=0) ok=false
-            if(ok) safe[y*w+x]=1
+            if(ok && roi.left+x in layoutBounds.left until layoutBounds.right &&
+                roi.top+y in layoutBounds.top until layoutBounds.bottom) safe[y*w+x]=1
         } }
         val heights=IntArray(w); val stack=IntArray(w+1); val candidates=ArrayList<BoundaryRoi>()
         for(y in 0 until h) { check(); for(x in 0 until w) heights[x]=if(safe[y*w+x].toInt()!=0) heights[x]+1 else 0
@@ -348,7 +389,12 @@ internal object ErasePagePlanner {
             for(x in 0..w) { val height=if(x==w) 0 else heights[x]
                 while(top>0 && heights[stack[top-1]]>height) {
                     val hh=heights[stack[--top]]; val l=if(top==0) 0 else stack[top-1]+1
-                    if(hh>=4 && x-l>=4) candidates+=BoundaryRoi(roi.left+l,roi.top+y-hh+1,roi.left+x,roi.top+y+1)
+                    if(hh>=4 && x-l>=4) {
+                        val r=BoundaryRoi(roi.left+l,roi.top+y-hh+1,roi.left+x,roi.top+y+1)
+                        // Filter before bounded retention: a large connected lobe must not
+                        // consume every candidate slot belonging to its smaller neighbour.
+                        if(centers.all { (cx,cy) -> cx>=r.left && cx<r.right && cy>=r.top && cy<r.bottom })candidates+=r
+                    }
                 }
                 stack[top++]=x
             }

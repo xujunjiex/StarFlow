@@ -12,6 +12,7 @@ import org.robolectric.shadows.ShadowLegacyCanvas
 @Implements(Canvas::class)
 class RecordingCanvasFixture:ShadowLegacyCanvas() {
     data class TextPaint(val color:Int,val textSize:Float)
+    data class TextPosition(val text:String,val x:Float,val baseline:Float)
     data class Background(val path:Path,val color:Int) {
         // Legacy graphics does not implement Region.setPath. Inspect its retained Path2D,
         // without pretending that drawPath rasterizes Android pixels on this JVM.
@@ -25,6 +26,7 @@ class RecordingCanvasFixture:ShadowLegacyCanvas() {
     companion object {
         val texts=mutableListOf<String>()
         val textPaints=mutableListOf<TextPaint>()
+        val textPositions=mutableListOf<TextPosition>()
         val operations=mutableListOf<String>()
         val backgrounds=mutableListOf<Background>()
     }
@@ -32,6 +34,7 @@ class RecordingCanvasFixture:ShadowLegacyCanvas() {
     @Implementation public override fun drawText(text:String,x:Float,y:Float,paint:Paint) {
         texts+=text
         textPaints+=TextPaint(paint.color,paint.textSize)
+        textPositions+=TextPosition(text,x,y)
         operations+="text"
         super.drawText(text,x,y,paint)
     }

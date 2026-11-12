@@ -4,18 +4,42 @@ import android.graphics.Rect
 
 /** Source-space placements for one composition; no bitmap or session resources are retained. */
 internal object BubbleLayoutAllocation {
+    /** Retain every original reservation; refused translations move in the later cover pass. */
+    fun obstaclesFor(index:Int,anchors:List<Rect>,reservations:List<Rect>,unowned:List<Rect>,deferred:Set<Int>):List<Rect> =
+        unowned+anchors.indices.filter { it!=index }.flatMap {
+            if(it in deferred)listOf(reservations[it]) else listOf(reservations[it],anchors[it])
+        }
+
+    /** Subdivide certified rectangles before measuring text; every result stays certified. */
+    fun localCandidates(candidates:List<Rect>,obstacles:List<Rect>,centers:List<android.graphics.PointF>):List<Rect> {
+        fun owns(r:Rect)=!r.isEmpty && centers.isNotEmpty() && centers.all {
+            it.x>=r.left && it.x<r.right && it.y>=r.top && it.y<r.bottom
+        }
+        var local=candidates.filter(::owns)
+        for(obstacle in obstacles) {
+            local=local.flatMap { r ->
+                if(!Rect.intersects(r,obstacle))listOf(r) else listOf(
+                    Rect(r.left,r.top,minOf(r.right,obstacle.left),r.bottom),
+                    Rect(maxOf(r.left,obstacle.right),r.top,r.right,r.bottom),
+                    Rect(r.left,r.top,r.right,minOf(r.bottom,obstacle.top)),
+                    Rect(r.left,maxOf(r.top,obstacle.bottom),r.right,r.bottom)).filter(::owns)
+            }.distinct().sortedByDescending { it.width().toLong()*it.height() }.take(8)
+        }
+        return local
+    }
     fun choose(anchors:List<Rect>,ranked:List<List<Rect>>,reservations:List<Rect> = anchors,
-               unowned:List<Rect> = emptyList(),occupied:(Int,Rect)->Rect={ _,r -> r }):List<Rect?> {
+               unowned:List<Rect> = emptyList(),deferred:Set<Int> = emptySet(),occupied:(Int,Rect)->Rect={ _,r -> r }):List<Rect?> {
+        val occupiedAnchors=anchors.mapIndexed(occupied)
+        val obstacles=anchors.indices.map { i -> obstaclesFor(i,occupiedAnchors,reservations,unowned,deferred) }
         fun blocked(i:Int,rect:Rect):Boolean {
             val area=occupied(i,rect)
-            return unowned.any { Rect.intersects(area,it) } || anchors.indices.any { j -> i!=j &&
-                (Rect.intersects(area,reservations[j]) || Rect.intersects(area,occupied(j,anchors[j]))) }
+            return obstacles[i].any { Rect.intersects(area,it) }
         }
         // Candidates have already been measured by the renderer. Intersecting them afterwards
         // invalidates that font measurement and can turn a readable paragraph into a thin strip.
         fun local(i:Int):Rect = Rect(anchors[i])
         val result:MutableList<Rect?> = anchors.indices.map { i ->
-            ranked[i].firstOrNull { candidate -> !blocked(i,candidate) }
+            if(i in deferred)null else ranked[i].firstOrNull { candidate -> !blocked(i,candidate) }
                 ?.let(::Rect) ?: local(i)
         }.toMutableList()
         // Evaluate simultaneously so the first group cannot monopolize a shared interior.

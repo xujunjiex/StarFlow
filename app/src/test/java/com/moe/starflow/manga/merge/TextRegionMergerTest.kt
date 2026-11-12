@@ -20,6 +20,56 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class TextRegionMergerTest {
+    @Test fun overlappingRubyStaysWithItsMainColumnWithoutBridgingOffsetLobes() {
+        val lines=listOf(hRegion("ruby",1189,524,1213,585),hRegion("main1",1157,435,1201,618),
+            hRegion("main2",1124,436,1165,643),hRegion("main3",1089,435,1130,617),
+            hRegion("main4",1052,433,1097,591),hRegion("other",1225,300,1270,480))
+        val groups=TextRegionMerger.merge(lines)
+        assertEquals(setOf(setOf("ruby","main1","main2","main3","main4"),setOf("other")),textsOf(groups).toSet())
+    }
+    @Test fun offsetLobesOnRealPage243RemainTwoCompleteParagraphs() {
+        val lines=listOf(
+            hRegion("right1",866,107,913,209),hRegion("right2",832,108,877,265),
+            hRegion("left1",757,77,801,232),hRegion("left2",722,76,765,175),
+            hRegion("left3",686,76,730,233),hRegion("left4",652,78,694,204))
+        val groups=TextRegionMerger.merge(lines)
+        assertEquals(setOf(setOf("right1","right2"),setOf("left1","left2","left3","left4")),textsOf(groups).toSet())
+    }
+
+    @Test fun offsetShortLobeOnRealPage236DoesNotJoinLongColumns() {
+        val lines=listOf(hRegion("short",789,67,838,221),hRegion("body1",709,151,753,306),
+            hRegion("body2",674,149,718,305),hRegion("body3",638,150,684,280))
+        assertEquals(setOf(setOf("short"),setOf("body1","body2","body3")),textsOf(TextRegionMerger.merge(lines)).toSet())
+    }
+
+    @Test fun pairwiseAlignmentCannotDriftAcrossAWholeParagraph() {
+        val lines=(0..4).map { i -> hRegion("column$i",300-i*30,40+i*7,320-i*30,140+i*7) }
+        val groups=TextRegionMerger.merge(lines)
+        assertNotMerged(groups,"column0","column4")
+        assertEquals(lines.size,groups.sumOf { it.members.size })
+    }
+
+    @Test fun centeredShortFinalColumnAndTiltedParallelColumnsStillMerge() {
+        val lines=listOf(hRegion("long",140,30,160,190),hRegion("short",110,90,130,130))
+        for(angle in listOf(0.0,8.0)) {
+            val radians=Math.toRadians(angle)
+            val rotated=lines.map { r -> r.copy(quad=QuadBox(r.quad.pts.map { p ->
+                PointF((p.x*kotlin.math.cos(radians)-p.y*kotlin.math.sin(radians)).toFloat()+100,
+                    (p.x*kotlin.math.sin(radians)+p.y*kotlin.math.cos(radians)).toFloat()+100)
+            }.toTypedArray())) }
+            assertEquals("angle=$angle",1,TextRegionMerger.merge(rotated).size)
+        }
+    }
+
+    @Test fun tiltedOffsetParagraphsDoNotBypassAlignment() {
+        val angle=Math.toRadians(8.0)
+        val lines=listOf(hRegion("upper",100,40,120,140),hRegion("lower",70,100,90,200)).map { r ->
+            r.copy(quad=QuadBox(r.quad.pts.map { p -> PointF(
+                (p.x*kotlin.math.cos(angle)-p.y*kotlin.math.sin(angle)).toFloat()+100,
+                (p.x*kotlin.math.sin(angle)+p.y*kotlin.math.cos(angle)).toFloat()+100) }.toTypedArray())) }
+        assertEquals(2,TextRegionMerger.merge(lines).size)
+    }
+
 
     /** 构造横排 QuadBox（isVertical=false）。 */
     private fun hRegion(text: String, left: Int, top: Int, right: Int, bottom: Int): TextRegion {

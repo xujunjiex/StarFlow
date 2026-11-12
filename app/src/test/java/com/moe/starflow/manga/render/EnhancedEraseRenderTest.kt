@@ -22,6 +22,7 @@ class EnhancedEraseRenderTest {
     @Before fun resetCanvasRecording() {
         RecordingCanvasFixture.texts.clear()
         RecordingCanvasFixture.textPaints.clear()
+        RecordingCanvasFixture.textPositions.clear()
         RecordingCanvasFixture.operations.clear()
         RecordingCanvasFixture.backgrounds.clear()
     }
@@ -38,6 +39,106 @@ class EnhancedEraseRenderTest {
     private fun bubble()=TranslatedBubble(Rect(67,63,110,115),"原文","译文",Color.WHITE,20f,
         originalGeometry=OcrSourceGeometry.fromBoxes(180,180,listOf(floatArrayOf(67f,63f,110f,63f,110f,115f,67f,115f))).group(0,listOf(0)))
     private fun pixels(b:Bitmap)=IntArray(b.width*b.height).also { b.getPixels(it,0,b.width,0,0,b.width,b.height) }
+    @Test fun malformedSiblingGeometryRefusesOnlyItsEntryWithoutCrashingThePage() {
+        val source=image()
+        val good=bubble()
+        val roster=good.originalGeometry!!.source
+        for(ids in listOf(emptyList(),listOf(999))) {
+            val invalid=good.copy(rect=Rect(162,50,178,110),originalGeometry=roster.group(1,ids))
+            val plan=ErasePagePlanner.plan(180,180,listOf(good,invalid),{ roi -> IntArray(roi.area).also {
+                source.getPixels(it,0,roi.width,roi.left,roi.top,roi.width,roi.height)
+            } })
+            assertTrue("Valid sibling analysis must remain available",plan.entries[0].accepted)
+            assertEquals(EraseRefusal.INVALID_GEOMETRY,plan.entries[1].reason)
+            assertEquals("Invalid nearby evidence can veto, never authorize partial erasure",listOf(listOf(0,1)),
+                EraseTransactions.groups(plan,listOf(good,invalid.copy(rect=good.rect)),listOf(listOf(0),listOf(1)),{}))
+        }
+        source.recycle()
+    }
+    @Test fun truncatedMemberCoordinatesStillDisplayTranslationWithoutErasure() {
+        val source=image();val before=pixels(source)
+        val invalid=OcrSourceGeometry(180,180,listOf(SourceTextMember(0,listOf(67f,63f),20f,TextDirection.HORIZONTAL)))
+        val result=OverlayRenderer.renderOverlay(source,listOf(bubble().copy(translatedText="译",originalGeometry=invalid.group(0,listOf(0)))),
+            bgColor=Color.TRANSPARENT,eraser=SolidFillEraser(),eraseContext=EraseRenderContext(source))
+        assertEquals("译",RecordingCanvasFixture.texts.joinToString(""))
+        assertTrue(org.robolectric.shadows.ShadowLog.getLogsForTag("MangaErase").last().msg.contains("committed=0"))
+        assertArrayEquals(before,pixels(source))
+        result.recycle();source.recycle()
+    }
+    @Test fun smallLobeMustNotLoseAllCandidatesToTheLargerLobe() {
+        val roi=BoundaryRoi(0,0,260,200)
+        val inside=ByteArray(roi.area)
+        for(y in 5..190)for(x in 5..190)if(x<175-kotlin.math.abs(y-100)/2)inside[y*roi.width+x]=1
+        for(y in 30..110)for(x in 205..240)inside[y*roi.width+x]=1
+        val candidates=ErasePagePlanner.certifiedRectangles(roi,inside,ByteArray(roi.area),centers=listOf(220f to 70f))
+        assertTrue("Each source paragraph needs its own lobe's candidates",candidates.isNotEmpty())
+        assertTrue(candidates.all { 220 in it.left until it.right && 70 in it.top until it.bottom })
+    }
+
+    @Test fun whitespaceOfAnUntranslatedNeighbourCannotVetoInkInsideClosedBubble() {
+        val source=image()
+        // Another detected member is outside the closed contour. Only its empty OCR margin
+        // enters the white interior; the real strokes remain entirely outside.
+        val roster=OcrSourceGeometry.fromBoxes(180,180,listOf(
+            floatArrayOf(67f,63f,110f,63f,110f,115f,67f,115f),
+            floatArrayOf(140f,50f,178f,50f,178f,110f,140f,110f)))
+        val translated=bubble().copy(originalGeometry=roster.group(0,listOf(0)))
+        for(inkInside in listOf(false,true)) {
+            if(inkInside)for(y in 75..90)for(x in 141..145)source.setPixel(x,y,Color.BLACK)
+            val plan=ErasePagePlanner.plan(180,180,listOf(translated),{ roi ->
+                IntArray(roi.area).also { source.getPixels(it,0,roi.width,roi.left,roi.top,roi.width,roi.height) }
+            })
+            assertEquals("Actual unrepresented ink must still veto; empty OCR padding must not: ${plan.entries.single().reason}",
+                !inkInside,plan.entries.single().accepted)
+        }
+        source.recycle()
+    }
+
+    @Test fun independentTranslationsInOneInteriorDoNotAcquireEachOthersLobes() {
+        val source=image()
+        for(y in 42..56)for(x in 125..132)source.setPixel(x,y,Color.BLACK)
+        val roster=OcrSourceGeometry.fromBoxes(180,180,listOf(
+            floatArrayOf(67f,63f,110f,63f,110f,115f,67f,115f),
+            floatArrayOf(120f,35f,140f,35f,140f,90f,120f,90f)))
+        val regions=listOf(bubble().copy(originalGeometry=roster.group(0,listOf(0))),
+            bubble().copy(rect=Rect(120,35,140,90),originalText="短句",translatedText="好",originalGeometry=roster.group(1,listOf(1))))
+        val plan=ErasePagePlanner.plan(180,180,regions,{ roi -> IntArray(roi.area).also {
+            source.getPixels(it,0,roi.width,roi.left,roi.top,roi.width,roi.height)
+        } })
+        assertTrue(plan.entries.all { it.accepted })
+        val misleading=plan.copy(entries=plan.entries.mapIndexed { i,e -> e.copy(layoutCandidates=
+            if(i==0)listOf(BoundaryRoi(25,25,65,150)) else listOf(BoundaryRoi(115,30,145,95))) })
+        val key=regions.joinToString(";") { it.originalGeometry!!.let { g -> "${roster.frameId}:${g.groupId}:${g.memberIds}:true" } }+"|"+ErasePlanCache.POLICY_VERSION
+        ErasePlanCache.put(key,misleading)
+        resetCanvasRecording()
+        val rendered=OverlayRenderer.renderOverlay(source,regions,autoFit=true,eraser=SolidFillEraser(),eraseContext=EraseRenderContext(source),
+            bgColor=Color.TRANSPARENT)
+        val log=org.robolectric.shadows.ShadowLog.getLogsForTag("MangaErase").last().msg
+        assertTrue("Sibling translations must not choose the same physical lobe: $log",log.contains("committed=2"))
+        val first=RecordingCanvasFixture.textPositions.first { it.text=="译" }
+        assertTrue("Paragraph must stay with its original text, x=${first.x}",first.x>=67 && first.x<110)
+        rendered.recycle();source.recycle()
+    }
+
+    @Test fun sourceParagraphsMustNotBeRecombinedByOverlappingLayoutBounds() {
+        val source=image()
+        for(y in 70..105)for(x in 75..83)source.setPixel(x,y,Color.WHITE)
+        for(y in 70..100)for(x in 60..68)source.setPixel(x,y,Color.BLACK)
+        for(y in 70..100)for(x in 111..118)source.setPixel(x,y,Color.BLACK)
+        val geo=OcrSourceGeometry.fromBoxes(180,180,listOf(
+            floatArrayOf(55f,62f,82f,62f,82f,115f,55f,115f),
+            floatArrayOf(100f,62f,125f,62f,125f,115f,100f,115f)))
+        val regions=listOf(bubble().copy(rect=Rect(55,62,100,115),translatedText="甲",originalGeometry=geo.group(0,listOf(0))),
+            bubble().copy(rect=Rect(90,62,125,115),translatedText="乙",originalGeometry=geo.group(1,listOf(1))))
+        val rendered=OverlayRenderer.renderOverlay(source,regions,mergeOverlap=true,bgColor=Color.TRANSPARENT,
+            eraser=SolidFillEraser(),eraseContext=EraseRenderContext(source))
+        val a=RecordingCanvasFixture.textPositions.first { it.text=="甲" }
+        val b=RecordingCanvasFixture.textPositions.first { it.text=="乙" }
+        assertFalse("Independent OCR paragraphs must not be rejoined by overlapping AABBs",
+            RecordingCanvasFixture.texts.joinToString("").contains("◇"))
+        assertTrue("Two original paragraphs must retain independent columns",kotlin.math.abs(a.x-b.x)>8f)
+        rendered.recycle();source.recycle()
+    }
 
     @Test fun disabledErasureIgnoresContextAndPreservesOldPixels() {
         val source=image(); val b=listOf(bubble())
@@ -166,6 +267,23 @@ class EnhancedEraseRenderTest {
             result.recycle()
         }
         source.recycle()
+    }
+
+    @Test fun modestInsetCanUseSafeInteriorWithoutHalvingTheFont() {
+        val source=image()
+        val geometry=OcrSourceGeometry.fromBoxes(180,180,listOf(floatArrayOf(55f,40f,130f,40f,130f,140f,55f,140f))).group(0,listOf(0))
+        val b=bubble().copy(rect=Rect(55,40,130,140),translatedText="夏帆酱，你怎么看？",originalGeometry=geometry)
+        val baseline=OverlayRenderer.renderOverlay(source,listOf(b))
+        val originalSize=RecordingCanvasFixture.textPaints.first().textSize;baseline.recycle()
+        val plan=ErasePagePlanner.plan(180,180,listOf(b),{ roi -> IntArray(roi.area).also { source.getPixels(it,0,roi.width,roi.left,roi.top,roi.width,roi.height) } })
+        val inset=plan.copy(entries=listOf(plan.entries.single().copy(layoutCandidates=listOf(BoundaryRoi(60,45,125,135)))))
+        ErasePlanCache.put("${geometry.source.frameId}:${geometry.groupId}:${geometry.memberIds}:true|${ErasePlanCache.POLICY_VERSION}",inset)
+        resetCanvasRecording()
+        val output=OverlayRenderer.renderOverlay(source,listOf(b),bgColor=Color.TRANSPARENT,eraser=SolidFillEraser(),eraseContext=EraseRenderContext(source))
+        val sizes=RecordingCanvasFixture.textPaints.map { it.textSize }
+        assertTrue("Safe 10% inset should be considered instead of the unsafe original corners",sizes.any { it<originalSize-.01f })
+        assertTrue(sizes.all { it>=maxOf(8f,originalSize*.85f) })
+        output.recycle();source.recycle()
     }
 
     @Test fun reopeningPersistedPageStillErasesInBothModesWithoutRerecognition() {
