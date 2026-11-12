@@ -160,6 +160,17 @@ class ReaderTranslationController(
     private val scope: CoroutineScope,
 ) {
 
+    /** Exact immutable content identity; status/timestamps do not change displayed paragraphs. */
+    private data class RenderPayload(val source:String?,val translation:String?,val regions:String?) {
+        companion object {
+            fun from(row:ImportedPageTranslation)=RenderPayload(row.sourceText,row.translatedText,row.bubbleRects)
+            fun from(bubbles:List<TranslatedBubble>)=RenderPayload(PageTranslationCodec.sourceText(bubbles),
+                PageTranslationCodec.translatedText(bubbles),PageTranslationCodec.bubbleRects(bubbles))
+        }
+    }
+    private data class RenderKey(val page:Int,val variant:String,val base:String,val payload:RenderPayload?=null)
+    private fun payloadOf(page:Int)=rows.value[page]?.let(RenderPayload::from)
+
     companion object {
         private const val TAG = "ReaderTranslate"
         private const val RENDER_CACHE_KB = 100 * 1024 // 100MB 预算（原图同量级，够 3 态来回切）
@@ -180,8 +191,6 @@ class ReaderTranslationController(
         /** 队列每轮之间的等待下限，避免窗口内无活时死循环空转。 */
         private const val QUEUE_IDLE_TICK_MS = 200L
 
-        /** 渲染缓存 key 的页前缀（作废某页全部底图变体时按它前缀匹配）。 */
-        private fun pagePrefix(pageIndex: Int) = "page:$pageIndex:"
         /**
          * 等 OCR 引擎锁的最长时间 / 轮询间隔。
          *
@@ -191,11 +200,8 @@ class ReaderTranslationController(
         private const val OCR_LOCK_WAIT_TIMEOUT_MS = 60_000L
         private const val OCR_LOCK_POLL_MS = 50L
 
-        private fun renderKey(pageIndex: Int, mode: TranslationCacheManager.OverlayMode) =
-            "page:$pageIndex:${mode.name}"
-
         /**
-         * 渲染缓存 key。
+         * 渲染缓存 key：载荷使用精确值，避免旧原文与新译文的分组混用。
          *
          * ⚠️ **必须带底图签名** [baseSig]：同一页在「原图底图 / 超分底图 / Anime4K 底图」下
          * 渲出来的位图是不同的，key 不带它就会把旧底图的译图当成新底图的结果返回
@@ -205,10 +211,11 @@ class ReaderTranslationController(
             pageIndex: Int,
             mode: TranslationCacheManager.OverlayMode,
             baseSig: String,
-        ) = "page:$pageIndex:${mode.name}:b$baseSig"
+            payload: RenderPayload?,
+        ) = RenderKey(pageIndex,mode.name,baseSig,payload)
 
         /** 首批半成品的独立缓存 key（见 [cachedDisplayBitmap]）。同样带底图签名。 */
-        private fun partialKey(pageIndex: Int, baseSig: String) = "page:$pageIndex:PARTIAL:b$baseSig"
+        private fun partialKey(pageIndex: Int, baseSig: String) = RenderKey(pageIndex,"PARTIAL",baseSig)
 
         /**
          * Webtoon 译图 key：底图签名 + **上屏目标宽**。
@@ -216,8 +223,8 @@ class ReaderTranslationController(
          * ⚠️ 宽度必须进 key：同一页在旋转/分屏/连续滚动缩放后列表宽度会变，
          * 旧宽度渲染出来的译图被新行宽拉伸就是"整页糊"。换宽度后由预热按新宽度重渲。
          */
-        private fun webtoonKey(pageIndex: Int, baseSig: String, targetWidth: Int) =
-            "$pageIndex:w$targetWidth:b$baseSig"
+        private fun webtoonKey(pageIndex: Int, baseSig: String, targetWidth: Int, payload: RenderPayload?) =
+            RenderKey(pageIndex,"WEBTOON:w$targetWidth",baseSig,payload)
     }
 
     val version = MutableStateFlow(0L)
@@ -344,7 +351,7 @@ class ReaderTranslationController(
     /**
      * 作废已渲染译图（**渲染期参数**变了就用它：字号 / 自动字号 / 颜色 / 字距行距 / 合并重叠…）。
      *
-     * ⚠️ 这些参数**不在 `renderLru` 的 key 里**（key 只有 `page:idx:MODE`），所以改完不作废，
+     * ⚠️ 这些参数**不在 `renderLru` 的 key 里**（key 绑定页、模式、底图和载荷），所以改完不作废，
      * 屏幕上永远还是旧字号 —— 面板里的字号滑块必须调它。
      * 与 [refreshIfRulesChanged] 同一套动作（代次 +1、取消在途、清两级缓存），只是不做规则比较。
      */
@@ -383,8 +390,8 @@ class ReaderTranslationController(
         },
     )
 
-    private val renderLru = object : LruCache<String, Bitmap>(RENDER_CACHE_KB) {
-        override fun sizeOf(key: String, value: Bitmap) =
+    private val renderLru = object : LruCache<RenderKey, Bitmap>(RENDER_CACHE_KB) {
+        override fun sizeOf(key: RenderKey, value: Bitmap) =
             value.allocationByteCount.coerceAtLeast(value.rowBytes * value.height) / 1024
     }
 
@@ -444,8 +451,7 @@ class ReaderTranslationController(
     private fun maybeStartSrAfterTranslate(page: Int) { startAutoSr(page) }
 
     private fun evictPageRenders(pageIndex: Int) {
-        val prefix = pagePrefix(pageIndex)
-        renderLru.snapshot().keys.filter { it.startsWith(prefix) }.forEach { renderLru.remove(it) }
+        renderLru.snapshot().keys.filter { it.page==pageIndex }.forEach { renderLru.remove(it) }
     }
 
     private suspend fun evictAllRendersForChapter() = withContext(Dispatchers.Main) {
@@ -1961,7 +1967,7 @@ class ReaderTranslationController(
 
     private fun evictPageCaches(pageIndex: Int) {
         evictPageRenders(pageIndex)
-        webtoonLru.snapshot().keys.filter { it.startsWith("$pageIndex:") }.forEach { webtoonLru.remove(it) }
+        webtoonLru.snapshot().keys.filter { it.page==pageIndex }.forEach { webtoonLru.remove(it) }
         currentVisualByPage.remove(pageIndex)
         superResolution.evictPageCache(pageIndex)
     }
@@ -2807,7 +2813,7 @@ class ReaderTranslationController(
         // 纯原图态**没有 overlay**，不进 renderLru —— 返回 null 让调用方回落到超分/增强底图
         // （`cachedDisplayBitmap` 里"没有译图就看底图"那一步）
         if (mode == TranslationCacheManager.OverlayMode.PLAIN) return null
-        return renderLru.get(renderKey(pageIndex, mode, baseSig(pageIndex)))
+        return renderLru.get(renderKey(pageIndex, mode, baseSig(pageIndex),payloadOf(pageIndex)))
     }
 
     /** 该页行里是否还留着可渲染的译文载荷（取消/失败后 upsertState 会保留）。 */
@@ -2844,7 +2850,7 @@ class ReaderTranslationController(
             ImportedPageTranslation.STATE_OCR -> lastFullRender(pageIndex)
 
             ImportedPageTranslation.STATE_FAILED ->
-                renderLru.get(renderKey(pageIndex, TranslationCacheManager.OverlayMode.ORIGINAL, baseSig(pageIndex)))
+                renderLru.get(renderKey(pageIndex, TranslationCacheManager.OverlayMode.ORIGINAL, baseSig(pageIndex),payloadOf(pageIndex)))
                     ?: if (rowHasPayload(pageIndex)) lastFullRender(pageIndex) else null
 
             else -> null
@@ -2913,9 +2919,10 @@ class ReaderTranslationController(
             return orig
         }
         val sig = baseSig(pageIndex);val gen=renderGeneration
-        val key = renderKey(pageIndex, mode, sig)
-        renderLru.get(key)?.let { return it }
         val row = rows.value[pageIndex] ?: return null
+        val payload=RenderPayload.from(row)
+        val key = renderKey(pageIndex, mode, sig,payload)
+        renderLru.get(key)?.let { return it }
         val config = cacheManager.getOverlayConfig(appPrefs)
         val bubbles = PageTranslationCodec.fromRow(row, config.fontSize, config.bgColor) ?: return null
         val orig = loadFull(pageIndex) ?: return null
@@ -2926,7 +2933,7 @@ class ReaderTranslationController(
         } finally {
             if (!orig.isRecycled) orig.recycle()
         }
-        if(sig!=baseSig(pageIndex) || gen!=renderGeneration) {out.recycle();return null}
+        if(sig!=baseSig(pageIndex) || gen!=renderGeneration || payload!=payloadOf(pageIndex)) {out.recycle();return null}
         renderLru.put(key, out)
         return out
     }
@@ -3161,11 +3168,17 @@ class ReaderTranslationController(
     ) {
         val sig = baseSig(pageIndex)
         val gen = renderGeneration
+        val previousPayload=payloadOf(pageIndex)
+        // saveOcrRecord persists null translatedText, rather than numbered empty strings.
+        val payload=RenderPayload.from(bubbles).let {
+            if(mode==TranslationCacheManager.OverlayMode.ORIGINAL && bubbles.all { b -> b.translatedText.isEmpty() })
+                it.copy(translation=null) else it
+        }
         val ctx=currentCoroutineContext()
         val attached=eraseSession.restore(pageIndex,PageTranslationCodec.bubbleRects(bubbles),bubbles,original) { ctx.ensureActive() }
         val out = renderPage(pageIndex, original, attached, mode, cfg, det, complete=true)
-        if(sig != baseSig(pageIndex) || gen != renderGeneration) {out.recycle();return}
-        renderLru.put(renderKey(pageIndex, mode, sig), out)
+        if(sig != baseSig(pageIndex) || gen != renderGeneration || previousPayload!=payloadOf(pageIndex)) {out.recycle();return}
+        renderLru.put(renderKey(pageIndex, mode, sig,payload), out)
         renderLru.remove(partialKey(pageIndex, sig))
         currentVisualByPage[pageIndex] = mode
     }
@@ -3219,8 +3232,8 @@ class ReaderTranslationController(
     val webtoonTranslated: StateFlow<Boolean> get() = _webtoonTranslated
 
     /** Webtoon 译图缓存（key = [webtoonKey]，**含底图签名**）。只放当前位置附近的几页。 */
-    private val webtoonLru = object : LruCache<String, Bitmap>(WEBTOON_CACHE_KB) {
-        override fun sizeOf(key: String, value: Bitmap) =
+    private val webtoonLru = object : LruCache<RenderKey, Bitmap>(WEBTOON_CACHE_KB) {
+        override fun sizeOf(key: RenderKey, value: Bitmap) =
             value.allocationByteCount.coerceAtLeast(value.rowBytes * value.height) / 1024
     }
 
@@ -3258,7 +3271,7 @@ class ReaderTranslationController(
         if (stateOf(pageIndex) != ImportedPageTranslation.STATE_SUCCESS) return null
         val target = webtoonTargetWidth()
         if (target <= 0) return null
-        return webtoonLru.get(webtoonKey(pageIndex, baseSig(pageIndex), target))
+        return webtoonLru.get(webtoonKey(pageIndex, baseSig(pageIndex), target,payloadOf(pageIndex)))
     }
 
     /**
@@ -3281,7 +3294,7 @@ class ReaderTranslationController(
         val to = (center + radius).coerceAtMost(total - 1)
         val pending = (from..to).filter { p ->
             stateOf(p) == ImportedPageTranslation.STATE_SUCCESS &&
-                webtoonLru.get(webtoonKey(p, baseSig(p), target)) == null
+                webtoonLru.get(webtoonKey(p, baseSig(p), target,payloadOf(p))) == null
         }
         if (pending.isEmpty()) return
 
@@ -3293,6 +3306,8 @@ class ReaderTranslationController(
             for (p in pending) {
                 if (!isActive) break
                 val row = rows.value[p] ?: continue
+                val payload=RenderPayload.from(row)
+                val sig=baseSig(p)
                 val bubbles = PageTranslationCodec.fromRow(row, cfg.fontSize, cfg.bgColor) ?: continue
                 // 按列表宽精确缩放解码（防超长页 OOM），再把「原图空间」的气泡坐标等比缩到上屏图
                 val src = loader(p) ?: continue
@@ -3325,11 +3340,12 @@ class ReaderTranslationController(
                 } finally { clean?.recycle() }
                 // 代次变了 = 渲染期间替换表被改过 → 这张是旧规则的，写进去会被预热的
                 // 「webtoonLru.get(p) == null」过滤永久跳过（规则再也生效不了）
-                if (gen != renderGeneration) {
-                    LogCollector.d(TAG, "prewarmWebtoon: 替换表已变，丢弃旧规则的译图 page=$p")
+                if (gen != renderGeneration || sig!=baseSig(p) || payload!=payloadOf(p)) {
+                    out.recycle()
+                    LogCollector.d(TAG, "prewarmWebtoon: 渲染代次、底图或载荷已变，丢弃旧译图 page=$p")
                     break
                 }
-                webtoonLru.put(webtoonKey(p, baseSig(p), target), out)
+                webtoonLru.put(webtoonKey(p, sig, target,payload), out)
                 withContext(Dispatchers.Main) { onVisual() }
             }
         }

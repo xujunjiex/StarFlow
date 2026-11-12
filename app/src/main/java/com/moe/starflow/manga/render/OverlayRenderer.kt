@@ -515,10 +515,10 @@ object OverlayRenderer {
                 val rects=item.sourceIndices.map { effectiveRegions[it].rect }
                 Rect(rects.minOf { it.left },rects.minOf { it.top },rects.maxOf { it.right },rects.maxOf { it.bottom })
             }
-            // Rejected automatic erasure keeps the original paragraph frame. Expanding it
-            // and then searching other panels for space breaks the source/translation link.
+            // All automatic paragraphs start at the source frame. Layout expansion must
+            // not create a collision between otherwise separate connected bubble lobes.
             val anchors=sorted.mapIndexed { i,item ->
-                Rect(if(autoFit && item.sourceIndices.any { plan?.entries?.get(it)?.accepted!=true }) reservations[i] else item.drawRect)
+                Rect(if(autoFit) reservations[i] else item.drawRect)
             }
             val unowned=effectiveRegions.indices.filter { it !in visible }.map { effectiveRegions[it].rect }
             val deferred=sorted.indices.filter { i -> sorted[i].sourceIndices.any { plan?.entries?.get(it)?.accepted!=true } }.toSet()
@@ -562,9 +562,8 @@ object OverlayRenderer {
             for(ids in transactions) {
                 check()
                 if(ids.any { it !in visible || !plan!!.entries[it].accepted }) { refused(ids,"PLAN_OR_INCOMPLETE");continue }
-                if(sorted.indices.any { i -> allocated[i]==null && sorted[i].sourceIndices.any { it in ids } }) {
-                    refused(ids,"LAYOUT_COLLISION");continue
-                }
+                // A layout conflict falls back to the paragraph anchor. It cannot veto
+                // a pixel-proven text Mask; that would leave original ink under translations.
                 val patches=ids.map { EraseTargetMapping.prepare(plan!!.entries[it],result,g.spaceW,g.spaceH,mode,check) }
                 if(patches.any { it==null }) { refused(ids,"TARGET_FILL");continue }
                 val proposed=mutableMapOf<Int,EraseDisplayState>()
@@ -666,7 +665,7 @@ object OverlayRenderer {
             for (j in i + 1 until n) {
                 val a=params[i].region.originalGeometry
                 val b=params[j].region.originalGeometry
-                if(plan!=null && a?.isReliable==true && b?.isReliable==true &&
+                if(a?.isReliable==true && b?.isReliable==true &&
                     a.source.frameId==b.source.frameId && a.memberIds.none { it in b.memberIds })continue
                 if (BubbleLayoutAllocation.mergeAllowed(params[i].region.rect,params[j].region.rect,
                         params[i].neededRect,params[j].neededRect) &&

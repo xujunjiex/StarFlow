@@ -51,7 +51,7 @@ class ReaderMappingWholePageTest {
                 RecordingCanvasFixture.texts.clear();RecordingCanvasFixture.translations.clear()
                 val before=IntArray(source.width*source.height).also { source.getPixels(it,0,source.width,0,0,source.width,source.height) }
                 val result=OverlayRenderer.renderOverlay(source,bubbles,mergeOverlap=false,bgColor=-805306369,autoFit=true,
-                    eraser=eraser,eraseContext=EraseRenderContext(source))
+                    eraser=eraser,eraseContext=EraseRenderContext(source),density=3.25f)
                 val shifts=RecordingCanvasFixture.translations.filter { it.first!=0f || it.second!=0f }
                 val drawn=RecordingCanvasFixture.texts.joinToString("").count { it in '\u4e00'..'\u9fff' }
                 assertEquals("Every translated CJK glyph must reach Canvas",bubbles.sumOf { b -> b.translatedText.count { it in '\u4e00'..'\u9fff' } },drawn)

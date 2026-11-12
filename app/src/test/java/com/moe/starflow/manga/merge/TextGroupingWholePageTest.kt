@@ -95,10 +95,16 @@ class TextGroupingWholePageTest {
             val sourceBefore=IntArray(image.width*image.height).also { image.getPixels(it,0,image.width,0,0,image.width,image.height) }
             com.moe.starflow.manga.render.RecordingCanvasFixture.texts.clear()
             val rendered=OverlayRenderer.renderOverlay(image,bubbles,bgColor=Color.TRANSPARENT,autoFit=true,
-                eraser=SolidFillEraser(),eraseContext=EraseRenderContext(image))
+                eraser=SolidFillEraser(),eraseContext=EraseRenderContext(image),density=3.25f)
             assertEquals("Every translation must reach Canvas, including refused erasure groups",bubbles.size,
                 com.moe.starflow.manga.render.RecordingCanvasFixture.texts.sumOf { text -> text.count { it=='译' } })
             val renderLog=org.robolectric.shadows.ShadowLog.getLogsForTag("MangaErase").last().msg
+            com.moe.starflow.manga.render.RecordingCanvasFixture.texts.clear()
+            val fineRendered=OverlayRenderer.renderOverlay(image,bubbles,bgColor=Color.TRANSPARENT,autoFit=true,
+                eraser=OtsuMaskEraser(),eraseContext=EraseRenderContext(image),density=3.25f)
+            assertEquals("Fine mode must keep every translated paragraph",bubbles.size,
+                com.moe.starflow.manga.render.RecordingCanvasFixture.texts.sumOf { text -> text.count { it=='译' } })
+            val fineRenderLog=org.robolectric.shadows.ShadowLog.getLogsForTag("MangaErase").last().msg
             val expected=expectations?.optJSONArray(file.name)
             if(expected!=null)for(i in 0 until expected.length()) {
                 val a=expected.getJSONArray(i)
@@ -106,8 +112,10 @@ class TextGroupingWholePageTest {
                 val index=kept.indexOfFirst { it.memberIndices.toSet()==ids }
                 assertTrue("${file.name} manual paragraph $ids must stay complete and independent",index>=0)
                 assertTrue("${file.name} paragraph $ids must have a safe text Mask",plan.entries[index].accepted)
-                val refusals=renderLog.substringAfter("refusedGroups=").substringBefore(" pixels=")
-                assertFalse("${file.name} paragraph $ids must commit: $renderLog",Regex("(?:\\{|, )$index=").containsMatchIn(refusals))
+                for(log in listOf(renderLog,fineRenderLog)) {
+                    val refusals=log.substringAfter("refusedGroups=").substringBefore(" pixels=")
+                    assertFalse("${file.name} paragraph $ids must commit in both modes: $log",Regex("(?:\\{|, )$index=").containsMatchIn(refusals))
+                }
             }
             val layoutLogs=org.robolectric.shadows.ShadowLog.getLogsForTag("MangaEraseLayout").map { it.msg }
             org.robolectric.shadows.ShadowLog.clear()
@@ -116,10 +124,11 @@ class TextGroupingWholePageTest {
                 rendered.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it)
             }
             rendered.recycle()
+            fineRendered.recycle()
             reports.put(JSONObject().put("file",file.name).put("source",original.path)
                 .put("lines",JSONArray(lines.mapIndexed { i,l -> JSONObject().put("id",i).put("text",l.text)
                     .put("quad",JSONArray(l.quad.pts.flatMap { listOf(it.x,it.y) })).put("font",l.quad.fontSize) }))
-                .put("groups",details).put("render",renderLog).put("layoutRefusals",JSONArray(layoutLogs))
+                .put("groups",details).put("render",renderLog).put("fineRender",fineRenderLog).put("density",3.25).put("layoutRefusals",JSONArray(layoutLogs))
                 .put("changedInkPixels",changed).put("outsideMaskChanges",0).put("protectedChanges",0))
             image.recycle()
         }

@@ -20,6 +20,21 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class TextRegionMergerTest {
+    @Test fun alignedLobesWithWideGapRemainThreeParagraphsAtBothScalesAndUnderTilt() {
+        val lines=listOf(hRegion("middle2",785,1090,831,1276),hRegion("middle1",819,1090,866,1277),
+            hRegion("right1",971,1092,1018,1171),hRegion("right2",936,1092,984,1226),
+            hRegion("right3",901,1094,948,1282),hRegion("left2",694,1160,743,1347),
+            hRegion("left1",727,1159,782,1323),hRegion("left3",660,1163,705,1266))
+        val expected=setOf(setOf("right1","right2","right3"),setOf("middle1","middle2"),setOf("left1","left2","left3"))
+        for(scale in listOf(1f,2f))for(degrees in listOf(0.0,8.0)) {
+            val a=Math.toRadians(degrees)
+            val transformed=lines.map { r -> r.copy(quad=QuadBox(r.quad.pts.map { p -> PointF(
+                ((p.x*kotlin.math.cos(a)-p.y*kotlin.math.sin(a))*scale).toFloat(),
+                ((p.x*kotlin.math.sin(a)+p.y*kotlin.math.cos(a))*scale).toFloat()) }.toTypedArray())) }
+            assertEquals("scale=$scale angle=$degrees",expected,textsOf(TextRegionMerger.merge(transformed)).toSet())
+        }
+    }
+
     @Test fun overlappingRubyStaysWithItsMainColumnWithoutBridgingOffsetLobes() {
         val lines=listOf(hRegion("ruby",1189,524,1213,585),hRegion("main1",1157,435,1201,618),
             hRegion("main2",1124,436,1165,643),hRegion("main3",1089,435,1130,617),

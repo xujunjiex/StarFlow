@@ -40,6 +40,50 @@ class EnhancedEraseRenderTest {
     private fun bubble()=TranslatedBubble(Rect(67,63,110,115),"原文","译文",Color.WHITE,20f,
         originalGeometry=OcrSourceGeometry.fromBoxes(180,180,listOf(floatArrayOf(67f,63f,110f,63f,110f,115f,67f,115f))).group(0,listOf(0)))
     private fun pixels(b:Bitmap)=IntArray(b.width*b.height).also { b.getPixels(it,0,b.width,0,0,b.width,b.height) }
+    private fun overlappingParagraphs():List<TranslatedBubble> {
+        val frame=OcrSourceGeometry.fromBoxes(180,180,listOf(
+            floatArrayOf(67f,63f,91f,63f,91f,115f,67f,115f),
+            floatArrayOf(94f,63f,120f,63f,120f,115f,94f,115f)))
+        return listOf(bubble().copy(rect=Rect(67,63,110,115),originalText="甲",translatedText="丙",originalGeometry=frame.group(0,listOf(0))),
+            bubble().copy(rect=Rect(85,63,128,115),originalText="乙",translatedText="丁",originalGeometry=frame.group(1,listOf(1))))
+    }
+    @Test fun originalAndEraseOffPreserveIndependentOcrParagraphsDespiteOverlappingFrames() {
+        val source=image()
+        for(original in listOf(true,false))for(eraser in listOf(null,SolidFillEraser())) {
+            resetCanvasRecording()
+            val out=OverlayRenderer.renderOverlay(source,overlappingParagraphs(),mergeOverlap=true,
+                useOriginalText=original,eraser=eraser)
+            val actual=RecordingCanvasFixture.texts.joinToString("")
+            assertEquals("Display mode must not recombine independent OCR paragraphs",if(original)"甲乙" else "丙丁",actual)
+            out.recycle()
+        }
+        source.recycle()
+    }
+    @Test fun layoutFrameCollisionCannotVetoCertifiedInkErasureAtPhoneDensity() {
+        val source=image().apply { for(y in 70..105)for(x in 100..108)setPixel(x,y,Color.BLACK) }
+        val regions=overlappingParagraphs()
+        val before=pixels(source)
+        for(eraser in listOf(SolidFillEraser(),OtsuMaskEraser()))for(scale in listOf(1f,2f)) {
+            resetCanvasRecording()
+            // Supply an actual 2x base: Legacy Canvas does not rasterize drawBitmap scaling.
+            val factor=scale.toInt()
+            val base=if(factor==1)source else Bitmap.createBitmap(180*factor,180*factor,Bitmap.Config.ARGB_8888).apply {
+                setPixels(IntArray(width*height) { before[(it/width/factor)*180+(it%width/factor)] },0,width,0,0,width,height)
+            }
+            val out=OverlayRenderer.renderOverlay(base,regions,mergeOverlap=false,eraser=eraser,
+                eraseContext=EraseRenderContext(source),bgColor=Color.TRANSPARENT,density=3.25f,renderScale=scale,baseScale=scale)
+            val log=org.robolectric.shadows.ShadowLog.getLogsForTag("MangaErase").last().msg
+            assertTrue(log,log.contains("accepted=2"))
+            assertTrue("Layout conflicts must not leave original ink: $log",log.contains("committed=2"))
+            assertEquals("Both translations remain visible","丙丁",RecordingCanvasFixture.texts.joinToString(""))
+            assertEquals(Color.WHITE,out.getPixel((80*scale).toInt(),(90*scale).toInt()))
+            assertEquals(Color.WHITE,out.getPixel((104*scale).toInt(),(90*scale).toInt()))
+            assertArrayEquals(before,pixels(source))
+            out.recycle()
+            if(base!==source)base.recycle()
+        }
+        source.recycle()
+    }
     @Test fun malformedSiblingGeometryRefusesOnlyItsEntryWithoutCrashingThePage() {
         val source=image()
         val good=bubble()

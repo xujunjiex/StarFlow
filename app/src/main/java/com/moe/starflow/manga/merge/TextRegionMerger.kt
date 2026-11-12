@@ -35,7 +35,7 @@ object TextRegionMerger {
 
     // ========== 硬编码参数（对齐 manga 调用值） ==========
     private const val ASPECT_RATIO_TOL = 1.3f        // 长宽比交叉阈值（manga 调用 1.3）
-    private const val CHAR_GAP_TOLERANCE = 1f        // AA 分支 char gap（manga 调用 1）
+    private const val CHAR_GAP_TOLERANCE = .6f      // A wide blank column/line gap starts another paragraph.
     private const val ALIGNMENT_FONT_FACTOR = .55f
     private const val FONT_SIZE_RATIO_AA = 2.0f      // AA 分支字号比（manga 调用 2.0）
     private const val TILTED_ANGLE_DIFF_MAX = 15f    // 15° 倾斜角度差
@@ -245,7 +245,7 @@ object TextRegionMerger {
 
         if (indices.size == 2) {
             // 2 元素组件无传递性：能组成连通分量说明 canMergeRegion 已认可这对
-            // （AABB 间隙 < 1×字符宽 + 字号/方向/对齐校验）。阶段二在此没有"防过度合并"
+            // （投影行列间隙 < 0.6×字符宽 + 字号/方向/对齐校验）。阶段二在此没有"防过度合并"
             // 职责，直接保留——旧实现用中心距离 < 1.5×字号 重判，与 canMerge 的 AABB 间隙
             // 指标矛盾，导致竖排相邻行（如 [2][3]、[7][8]）被错误拆开。
             if (debugEnabled) LogCollector.d(TAG, "splitTextRegion[2]: keep（canMerge 已认可）")
