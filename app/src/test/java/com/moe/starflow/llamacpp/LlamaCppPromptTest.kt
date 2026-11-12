@@ -58,4 +58,23 @@ class LlamaCppPromptTest {
         val s = LlamaCppPrompt.chatmlFallback("  ", intArrayOf(0), arrayOf("hi"), enableThinking = true)
         assertTrue(!s.contains("<|im_start|>system"))
     }
+
+    /**
+     * 翻译模型会把长默认模板（要求 1…4）当成待翻译正文，0.12.6 实机表现为
+     * 「文本翻译把请求原样译回来」。App 默认长模板在调用时退回 0.11.x 的短模板；
+     * 用户自定义模板必须原样保留。
+     */
+    @Test
+    fun translationTemplate_revertsOnlyAppDefaultToShortPrompt() {
+        assertEquals(
+            LlamaCppParams.LEGACY_DEFAULT_PROMPT,
+            LlamaCppPrompt.translationTemplate(LlamaCppParams.DEFAULT_PROMPT),
+        )
+        assertEquals(
+            LlamaCppParams.LEGACY_DEFAULT_PROMPT,
+            LlamaCppPrompt.translationTemplate(LlamaCppParams.PREVIOUS_DEFAULT_PROMPT),
+        )
+        val custom = "只翻译成{target_lang}：\n{source_text}"
+        assertEquals(custom, LlamaCppPrompt.translationTemplate(custom))
+    }
 }

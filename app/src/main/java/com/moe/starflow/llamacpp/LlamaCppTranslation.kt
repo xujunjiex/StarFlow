@@ -177,13 +177,20 @@ class LlamaCppTranslation(
         val params = currentParams()
         return startLocalRequest(callback) { h, task ->
             val promptText = contextAwareText(text, params)
+            val template = LlamaCppPrompt.translationTemplate(params.promptTemplate)
+            if (template != params.promptTemplate) {
+                // 长默认模板会被翻译模型当成正文；调用时退回 0.11.x 的短模板（用户自定义提示词不受影响）
+                LogCollector.d(TAG, "$modelName 翻译模板：App 默认长模板 → 短模板")
+            }
             val prompt: String
             val prefix: String
             if (hyProfile) {
-                prompt = LlamaCppPrompt.buildHy(params.promptTemplate, targetName, promptText)
-                prefix = LlamaCppPrompt.buildHyPrefix(params.promptTemplate, targetName)
+                prompt = LlamaCppPrompt.buildHy(template, targetName, promptText)
+                prefix = LlamaCppPrompt.buildHyPrefix(template, targetName)
             } else {
-                val rendered = LlamaCppPrompt.buildGeneric(h, params, targetName, promptText)
+                val rendered = LlamaCppPrompt.buildGeneric(
+                    h, params.copy(promptTemplate = template), targetName, promptText
+                )
                 prompt = rendered.prompt
                 prefix = rendered.prefix
             }

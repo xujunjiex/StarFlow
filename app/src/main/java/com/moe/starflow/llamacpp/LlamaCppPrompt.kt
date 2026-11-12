@@ -13,6 +13,23 @@ import translationapi.llamacpp.LlamaCppNative
  */
 object LlamaCppPrompt {
 
+    /**
+     * 翻译时实际使用的模板。
+     *
+     * 翻译模型（尤其 Hy-MT2 一类）会把「要求：1…4…」这种长指令当成**待翻译正文**，
+     * 输出整段提示词（0.12.6 实机：文本翻译把请求原样译回来）。0.11.x 用的是短模板
+     * `将以下文本翻译为…`，模型只把它当指令。因此仅对**仍是 App 默认值**的模板
+     * 在调用时换成短模板；用户自己改过的提示词一律不动，保留完整长模板。
+     */
+    fun translationTemplate(template: String): String =
+        if (template == LlamaCppParams.DEFAULT_PROMPT ||
+            template == LlamaCppParams.PREVIOUS_DEFAULT_PROMPT
+        ) {
+            LlamaCppParams.LEGACY_DEFAULT_PROMPT
+        } else {
+            template
+        }
+
     // ───────────────────── Hy-MT2 通道 ─────────────────────
 
     /** 替换 {target_lang} / {source_text} 占位符。 */
