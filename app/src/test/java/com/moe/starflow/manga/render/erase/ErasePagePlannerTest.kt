@@ -296,4 +296,43 @@ class ErasePagePlannerTest {
     @Test(expected=CancellationException::class) fun cancellationNeverReturnsPartialPlan() {
         val f=BoundaryFixture(); ErasePagePlanner.plan(f.w,f.h,regions(f),f::read,check={ throw CancellationException() })
     }
+
+    @Test fun compressedOffWhiteAndColoredBubblesAcceptAndFillInBothModes() {
+        // 1. 暖白纸底（R-B=21 > 旧阈值 8）+ 压缩块状噪点：纯算法路径经 ErasePagePlanner.bubbleBackground 必须通过并支持两种填充
+        val offWhite=BoundaryFixture(background=0xfff7efe2.toInt()); offWhite.bubble()
+        for(y in 27 until 163) for(x in 37 until 183) {
+            val jitter=(((x/4)*7+(y/4)*11)%17)-8
+            val r=(247+jitter).coerceIn(0,255); val g=(239+jitter).coerceIn(0,255); val b=(226+jitter).coerceIn(0,255)
+            offWhite.pixels[y*offWhite.w+x]=0xff000000.toInt() or (r shl 16) or (g shl 8) or b
+        }
+        offWhite.box(92,75,128,115,0xff121212.toInt())
+        val algoEntry=plan(offWhite).entries.single()
+        assertEquals("${algoEntry.reason}/${algoEntry.boundaryReason}",EraseRefusal.ACCEPTED,algoEntry.reason)
+        assertNotNull(ErasePagePlanner.fill(algoEntry,EraserFactory.MODE_SOLID))
+        assertNotNull(ErasePagePlanner.fill(algoEntry,EraserFactory.MODE_MASK))
+
+        // 2. 强颗粒扫描噪点（p95≈14）与彩色（黄底）气泡通过 BubblePop 模型掩膜进入 planFromBoundary：不得因噪声或非中性灰而被拒绝
+        val w=200; val h=200
+        val quad=floatArrayOf(68f,78f,132f,78f,132f,122f,68f,122f)
+        val region=TranslatedBubble(Rect(68,78,132,122),"src","译",android.graphics.Color.WHITE,20f,
+            originalGeometry=OcrSourceGeometry.fromBoxes(w,h,listOf(quad)).group(0,listOf(0)))
+        for ((baseR, baseG, baseB) in listOf(Triple(245, 244, 240), Triple(252, 234, 126))) {
+            val pixels=IntArray(w*h) { 0xff203040.toInt() }
+            val mask=ByteArray(w*h)
+            for(y in 30..170) for(x in 30..170) {
+                val jitter=((x*5+y*11)%29)-14
+                val r=(baseR+jitter).coerceIn(0,255); val g=(baseG+jitter).coerceIn(0,255); val b=(baseB+jitter).coerceIn(0,255)
+                pixels[y*w+x]=0xff000000.toInt() or (r shl 16) or (g shl 8) or b
+                mask[y*w+x]=1
+            }
+            for(y in 80..120) for(x in 70..130) pixels[y*w+x]=0xff101010.toInt()
+            val boundary=BubblePopBoundaryAdapter.build(w,h,listOf(region),BubbleMaskPage(w,h,mask))
+            val modelEntry=ErasePagePlanner.planFromBoundary(w,h,listOf(region),boundary,{ roi ->
+                IntArray(roi.area).also { out -> for(yy in 0 until roi.height) System.arraycopy(pixels,(roi.top+yy)*w+roi.left,out,yy*roi.width,roi.width) }
+            }).entries.single()
+            assertEquals("base=($baseR,$baseG,$baseB) ${modelEntry.reason}",EraseRefusal.ACCEPTED,modelEntry.reason)
+            assertNotNull(ErasePagePlanner.fill(modelEntry,EraserFactory.MODE_SOLID))
+            assertNotNull(ErasePagePlanner.fill(modelEntry,EraserFactory.MODE_MASK))
+        }
+    }
 }

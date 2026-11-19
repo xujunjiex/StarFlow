@@ -465,7 +465,7 @@ object TranslateUtils {
         for (idx in 0 until matches.size - 1) {
             val number = matches[idx].groupValues[1].toIntOrNull()
             val content = matches[idx].groupValues[2].trim()
-            if (number != null) results.add(number to content)
+            if (number != null && content.isNotBlank()) results.add(number to content)
         }
         return results
     }
@@ -473,7 +473,7 @@ object TranslateUtils {
     private fun singleRegionTranslation(text: String): String =
         text.trim().replaceFirst(Regex("""^\[1][ \t]*"""), "").trim()
 
-    /** 多区域结果必须有唯一且完整的编号；允许服务端续写前缀吞掉第一个 [1]。 */
+    /** 多区域结果必须有唯一、完整且均非空的编号；允许服务端续写前缀吞掉第一个 [1]。 */
     private fun hasAmbiguousNumbering(text: String, expectedCount: Int): Boolean {
         if (expectedCount <= 1) return false
         val matches = NUMBERED_TRANSLATION_REGEX.findAll(text).toList()
@@ -481,11 +481,18 @@ object TranslateUtils {
         if (numbers.any { it == null || it !in 1..expectedCount } || numbers.distinct().size != numbers.size) return true
         val prefix = matches.firstOrNull()?.let { text.substring(0, it.range.first).trim() }.orEmpty()
         val found = numbers.filterNotNull().toMutableSet()
+        val bodies = HashMap<Int, String>(expectedCount)
         if (prefix.isNotEmpty()) {
             if (1 in found) return true
             found.add(1)
+            bodies[1] = prefix
         }
-        return found != (1..expectedCount).toSet()
+        matches.forEach { m ->
+            val num = m.groupValues[1].toIntOrNull() ?: return@forEach
+            bodies[num] = m.groupValues[2].trim()
+        }
+        if (found != (1..expectedCount).toSet()) return true
+        return (1..expectedCount).any { bodies[it].isNullOrBlank() }
     }
 
     // ========== 文字处理 ==========

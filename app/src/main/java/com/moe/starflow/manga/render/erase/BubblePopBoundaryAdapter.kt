@@ -20,8 +20,8 @@ import kotlin.math.min
  */
 internal object BubblePopBoundaryAdapter {
 
-    const val MIN_TEXT_COVERAGE = 0.80f
-    const val HIGH_TEXT_COVERAGE = 0.95f
+    const val MIN_TEXT_COVERAGE = 0.50f
+    const val HIGH_TEXT_COVERAGE = 0.85f
 
     fun build(
         width: Int,
@@ -87,13 +87,15 @@ internal object BubblePopBoundaryAdapter {
         val w = roi.width
         val h = roi.height
         val area = roi.area
-        val interior = ByteArray(area)
-        var interiorArea = 0
-        var left = w
-        var right = 0
-        var top = h
-        var bottom = 0
+        val textMask = ByteArray(area)
+        for (quad in group.members) {
+            rasterQuad(quad, roi, check) { idx ->
+                textMask[idx] = 1
+            }
+        }
 
+        val rawMask = ByteArray(area)
+        var rawArea = 0
         for (y in 0 until h) {
             if (y % 64 == 0) check()
             val pageY = roi.top + y
@@ -104,23 +106,61 @@ internal object BubblePopBoundaryAdapter {
                 val pageX = roi.left + x
                 if (pageX !in 0 until maskPage.width) continue
                 if (maskPage.mask[srcRow + pageX].toInt() != 0) {
-                    interior[dstRow + x] = 1
-                    interiorArea++
-                    left = min(left, x)
-                    right = max(right, x + 1)
-                    top = min(top, y)
-                    bottom = max(bottom, y + 1)
+                    rawMask[dstRow + x] = 1
+                    rawArea++
                 }
             }
         }
 
-        if (interiorArea == 0) {
+        if (rawArea == 0) {
             return BoundaryResult(
                 group = group,
                 roi = roi,
                 confidence = BoundaryConfidence.LOW,
                 reason = BoundaryReason.NO_BACKGROUND
             )
+        }
+
+        // 只保留在 ROI 内与本组文字四边形成连通的气泡掩膜，避免邻近气泡（如黄底旁白旁的白泡）混入背景采样。
+        val interior = ByteArray(area)
+        val queue = IntArray(area)
+        var head = 0
+        var tail = 0
+        var interiorArea = 0
+        var left = w
+        var right = 0
+        var top = h
+        var bottom = 0
+
+        fun push(idx: Int) {
+            if (rawMask[idx].toInt() != 0 && interior[idx].toInt() == 0) {
+                interior[idx] = 1
+                queue[tail++] = idx
+                interiorArea++
+                val x = idx % w
+                val y = idx / w
+                left = min(left, x)
+                right = max(right, x + 1)
+                top = min(top, y)
+                bottom = max(bottom, y + 1)
+            }
+        }
+
+        for (i in 0 until area) {
+            if (i % 4096 == 0) check()
+            if (textMask[i].toInt() != 0 && rawMask[i].toInt() != 0 && interior[i].toInt() == 0) {
+                push(i)
+            }
+        }
+        while (head < tail) {
+            if (head % 4096 == 0) check()
+            val i = queue[head++]
+            val x = i % w
+            val y = i / w
+            if (x > 0) push(i - 1)
+            if (x + 1 < w) push(i + 1)
+            if (y > 0) push(i - w)
+            if (y + 1 < h) push(i + w)
         }
 
         val protection = ByteArray(area)
@@ -138,13 +178,6 @@ internal object BubblePopBoundaryAdapter {
                 if (isEdge) {
                     protection[i] = 1
                 }
-            }
-        }
-
-        val textMask = ByteArray(area)
-        for (quad in group.members) {
-            rasterQuad(quad, roi, check) { idx ->
-                textMask[idx] = 1
             }
         }
 

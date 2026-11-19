@@ -1,15 +1,29 @@
 package com.moe.starflow.manga.debug
 
+import android.content.Context
+import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import com.moe.starflow.manga.engine.BubblePopDetectResult
+import com.moe.starflow.manga.engine.BubblePopMaskDetector
 import com.moe.starflow.manga.render.erase.*
 import com.moe.starflow.manga.types.TextRegionGroup
+import com.moe.starflow.manga.types.TranslatedBubble
 import java.util.Locale
 
 internal data class BoundaryDebugFrame(val source: Bitmap, val page: BoundaryPage, val erasePlan: ErasePagePlan? = null)
 internal data class BoundaryDebugOptions(val selectedGroup: Int? = null, val showRejected: Boolean = false)
+
+internal data class DebugBoundaryAnalysis(
+    val page: BoundaryPage?,
+    val erasePlan: ErasePagePlan?,
+    val usingModel: Boolean,
+    val methodLabel: String,
+    val statusLabel: String,
+    val eraseConfigSummary: String
+)
 
 internal object BubbleBoundaryDebugOverlay {
     const val KEY_ENABLED = "Manga_Bubble_Boundary_Debug"
@@ -106,12 +120,111 @@ internal object BubbleBoundaryDebugOverlay {
         } catch (e: Throwable) { output.recycle(); throw e }
     }
 
-    fun summary(page: BoundaryPage): String = "${BoundaryPolicy.VERSION} groups=${page.results.size} " +
+    const val METHOD_MODEL = "BubblePop 模型"
+    const val METHOD_ALGO = "纯算法"
+
+    fun describeEraseConfig(prefs: SharedPreferences): String {
+        val eraseEnabled = EraserFactory.isEraseEnabled(prefs)
+        val fillMode = EraserFactory.fillModeFromPrefs(prefs)
+        val fillLabel = if (fillMode == EraserFactory.MODE_SOLID) "快速填充" else "精细填充"
+        val useModel = EraserFactory.isBubbleMaskModelEnabled(prefs)
+        val rawModel = EraserFactory.rawBubbleMaskModelPref(prefs)
+        return when {
+            !eraseEnabled && rawModel -> "原文擦除=关($fillLabel) | 气泡识别=纯算法(调试默认，BubblePop开关已保存但总开关关闭)"
+            !eraseEnabled -> "原文擦除=关($fillLabel) | 气泡识别=纯算法(仅调试)"
+            useModel -> "原文擦除=开($fillLabel) | 气泡识别=$METHOD_MODEL"
+            else -> "原文擦除=开($fillLabel) | 气泡识别=$METHOD_ALGO"
+        }
+    }
+
+    /** 根据设置严格选择 BubblePop 模型或纯算法生成调试气泡边界与擦除计划；模型失败时绝不回退纯算法。 */
+    fun analyzePageForDebug(
+        context: Context,
+        source: Bitmap,
+        groups: List<BoundaryGroup>,
+        regions: List<TranslatedBubble>,
+        prefs: SharedPreferences,
+        read: (BoundaryRoi) -> IntArray = { roi ->
+            IntArray(roi.area).also { source.getPixels(it, 0, roi.width, roi.left, roi.top, roi.width, roi.height) }
+        },
+        check: () -> Unit = {}
+    ): DebugBoundaryAnalysis {
+        val configLine = describeEraseConfig(prefs)
+        if (EraserFactory.isBubbleMaskModelEnabled(prefs)) {
+            return when (val detectResult = BubblePopMaskDetector.detect(context, source, check)) {
+                is BubblePopDetectResult.Success -> {
+                    val page = BubblePopBoundaryAdapter.build(
+                        width = source.width,
+                        height = source.height,
+                        regions = regions,
+                        maskPage = detectResult.page,
+                        check = check
+                    )
+                    val plan = ErasePagePlanner.planFromBoundary(
+                        width = source.width,
+                        height = source.height,
+                        regions = regions,
+                        page = page,
+                        read = read,
+                        check = check
+                    )
+                    val status = "成功(${detectResult.page.version})"
+                    DebugBoundaryAnalysis(
+                        page = page,
+                        erasePlan = plan,
+                        usingModel = true,
+                        methodLabel = METHOD_MODEL,
+                        statusLabel = status,
+                        eraseConfigSummary = "$configLine | 状态=$status"
+                    )
+                }
+                is BubblePopDetectResult.Unavailable -> DebugBoundaryAnalysis(
+                    page = null,
+                    erasePlan = null,
+                    usingModel = true,
+                    methodLabel = METHOD_MODEL,
+                    statusLabel = "未下载或不可用（未回退纯算法）",
+                    eraseConfigSummary = "$configLine | 状态=未下载或不可用（未回退纯算法）"
+                )
+                is BubblePopDetectResult.Empty -> DebugBoundaryAnalysis(
+                    page = null,
+                    erasePlan = null,
+                    usingModel = true,
+                    methodLabel = METHOD_MODEL,
+                    statusLabel = "整页无可用掩膜（未回退纯算法）",
+                    eraseConfigSummary = "$configLine | 状态=整页无可用掩膜（未回退纯算法）"
+                )
+                is BubblePopDetectResult.Failed -> {
+                    val reason = detectResult.error.message ?: detectResult.error.javaClass.simpleName
+                    DebugBoundaryAnalysis(
+                        page = null,
+                        erasePlan = null,
+                        usingModel = true,
+                        methodLabel = METHOD_MODEL,
+                        statusLabel = "推理失败: $reason（未回退纯算法）",
+                        eraseConfigSummary = "$configLine | 状态=推理失败:$reason（未回退纯算法）"
+                    )
+                }
+            }
+        }
+        val page = BubbleBoundaryAnalyzer.analyzePage(source.width, source.height, groups, read, check)
+        val plan = ErasePagePlanner.planFromBoundary(source.width, source.height, regions, page, read, check)
+        return DebugBoundaryAnalysis(
+            page = page,
+            erasePlan = plan,
+            usingModel = false,
+            methodLabel = METHOD_ALGO,
+            statusLabel = BoundaryPolicy.VERSION,
+            eraseConfigSummary = "$configLine | 算法版本=${BoundaryPolicy.VERSION}"
+        )
+    }
+
+    fun summary(page: BoundaryPage, methodLabel: String = METHOD_ALGO): String = "[$methodLabel] ${BoundaryPolicy.VERSION} groups=${page.results.size} " +
         "regions=${page.regions().size} " +
         BoundaryConfidence.entries.joinToString(" ") { level -> "$level=${page.results.count { it.confidence == level }}" } +
         " analyze=${ms(page.elapsedNanos)}ms pixels=${page.analyzedPixels} peakRoi=${page.peakRoiPixels}"
 
-    fun details(page: BoundaryPage): List<String> = listOf(summary(page)) + page.results.map {
+    fun details(page: BoundaryPage, methodLabel: String = METHOD_ALGO): List<String> = listOf(summary(page, methodLabel)) + page.results.map {
         "#${it.group.id+1} members=${it.group.memberIndices} ${it.confidence}/${it.reason} ${ms(it.elapsedNanos)}ms " +
             "coverage=${fmt(it.metrics.textCoverage)} edge=${fmt(it.metrics.edgeSupport)} spread=${fmt(it.metrics.colorSpread)} compact=${fmt(it.metrics.compactness)} candidates=${it.candidates.size}"
     }

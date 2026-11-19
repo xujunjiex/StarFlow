@@ -186,4 +186,44 @@ class TranslateUtilsNumberedParseTest {
             TranslateUtils.parseNumberedTranslations("[1] 甲\n[2] 乙\n[3] 丙", 3)
         )
     }
+
+    /**
+     * 回归测试：模型在批量响应里合并碎片行导致前段顺移、末尾留下空编号（如 `[3] ` 或 `[9]\n[10]\n[11]`），
+     * 即使编号 1..N 全数出现，也必须判定为歧义并触发逐区域重试，禁止把错位译文或原文英文写入气泡。
+     */
+    @Test
+    fun blankNumberedEntryInBatch_triggersPerRegionRetry() = runBlocking {
+        val requests = mutableListOf<String>()
+        class CustomBlankTranslator : TranslationTextAPI {
+            override fun getTranslation(
+                text: String,
+                sourceLanguage: String,
+                targetLanguage: String,
+                callback: (TranslationResult) -> Unit
+            ) {
+                requests.add(text)
+                val out = when {
+                    text.contains("[3]") -> "[1] 合并一二\n[2] 错位三\n[3] "
+                    text.contains("FIRST") -> "[1] 第一句"
+                    text.contains("SECOND") -> "[1] 第二句"
+                    else -> "[1] 第三句"
+                }
+                callback(TranslationResult.Success(out))
+            }
+            override fun cancelTranslation() = Unit
+            override fun release() = Unit
+        }
+        val translator = CustomBlankTranslator()
+        val input = listOf(
+            BubbleRegion(Rect(0, 0, 100, 40), listOf("FIRST"), 16f),
+            BubbleRegion(Rect(0, 50, 100, 90), listOf("SECOND"), 16f),
+            BubbleRegion(Rect(0, 100, 100, 140), listOf("THIRD"), 16f)
+        )
+        val result = TranslateUtils.translateBubbles(
+            translator, input, "en", "zh",
+            CustomPreference.getInstance(RuntimeEnvironment.getApplication())
+        )
+        assertEquals(4, requests.size)
+        assertEquals(listOf("第一句", "第二句", "第三句"), result.map { it.translatedText })
+    }
 }

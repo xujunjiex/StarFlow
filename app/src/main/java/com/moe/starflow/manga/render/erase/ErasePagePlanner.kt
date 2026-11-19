@@ -13,11 +13,15 @@ import kotlin.math.min
 internal object ErasePolicy {
     const val BACKGROUND_P95 = 8
     const val BACKGROUND_MAX = 18
+    const val BUBBLE_CLUSTER_RADIUS = 32
+    const val MIN_BUBBLE_INLIER_RATIO = .55f
+    const val MAX_BUBBLE_INLIER_P95 = 26
     /* 停用规则（保留备查）：粗体墨迹占比与低对比度碎点不再作为整组否决。
     const val MAX_INK_OCCUPANCY = .65f
     const val PRESERVED_AA_COMPONENT_PIXELS = 2
     */
     const val MIN_INK_CONTRAST = 32
+    const val MAX_ADAPTIVE_BG_TOLERANCE = MIN_INK_CONTRAST - 4
     // 停用：不再要求整泡连通块有 95% 位于本组 OCR 四边形。
     // const val MIN_GLYPH_SUPPORT = .95f
     const val HIGH_INK_RATIO = .8f
@@ -170,8 +174,12 @@ internal object ErasePagePlanner {
             if(interior[i].toInt()!=0 && protection[i].toInt()==0 && allText[i].toInt()==0) samples[sampleCount++]=pixels[i]
         }
         // Reuse the accepted interior to estimate fill color, excluding all OCR foreground.
-        val bg=if(unframed) uniform(samples,sampleCount) else grownBackground(samples,sampleCount)
-        if(bg==null)return base.copy(reason=EraseRefusal.TEXTURE_OR_GRADIENT)
+        val bgEstimate = if (unframed) {
+            uniform(samples, sampleCount)?.let { it to ErasePolicy.BACKGROUND_P95 }
+        } else {
+            bubbleBackground(samples, sampleCount)
+        } ?: return base.copy(reason = EraseRefusal.TEXTURE_OR_GRADIENT)
+        val (bg, bgTolerance) = bgEstimate
         /* 停用规则（保留备查）：未译框及其中心/墨迹不再对其他已识别四边形触发整段否决。
         // A DET quad includes whitespace. An outside, filtered member's empty corner is not
         // missing text in this bubble. Every actual ink pixel under that corner still vetoes;
@@ -197,7 +205,7 @@ internal object ErasePagePlanner {
             // 停用规则（保留备查）：仅本组保留的 REC 四边形授权会留下已认证同泡中的漏检/过滤文字。
             // if(own[i].toInt()!=0 && interior[i].toInt()!=0 && protection[i].toInt()==0 && distance(pixels[i],bg)>ErasePolicy.BACKGROUND_P95) raw[i]=1
             if((own[i].toInt()!=0 || enclosed?.get(i)?.toInt()==1) && interior[i].toInt()!=0 &&
-                protection[i].toInt()==0 && distance(pixels[i],bg)>ErasePolicy.BACKGROUND_P95) raw[i]=1
+                protection[i].toInt()==0 && distance(pixels[i],bg)>bgTolerance) raw[i]=1
         }
         /* 停用规则（保留备查）：整泡连通块 95% 归属、粗体占比和连接保护带不再重复否决；当前直接由三个像素 Mask 限制写入。
         // Reject a drawing/unknown stroke rather than hiding it in a large OCR rectangle.
@@ -265,7 +273,7 @@ internal object ErasePagePlanner {
                         (own[i].toInt()!=0 || enclosed?.get(y*w+x)?.toInt()==1))textMask[i]=1
                 }
         }
-        val safe=ByteArray(roi.area) { if(interior[it].toInt()!=0 && protection[it].toInt()==0 && textMask[it].toInt()==0 && distance(pixels[it],bg)<=ErasePolicy.BACKGROUND_P95) 1 else 0 }
+        val safe=ByteArray(roi.area) { if(interior[it].toInt()!=0 && protection[it].toInt()==0 && textMask[it].toInt()==0 && distance(pixels[it],bg)<=bgTolerance) 1 else 0 }
         var strongInk=0; var maximumContrast=0
         for(i in raw.indices) if(raw[i].toInt()!=0) {
             val contrast=distance(pixels[i],bg); maximumContrast=max(maximumContrast,contrast)
@@ -375,8 +383,32 @@ internal object ErasePagePlanner {
         return null
     }
 
-    private fun grownBackground(samples:IntArray,size:Int):Int? {
-        if(size<4)return null
+    private fun bubbleBackground(samples:IntArray,size:Int):Pair<Int,Int>? {
+        if(size<BoundaryPolicy.MIN_BACKGROUND_SAMPLES) return null
+        val coarseColor=channelMedianColor(samples,size)
+        val inliers=IntArray(size); var inlierCount=0
+        for(i in 0 until size) {
+            if(distance(samples[i],coarseColor)<=ErasePolicy.BUBBLE_CLUSTER_RADIUS) {
+                inliers[inlierCount++]=samples[i]
+            }
+        }
+        if(inlierCount<BoundaryPolicy.MIN_BACKGROUND_SAMPLES ||
+            inlierCount.toFloat()/size<ErasePolicy.MIN_BUBBLE_INLIER_RATIO) return null
+        val bgColor=channelMedianColor(inliers,inlierCount)
+        val spread=IntArray(256)
+        for(i in 0 until inlierCount) spread[distance(inliers[i],bgColor)]++
+        var seen=0; var p95=255
+        val target=ceil(inlierCount*.95).toInt()
+        for(d in spread.indices) {
+            seen+=spread[d]
+            if(seen>=target) { p95=d; break }
+        }
+        if(p95>ErasePolicy.MAX_BUBBLE_INLIER_P95) return null
+        val tolerance=max(ErasePolicy.BACKGROUND_P95,min(p95+4,ErasePolicy.MAX_ADAPTIVE_BG_TOLERANCE))
+        return bgColor to tolerance
+    }
+
+    private fun channelMedianColor(samples:IntArray,size:Int):Int {
         val bins=Array(3) { IntArray(256) }
         for(i in 0 until size)for(c in 0..2)bins[c][(samples[i] ushr (16-c*8)) and 255]++
         var color=0xff000000.toInt()
@@ -384,9 +416,7 @@ internal object ErasePagePlanner {
             var count=0
             for(v in 0..255) { count+=bins[c][v];if(count>size/2) { color=color or (v shl (16-c*8));break } }
         }
-        val background=IntArray(size);var n=0
-        for(i in 0 until size)if(distance(samples[i],color)<=ErasePolicy.BACKGROUND_MAX)background[n++]=samples[i]
-        return uniform(background,n)
+        return color
     }
 
     private fun raster(member:SourceTextMember,roi:BoundaryRoi,check:()->Unit,put:(Int)->Unit) {
@@ -461,7 +491,11 @@ internal object ErasePagePlanner {
         fun visit(i:Int,color:Int) { if(filled[i].toInt()==0 && text[i].toInt()!=0 && protection[i].toInt()==0 && inside[i].toInt()!=0) { out[i]=color; filled[i]=1; queue[tail++]=i } }
         while(head<tail) { if(head%4096==0) check(); val i=queue[head++]; val x=i%w; val y=i/w
             if(x>0) visit(i-1,out[i]); if(x+1<w) visit(i+1,out[i]); if(y>0) visit(i-w,out[i]); if(y+1<h) visit(i+w,out[i]) }
-        if(text.indices.any { text[it].toInt()!=0 && filled[it].toInt()==0 }) return null
+        for(i in text.indices) {
+            if(text[i].toInt()!=0 && filled[i].toInt()==0) {
+                out[i]=entry.backgroundColor; filled[i]=1
+            }
+        }
         repeat(2) { val src=out.copyOf(); for(y in 0 until h) { check(); for(x in 0 until w) {
             val i=y*w+x; if(text[i].toInt()==0) continue
             var r=0; var g=0; var b=0; var count=0

@@ -91,6 +91,7 @@ import com.moe.starflow.utils.TranslationExecutionMode
 import com.moe.starflow.utils.TranslationBusyRegistry
 import com.moe.starflow.utils.ThemeManager
 import com.moe.starflow.translate.TranslationStatusOverlay
+import com.moe.starflow.utils.UiUtils
 import com.moe.starflow.utils.UtilTools
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -3982,7 +3983,9 @@ class MangaFloatingService : LifecycleService() {
         debugPanel.showDebugOverlay(
             debugBitmap, cropRect, getScreenSize(), initialCollapsed = false, errorTag = "RT-DETR-V2 Debug"
         ) { container ->
-            val infoPanel = MangaDebugOverlays.createInfoPanelView(this, MangaDebugOverlays.buildRTDetrInfoLines(debugResult, config.keepTextFree))
+            val infoLines = listOf(BubbleBoundaryDebugOverlay.describeEraseConfig(prefs.getSharedPreferences())) +
+                MangaDebugOverlays.buildRTDetrInfoLines(debugResult, config.keepTextFree)
+            val infoPanel = MangaDebugOverlays.createInfoPanelView(this, infoLines)
             container.addView(infoPanel, android.widget.FrameLayout.LayoutParams(
                 android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
                 android.widget.FrameLayout.LayoutParams.WRAP_CONTENT
@@ -4179,8 +4182,10 @@ class MangaFloatingService : LifecycleService() {
         debugPanel.showDebugOverlay(
             debugBitmap, cropRect, getScreenSize(), initialCollapsed = false, errorTag = "ML Kit Debug"
         ) { container ->
+            val infoLines = listOf(BubbleBoundaryDebugOverlay.describeEraseConfig(prefs.getSharedPreferences())) +
+                MangaDebugOverlays.buildMLKitInfoLines(result)
             val infoPanel = MangaDebugOverlays.createInfoPanelView(
-                this, MangaDebugOverlays.buildMLKitInfoLines(result),
+                this, infoLines,
                 scrollable = true, maxHeight = getScreenSize().height / 2
             )
             container.addView(infoPanel, android.widget.FrameLayout.LayoutParams(
@@ -4226,6 +4231,7 @@ class MangaFloatingService : LifecycleService() {
         val options = java.util.concurrent.atomic.AtomicReference(com.moe.starflow.manga.debug.BoundaryDebugOptions())
         var shown = false
         var page: com.moe.starflow.manga.render.erase.BoundaryPage? = null
+        var methodLabel: String = BubbleBoundaryDebugOverlay.METHOD_ALGO
         boundaryDebugSession = BoundaryDebugSession.start(
             lifecycleScope, current(), ::current,
             prepare = {
@@ -4237,18 +4243,23 @@ class MangaFloatingService : LifecycleService() {
                 check()
                 val source = bitmap.copy(Bitmap.Config.ARGB_8888, false)
                 try {
-                    val result = BubbleBoundaryAnalyzer.analyzePage(source.width, source.height, groups, { roi ->
-                        IntArray(roi.area).also { source.getPixels(it, 0, roi.width, roi.left, roi.top, roi.width, roi.height) }
-                    }, ::check)
-                    page = result
                     val debugRegions=mergedRegions.map { group ->
                         TranslatedBubble(group.rect,group.texts.joinToString(""),"debug",Color.WHITE,group.fontSize,group.direction,
                             originalGeometry=geometry?.let { group.originalGeometryFrom(it) })
                     }
-                    val plan=com.moe.starflow.manga.render.erase.ErasePagePlanner.planFromBoundary(source.width,source.height,debugRegions,result,{ roi ->
-                        IntArray(roi.area).also { source.getPixels(it,0,roi.width,roi.left,roi.top,roi.width,roi.height) }
-                    },::check)
-                    BoundaryDebugFrame(source, result,plan)
+                    val analysis = BubbleBoundaryDebugOverlay.analyzePageForDebug(
+                        context = this@MangaFloatingService,
+                        source = source,
+                        groups = groups,
+                        regions = debugRegions,
+                        prefs = prefs.getSharedPreferences(),
+                        check = ::check
+                    )
+                    methodLabel = analysis.methodLabel
+                    val result = analysis.page
+                        ?: throw IllegalStateException("${analysis.methodLabel}: ${analysis.statusLabel}")
+                    page = result
+                    BoundaryDebugFrame(source, result, analysis.erasePlan)
                 } catch (e: Throwable) { source.recycle(); throw e }
             },
             render = { data, layer ->
@@ -4287,13 +4298,19 @@ class MangaFloatingService : LifecycleService() {
                     }
                     shown = true
                     if (current()) {
-                        LogCollector.d(TAG, BubbleBoundaryDebugOverlay.summary(page!!))
-                        BubbleBoundaryDebugOverlay.details(page!!).drop(1).forEach { LogCollector.d(TAG, "BoundaryDebug $it") }
+                        LogCollector.d(TAG, BubbleBoundaryDebugOverlay.summary(page!!, methodLabel))
+                        BubbleBoundaryDebugOverlay.details(page!!, methodLabel).drop(1).forEach { LogCollector.d(TAG, "BoundaryDebug $it") }
                     }
                 }
             },
             discard = { it.recycle() }, dispose = { it.source.recycle() },
-            onFailure = { LogCollector.e(TAG, "Boundary debug composition failed", it); debugPanel.dismiss() }
+            onFailure = { failure ->
+                LogCollector.e(TAG, "Boundary debug composition failed", failure)
+                if (failure !is CancellationException && !failure.message.isNullOrBlank()) {
+                    UiUtils.showToast(this@MangaFloatingService, failure.message!!)
+                }
+                debugPanel.dismiss()
+            }
         )
     }
 
@@ -4309,7 +4326,8 @@ class MangaFloatingService : LifecycleService() {
             val contentDisc = recDebug?.discardedReasons?.count { it != "score" } ?: 0
             val infoLines = MangaDebugOverlays.buildPPOcrInfoLines(
                 headerLines = listOf(
-                    "PP-OCRv5 调试模式 | 检测: ${ocrResult.boxes.size}  检测丢弃: $discCount  识别丢弃: $scoreDisc  内容丢弃: $contentDisc  输出: ${ocrResult.texts.size}  合并: ${mergedRegions.size}区域"
+                    "PP-OCRv5 调试模式 | 检测: ${ocrResult.boxes.size}  检测丢弃: $discCount  识别丢弃: $scoreDisc  内容丢弃: $contentDisc  输出: ${ocrResult.texts.size}  合并: ${mergedRegions.size}区域",
+                    BubbleBoundaryDebugOverlay.describeEraseConfig(prefs.getSharedPreferences())
                 ),
                 ocrResult = ocrResult,
                 mergedRegions = mergedRegions,
@@ -4364,7 +4382,8 @@ class MangaFloatingService : LifecycleService() {
             val infoLines = MangaDebugOverlays.buildPPOcrInfoLines(
                 headerLines = listOf(
                     "PP-OCRv6 调试模式 | det尺寸: ${PPOcrV6Engine.lastDetSize}",
-                    "检测: ${ocrResult.boxes.size}  丢弃: $discCount  识别丢: $scoreDisc  内容丢: $contentDisc  输出: ${ocrResult.texts.size}  合并: ${mergedRegions.size}"
+                    "检测: ${ocrResult.boxes.size}  丢弃: $discCount  识别丢: $scoreDisc  内容丢: $contentDisc  输出: ${ocrResult.texts.size}  合并: ${mergedRegions.size}",
+                    BubbleBoundaryDebugOverlay.describeEraseConfig(prefs.getSharedPreferences())
                 ),
                 ocrResult = ocrResult,
                 mergedRegions = mergedRegions,

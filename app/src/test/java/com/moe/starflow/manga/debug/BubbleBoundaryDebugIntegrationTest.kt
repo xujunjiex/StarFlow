@@ -387,4 +387,67 @@ class BubbleBoundaryDebugIntegrationTest {
         } finally { release.complete(Unit); session.close(); session.awaitClosed() }
         assertEquals(1, disposed)
     }
+
+    @Test fun debugAnalysisAndDiagnostics_explicitlyDistinguishModelVsAlgorithmWithoutSilentFallback() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val prefs = context.getSharedPreferences("debug_mask_source_test", android.content.Context.MODE_PRIVATE)
+        val f = BoundaryFixture().apply { bubble(); box(92, 75, 128, 115, -16777216) }
+        val source = Bitmap.createBitmap(f.pixels, f.w, f.h, Bitmap.Config.ARGB_8888)
+        val region = com.moe.starflow.manga.types.TranslatedBubble(
+            android.graphics.Rect(85, 65, 135, 125),
+            "src",
+            "dst",
+            android.graphics.Color.WHITE,
+            20f,
+            originalGeometry = com.moe.starflow.manga.types.OcrSourceGeometry
+                .fromBoxes(f.w, f.h, listOf(f.quad(85f, 65f, 135f, 125f).points))
+                .group(0, listOf(0))
+        )
+        val group = com.moe.starflow.manga.render.erase.BoundaryGroup(
+            0, listOf(f.quad(85f, 65f, 135f, 125f)), 20f, "HORIZONTAL", listOf(0)
+        )
+
+        try {
+            // 1. 纯算法配置：返回纯算法边界并明确标注“纯算法”
+            prefs.edit()
+                .putBoolean(com.moe.starflow.manga.render.erase.EraserFactory.KEY_ERASE_ENABLED, true)
+                .putString(com.moe.starflow.manga.render.erase.EraserFactory.KEY_ERASE_MODE, "2")
+                .putBoolean(com.moe.starflow.manga.render.erase.EraserFactory.KEY_BUBBLE_MASK_MODEL, false)
+                .commit()
+            val algoAnalysis = BubbleBoundaryDebugOverlay.analyzePageForDebug(
+                context, source, listOf(group), listOf(region), prefs
+            )
+            assertFalse(algoAnalysis.usingModel)
+            assertEquals(BubbleBoundaryDebugOverlay.METHOD_ALGO, algoAnalysis.methodLabel)
+            assertNotNull(algoAnalysis.page)
+            assertTrue(algoAnalysis.eraseConfigSummary.contains(BubbleBoundaryDebugOverlay.METHOD_ALGO))
+            assertTrue(BubbleBoundaryDebugOverlay.summary(algoAnalysis.page!!, algoAnalysis.methodLabel).contains(BubbleBoundaryDebugOverlay.METHOD_ALGO))
+
+            // 2. 开启 BubblePop 模型且未下载模型时：明确标注模型状态，绝不静默回退到纯算法
+            prefs.edit()
+                .putBoolean(com.moe.starflow.manga.render.erase.EraserFactory.KEY_BUBBLE_MASK_MODEL, true)
+                .commit()
+            val modelAnalysis = BubbleBoundaryDebugOverlay.analyzePageForDebug(
+                context, source, listOf(group), listOf(region), prefs
+            )
+            assertTrue(modelAnalysis.usingModel)
+            assertEquals(BubbleBoundaryDebugOverlay.METHOD_MODEL, modelAnalysis.methodLabel)
+            assertNull("模型不可用时调试模式不得静默回退纯算法", modelAnalysis.page)
+            assertTrue(modelAnalysis.eraseConfigSummary.contains(BubbleBoundaryDebugOverlay.METHOD_MODEL))
+            assertTrue(modelAnalysis.eraseConfigSummary.contains("未回退纯算法"))
+
+            val diag = PpPageDiagnostics.lines(
+                "PP-OCRv6", "det", "rec", "640", 1, 0,
+                OcrResult(emptyList(), emptyList(), emptyList(), emptyList()),
+                0, 1, null, 1,
+                eraseSummary = modelAnalysis.eraseConfigSummary,
+                boundaryStatus = "${modelAnalysis.methodLabel} (${modelAnalysis.statusLabel})"
+            )
+            assertTrue(diag.any { it.contains(BubbleBoundaryDebugOverlay.METHOD_MODEL) })
+            assertTrue(diag.any { it.contains("未回退纯算法") })
+        } finally {
+            prefs.edit().clear().commit()
+            source.recycle()
+        }
+    }
 }

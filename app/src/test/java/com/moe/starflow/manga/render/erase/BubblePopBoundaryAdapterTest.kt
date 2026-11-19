@@ -124,4 +124,60 @@ class BubblePopBoundaryAdapterTest {
         assertEquals(BoundaryReason.ACCEPTED, result.reason)
         assertEquals(1.0f, result.metrics.textCoverage, 0.001f)
     }
+
+    @Test
+    fun neighborBubbleInSameRoi_isIsolatedFromYellowCaptionBox() {
+        val w = 260
+        val h = 220
+        val pixels = IntArray(w * h) { 0xff224466.toInt() }
+        val mask = ByteArray(w * h)
+        // 目标黄色旁白框 (20..120, 40..160)
+        val yellowBg = 0xfffde97e.toInt()
+        for (y in 40..160) {
+            for (x in 20..120) {
+                pixels[y * w + x] = yellowBg
+                mask[y * w + x] = 1
+            }
+        }
+        // 同一 ROI 内的相邻纯白对白泡 (140..240, 40..160) —— 不与黄色框连通
+        for (y in 40..160) {
+            for (x in 140..240) {
+                pixels[y * w + x] = Color.WHITE
+                mask[y * w + x] = 1
+            }
+        }
+        // 在黄色框内绘制深色文字
+        for (y in 80..120) {
+            for (x in 50..90) {
+                pixels[y * w + x] = 0xff101010.toInt()
+            }
+        }
+
+        val region = testRegion(w, h, Rect(45, 75, 95, 125))
+        val boundaryPage = BubblePopBoundaryAdapter.build(w, h, listOf(region), BubbleMaskPage(w, h, mask))
+        val boundaryResult = boundaryPage.results.single()
+        assertEquals(BoundaryReason.ACCEPTED, boundaryResult.reason)
+        val roi = boundaryResult.roi!!
+        // 邻近白泡的像素 (x=180, y=100) 不得进入本组的 interior
+        assertEquals(0, boundaryResult.interior!![(100 - roi.top) * roi.width + (180 - roi.left)].toInt())
+
+        val plan = ErasePagePlanner.planFromBoundary(
+            width = w,
+            height = h,
+            regions = listOf(region),
+            page = boundaryPage,
+            read = { r ->
+                IntArray(r.area).also { out ->
+                    for (yy in 0 until r.height) {
+                        System.arraycopy(pixels, (r.top + yy) * w + r.left, out, yy * r.width, r.width)
+                    }
+                }
+            }
+        )
+        val entry = plan.entries.single()
+        assertEquals(EraseRefusal.ACCEPTED, entry.reason)
+        assertEquals(yellowBg, entry.backgroundColor)
+        assertNotNull(ErasePagePlanner.fill(entry, EraserFactory.MODE_SOLID))
+        assertNotNull(ErasePagePlanner.fill(entry, EraserFactory.MODE_MASK))
+    }
 }
