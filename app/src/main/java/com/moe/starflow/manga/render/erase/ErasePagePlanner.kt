@@ -51,7 +51,8 @@ internal data class ErasePlanEntry(
     val metrics: BoundaryMetrics = BoundaryMetrics(),
     val layoutCandidates: List<BoundaryRoi> = emptyList(),
     val unframed: Boolean = false,
-    val detail: String? = null
+    val detail: String? = null,
+    val precomputedFill: IntArray? = null
 ) { val accepted get() = reason == EraseRefusal.ACCEPTED }
 
 /** Owned by one render invocation. Arrays are source-resolution ROI pixels, never target pixels. */

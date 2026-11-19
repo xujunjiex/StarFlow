@@ -3,6 +3,9 @@ package com.moe.starflow.mangaimport.translate
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
+import com.moe.starflow.manga.render.OverlayRenderer
+import com.moe.starflow.manga.render.erase.EraseRenderContext
+import com.moe.starflow.manga.render.erase.EraserFactory
 import com.moe.starflow.manga.types.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -17,6 +20,13 @@ class ReaderEraseSessionTest {
     private fun source() = Bitmap.createBitmap(20,20,Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
     private fun bubble() = TranslatedBubble(Rect(3,3,12,15),"原文","译文",Color.WHITE,
         originalGeometry=OcrSourceGeometry.fromBoxes(20,20,listOf(floatArrayOf(3f,3f,12f,3f,12f,15f,3f,15f))).group(0,listOf(0)))
+    private fun framedBubbleSource() = Bitmap.createBitmap(180,180,Bitmap.Config.ARGB_8888).apply {
+        eraseColor(Color.GRAY)
+        for(y in 20..159) for(x in 20..159) setPixel(x,y,if(x<23||x>156||y<23||y>156) Color.BLACK else Color.WHITE)
+        for(y in 70..105) for(x in 75..83) setPixel(x,y,Color.BLACK)
+    }
+    private fun framedBubble() = TranslatedBubble(Rect(67,63,110,115),"原文","译文",Color.WHITE,20f,
+        originalGeometry=OcrSourceGeometry.fromBoxes(180,180,listOf(floatArrayOf(67f,63f,110f,63f,110f,115f,67f,115f))).group(0,listOf(0)))
 
     @Test fun exactPayloadAndPixelsReattachButColdSessionDoesNot() {
         val store=ReaderEraseSession();val image=source();val bubbles=listOf(bubble())
@@ -184,5 +194,112 @@ class ReaderEraseSessionTest {
         assertFalse(session.commit(1,"late",listOf(b),image,epoch))
         assertNotNull(ReaderEraseSession(directory).restore(1,"saved",listOf(b),image).single().originalGeometry)
         image.recycle()
+    }
+
+    @Test fun commitTranslationPersistsPrecomputedMaskAndFillAndRendersFromColdDiskSnapshot() {
+        val ctx = org.robolectric.RuntimeEnvironment.getApplication()
+        val directory = temporary.newFolder()
+        val source = framedBubbleSource()
+        val b = framedBubble()
+        val payload = PageTranslationCodec.bubbleRects(listOf(b))
+
+        for (mode in listOf(EraserFactory.MODE_SOLID, EraserFactory.MODE_MASK)) {
+            val writer = ReaderEraseSession(directory)
+            val epoch = writer.begin(1)
+            val committed = writer.commitTranslation(
+                context = ctx,
+                page = 1,
+                payload = payload,
+                bubbles = listOf(b),
+                source = source,
+                eraseMode = mode,
+                bubbleModel = false,
+                epoch = epoch
+            )
+            assertNotNull(committed)
+            assertTrue(directory.resolve("1.erase").isFile)
+            writer.clear()
+
+            val cold = ReaderEraseSession(directory)
+            assertTrue(cold.hasSnapshot(1))
+            val restoredBubbles = cold.restore(1, payload, listOf(b.copy(originalGeometry = null)), source)
+            val snapshot = cold.restoreSnapshot(1, payload, restoredBubbles.size, source)
+            assertNotNull("Cold session must restore precomputed erase snapshot from disk", snapshot)
+            assertEquals(mode, snapshot!!.eraseMode)
+            assertFalse(snapshot.bubbleModel)
+            assertEquals(1, snapshot.entries.size)
+            val entry = snapshot.entries.single()
+            assertTrue(entry.accepted)
+            if (mode == EraserFactory.MODE_MASK) {
+                assertNotNull(entry.filledTextColors)
+                assertTrue(entry.filledTextColors!!.isNotEmpty())
+            } else {
+                assertNull(entry.filledTextColors)
+            }
+
+            // 使用持久化快照渲染（不重新运行边界分析或 BFS 填充）
+            val out = OverlayRenderer.renderOverlay(
+                original = source,
+                regions = restoredBubbles,
+                bgColor = Color.TRANSPARENT,
+                fontSize = 8f,
+                autoFit = false,
+                eraser = EraserFactory.fromMode(snapshot.eraseMode),
+                eraseContext = EraseRenderContext(source, precomputedPlan = snapshot.toErasePagePlan())
+            )
+            assertEquals("Original ink must be erased directly from persisted snapshot fill", Color.WHITE, out.getPixel(77, 75))
+            out.recycle()
+        }
+        source.recycle()
+    }
+
+    @Test fun persistedSnapshotLocksInTranslationTimeSettingsUntilRetranslated() {
+        val ctx = org.robolectric.RuntimeEnvironment.getApplication()
+        val directory = temporary.newFolder()
+        val source = framedBubbleSource()
+        val b = framedBubble()
+        val payload = PageTranslationCodec.bubbleRects(listOf(b))
+
+        // 1. 首次翻译时原文擦除关闭（MODE_OFF）：持久化 MODE_OFF 快照
+        val session = ReaderEraseSession(directory)
+        val epoch1 = session.begin(1)
+        assertNotNull(
+            session.commitTranslation(
+                context = ctx,
+                page = 1,
+                payload = payload,
+                bubbles = listOf(b),
+                source = source,
+                eraseMode = EraserFactory.MODE_OFF,
+                bubbleModel = false,
+                epoch = epoch1
+            )
+        )
+        val offSnapshot = ReaderEraseSession(directory).restoreSnapshot(1, payload, 1, source)
+        assertNotNull(offSnapshot)
+        assertEquals(EraserFactory.MODE_OFF, offSnapshot!!.eraseMode)
+        assertNull(EraserFactory.fromMode(offSnapshot.eraseMode))
+        assertTrue(offSnapshot.entries.isEmpty())
+
+        // 2. 点击重新翻译并启用精细擦除（MODE_MASK）：覆盖持久化快照为 MODE_MASK
+        val epoch2 = session.begin(1)
+        assertNotNull(
+            session.commitTranslation(
+                context = ctx,
+                page = 1,
+                payload = payload,
+                bubbles = listOf(b),
+                source = source,
+                eraseMode = EraserFactory.MODE_MASK,
+                bubbleModel = false,
+                epoch = epoch2
+            )
+        )
+        val maskSnapshot = ReaderEraseSession(directory).restoreSnapshot(1, payload, 1, source)
+        assertNotNull(maskSnapshot)
+        assertEquals(EraserFactory.MODE_MASK, maskSnapshot!!.eraseMode)
+        assertNotNull(EraserFactory.fromMode(maskSnapshot.eraseMode))
+        assertEquals(1, maskSnapshot.entries.size)
+        source.recycle()
     }
 }

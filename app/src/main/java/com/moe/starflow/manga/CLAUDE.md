@@ -235,7 +235,10 @@ PP 全量、REC 分批和调试合并借用当前干净源图。`SourceMergeBarr
   - 模型与纯算法、快速与精细填充均为用户显式选择，禁止静默自动互换（模型失败不切纯算法、纯算法失败不切模型、快速与精细不互切）。
   - 需要回退时只回退到默认原始 overlay（`eraser = null`，不擦除、显示译文），并写入 `LogCollector` 及每页最多一次 Toast 提示（`manga_bubble_model_unavailable` / `manga_bubble_model_failed` / `manga_bubble_model_empty`），不自动关闭模型开关。
   - 单个气泡 mask 覆盖不足（`textCoverage < 0.80`）仅拒绝该气泡擦除，译文照常显示，不换方法。
-- **BubblePop 模型分支**：`BubblePopMaskDetector`（`externalFilesDir/bubblepop/model.onnx`，`1×1024×768×1` FP16 letterbox 推理 + 按 `Bitmap` 弱引用缓存）只提供气泡掩膜 `BubbleMaskPage`，经 `BubblePopBoundaryAdapter.build(...)` 生成 `BoundaryPage`（`interior`、1px 边缘 `protection`、`textCoverage >= 0.80` 判据）后进入 `ErasePagePlanner.planFromBoundary(...)`；文字掩膜提取与快速/精细填充仍由 `ErasePagePlanner` / `EraseTargetMapping` 执行。`ErasePlanCache` 与 `TranslationCacheManager.overlayRenderFingerprint` 均包含模型开关/掩膜版本。
+- **BubblePop 模型分支与翻译期预计算持久化（`PersistedEraseSnapshot`）**：
+  - `BubblePopMaskDetector`（`externalFilesDir/bubblepop/model.onnx`，`1×1024×768×1` FP16 letterbox 推理 + 按 `Bitmap` 弱引用缓存）只提供气泡掩膜 `BubbleMaskPage`，经 `BubblePopBoundaryAdapter.build(...)` 生成 `BoundaryPage`（`interior`、1px 边缘 `protection`、`textCoverage >= 0.80` 判据）后进入 `ErasePagePlanner.planFromBoundary(...)`；文字掩膜提取与快速/精细填充仍由 `ErasePagePlanner` / `EraseTargetMapping` 执行。
+  - **识别与擦除填充均在首次翻译流水线完成时一次性计算并落盘**（`EraseSnapshotPlanner.compute(...)` → `EraseSnapshotCodec.write(...)`）：阅读器持久化为作品私有目录下的 `<pageIndex>.erase`，悬浮窗/历史缓存持久化为 `filesDir/history/erase_<historyId>.bin`。快照以 Deflate 压缩 + SHA-256 完整性校验保存当时锁定的 `eraseMode`、`bubbleModel`、每个通过气泡的 ROI、`interior`/`textMask` 掩膜、`layoutCandidates` 以及预计算好的填充像素 `filledTextColors`。
+  - **日常查看与渲染不再实时跑边界检测、模型推理或 BFS 填充，且不受后续擦除开关/填充方式变更影响**：`OverlayRenderer` 通过 `EraseRenderContext.precomputedPlan` 与 `ErasePlanEntry.precomputedFill` 直接贴回已持久化的擦除补丁并排版绘制译文；只有用户点击“重新翻译”时才按当前擦除配置重新运行检测与填充并覆盖快照。`TranslationCacheManager.overlayRenderFingerprint` 仅包含排版样式（字号、颜色、字距、对齐等），不再因擦除开关切换而作废已译缓存。
 
 - `ErasePagePlanner` 在干净源图上规划内部、描边保护和文字三个独立 Mask，使用真实原始 OCR 成员及完整 DET 名册；空识别、低分、尺寸过滤成员仍用于边界字迹证明，已认证同泡孔洞不再因 REC 过滤而漏擦。仅同次调用的原生框对象绑定成员身份，不按文本或矩形猜测。冷缓存缺几何或半成品结果不授权增强擦除，但已有译文仍通过显示覆盖回退呈现，不重新 OCR、不用旧形状假造增强擦除许可。关闭擦除仍使用普通覆盖显示。
 - `boundary-v3.5-enclosed-text` 保持源分辨率分析与 600k ROI / 6m 页面预算，硬拒绝不被评分抵消。`erase-v11-enclosed-text` 复用已通过的内部 Mask 与已验证字迹孔洞，并检查填充数据；不再对整泡追加字迹完整性或置信等级组合否决。低等级父组的调试候选不能授权生产。M3 四边背景证明已实现，但正式 `allowUnframed` 默认关闭，等待整页 M2 安全验收。

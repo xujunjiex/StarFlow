@@ -364,10 +364,18 @@ object OverlayRenderer {
             Param(region, displayText, fitFontSize, drawRect,sourceIndex)
         }
 
-        val production = !useOriginalText && eraser != null && eraseContext?.complete == true &&
+        val precomputedPlan = eraseContext?.precomputedPlan
+        val hasPrecomputedPlan = !useOriginalText && eraser != null &&
+            precomputedPlan != null &&
+            precomputedPlan.sourceWidth == g.spaceW &&
+            precomputedPlan.sourceHeight == g.spaceH &&
+            precomputedPlan.entries.size == effectiveRegions.size
+        val production = hasPrecomputedPlan || (!useOriginalText && eraser != null && eraseContext?.complete == true &&
             eraseContext.source.width == g.spaceW && eraseContext.source.height == g.spaceH &&
-            effectiveRegions.any { it.originalGeometry != null }
-        val erasePlan=if(production) {
+            effectiveRegions.any { it.originalGeometry != null })
+        val erasePlan=if(hasPrecomputedPlan) {
+            precomputedPlan
+        } else if(production) {
             val context=eraseContext!!
             val maskSuffix=bubbleMask?.let { "|${it.version}:${it.width}x${it.height}:${it.mask.contentHashCode()}" } ?: ""
             val frameKey=effectiveRegions.joinToString(";") {
@@ -540,9 +548,13 @@ object OverlayRenderer {
                     val candidates=if(entry?.accepted==true && !entry.unframed) entry.layoutCandidates else emptyList()
                     val baseline=layout(item,anchors[i])
                     val members=effectiveRegions[item.sourceIndices.single()].originalGeometry?.takeIf { it.isReliable }?.members.orEmpty()
-                    val centers=members.map { member -> member.points.let { p ->
-                        android.graphics.PointF((p[0]+p[2]+p[4]+p[6])/4f,(p[1]+p[3]+p[5]+p[7])/4f)
-                    } }
+                    val centers=if(members.isNotEmpty()) {
+                        members.map { member -> member.points.let { p ->
+                            android.graphics.PointF((p[0]+p[2]+p[4]+p[6])/4f,(p[1]+p[3]+p[5]+p[7])/4f)
+                        } }
+                    } else {
+                        listOf(android.graphics.PointF(anchors[i].exactCenterX(),anchors[i].exactCenterY()))
+                    }
                     BubbleLayoutAllocation.localCandidates(candidates.map { Rect(it.left,it.top,it.right,it.bottom) },
                         BubbleLayoutAllocation.obstaclesFor(i,occupiedAnchors,reservations,unowned,deferred),centers)
                         .map { it to layout(item,it) }

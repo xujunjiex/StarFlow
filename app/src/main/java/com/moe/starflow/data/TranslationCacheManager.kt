@@ -42,9 +42,6 @@ class TranslationCacheManager(private val context: Context) {
                 append(config.trackingRatio).append('|')
                 append(config.leadingRatio).append('|')
                 append(config.mergeOverlap).append('|')
-                append(config.eraseMode).append('|')
-                append(config.bubbleModel).append('|')
-                append(com.moe.starflow.manga.render.erase.ErasePlanCache.POLICY_VERSION).append('|')
                 append(fontName)
             }
 
@@ -87,6 +84,35 @@ class TranslationCacheManager(private val context: Context) {
     private val db = TranslationHistoryDatabase.getInstance(context)
     private val dao = db.historyDao()
     private val historyDir = File(context.filesDir, "history").also { it.mkdirs() }
+
+    private fun eraseSnapshotFile(historyId: Long): File =
+        File(historyDir, "erase_${historyId}.bin")
+
+    internal fun saveEraseSnapshot(
+        historyId: Long,
+        snapshot: com.moe.starflow.manga.render.erase.PersistedEraseSnapshot,
+        check: () -> Unit = {}
+    ) {
+        if (historyId <= 0L) return
+        runCatching {
+            com.moe.starflow.manga.render.erase.EraseSnapshotCodec.write(eraseSnapshotFile(historyId), snapshot, check)
+        }.onFailure {
+            LogCollector.w(TAG, "saveEraseSnapshot failed for historyId=$historyId: ${it.message}")
+        }
+    }
+
+    internal fun loadEraseSnapshot(
+        historyId: Long,
+        check: () -> Unit = {}
+    ): com.moe.starflow.manga.render.erase.PersistedEraseSnapshot? {
+        if (historyId <= 0L) return null
+        return com.moe.starflow.manga.render.erase.EraseSnapshotCodec.read(eraseSnapshotFile(historyId), check)
+    }
+
+    internal fun deleteEraseSnapshot(historyId: Long) {
+        if (historyId <= 0L) return
+        com.moe.starflow.manga.render.erase.EraseSnapshotCodec.delete(eraseSnapshotFile(historyId))
+    }
 
     /** 获取用户设置的缓存数量上限，0 表示关闭缓存 */
     private fun getMaxCacheCount(): Int {
@@ -163,10 +189,7 @@ class TranslationCacheManager(private val context: Context) {
 
         // 自定义字体（游戏/漫画共用 Custom_Result_Font），无则默认字体
         val fontTypeface = OverlayRenderer.loadResultTypeface(context, com.moe.starflow.utils.CustomPreference.getInstance(context))
-
-        val fullDetectResult = if (mode == OverlayMode.TRANSLATED && config.bubbleModel && config.eraseMode != 0) {
-            com.moe.starflow.manga.engine.BubblePopMaskDetector.detect(context, fullBitmap)
-        } else null
+        val persistedSnapshot = if (mode == OverlayMode.TRANSLATED) loadEraseSnapshot(history.id) else null
 
         // 3. 根据 forFullImage 决定渲染策略
         return@withContext if (forFullImage) {
@@ -194,21 +217,13 @@ class TranslationCacheManager(private val context: Context) {
                         }
                     )
                 }
-                val eraseSelection = if (fullDetectResult != null) {
-                    com.moe.starflow.manga.render.erase.BubblePopRenderHelper.resolveFromDetectResult(
-                        context = context,
-                        detectResult = fullDetectResult,
-                        cropRect = null,
-                        regions = mappedBubbles,
-                        eraseMode = config.eraseMode,
-                        pageKey = "history-full:${history.id}"
-                    )
-                } else {
-                    com.moe.starflow.manga.render.erase.BubblePopRenderHelper.EraseSelection(
-                        eraser = com.moe.starflow.manga.render.erase.EraserFactory.fromMode(config.eraseMode),
-                        bubbleMask = null
-                    )
-                }
+                val fullSnapshot = persistedSnapshot?.translatedBy(
+                    pageCache.cropLeft, pageCache.cropTop, fullBitmap.width, fullBitmap.height
+                )
+                val fullPlan = fullSnapshot?.toErasePagePlan()
+                val fullEraser = if (fullPlan != null && fullSnapshot != null) {
+                    com.moe.starflow.manga.render.erase.EraserFactory.fromMode(fullSnapshot.eraseMode)
+                } else null
                 try {
                     OverlayRenderer.renderOverlay(
                         original = fullBitmap,
@@ -226,8 +241,10 @@ class TranslationCacheManager(private val context: Context) {
                         leadingRatio = config.leadingRatio,
                         mergeOverlap = config.mergeOverlap,
                         replacementRules = config.replacementRules,
-                        eraser = eraseSelection.eraser,
-                        bubbleMask = eraseSelection.bubbleMask,
+                        eraser = fullEraser,
+                        eraseContext = if (fullPlan != null) {
+                            com.moe.starflow.manga.render.erase.EraseRenderContext(fullBitmap, precomputedPlan = fullPlan)
+                        } else null,
                         density = context.resources.displayMetrics.density
                     )
                 } finally {
@@ -254,23 +271,12 @@ class TranslationCacheManager(private val context: Context) {
                     // 复制出独立副本后再让原 full/cropped 安全回收。
                     croppedBitmap.copy(croppedBitmap.config ?: android.graphics.Bitmap.Config.ARGB_8888, false)
                 } else {
-                    val eraseSelection = if (fullDetectResult != null) {
-                        com.moe.starflow.manga.render.erase.BubblePopRenderHelper.resolveFromDetectResult(
-                            context = context,
-                            detectResult = fullDetectResult,
-                            cropRect = com.moe.starflow.manga.render.erase.BoundaryRoi(
-                                safeCropLeft, safeCropTop, safeCropLeft + cropW, safeCropTop + cropH
-                            ),
-                            regions = bubbles,
-                            eraseMode = config.eraseMode,
-                            pageKey = "history-crop:${history.id}"
-                        )
-                    } else {
-                        com.moe.starflow.manga.render.erase.BubblePopRenderHelper.EraseSelection(
-                            eraser = com.moe.starflow.manga.render.erase.EraserFactory.fromMode(config.eraseMode),
-                            bubbleMask = null
-                        )
-                    }
+                    val cropPlan = persistedSnapshot?.takeIf {
+                        it.sourceWidth == cropW && it.sourceHeight == cropH
+                    }?.toErasePagePlan()
+                    val cropEraser = if (cropPlan != null && persistedSnapshot != null) {
+                        com.moe.starflow.manga.render.erase.EraserFactory.fromMode(persistedSnapshot.eraseMode)
+                    } else null
                     OverlayRenderer.renderOverlay(
                         original = croppedBitmap,
                         regions = bubbles,
@@ -287,8 +293,10 @@ class TranslationCacheManager(private val context: Context) {
                         leadingRatio = config.leadingRatio,
                         mergeOverlap = config.mergeOverlap,
                         replacementRules = config.replacementRules,
-                        eraser = eraseSelection.eraser,
-                        bubbleMask = eraseSelection.bubbleMask,
+                        eraser = cropEraser,
+                        eraseContext = if (cropPlan != null) {
+                            com.moe.starflow.manga.render.erase.EraseRenderContext(croppedBitmap, precomputedPlan = cropPlan)
+                        } else null,
                         density = context.resources.displayMetrics.density
                     )
                 }
@@ -661,6 +669,7 @@ class TranslationCacheManager(private val context: Context) {
                 dao.deleteCacheById(oldCacheToDelete.id)
                 oldHistoryToDelete.imagePath?.let { f -> File(f).delete() }
                 oldHistoryToDelete.thumbnailPath?.let { f -> File(f).delete() }
+                deleteEraseSnapshot(oldHistoryToDelete.id)
                 dao.deleteHistoryById(oldHistoryToDelete.id.toInt())
                 LogCollector.d(TAG, "saveToCache: 替换同尺寸旧记录, historyId=${oldHistoryToDelete.id}")
             }
@@ -802,7 +811,7 @@ class TranslationCacheManager(private val context: Context) {
         true
     }
 
-    suspend fun refreshCache(historyIdToDelete: Long, newEntry: CacheEntry, originalBitmap: Bitmap? = null) = withContext(Dispatchers.IO) {
+    suspend fun refreshCache(historyIdToDelete: Long, newEntry: CacheEntry, originalBitmap: Bitmap? = null): Long = withContext(Dispatchers.IO) {
         var inheritedSessionId = newEntry.sessionId
         var inheritedCreatedAt = System.currentTimeMillis()
         val oldHistory = dao.getHistoryById(historyIdToDelete)
@@ -817,13 +826,15 @@ class TranslationCacheManager(private val context: Context) {
             }
             oldHistory.imagePath?.let { File(it).delete() }
             oldHistory.thumbnailPath?.let { File(it).delete() }
+            deleteEraseSnapshot(oldHistory.id)
             dao.deleteHistoryById(oldHistory.id.toInt())
             LogCollector.d(TAG, "refreshCache: 删除旧记录, historyId=$historyIdToDelete, sessionId=$inheritedSessionId, createdAt=$inheritedCreatedAt")
         }
 
         // lastSessionId 使用调用方的当前会话（不继承旧值），sessionId 和 createdAt 继承旧值
-        saveToCache(newEntry.copy(sessionId = inheritedSessionId), originalBitmap = originalBitmap, createdAt = inheritedCreatedAt)
+        val savedId = saveToCache(newEntry.copy(sessionId = inheritedSessionId), originalBitmap = originalBitmap, createdAt = inheritedCreatedAt)
         LogCollector.d(TAG, "refreshCache: 保存新结果, sessionId=$inheritedSessionId, lastSessionId=${newEntry.lastSessionId}, createdAt=$inheritedCreatedAt")
+        savedId
     }
 
     /**

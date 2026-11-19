@@ -3,7 +3,18 @@ package com.moe.starflow.manga.render.erase
 import android.graphics.Bitmap
 
 /** Borrowed clean source. Creator keeps it alive until render exits; renderer never recycles it. */
-class EraseRenderContext(val source: Bitmap, val complete: Boolean = true, val check: () -> Unit = {})
+class EraseRenderContext internal constructor(
+    val source: Bitmap,
+    val complete: Boolean = true,
+    val check: () -> Unit = {},
+    internal val precomputedPlan: ErasePagePlan? = null
+) {
+    constructor(
+        source: Bitmap,
+        complete: Boolean = true,
+        check: () -> Unit = {}
+    ) : this(source, complete, check, null)
+}
 
 internal data class EraseTargetPatch(val roi: BoundaryRoi, val colors: IntArray, val mask: ByteArray)
 
@@ -60,6 +71,22 @@ internal object EraseTargetMapping {
         }
         fun mapped(mask: ByteArray?) = ByteArray(out.area) { i ->
             val j=sourceIndices[i]; if(j>=0 && mask!=null && j<mask.size) mask[j] else 0
+        }
+        val precomputed = entry.precomputedFill
+        val srcTextMask = entry.textMask
+        if (precomputed != null && srcTextMask != null && precomputed.size == roi.area && srcTextMask.size == roi.area) {
+            val mappedMask = mapped(srcTextMask)
+            val colors = IntArray(out.area)
+            for (i in 0 until out.area) {
+                if (i % 4096 == 0) check()
+                if (mappedMask[i].toInt() != 0) {
+                    val j = sourceIndices[i]
+                    if (j in 0 until precomputed.size) {
+                        colors[i] = precomputed[j]
+                    }
+                }
+            }
+            return EraseTargetPatch(out, colors, mappedMask)
         }
         val pixels=IntArray(out.area)
         target.getPixels(pixels,0,out.width,out.left,out.top,out.width,out.height)

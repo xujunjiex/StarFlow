@@ -453,9 +453,6 @@ class MangaFloatingService : LifecycleService() {
             "Manga_Text_Color",
             "Manga_BG_Color",
             "Manga_Text_Direction",
-            com.moe.starflow.manga.render.erase.EraserFactory.KEY_ERASE_ENABLED,
-            com.moe.starflow.manga.render.erase.EraserFactory.KEY_ERASE_MODE,
-            com.moe.starflow.manga.render.erase.EraserFactory.KEY_BUBBLE_MASK_MODEL,
             // RT-DETR + manga-ocr 的渲染方向（在【识别自由文字】正下方）：改完立刻重读 config
             com.moe.starflow.manga.config.RtTextDirection.KEY,
             TranslationCacheManager.KEY_MANGA_HORIZONTAL_ALIGN,
@@ -2686,11 +2683,13 @@ class MangaFloatingService : LifecycleService() {
                             config = cacheManager.getOverlayConfig(prefs.getSharedPreferences())
                         )
                     } else null
+                    val cachedSnapshot = cacheManager.loadEraseSnapshot(cached.historyId)
                     statusOverlay.showImmediate(getString(R.string.cache_hit))
                     ballStateManager?.setState(BallStateManager.State.Completed)
                     autoTranslateEngine.lastTranslatedHash = currentPHash
                     autoTranslateEngine.lastTranslatedTime = System.currentTimeMillis()
                     withContext(Dispatchers.Main) {
+                        currentEraseSnapshot = cachedSnapshot
                         currentOriginalBitmap?.recycle()
                         currentOriginalBitmap = bitmap.copy(Bitmap.Config.ARGB_8888, false)
                         // 若实时渲染成功，释放 buildCacheResult 加载的原图（不再需要）
@@ -2936,33 +2935,13 @@ class MangaFloatingService : LifecycleService() {
      * 流式渲染：渲染「当前已完成的」气泡并更新 overlay。
      * 窗口已在 → showResultOverlay 原地换图（不闪烁）；窗口未在 → 首次显示。
      */
-    private fun bubbleEraseForRender(
-        original: Bitmap,
-        regions: List<TranslatedBubble>,
-        complete: Boolean,
-        useOriginalText: Boolean = false,
-        check: () -> Unit = {}
-    ): com.moe.starflow.manga.render.erase.BubblePopRenderHelper.EraseSelection {
-        val sp = prefs.getSharedPreferences()
-        val eraseMode = com.moe.starflow.manga.render.erase.EraserFactory.effectiveModeFromPrefs(sp)
-        val bubbleModel = com.moe.starflow.manga.render.erase.EraserFactory.isBubbleMaskModelEnabled(sp)
-        return com.moe.starflow.manga.render.erase.BubblePopRenderHelper.resolveForBitmap(
-            context = this,
-            sourceBitmap = original,
-            regions = regions,
-            eraseMode = eraseMode,
-            bubbleModel = bubbleModel,
-            useOriginalText = useOriginalText,
-            complete = complete,
-            pageKey = "floating:${original.width}x${original.height}:${original.generationId}",
-            check = check
-        )
-    }
+    /** 当前显示结果在翻译阶段定稿的擦除快照（切换原文/译文时直接复用，不重新推理或计算）。 */
+    @Volatile
+    private var currentEraseSnapshot: com.moe.starflow.manga.render.erase.PersistedEraseSnapshot? = null
 
     private suspend fun renderStreamingOverlay(original: Bitmap, newBubbles: List<TranslatedBubble>) {
         if (newBubbles.isEmpty()) return
         val resultBitmap = withContext(Dispatchers.Default) {
-            val eraseSelection = bubbleEraseForRender(original, newBubbles, complete = false)
             OverlayRenderer.renderOverlay(
                 original = original,
                 regions = newBubbles,
@@ -2981,9 +2960,8 @@ class MangaFloatingService : LifecycleService() {
                 // 译文替换表：渲染时套用（现读 → 下次渲染/截屏即生效，与上面几个渲染项同口径）
                 replacementRules = TranslationTextRules.load(prefs.getSharedPreferences()),
                 density = resources.displayMetrics.density,
-                // 原文擦除：现读设置；流式中间态不触发擦除/模型推理
-                eraser = eraseSelection.eraser,
-                bubbleMask = eraseSelection.bubbleMask
+                // 流式中间态不触发擦除/模型推理
+                eraser = null
             )
         }
         withContext(Dispatchers.Main) {
@@ -3025,11 +3003,31 @@ class MangaFloatingService : LifecycleService() {
             showProgressOverlay(getString(R.string.manga_translating))
         }
 
-        // 渲染
+        // 渲染（仅在翻译流水线完成时计算一次擦除快照并定稿）
         val renderRequest=kotlinx.coroutines.currentCoroutineContext()
+        var computedSnapshot: com.moe.starflow.manga.render.erase.PersistedEraseSnapshot? = null
         val resultBitmap = withContext(Dispatchers.Default) {
             val check = { renderRequest.ensureActive(); if (translationCancelled) throw CancellationException("Translation cancelled") }
-            val eraseSelection = bubbleEraseForRender(original, newBubbles, complete = showCopyButton, check = check)
+            val sp = prefs.getSharedPreferences()
+            if (showCopyButton) {
+                val lockedEraseMode = com.moe.starflow.manga.render.erase.EraserFactory.effectiveModeFromPrefs(sp)
+                val lockedBubbleModel = com.moe.starflow.manga.render.erase.EraserFactory.isBubbleMaskModelEnabled(sp)
+                computedSnapshot = com.moe.starflow.manga.render.erase.EraseSnapshotPlanner.compute(
+                    context = this@MangaFloatingService,
+                    sourceBitmap = original,
+                    regions = newBubbles,
+                    eraseMode = lockedEraseMode,
+                    bubbleModel = lockedBubbleModel,
+                    payloadHash = "floating",
+                    pixelHash = "${original.width}x${original.height}:${original.generationId}",
+                    pageKey = "floating:${original.width}x${original.height}:${original.generationId}",
+                    check = check
+                )
+            }
+            val precomputedPlan = computedSnapshot?.toErasePagePlan()
+            val eraser = if (precomputedPlan != null && computedSnapshot != null) {
+                com.moe.starflow.manga.render.erase.EraserFactory.fromMode(computedSnapshot!!.eraseMode)
+            } else null
             OverlayRenderer.renderOverlay(
                 original = original,
                 regions = newBubbles,
@@ -3046,13 +3044,16 @@ class MangaFloatingService : LifecycleService() {
                 // 渲染阶段重叠合并开关（现读，改设置即刻生效）
                 mergeOverlap = prefs.getBoolean(com.moe.starflow.data.TranslationCacheManager.KEY_OVERLAP_MERGE, false),
                 // 译文替换表：渲染时套用（现读）
-                replacementRules = TranslationTextRules.load(prefs.getSharedPreferences()),
+                replacementRules = TranslationTextRules.load(sp),
                 density = resources.displayMetrics.density,
-                // 原文擦除：现读设置；模型开启且失败时回退 eraser=null（原 overlay）
-                eraser = eraseSelection.eraser,
-                eraseContext = if(showCopyButton) com.moe.starflow.manga.render.erase.EraseRenderContext(original,
-                    check = check) else null,
-                bubbleMask = eraseSelection.bubbleMask
+                eraser = eraser,
+                eraseContext = if (showCopyButton && precomputedPlan != null) {
+                    com.moe.starflow.manga.render.erase.EraseRenderContext(
+                        original,
+                        check = check,
+                        precomputedPlan = precomputedPlan
+                    )
+                } else null
             )
         }
 
@@ -3063,6 +3064,9 @@ class MangaFloatingService : LifecycleService() {
             if (!showResultOverlay(resultBitmap, showCopyButton = showCopyButton)) return@withContext
             // 必须在 showResultOverlay 之后赋值，因为 dismissResultOverlay 会清空 currentShowBubbles
             currentShowBubbles = newBubbles
+            if (showCopyButton) {
+                currentEraseSnapshot = computedSnapshot
+            }
             currentOriginalBitmap?.recycle()
             currentOriginalBitmap = original.copy(Bitmap.Config.ARGB_8888, false)
             currentOverlayBitmapW = resultBitmap.width
@@ -3122,18 +3126,24 @@ class MangaFloatingService : LifecycleService() {
                         com.moe.starflow.data.HistoryEntity.PROCESS_OCR
                     else com.moe.starflow.data.HistoryEntity.PROCESS_TRANSLATED
                 )
-                if (isRetranslate && historyIdToDelete > 0) {
-                    cacheManager.refreshCache(historyIdToDelete, entry, originalBitmap = saveOrigBmp)
-                    LogCollector.d(TAG, "重翻：替换旧缓存, historyId=$historyIdToDelete")
+                val savedHistoryId = if (isRetranslate && historyIdToDelete > 0) {
+                    cacheManager.refreshCache(historyIdToDelete, entry, originalBitmap = saveOrigBmp).also {
+                        LogCollector.d(TAG, "重翻：替换旧缓存, historyId=$historyIdToDelete -> $it")
+                    }
                 } else if (isForceRefreshActive) {
                     val refreshId = if (currentPHash == lastCachedPHash) lastCachedHistoryId else 0L
-                    cacheManager.refreshCache(refreshId, entry, originalBitmap = saveOrigBmp)
-                    LogCollector.d(TAG, "强制刷新：替换旧缓存和历史, historyId=$refreshId")
-                    lastCachedHistoryId = 0
-                    lastCachedPHash = 0
-                    isForceRefreshActive = false
+                    cacheManager.refreshCache(refreshId, entry, originalBitmap = saveOrigBmp).also {
+                        LogCollector.d(TAG, "强制刷新：替换旧缓存和历史, historyId=$refreshId -> $it")
+                        lastCachedHistoryId = 0
+                        lastCachedPHash = 0
+                        isForceRefreshActive = false
+                    }
                 } else {
                     cacheManager.saveToCache(entry, originalBitmap = saveOrigBmp)
+                }
+                val snapToSave = computedSnapshot
+                if (savedHistoryId > 0L && snapToSave != null) {
+                    cacheManager.saveEraseSnapshot(savedHistoryId, snapToSave)
                 }
             } catch (e: Exception) {
                 LogCollector.e(TAG, "保存缓存失败", e)
@@ -3637,13 +3647,11 @@ class MangaFloatingService : LifecycleService() {
             try {
                 withContext(Dispatchers.Default + kotlinx.coroutines.NonCancellable) {
                     val check = { renderRequest.ensureActive(); if (translationCancelled) throw kotlinx.coroutines.CancellationException("Screenshot cancelled") }
-                    val eraseSelection = bubbleEraseForRender(
-                        original = original,
-                        regions = bubbles,
-                        complete = true,
-                        useOriginalText = renderOriginal,
-                        check = check
-                    )
+                    val snap = if (!renderOriginal) currentEraseSnapshot else null
+                    val precomputedPlan = snap?.toErasePagePlan()
+                    val eraser = if (precomputedPlan != null && snap != null) {
+                        com.moe.starflow.manga.render.erase.EraserFactory.fromMode(snap.eraseMode)
+                    } else null
                     pendingOverlay = OverlayRenderer.renderOverlay(
                         original = original,
                         regions = bubbles,
@@ -3662,10 +3670,14 @@ class MangaFloatingService : LifecycleService() {
                         // 译文替换表：渲染时套用（现读）
                         replacementRules = TranslationTextRules.load(prefs.getSharedPreferences()),
                         density = resources.displayMetrics.density,
-                        eraser = eraseSelection.eraser,
-                        eraseContext = com.moe.starflow.manga.render.erase.EraseRenderContext(original,
-                            check = check),
-                        bubbleMask = eraseSelection.bubbleMask
+                        eraser = eraser,
+                        eraseContext = if (precomputedPlan != null) {
+                            com.moe.starflow.manga.render.erase.EraseRenderContext(
+                                original,
+                                check = check,
+                                precomputedPlan = precomputedPlan
+                            )
+                        } else null
                     )
                 }
                 withContext(Dispatchers.Main) {

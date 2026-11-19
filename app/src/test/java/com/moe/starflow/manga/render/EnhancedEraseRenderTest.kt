@@ -450,9 +450,12 @@ class EnhancedEraseRenderTest {
         }
     }
 
-    @Test fun eraseModeChangesRenderFingerprint() {
+    @Test fun eraseSettingsDoNotInvalidateRenderedImageFingerprint() {
         val c=TranslationCacheManager.OverlayConfig()
-        assertNotEquals(TranslationCacheManager.overlayRenderFingerprint(c),TranslationCacheManager.overlayRenderFingerprint(c.copy(eraseMode=1)))
+        val base=TranslationCacheManager.overlayRenderFingerprint(c)
+        assertEquals(base,TranslationCacheManager.overlayRenderFingerprint(c.copy(eraseMode=1)))
+        assertEquals(base,TranslationCacheManager.overlayRenderFingerprint(c.copy(eraseMode=2)))
+        assertEquals(base,TranslationCacheManager.overlayRenderFingerprint(c.copy(eraseMode=2,bubbleModel=true)))
     }
 
     @Test fun everyBasicStyleChangeInvalidatesTheRenderedImageFingerprint() {
@@ -461,8 +464,7 @@ class EnhancedEraseRenderTest {
         val changed=listOf(c.copy(bgColor=Color.argb(128,255,255,255)),c.copy(bgColor=Color.BLUE),
             c.copy(textColor=Color.RED),c.copy(fontSize=30f),c.copy(autoFit=false),
             c.copy(textDirection=TextDirection.VERTICAL_LR),c.copy(horizontalAlign=TextAlign.LEFT),
-            c.copy(trackingRatio=.7f),c.copy(leadingRatio=.8f),c.copy(mergeOverlap=!c.mergeOverlap),
-            c.copy(eraseMode=1),c.copy(eraseMode=2))
+            c.copy(trackingRatio=.7f),c.copy(leadingRatio=.8f),c.copy(mergeOverlap=!c.mergeOverlap))
         changed.forEach { assertNotEquals("A style-only change must not reuse stale pixels",original,
             TranslationCacheManager.overlayRenderFingerprint(it,"font-a")) }
         assertNotEquals(original,TranslationCacheManager.overlayRenderFingerprint(c,"font-b"))
