@@ -26,11 +26,20 @@ import android.content.Intent
 import android.os.Bundle
 import android.util.Log
 import android.widget.Toast
+import androidx.lifecycle.lifecycleScope
 import androidx.preference.Preference
 import androidx.preference.PreferenceCategory
 import androidx.preference.PreferenceFragmentCompat
 import androidx.preference.SwitchPreferenceCompat
 import com.moe.starflow.R
+import com.moe.starflow.download.DownloadState
+import com.moe.starflow.download.ModelDownloadRepository
+import com.moe.starflow.download.ModelDownloadService
+import com.moe.starflow.download.ModelKey
+import com.moe.starflow.translate.cc.CcPack
+import com.moe.starflow.translate.cc.ChineseScriptConverter
+import com.moe.starflow.utils.UiUtils
+import kotlinx.coroutines.launch
 import com.moe.starflow.translate.screenshot.AccessibilityServiceManager
 import com.moe.starflow.translate.FloatingBallService
 import com.moe.starflow.manga.MangaFloatingService
@@ -166,6 +175,9 @@ class APIConfig : PreferenceFragmentCompat() {
             }
 
             // 自定义云端文本翻译API已禁用
+
+            // 简繁转换表（离线替换表）：翻译模型列表最下面的独立一组
+            setupChineseScriptTable()
         }else{
             // 应用淡灰色小字样式到图片翻译管理按钮
             listOf("ui_manage_baidu_api_pic", "ui_manage_tencent_api_pic").forEach { key ->
@@ -201,6 +213,122 @@ class APIConfig : PreferenceFragmentCompat() {
 
         // 从 SharedPreferences 加载设置
         loadSettingsFromSharedPreferences()
+    }
+
+    // ───────────────────────── 简繁转换表（离线替换表） ─────────────────────────
+
+    private companion object {
+        const val CC_MANAGE_KEY = "manage_zh_script_table"
+        val CC_KEY = ModelKey.ZH_SCRIPT_CC_GROUP
+    }
+
+    /**
+     * 简繁转换表：开关 + 下载/暂停/恢复/删除，状态文案随下载进度刷新。
+     *
+     * ⚠️ 与「翻译模型」开关的关系：这**不是**一个 Text_API 选项 —— 它不改变当前引擎，
+     * 只在语向是简体⇄繁体时接管；关掉就回到当前引擎。所以不走 `allTranslationKeys` 的互斥逻辑。
+     */
+    private fun setupChineseScriptTable() {
+        val shared = prefs.getSharedPreferences()
+        val enable = findPreference<SwitchPreferenceCompat>(CcPack.KEY_ENABLED)
+        val twWording = findPreference<SwitchPreferenceCompat>(CcPack.KEY_TW_WORDING)
+        val manage = findPreference<Preference>(CC_MANAGE_KEY) ?: return
+        val repo = ModelDownloadRepository.getInstance(requireContext())
+
+        enable?.isChecked = CcPack.enabled(shared)
+        enable?.setOnPreferenceChangeListener { _, newValue ->
+            val on = newValue as? Boolean ?: false
+            // 没下载就打开没有意义（语向是简繁时只会回退模型），直接拦下并指路
+            if (on && !CcPack.isAvailable(requireContext())) {
+                UiUtils.showToast(requireContext(), getString(R.string.cc_need_download_first), isShort = true)
+                return@setOnPreferenceChangeListener false
+            }
+            true
+        }
+        twWording?.isChecked = shared.getBoolean(CcPack.KEY_TW_WORDING, true)
+
+        manage.summary = ccStateText(repo.getState(CC_KEY))
+        manage.setOnPreferenceClickListener {
+            onChineseScriptTableAction(repo)
+            true
+        }
+    }
+
+    private fun onChineseScriptTableAction(repo: ModelDownloadRepository) {
+        val ctx = requireContext()
+        when (repo.getState(CC_KEY)) {
+            is DownloadState.Done -> confirmDeleteChineseScriptTable(repo)
+            is DownloadState.Running -> ModelDownloadService.pauseDownload(ctx, CC_KEY)
+            is DownloadState.Paused, is DownloadState.Partial ->
+                ModelDownloadService.startDownload(ctx, CC_KEY, isResume = true)
+            else -> ModelDownloadService.startDownload(ctx, CC_KEY, isResume = false)
+        }
+    }
+
+    private fun confirmDeleteChineseScriptTable(repo: ModelDownloadRepository) {
+        AlertDialog.Builder(requireContext())
+            .setTitle(R.string.cc_pack_name)
+            .setMessage(R.string.cc_delete_confirm_message)
+            .setPositiveButton(R.string.delete) { _, _ ->
+                viewLifecycleOwner.lifecycleScope.launch {
+                    repo.deleteDownload(CC_KEY)
+                    repo.refreshFromDisk(CC_KEY)
+                }
+            }
+            .setNegativeButton(R.string.user_cancel, null)
+            .create()
+            .also { it.window?.setBackgroundDrawableResource(R.drawable.dialog_background) }
+            .show()
+    }
+
+    private fun ccStateText(state: DownloadState): String {
+        val ctx = requireContext()
+        fun size(bytes: Long) = android.text.format.Formatter.formatShortFileSize(ctx, bytes)
+        return when (state) {
+            is DownloadState.Done -> ctx.getString(R.string.cc_state_ready, size(CcPack.TOTAL_BYTES))
+            is DownloadState.Running -> {
+                val percent = if (state.totalBytes > 0) {
+                    (state.bytesDownloaded * 100 / state.totalBytes).toInt().coerceIn(0, 100)
+                } else 0
+                ctx.getString(
+                    R.string.cc_state_downloading,
+                    percent,
+                    state.currentFileIndex + 1,
+                    state.currentFileCount,
+                )
+            }
+            is DownloadState.Paused -> ctx.getString(
+                R.string.cc_state_paused, size(state.bytesDownloaded), size(state.totalBytes)
+            )
+            is DownloadState.Partial -> ctx.getString(
+                R.string.cc_state_paused, size(state.bytesDownloaded), size(state.totalBytes)
+            )
+            else -> ctx.getString(R.string.cc_state_not_downloaded, size(CcPack.TOTAL_BYTES))
+        }
+    }
+
+    override fun onViewCreated(view: android.view.View, savedInstanceState: Bundle?) {
+        super.onViewCreated(view, savedInstanceState)
+        if (TranslationExecutionMode.isImage(requireContext())) return
+        val repo = ModelDownloadRepository.getInstance(requireContext())
+        val appContext = requireContext().applicationContext
+        viewLifecycleOwner.lifecycleScope.launch {
+            repo.refreshFromDisk(CC_KEY)
+            var wasDone = false
+            repo.observe().collect { snapshot ->
+                val state = snapshot.states[CC_KEY] ?: DownloadState.Idle
+                findPreference<Preference>(CC_MANAGE_KEY)?.summary = ccStateText(state)
+                // 下载刚完成：后台把表解析好，回翻译界面第一次用不必现读 1.2 MB
+                if (state is DownloadState.Done && !wasDone) {
+                    wasDone = true
+                    launch(kotlinx.coroutines.Dispatchers.IO) {
+                        ChineseScriptConverter.warmUp(appContext)
+                    }
+                } else if (state !is DownloadState.Done) {
+                    wasDone = false
+                }
+            }
+        }
     }
 
     private fun changeCustomPreferences(key: String) {

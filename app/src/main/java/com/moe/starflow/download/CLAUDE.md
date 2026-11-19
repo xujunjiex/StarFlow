@@ -22,6 +22,13 @@
 | **Hy-MT2 1.8B 1.25-bit**（LlamaCpp 预制模型） | 本地翻译 | ~440MB | ModelScope（腾讯官方） | **getExternalFilesDir/models/** 需下载 + 设备端重打标 |
 | **Hy-MT2 1.8B Q4_K_M**（LlamaCpp 预制模型） | 本地翻译 | ~1.08GB | HuggingFace `tencent/Hy-MT2-1.8B-GGUF` | **getExternalFilesDir/models/** 需下载（标准量化，无需重打标） |
 | **导入的任意 GGUF**（LlamaCpp） | 本地翻译 | 用户自定 | 用户本地文件（SAF） | **getExternalFilesDir/llamacpp/** |
+| **简繁转换表**（OpenCC 词典，8 个 txt） | 简繁互转（不走模型） | ~1.2MB | BYVoid/OpenCC（固定 commit） | **getExternalFilesDir/cc/** 需下载 |
+
+**简繁转换表**（`ModelKey.ZH_SCRIPT_CC_GROUP(4001)`）：不是神经网络模型，只是 8 张纯文本词典，
+由「设置 → 翻译模型配置 → 简繁转换表（离线）」下载；运行时解析与链路见
+[翻译模块指南](../translate/CLAUDE.md#简繁转换离线替换表translatecc)。⚠️ 它的「下载状态」与
+开关（`zh_script_table_enabled` / `zh_script_table_tw_wording`）都要进 `NovelEngineConfig.KEYS`，
+否则小说队列里缓存的引擎不会重建（表现是「开关改了不生效」）。
 
 **LlamaCpp 模型管理页**（设置 → LlamaCpp 模型，`ManageActivity.TYPE_FRAGMENT_MANAGE_LLAMACPP = 13`，原 Hy-MT2 详情页已删除、type 12 别名到本页）：分「预制模型 / 导入的模型」两组；点卡片=设为当前使用（互斥），「添加模型」= SAF 选本地 `.gguf`。预制模型走既有下载流水线（`ModelKey.HY_MT2_GROUP` / `ModelKey.HY_MT2_Q4_KM`，清单真值在 `assets/models/downloadinfo.json`），**只是提供下载、不打进 APK**（Q4_K_M 的 MD5 由整文件下载实测钉在 `LlamaCppBuiltinCatalogTest` 里）。⚠️ 这组模型的 UI 叫法固定为**「预制模型」**（不是「内置」也不是「官方」——它们既没打进 APK，也不都是我们自己的东西）。
 ⚠️ **该页的「状态 → 渲染」链（2026-09-25 重构，改动前必读）**：三个状态源（`LlamaCppModelStore.models` / `activeId` / `repo.observe()`）用 **`combine` 合成一次渲染**。分开收集（各自 `collectLatest`）时同一次状态变化会触发 2~3 次全量重绘，而下载期间 `repo` 每个进度回调都发射一次（`updateProgress` → `emitSnapshot`）→ 列表按进度刷新率反复重建、抖动掉帧。行视图**按 id 复用**（`syncRows` 只在 id 序列变化时重新 inflate，其余走 `ItemLlamacppModelRowBinding.bind` 只重绑，不解析 XML），由此带出两条硬约束：

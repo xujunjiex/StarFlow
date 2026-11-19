@@ -49,6 +49,86 @@
 - **看日志的顺序**：先按 `ImageTranslate` 过滤，再用 `ctx` 定位那一页/那张图；`stage=provider code=...` 直接查服务商错误码文档，`stage=timeout/network` 是网络与代理问题，`stage=parse` 才是「响应格式变了」——需要拿 `msg` 里的响应预览对照接口文档。
 - ⚠️ **字段名是排障契约**，改它要同步 `ImageTranslationLogTest`（断言两行结构与脱敏）和本节。**不要**按像素/文字块打日志：300 行窗口会被一页漫画冲干净，故障现场反而没了。
 
+## 简繁转换（离线替换表，`translate/cc/`）
+
+**简体 ⇄ 繁体不走翻译模型**：命中这一对语向时用 OpenCC（Apache-2.0）的词典做字符串替换。
+表**不打进 APK**，由「设置 → 翻译模型配置 → 简繁转换表（离线）」按需下载（1.2 MB / 8 个 txt）。
+
+### 数据与下载
+
+| 项 | 值 |
+|---|---|
+| 文件 | `STCharacters` / `STPhrases` / `TSCharacters` / `TSPhrases` / `TWPhrases` / `TWPhrasesRev` / `TWVariants` / `HKVariants`（.txt） |
+| 条目 | 59,731 条；原始 UTF-8 1,200,718 B（`STPhrases` 独占 1.0 MB） |
+| 落盘 | `getExternalFilesDir("cc")`（`CcPack.DIR`） |
+| 清单 | `assets/models/downloadinfo.json` 的 `ZH_SCRIPT_CC_GROUP`；`ModelKey.ZH_SCRIPT_CC_GROUP(4001)` |
+| 来源 | 固定 commit `CcPack.COMMIT` 的 `raw.githubusercontent.com/BYVoid/OpenCC/<sha>/data/dictionary/...`（**改表必须换 SHA 并同步 MD5/大小**） |
+
+- 文件**逐字保留上游内容**（含文件头许可注释），不做任何格式转换；`CcPackCatalogTest` 钉住 8 个文件名、
+  体积、MD5 与 `CcPack.TOTAL_BYTES`（对不上就是「下完判损坏 → 删除 → 重下」的死循环）。
+- 下载走 `download/` 既有管线（前台服务、通知、`.part` 断点续传、MD5 校验、暂停/恢复/删除），
+  **不新写下载逻辑**；`download/` 里 `baseDirFor`（Repository 与 Service **两份**）与 `displayName`
+  是穷尽 `when`，改 key 会直接编译不过。
+
+### 链路（与 OpenCC config 等价，**必须分层**）
+
+| 语向 | 步骤 |
+|---|---|
+| 简 → 台 | `STPhrases+STCharacters` → `TWPhrases`（用词，可关） → `TWVariants`（字形） |
+| 简 → 港 | `STPhrases+STCharacters` → `HKVariants` |
+| 简 → 通用繁 | `STPhrases+STCharacters` |
+| 台 → 简 | `TWPhrasesRev`（用词回退） → `TSPhrases+TSCharacters` |
+| 港/通用繁 → 简 | `TSPhrases+TSCharacters` |
+
+⚠️ **不能把用词表塞进第一遍**：`TWPhrases` 的键是**繁体**（`軟件 → 軟體`），简体输入 `软件` 在第一遍
+只匹配得到 `STPhrases` 的 `软件 → 軟件`；用词层必须在**第一遍产出繁体之后**再扫一遍 —— 这正是
+OpenCC `s2twp` 用多步 `conversion_chain` 的原因。
+
+⚠️ **香港只有字形**：OpenCC 没有官方港式用词包；`HKVariantsRev` 是构建期生成物、不随仓库分发，
+所以 `zh-HK → zh` 不还原 `衞/綫/説` 这类港式字形（本 app 的语言表本来也只提供 `zh` 与 `zh-TW`）。
+
+### 判定与接线
+
+- `ScriptVariant.kindOf/directionOf` 是**唯一判据**：简体 `zh/zh-CN/zh-SG/zh-Hans*`、台湾 `zh-TW/zh-Hant-TW`、
+  香港 `zh-HK/zh-MO`、通用 `zh-Hant`；`auto` 一律**不转换**（原文可能本来就是繁体，s2t 会把 `干→幹` 改坏）。
+- `ChineseConversionTranslation` 是**逐请求**路由器（不是建对象时判一次）：主页允许翻译中切语言，
+  阅读器还会按行传不同源语言。**委托引擎延迟创建** —— 简繁请求永远不实例化 NLLB / LlamaCpp / 在线 API。
+- 工厂：`TranslatorFactory.create` 在开关打开时返回路由器（`createDelegate` 保留原有逐行逻辑）。
+  ⚠️ **只有「当前偏好语向就是简繁」才是延迟委托**；其它语向仍然在建对象时预建委托
+  （否则「引擎未配置/模型未下载/凭据缺失」的报错时机与 `null` 返回值都会变）。当前语向是简繁时
+  顺手 `LlamaCppSharedHolder.releaseIfNotCurrent(null)` 把模型换出内存。
+- 目标语言表：`TranslateTools.getLanguagesList(type=2)` 在**表已下载**时补 `zh`/`zh-TW`
+  （NLLB 资源里没有 `zh-TW`，不补这批用户选不到）；未下载**不补**，否则 NLLB 会报不支持的语言。
+- 热生效：`zh_script_table_enabled` / `zh_script_table_tw_wording` 已并入
+  `FloatingBallService`(:~657) / `MangaFloatingService`(:~458) 的重建分支与 `NovelEngineConfig.KEYS`。
+- 状态栏/引擎名：`TranslatorNames.of` / `TranslatorFactory.engineLabel` 命中也显示「简繁转换表」。
+
+### 未下载 / 被删除的降级
+
+工厂不接管 → 原引擎照常翻译；首次遇到「简繁 + 表缺失」用 `TranslationStatusOverlay.showSticky` 提示**一次**
+（`cc_need_download_hint_shown`），不打断翻译。若连引擎都没有，路由器返回带指引的 Error（`cc_engine_missing`）。
+
+### 本地重计算语义（`LocalHeavyAware`）
+
+`translate/LocalTranslationEngine.kt` 的 `isLocalHeavyEngine()` 现在**先问接口**：路由器回答
+「当前语向不是简繁 && 配置的引擎是本地引擎」。简繁替换是毫秒级，**不该占 `LocalTranslationCoordinator`**
+（否则正在超分时会莫名提示「等待其他翻译」）；真转交给本地模型时必须占锁 + 用 stall 超时。
+
+### 性能与日志
+
+- 解析：整文件解码成 `CharArray` 手工扫描（**不要改回 `readLine()` + substring**，5 万行会多花几百毫秒）；
+  紧凑存储 `CharArray + 偏移索引`（~1.2 MB，不用 `HashMap` 的 ~6 MB）。实测 `STPhrases` 30 ms、`STCharacters` 13 ms。
+- 预热：路由器创建时（语向已是简繁）与下载完成后各预热一次（`ChineseScriptConverter.warmUp`）。
+- 日志 tag `ChineseConv` / `CcTranslate`：加载一行（条目/耗时）、失败一行；**不逐条打请求日志**。
+
+### 守卫
+
+`ScriptVariantTest`（语向归类）、`CcTableTest`（解析/最长匹配/identity/坏行/增补平面）、
+`ChineseScriptConverterTest`（词优先、台港字形层、用词开关、双向、fail open）、
+`ChineseConversionTranslationTest`（简繁不建引擎、其它语向延迟委托、开关/表缺失降级、取消）、
+`CcPackCatalogTest`（清单 8 文件 + MD5/体积 + 枚举键 + NovelEngineConfig 监听）、
+`TranslateToolsScriptTableTest`（目标表注入两态）。
+
 ## 自动翻译
 
 **翻译中单击悬浮球（终止/确认语义，游戏/漫画通用）：**

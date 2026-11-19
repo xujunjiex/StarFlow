@@ -131,5 +131,38 @@
             app:title="@string/manage_tencent_api" />
 
     </PreferenceCategory>
+    <!-- 简繁转换表：离线替换表（不是翻译模型，下载后对「简体 ⇄ 繁体」自动生效）。
+         放在翻译模型列表最下面的独立一组：它和模型并列可选，但**不占用 Text_API**，
+         也不影响其它语向；未下载时整组只是「未下载」+ 一个下载入口。 -->
+    <PreferenceCategory
+        app:key="ui_zh_script_table"
+        app:title="@string/cc_group_title"
+        app:iconSpaceReserved="false">
+
+        <SwitchPreferenceCompat
+            app:key="zh_script_table_enabled"
+            app:title="@string/cc_switch_title"
+            app:summary="@string/cc_switch_summary"
+            app:iconSpaceReserved="false" />
+
+        <SwitchPreferenceCompat
+            app:key="zh_script_table_tw_wording"
+            app:title="@string/cc_tw_wording_title"
+            app:summary="@string/cc_tw_wording_summary"
+            app:iconSpaceReserved="false"
+            app:dependency="zh_script_table_enabled" />
+
+        <Preference
+            app:key="manage_zh_script_table"
+            app:title="@string/cc_pack_name"
+            app:iconSpaceReserved="false" />
+
+        <Preference
+            app:key="ui_zh_script_table_info"
+            app:title="@string/cc_group_summary"
+            android:selectable="false"
+            app:iconSpaceReserved="false" />
+
+    </PreferenceCategory>
 
 </androidx.preference.PreferenceScreen>

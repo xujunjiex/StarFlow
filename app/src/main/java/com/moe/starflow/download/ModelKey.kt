@@ -50,6 +50,14 @@ enum class ModelKey(val stableId: Int) {
      */
     HY_MT2_Q4_KM(2012),
 
+    /**
+     * 简繁转换「替换表」包（OpenCC 词典 8 个纯文本表，共 ~1.2MB）。
+     *
+     * 不是神经网络模型：只是数据。运行时由 `translate/cc/` 解析成查表结构，
+     * 落在 `getExternalFilesDir("cc")`（见 [com.moe.starflow.translate.cc.CcPack]）。
+     */
+    ZH_SCRIPT_CC_GROUP(4001),
+
     // ══════════════════════════════════════════════════════════════════
     // 超分（SR）模型组 —— 单文件 ONNX，全部走下载（不打进 APK）
     //

@@ -476,6 +476,60 @@
           "checksum": "04fc96676ff20cd958af50a49cc0b7c5"
         }
       ]
+    },
+    {
+      "model_key": "ZH_SCRIPT_CC_GROUP",
+      "browser_url": "https://github.com/BYVoid/OpenCC",
+      "files": [
+        {
+          "file_name": "STCharacters.txt",
+          "download_url": "https://raw.githubusercontent.com/BYVoid/OpenCC/fae2a0a911c30764e669a7d8b0591cd8e852934a/data/dictionary/STCharacters.txt",
+          "file_size": 36026,
+          "checksum": "f23030d441cdcf89fd3ba163ec44b6e6"
+        },
+        {
+          "file_name": "STPhrases.txt",
+          "download_url": "https://raw.githubusercontent.com/BYVoid/OpenCC/fae2a0a911c30764e669a7d8b0591cd8e852934a/data/dictionary/STPhrases.txt",
+          "file_size": 1008747,
+          "checksum": "7ffc4a93d739f0c9eeb3261ba36c8718"
+        },
+        {
+          "file_name": "TSCharacters.txt",
+          "download_url": "https://raw.githubusercontent.com/BYVoid/OpenCC/fae2a0a911c30764e669a7d8b0591cd8e852934a/data/dictionary/TSCharacters.txt",
+          "file_size": 104520,
+          "checksum": "d34fb766a0a6e31c849d9444dd19c82d"
+        },
+        {
+          "file_name": "TSPhrases.txt",
+          "download_url": "https://raw.githubusercontent.com/BYVoid/OpenCC/fae2a0a911c30764e669a7d8b0591cd8e852934a/data/dictionary/TSPhrases.txt",
+          "file_size": 9177,
+          "checksum": "fd30968433f68e11ee32d9d88f7901a4"
+        },
+        {
+          "file_name": "TWVariants.txt",
+          "download_url": "https://raw.githubusercontent.com/BYVoid/OpenCC/fae2a0a911c30764e669a7d8b0591cd8e852934a/data/dictionary/TWVariants.txt",
+          "file_size": 978,
+          "checksum": "b12ced336536fa47117c45df397f434d"
+        },
+        {
+          "file_name": "TWPhrases.txt",
+          "download_url": "https://raw.githubusercontent.com/BYVoid/OpenCC/fae2a0a911c30764e669a7d8b0591cd8e852934a/data/dictionary/TWPhrases.txt",
+          "file_size": 20253,
+          "checksum": "3981abe01e17a6a4d13f8833ce1b02c8"
+        },
+        {
+          "file_name": "TWPhrasesRev.txt",
+          "download_url": "https://raw.githubusercontent.com/BYVoid/OpenCC/fae2a0a911c30764e669a7d8b0591cd8e852934a/data/dictionary/TWPhrasesRev.txt",
+          "file_size": 20016,
+          "checksum": "fe9fe2bf96359ae3538ce5514aefac66"
+        },
+        {
+          "file_name": "HKVariants.txt",
+          "download_url": "https://raw.githubusercontent.com/BYVoid/OpenCC/fae2a0a911c30764e669a7d8b0591cd8e852934a/data/dictionary/HKVariants.txt",
+          "file_size": 1001,
+          "checksum": "258a90b165cb0c8a16f5ea995825820c"
+        }
+      ]
     }
   ]
 }

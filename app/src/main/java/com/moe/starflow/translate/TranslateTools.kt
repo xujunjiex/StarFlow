@@ -24,6 +24,7 @@ import android.content.Context
 import android.util.Log
 import com.moe.starflow.R
 import com.moe.starflow.manga.config.OcrEngineGroup
+import com.moe.starflow.translate.cc.CcPack
 import com.moe.starflow.utils.Constants
 import com.moe.starflow.utils.CustomPreference
 import com.moe.starflow.utils.TranslationExecutionMode
@@ -82,10 +83,33 @@ object TranslateTools {
                 return@runCatching null
             }
         }
-        loadLanguages(context, resourceId)
+        loadLanguages(context, resourceId).let { list -> ensureScriptTableTargets(context, prefs, list) }
     }.onFailure { exception ->
         exception.printStackTrace()
     }.getOrNull()
+
+    /**
+     * 简繁替换表就绪时，保证目标语言里**同时**有 `zh` 与 `zh-TW`。
+     *
+     * 原因：NLLB 的语言表没有 `zh-TW`、DeepL/火山只有 `zh-Hant` —— 不注入的话这批用户
+     * 根本选不到「简体 → 繁体」，替换表等于对他们不可用（源语言侧是 30 语池，本来就含 `zh-TW`）。
+     *
+     * ⚠️ 只在**表已下载**时注入：未下载时假装支持，会让 NLLB 收到它不支持的目标语言后报错。
+     */
+    private fun ensureScriptTableTargets(
+        context: Context,
+        prefs: CustomPreference,
+        list: List<CustomLocale>,
+    ): List<CustomLocale> {
+        if (!CcPack.enabled(prefs.getSharedPreferences()) || !CcPack.isAvailable(context)) return list
+        val codes = list.map { it.getOriCode().lowercase() }
+        if (codes.contains("zh") && codes.contains("zh-tw")) return list
+        val missing = buildList {
+            if (!codes.contains("zh")) add("zh")
+            if (!codes.contains("zh-tw")) add("zh-TW")
+        }
+        return missing.map { CustomLocale.getInstance(it) } + list
+    }
 
     private fun imageLanguageResource(context: Context, type: Int): Int? {
         val prefs = CustomPreference.getInstance(context)

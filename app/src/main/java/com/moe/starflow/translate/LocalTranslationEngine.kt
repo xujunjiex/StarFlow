@@ -18,6 +18,24 @@ import translationapi.nllbtranslation.NLLBTranslation
  * 超分要用同一条判据，所以收敛到这一处 —— **不要在调用点自己写 `when(引擎名)` 或
  * 另抄一份类型判断**（漏一处就是"本地引擎下超分和翻译抢 CPU"的静默性能问题）。
  *
- * ⚠️ 这里是**按实现类型**判断，不是按显示名/枚举名 —— 后者会随改名/本地化失效。
+ * ⚠️ 默认**按实现类型**判断，不是按显示名/枚举名 —— 后者会随改名/本地化失效。
+ * 唯一例外是 [LocalHeavyAware]：它要按**请求**回答，因为同一实例可能这次走本地表、
+ * 下次转交给本地模型。
  */
-fun Any?.isLocalHeavyEngine(): Boolean = this is LlamaCppTranslation || this is NLLBTranslation
+fun Any?.isLocalHeavyEngine(): Boolean = when (this) {
+    is LocalHeavyAware -> isLocalHeavyNow()
+    is LlamaCppTranslation, is NLLBTranslation -> true
+    else -> false
+}
+
+/**
+ * 需要**按请求**回答「这次算不算本地重计算」的引擎。
+ *
+ * 目前只有简繁路由器（`translate/cc/ChineseConversionTranslation`）：命中简繁时它跑的是
+ * 毫秒级字符串替换（不该占 `LocalTranslationCoordinator`，否则正在超分时会莫名提示
+ * 「等待其他翻译」）；而少数情况下它会把请求转交给配置的本地模型（那时必须占锁 +
+ * 用 stall 超时而不是 35s 总超时）。类型判据表达不了这种二态。
+ */
+interface LocalHeavyAware {
+    fun isLocalHeavyNow(): Boolean
+}

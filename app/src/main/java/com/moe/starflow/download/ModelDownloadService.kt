@@ -248,6 +248,7 @@ class ModelDownloadService : LifecycleService() {
         ModelKey.NLLB_GROUP -> "NLLB"
         ModelKey.HY_MT2_GROUP -> "Hy-MT2"
         ModelKey.HY_MT2_Q4_KM -> "Hy-MT2 Q4_K_M"
+        ModelKey.ZH_SCRIPT_CC_GROUP -> getString(R.string.cc_pack_name)
         ModelKey.MANGA_OCR_GROUP -> "manga-ocr"
         ModelKey.RT_DETR_V2 -> "RT-DETR-V2"
         ModelKey.PP_OCR_V5_DET -> "PP-OCRv5 DET"
@@ -604,6 +605,9 @@ class ModelDownloadService : LifecycleService() {
         ModelKey.NLLB_GROUP -> File(applicationContext.getExternalFilesDir(null), "models")
         ModelKey.HY_MT2_GROUP -> File(applicationContext.getExternalFilesDir(null), "models")
         ModelKey.HY_MT2_Q4_KM -> File(applicationContext.getExternalFilesDir(null), "models")
+        // 简繁替换表（纯文本词典，不是模型）：目录名与 CcPack 保持同源
+        ModelKey.ZH_SCRIPT_CC_GROUP ->
+            File(applicationContext.getExternalFilesDir(null), com.moe.starflow.translate.cc.CcPack.DIR)
         ModelKey.MANGA_OCR_GROUP -> File(applicationContext.getExternalFilesDir(null), "manga_ocr_download")
         ModelKey.RT_DETR_V2 -> File(applicationContext.getExternalFilesDir(null), "rt_detr")
         ModelKey.PP_OCR_V6_MEDIUM_DET, ModelKey.PP_OCR_V6_MEDIUM_REC ->

@@ -3,7 +3,11 @@ package translationapi
 import android.content.Context
 import com.moe.starflow.R
 import com.moe.starflow.utils.CustomPreference
+import com.moe.starflow.translate.LocalHeavyAware
 import com.moe.starflow.translate.TranslationTextAPI
+import com.moe.starflow.translate.cc.CcPack
+import com.moe.starflow.translate.cc.ChineseConversionTranslation
+import com.moe.starflow.translate.cc.ScriptVariant
 import com.moe.starflow.utils.Constants
 import com.moe.starflow.utils.KeystoreManager
 import com.moe.starflow.utils.LogCollector
@@ -39,6 +43,43 @@ object TranslatorFactory {
     enum class Mode { GAME, MANGA, TEXT }
 
     fun create(context: Context, prefs: CustomPreference, mode: Mode): TranslationTextAPI? {
+        val shared = prefs.getSharedPreferences()
+        if (!CcPack.enabled(shared)) return createDelegate(context, prefs, mode)
+        if (CcPack.isAvailable(context) && isSimplifiedTraditionalPair(shared)) {
+            // 简繁语向 + 表已就绪 ⇒ 这次翻译不会用到本地模型：把可能驻留的几百 MB~GB 换出。
+            // （原本这件事由 createDelegate 顶部做；走替换表时 delegate 根本不会被创建，必须在这里补一次。
+            //  只有「当前偏好语向就是简繁」才动手，否则会把用户接下来要用的模型误释放。）
+            LlamaCppSharedHolder.releaseIfNotCurrent(null)
+            return ChineseConversionTranslation(
+                context = context,
+                prefs = shared,
+                delegateFactory = { createDelegate(context, prefs, mode) },
+            )
+        }
+        // 非简繁语向：**保持原有「建对象即建引擎」的语义**（配置缺失 / 模型未下载 / 凭据缺失
+        // 的报错时机与空返回值都不能变），只是把委托预建好塞给路由器。
+        val preloaded = createDelegate(context, prefs, mode) ?: return null
+        return ChineseConversionTranslation(
+            context = context,
+            prefs = shared,
+            preloadedDelegate = preloaded,
+            delegateFactory = { createDelegate(context, prefs, mode) },
+        )
+    }
+
+    /** 全局偏好语向是否为「简体 ⇄ 繁体」（决定首页状态栏/引擎名是否显示「简繁转换表」）。 */
+    private fun isSimplifiedTraditionalPair(prefs: android.content.SharedPreferences): Boolean =
+        ScriptVariant.directionOf(
+            prefs.getString("Source_Language", "ja"),
+            prefs.getString("Target_Language", "zh"),
+        ) != null
+
+    /**
+     * 真正创建翻译引擎（原有逻辑逐行保留）。
+     *
+     * 由 [ChineseConversionTranslation] 在**遇到非简繁请求**时延迟调用：简繁请求永远不碰模型。
+     */
+    private fun createDelegate(context: Context, prefs: CustomPreference, mode: Mode): TranslationTextAPI? {
         // 引擎切换后换出旧共享模型：切到 NLLB/在线 API 时，缓存的 LlamaCpp 实例不再有调用方，
         // 立即把几百 MB ~ 几 GB 的模型换出内存（get() 只在 LlamaCpp 分支被调，切走后不会自动触发）
         LlamaCppModelStore.init(context)
@@ -164,9 +205,15 @@ object TranslatorFactory {
         return CustomTranslationText(apiList[selectedIndex].config)
     }
 
-    /** 本地引擎判定：NLLB / LlamaCpp（本地 GGUF）为本地离线推理，其余为联网 API。 */
-    fun isLocal(translator: TranslationTextAPI): Boolean =
-        translator is NLLBTranslation || translator is LlamaCppTranslation
+    /**
+     * 本地引擎判定：NLLB / LlamaCpp（本地 GGUF）为本地离线推理，其余为联网 API。
+     * 路由器（简繁）按**当前请求**如实回答（见 [LocalHeavyAware]）。
+     */
+    fun isLocal(translator: TranslationTextAPI): Boolean = when (translator) {
+        is LocalHeavyAware -> translator.isLocalHeavyNow()
+        is NLLBTranslation, is LlamaCppTranslation -> true
+        else -> false
+    }
 
     /**
      * 文本翻译页专用：LlamaCpp 走进程级共享实例（跨页面切换不释放、不重载整个模型），
@@ -180,28 +227,35 @@ object TranslatorFactory {
     }
 
     /** 引擎展示名：OpenAI 兼容显示实际模型名，本地 GGUF 显示当前模型名。用于页面引擎指示条。 */
-    fun engineLabel(context: Context, prefs: CustomPreference): String = when (prefs.getInt("Text_API", Constants.TextApi.BING.id)) {
-        Constants.TextApi.AI.id -> when (prefs.getInt("Text_AI", Constants.TextAI.NLLB.id)) {
-            Constants.TextAI.NLLB.id, 1 -> "NLLB"
-            Constants.TextAI.HYMT2.id -> {
-                LlamaCppModelStore.init(context)
-                LlamaCppModelStore.active()?.displayName ?: context.getString(R.string.llamacpp_name)
+    fun engineLabel(context: Context, prefs: CustomPreference): String {
+        // 简繁语向且替换表已就绪：这次翻译不走模型，名称也必须如实显示，否则用户会以为还在调模型
+        val shared = prefs.getSharedPreferences()
+        if (CcPack.enabled(shared) && CcPack.isAvailable(context) && isSimplifiedTraditionalPair(shared)) {
+            return context.getString(R.string.cc_pack_name)
+        }
+        return when (prefs.getInt("Text_API", Constants.TextApi.BING.id)) {
+            Constants.TextApi.AI.id -> when (prefs.getInt("Text_AI", Constants.TextAI.NLLB.id)) {
+                Constants.TextAI.NLLB.id, 1 -> "NLLB"
+                Constants.TextAI.HYMT2.id -> {
+                    LlamaCppModelStore.init(context)
+                    LlamaCppModelStore.active()?.displayName ?: context.getString(R.string.llamacpp_name)
+                }
+                else -> context.getString(R.string.ai_engine_label)
             }
-            else -> context.getString(R.string.ai_engine_label)
+            Constants.TextApi.BING.id -> context.getString(R.string.bingapi_name)
+            Constants.TextApi.NIUTRANS.id -> context.getString(R.string.niuapi_name)
+            Constants.TextApi.OPENAI.id -> {
+                val providers = ConfigurationStorage.loadAllProviders(prefs)
+                val idx = prefs.getInt("OpenAI_Selected_Provider", 0)
+                providers.getOrNull(idx)?.modelName ?: "OpenAI"
+            }
+            Constants.TextApi.VOLC.id -> context.getString(R.string.volcapi_name)
+            Constants.TextApi.AZURE.id -> "Azure"
+            Constants.TextApi.DEEPL.id -> "DeepL"
+            Constants.TextApi.BAIDU.id -> context.getString(R.string.baiduapi_name)
+            Constants.TextApi.TENCENT.id -> context.getString(R.string.tencentapi_name)
+            Constants.TextApi.CUSTOM_TEXT.id -> context.getString(R.string.custom)
+            else -> context.getString(R.string.translation_engine_label)
         }
-        Constants.TextApi.BING.id -> context.getString(R.string.bingapi_name)
-        Constants.TextApi.NIUTRANS.id -> context.getString(R.string.niuapi_name)
-        Constants.TextApi.OPENAI.id -> {
-            val providers = ConfigurationStorage.loadAllProviders(prefs)
-            val idx = prefs.getInt("OpenAI_Selected_Provider", 0)
-            providers.getOrNull(idx)?.modelName ?: "OpenAI"
-        }
-        Constants.TextApi.VOLC.id -> context.getString(R.string.volcapi_name)
-        Constants.TextApi.AZURE.id -> "Azure"
-        Constants.TextApi.DEEPL.id -> "DeepL"
-        Constants.TextApi.BAIDU.id -> context.getString(R.string.baiduapi_name)
-        Constants.TextApi.TENCENT.id -> context.getString(R.string.tencentapi_name)
-        Constants.TextApi.CUSTOM_TEXT.id -> context.getString(R.string.custom)
-        else -> context.getString(R.string.translation_engine_label)
     }
 }

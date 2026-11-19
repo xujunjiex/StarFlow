@@ -455,7 +455,10 @@ class MangaFloatingService : LifecycleService() {
         prefChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
             when {
                 // 翻译模型切换：重建 translator（共享 Hy-MT2 实例由 Holder 换出/重建，无需重启服务）
-                key == "Text_API" || key == "Text_AI" -> {
+                // 简繁替换表的开关/台湾用词也在这里：路由器按请求判定，重建一次即可生效
+                key == "Text_API" || key == "Text_AI" ||
+                    key == com.moe.starflow.translate.cc.CcPack.KEY_ENABLED ||
+                    key == com.moe.starflow.translate.cc.CcPack.KEY_TW_WORDING -> {
                     if (!TranslationExecutionMode.isImage(this)) initTranslator()
                 }
                 // 执行模式/图片接口切换：图片接口与文本接口不是同一套实例，必须重建

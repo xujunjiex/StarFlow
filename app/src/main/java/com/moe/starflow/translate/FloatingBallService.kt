@@ -654,7 +654,10 @@ class FloatingBallService : LifecycleService() {
                 // → 立刻收起 / 恢复，不打断在途翻译（框选、截图、OCR、入库都不依赖这个窗口）
                 key == GameRecentResults.KEY_HIDE -> applyResultOverlayVisibility()
                 // 翻译模型切换：重建 translator（共享 Hy-MT2 实例由 Holder 换出/重建，无需重启服务）
-                key == "Text_API" || key == "Text_AI" -> {
+                // 简繁替换表的开关/台湾用词也在这里：路由器按请求判定，重建一次即可生效
+                key == "Text_API" || key == "Text_AI" ||
+                    key == com.moe.starflow.translate.cc.CcPack.KEY_ENABLED ||
+                    key == com.moe.starflow.translate.cc.CcPack.KEY_TW_WORDING -> {
                     if (!TranslationExecutionMode.isImage(this)) {
                         translatorText = TranslatorFactory.create(this, prefs, TranslatorFactory.Mode.GAME)
                         if (translatorText == null) LogCollector.e(TAG, "翻译引擎重建失败")

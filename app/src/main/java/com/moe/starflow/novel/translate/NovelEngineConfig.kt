@@ -21,6 +21,9 @@ object NovelEngineConfig {
         "OpenAI_Selected_Provider",
         "OpenAI_Providers",
         "Custom_Text_APIs",
+        // 简繁替换表：下载/开关变化要重建缓存里的引擎（路由器只在开关打开时接管）
+        com.moe.starflow.translate.cc.CcPack.KEY_ENABLED,
+        com.moe.starflow.translate.cc.CcPack.KEY_TW_WORDING,
     )
 
     /** 自定义 API 按序号存（`Custom_Text_API_0/1/2`），前缀匹配。 */

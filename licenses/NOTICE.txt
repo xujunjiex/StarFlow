@@ -88,6 +88,19 @@ https://github.com/locationtech/jts
 Used for: Polygon geometry operations in text region processing.
 
 -------------------------------------------
+OpenCC (簡繁轉換詞典):
+-------------------------------------------
+Copyright 2010-2024 Carbo Kuo and contributors
+
+Licensed under the Apache License, Version 2.0.
+https://github.com/BYVoid/OpenCC
+
+Used for: Simplified ⇄ Traditional Chinese conversion dictionaries
+(STCharacters/STPhrases/TSCharacters/TSPhrases/TWPhrases/TWPhrasesRev/
+TWVariants/HKVariants). The dictionaries are not bundled in the APK; they are
+downloaded on demand and used verbatim.
+
+-------------------------------------------
 Additional Notices:
 -------------------------------------------
 Portions of this software were modified by murangogo in 2024.
