@@ -972,8 +972,9 @@
     <string name="model_group_mlkit">ML Kit</string>
     <string name="model_group_mlkit_desc">Google 设备端机器学习，检测识别一体。速度快，适合字幕翻译和快速扫图。不建议用于复杂漫画场景（竖排、密集气泡识别效果较差）</string>
     <string name="model_group_rt_manga">RT-DETR-V2 + manga-ocr</string>
-    <string name="model_group_rt_manga_desc">漫画模式使用 RT-DETR 气泡检测 + manga-ocr 日文识别；游戏/视频模式选择此组时使用 ML Kit。BubblePop 为可选的气泡 Mask 模型，可用于漫画原文擦除。</string>
-    <string name="model_bubblepop_section_title">气泡 Mask（可选） · BubblePop</string>
+    <string name="model_group_rt_manga_desc">漫画模式使用 RT-DETR 气泡检测 + manga-ocr 日文识别；游戏/视频模式选择此组时使用 ML Kit</string>
+    <string name="model_group_bubble_mask">气泡 Mask（可选）</string>
+    <string name="model_group_bubble_mask_desc">用于漫画「原文擦除」识别气泡区域，可搭配任意 OCR 引擎组使用；未启用模型识别时使用纯算法</string>
     <string name="model_group_ppocrv5">PP-OCRv5</string>
     <string name="model_group_ppocrv5_desc">源自 PaddleOCR，ONNX 格式离线识别</string>
     <string name="model_group_ppocrv6">PP-OCRv6</string>

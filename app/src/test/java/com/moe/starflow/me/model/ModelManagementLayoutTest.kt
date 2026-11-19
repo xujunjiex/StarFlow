@@ -139,6 +139,7 @@ class ModelManagementLayoutTest {
             R.id.ppocrv6_group_title, R.id.ppocrv6_group_selected,
             R.id.ppocrv5_group_title, R.id.ppocrv5_group_selected,
             R.id.rt_manga_group_title, R.id.rt_manga_group_selected,
+            R.id.bubble_mask_group_title,
             R.id.model_storage_path
         )) {
             assertNotNull("布局缺少控件 $id", root.findViewById<View>(id))

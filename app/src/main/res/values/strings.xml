@@ -1036,8 +1036,9 @@
     <string name="model_group_mlkit">ML Kit</string>
     <string name="model_group_mlkit_desc">Google on-device ML, detection + recognition. Fast, ideal for subtitles and quick scans. Not recommended for complex manga (weak on vertical text and dense bubbles)</string>
     <string name="model_group_rt_manga">RT-DETR-V2 + manga-ocr</string>
-    <string name="model_group_rt_manga_desc">Manga mode uses RT-DETR bubble detection + manga-ocr for Japanese; game/video mode uses ML Kit when this group is selected. BubblePop is an optional bubble mask model for manga text erasure.</string>
-    <string name="model_bubblepop_section_title">Bubble Mask (Optional) · BubblePop</string>
+    <string name="model_group_rt_manga_desc">Manga mode uses RT-DETR bubble detection + manga-ocr for Japanese. Game/video mode uses ML Kit when this group is selected.</string>
+    <string name="model_group_bubble_mask">Bubble Mask (Optional)</string>
+    <string name="model_group_bubble_mask_desc">Used by manga text erasure to segment speech bubble masks. Works with any OCR engine group; pure algorithm is used when model detection is off.</string>
     <string name="model_group_ppocrv5">PP-OCRv5</string>
     <string name="model_group_ppocrv5_desc">From PaddleOCR, offline ONNX recognition</string>
     <string name="model_group_ppocrv6">PP-OCRv6</string>
