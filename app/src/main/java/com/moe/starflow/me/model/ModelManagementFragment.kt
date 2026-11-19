@@ -106,6 +106,9 @@ class ModelManagementFragment : Fragment() {
                 R.id.row_browser_decoder,
                 R.id.row_browser_vocab
             )),
+        // 3. BubblePop（单文件气泡掩膜，浏览器按钮开模型主页）
+        ModelRow(ModelKey.BUBBLE_POP, "BubblePop", "~1.9MB",
+            R.id.bubblepop_row, browserBtnIds = listOf(R.id.row_browser)),
         // 3. PP-OCRv5 检测器（单文件，浏览器按钮开模型主页）
         ModelRow(ModelKey.PP_OCR_V5_DET, "PP-OCRv5 DET", "~4.6MB",
             R.id.v5_det_row, browserBtnIds = listOf(R.id.row_browser)),

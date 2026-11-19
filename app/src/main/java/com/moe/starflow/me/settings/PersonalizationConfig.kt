@@ -43,8 +43,11 @@ import com.jaredrummler.android.colorpicker.ColorPreferenceCompat
 import com.google.android.material.tabs.TabLayout
 import com.moe.starflow.R
 import com.moe.starflow.data.TranslationCacheManager
+import com.moe.starflow.download.ModelDownloadRepository
+import com.moe.starflow.download.ModelKey
 import com.moe.starflow.manga.config.TranslationTextRules
 import com.moe.starflow.manga.config.MangaTextSpacing
+import com.moe.starflow.manga.render.erase.EraserFactory
 import com.moe.starflow.translate.screenshot.AccessibilityServiceManager
 import com.moe.starflow.translate.CustomLocale
 import com.moe.starflow.translate.TextTransformScripts
@@ -94,7 +97,9 @@ class PersonalizationConfig : PreferenceFragmentCompat() {
             "personalization_notifications", "personalization_other"
         )),
         MANGA(R.string.personalization_manga_tab, listOf(
-            "personalization_manga_result"
+            "personalization_manga_result",
+            "personalization_manga_erase",
+            "personalization_manga_ocr"
         ))
     }
 
@@ -192,6 +197,7 @@ class PersonalizationConfig : PreferenceFragmentCompat() {
 
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
         prefs = CustomPreference.getInstance(requireContext())
+        EraserFactory.migrateIfNeeded(prefs.getSharedPreferences())
         setPreferencesFromResource(R.xml.personalization, rootKey)
 
         ballIconGame = findPreference<PreferenceWithPreview>("Icon_Game")!!
@@ -262,6 +268,24 @@ class PersonalizationConfig : PreferenceFragmentCompat() {
         // 译文替换表（二级面板，见 TranslationReplacementFragment）：摘要显示规则条数
         findPreference<Preference>("manga_translation_replacements")?.let { updateReplacementSummary(it) }
         PpRegionSizeFilterPreferences.bind(preferenceScreen)
+
+        // 漫画原文擦除与 BubblePop 模型开关联动
+        findPreference<SwitchPreference>(EraserFactory.KEY_ERASE_ENABLED)?.setOnPreferenceChangeListener { _, _ ->
+            view?.post { syncMangaEraseState() }
+            true
+        }
+        findPreference<SwitchPreference>(EraserFactory.KEY_BUBBLE_MASK_MODEL)?.setOnPreferenceChangeListener { _, _ ->
+            view?.post { syncMangaEraseState() }
+            true
+        }
+        findPreference<Preference>(EraserFactory.KEY_BUBBLE_MASK_MODEL_DOWNLOAD)?.setOnPreferenceClickListener {
+            startActivity(
+                Intent(requireContext(), SettingPageActivity::class.java)
+                    .putExtra(SettingPageActivity.EXTRA_FRAGMENT_TYPE, SettingPageActivity.TYPE_FRAGMENT_MODEL_MANAGEMENT)
+            )
+            true
+        }
+        syncMangaEraseState()
 
         // UI 同步字体：切换后需重启应用生效，弹窗提示
         findPreference<SwitchPreference>("ui_apply_custom_font")?.setOnPreferenceChangeListener { _, _ ->
@@ -850,6 +874,72 @@ class PersonalizationConfig : PreferenceFragmentCompat() {
         findPreference<Preference>("manga_translation_replacements")?.let { updateReplacementSummary(it) }
         // 「多条显示」「隐藏结果浮窗」可能在别处被改（例如恢复默认），回来时按现值再同步一次
         syncResultSettingsAvailability()
+        syncMangaEraseState()
+    }
+
+    /**
+     * 漫画「原文擦除与气泡识别」分组的可用性、勾选展示态、摘要与下载提示行统一在此同步。
+     *
+     * - 未下载时：模型开关置灰（`isEnabled = false`）、UI 展示未勾选（`isChecked = false`），
+     *   但临时关闭 `isPersistent` 以保留 `SharedPreferences` 中用户原有选择（避免模型被删后静默改回纯算法）。
+     * - 总开关关闭时：模型开关、填充方式禁用，下载提示行隐藏并禁用。
+     */
+    internal fun syncMangaEraseState() {
+        val ctx = context ?: return
+        val sp = prefs.getSharedPreferences()
+        val eraseEnabled = EraserFactory.isEraseEnabled(sp)
+        val downloaded = ModelDownloadRepository.getInstance(ctx).isFullyDownloaded(ModelKey.BUBBLE_POP)
+        val storedModelPref = EraserFactory.rawBubbleMaskModelPref(sp)
+
+        findPreference<SwitchPreference>(EraserFactory.KEY_ERASE_ENABLED)?.let { pref ->
+            if (pref.isChecked != eraseEnabled) {
+                pref.isPersistent = false
+                pref.isChecked = eraseEnabled
+                pref.isPersistent = true
+            }
+        }
+
+        findPreference<ListPreference>(EraserFactory.KEY_ERASE_MODE)?.let { pref ->
+            val fillValue = EraserFactory.fillModeFromPrefs(sp).toString()
+            if (pref.value != fillValue) {
+                pref.value = fillValue
+            }
+            if (pref.isEnabled != eraseEnabled) {
+                pref.isEnabled = eraseEnabled
+            }
+        }
+
+        findPreference<SwitchPreference>(EraserFactory.KEY_BUBBLE_MASK_MODEL)?.let { pref ->
+            val wantEnabled = eraseEnabled && downloaded
+            if (pref.isEnabled != wantEnabled) {
+                pref.isEnabled = wantEnabled
+            }
+            val wantChecked = downloaded && storedModelPref
+            if (pref.isChecked != wantChecked) {
+                pref.isPersistent = false
+                pref.isChecked = wantChecked
+                pref.isPersistent = true
+            }
+            val summaryRes = when {
+                !downloaded -> R.string.manga_bubble_mask_model_summary_undownloaded
+                wantChecked -> R.string.manga_bubble_mask_model_summary_on
+                else -> R.string.manga_bubble_mask_model_summary_off
+            }
+            val summaryText = getString(summaryRes)
+            if (pref.summary?.toString() != summaryText) {
+                pref.summary = summaryText
+            }
+        }
+
+        findPreference<Preference>(EraserFactory.KEY_BUBBLE_MASK_MODEL_DOWNLOAD)?.let { pref ->
+            val showDownloadHint = eraseEnabled && !downloaded
+            if (pref.isVisible != showDownloadHint) {
+                pref.isVisible = showDownloadHint
+            }
+            if (pref.isEnabled != showDownloadHint) {
+                pref.isEnabled = showDownloadHint
+            }
+        }
     }
 
     /** 「同时显示最近多条翻译」是否开启。 */

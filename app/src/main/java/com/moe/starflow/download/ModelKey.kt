@@ -17,6 +17,9 @@ enum class ModelKey(val stableId: Int) {
     /** manga-ocr 识别组（encoder.onnx + decoder.onnx + vocab.txt） */
     MANGA_OCR_GROUP(1009),
 
+    /** BubblePop 漫画气泡掩膜分割模型（单文件 FP16 ~1.9MB） */
+    BUBBLE_POP(1010),
+
     /** PP-OCRv5 文字检测模型（单文件 ~4.6MB） */
     PP_OCR_V5_DET(1002),
 

@@ -3,19 +3,17 @@ package com.moe.starflow.manga.render.erase
 import android.content.Context
 import android.content.SharedPreferences
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 
 /**
- * 档位读取的行为测试。
- *
- * 关键事实：`ListPreference` 持久化的是 **String**（`persistString`），不是 Int。
- * 早期实现按 `getInt` 读，用户一旦在设置页选过档位就会 `ClassCastException`；
- * 这里用"写 String"复现真实存储，锁死两种类型的兼容读取。
+ * 擦除总开关、填充方式、BubblePop 模型开关及旧档位迁移的行为测试。
  */
 @RunWith(RobolectricTestRunner::class)
 class EraserFactoryTest {
@@ -23,37 +21,109 @@ class EraserFactoryTest {
     private fun prefs(): SharedPreferences =
         RuntimeEnvironment.getApplication().getSharedPreferences("erase_test", Context.MODE_PRIVATE)
 
-    @Test
-    fun unset_isOff() {
-        assertNull(EraserFactory.fromPrefs(prefs()))
-        assertEquals(EraserFactory.MODE_OFF, EraserFactory.modeFromPrefs(prefs()))
+    @Before
+    fun clearPrefs() {
+        prefs().edit().clear().commit()
     }
 
     @Test
-    fun listPreferenceString_fastMode_isReadCorrectly() {
+    fun unset_isOff_andDefaultFillIsFine() {
+        assertNull(EraserFactory.fromPrefs(prefs()))
+        assertFalse(EraserFactory.isEraseEnabled(prefs()))
+        assertEquals(EraserFactory.MODE_OFF, EraserFactory.modeFromPrefs(prefs()))
+        assertEquals(EraserFactory.MODE_MASK, EraserFactory.fillModeFromPrefs(prefs()))
+        assertFalse(EraserFactory.isBubbleMaskModelEnabled(prefs()))
+    }
+
+    @Test
+    fun legacyListPreferenceString_fastMode_isReadAndEnabledBeforeMigration() {
         prefs().edit().putString(EraserFactory.KEY_ERASE_MODE, "1").commit()
+        assertTrue(EraserFactory.isEraseEnabled(prefs()))
+        assertEquals(EraserFactory.MODE_SOLID, EraserFactory.fillModeFromPrefs(prefs()))
         assertEquals(EraserFactory.MODE_SOLID, EraserFactory.modeFromPrefs(prefs()))
         assertTrue(EraserFactory.fromPrefs(prefs()) is SolidFillEraser)
     }
 
     @Test
-    fun listPreferenceString_fineMode_isReadCorrectly() {
+    fun legacyListPreferenceString_fineMode_isReadAndEnabledBeforeMigration() {
         prefs().edit().putString(EraserFactory.KEY_ERASE_MODE, "2").commit()
+        assertTrue(EraserFactory.isEraseEnabled(prefs()))
+        assertEquals(EraserFactory.MODE_MASK, EraserFactory.fillModeFromPrefs(prefs()))
         assertEquals(EraserFactory.MODE_MASK, EraserFactory.modeFromPrefs(prefs()))
         assertTrue(EraserFactory.fromPrefs(prefs()) is OtsuMaskEraser)
     }
 
     @Test
     fun integerValue_isAlsoAccepted() {
-        // 兼容以后用 Int 写入的路径（或旧版本遗留）
         prefs().edit().putInt(EraserFactory.KEY_ERASE_MODE, 1).commit()
         assertEquals(EraserFactory.MODE_SOLID, EraserFactory.modeFromPrefs(prefs()))
     }
 
     @Test
-    fun unknownValue_fallsBackToOff() {
+    fun unknownValue_fallsBackToOff_andFillDefaultsToFine() {
         prefs().edit().putString(EraserFactory.KEY_ERASE_MODE, "9").commit()
         assertEquals(EraserFactory.MODE_OFF, EraserFactory.modeFromPrefs(prefs()))
+        assertEquals(EraserFactory.MODE_MASK, EraserFactory.fillModeFromPrefs(prefs()))
         assertNull(EraserFactory.fromPrefs(prefs()))
+    }
+
+    @Test
+    fun totalSwitchOff_disablesErasure_evenWhenFillModeAndModelAreSet() {
+        prefs().edit()
+            .putBoolean(EraserFactory.KEY_ERASE_ENABLED, false)
+            .putString(EraserFactory.KEY_ERASE_MODE, "1")
+            .putBoolean(EraserFactory.KEY_BUBBLE_MASK_MODEL, true)
+            .commit()
+        assertFalse(EraserFactory.isEraseEnabled(prefs()))
+        assertEquals(EraserFactory.MODE_SOLID, EraserFactory.fillModeFromPrefs(prefs()))
+        assertEquals(EraserFactory.MODE_OFF, EraserFactory.effectiveModeFromPrefs(prefs()))
+        assertNull(EraserFactory.fromPrefs(prefs()))
+        assertFalse(EraserFactory.isBubbleMaskModelEnabled(prefs()))
+        assertTrue(EraserFactory.rawBubbleMaskModelPref(prefs()))
+    }
+
+    @Test
+    fun totalSwitchOn_returnsSelectedFillEraser_andDefaultFine() {
+        prefs().edit().putBoolean(EraserFactory.KEY_ERASE_ENABLED, true).commit()
+        assertEquals(EraserFactory.MODE_MASK, EraserFactory.effectiveModeFromPrefs(prefs()))
+        assertTrue(EraserFactory.fromPrefs(prefs()) is OtsuMaskEraser)
+
+        prefs().edit().putString(EraserFactory.KEY_ERASE_MODE, "1").commit()
+        assertEquals(EraserFactory.MODE_SOLID, EraserFactory.effectiveModeFromPrefs(prefs()))
+        assertTrue(EraserFactory.fromPrefs(prefs()) is SolidFillEraser)
+
+        prefs().edit().putString(EraserFactory.KEY_ERASE_MODE, "2").commit()
+        assertEquals(EraserFactory.MODE_MASK, EraserFactory.effectiveModeFromPrefs(prefs()))
+        assertTrue(EraserFactory.fromPrefs(prefs()) is OtsuMaskEraser)
+    }
+
+    @Test
+    fun migrateIfNeeded_convertsLegacyZeroOneTwoAndFreshInstallCorrectly() {
+        // 1. 新安装：无任何键 → 总开关 false，填充默认 2（精细）
+        EraserFactory.migrateIfNeeded(prefs())
+        assertFalse(prefs().getBoolean(EraserFactory.KEY_ERASE_ENABLED, true))
+        assertEquals("2", prefs().getString(EraserFactory.KEY_ERASE_MODE, null))
+        assertNull(EraserFactory.fromPrefs(prefs()))
+
+        // 2. 旧 0（关闭）→ 总开关 false，填充默认 2
+        prefs().edit().clear().putString(EraserFactory.KEY_ERASE_MODE, "0").commit()
+        EraserFactory.migrateIfNeeded(prefs())
+        assertFalse(prefs().getBoolean(EraserFactory.KEY_ERASE_ENABLED, true))
+        assertEquals("2", prefs().getString(EraserFactory.KEY_ERASE_MODE, null))
+        assertEquals(EraserFactory.MODE_OFF, EraserFactory.effectiveModeFromPrefs(prefs()))
+
+        // 3. 旧 1（快速）→ 总开关 true，保留填充 1
+        prefs().edit().clear().putString(EraserFactory.KEY_ERASE_MODE, "1").commit()
+        EraserFactory.migrateIfNeeded(prefs())
+        assertTrue(prefs().getBoolean(EraserFactory.KEY_ERASE_ENABLED, false))
+        assertEquals("1", prefs().getString(EraserFactory.KEY_ERASE_MODE, null))
+        assertTrue(EraserFactory.fromPrefs(prefs()) is SolidFillEraser)
+
+        // 4. 旧 2（精细）→ 总开关 true，保留填充 2
+        prefs().edit().clear().putString(EraserFactory.KEY_ERASE_MODE, "2").commit()
+        EraserFactory.migrateIfNeeded(prefs())
+        assertTrue(prefs().getBoolean(EraserFactory.KEY_ERASE_ENABLED, false))
+        assertEquals("2", prefs().getString(EraserFactory.KEY_ERASE_MODE, null))
+        assertTrue(EraserFactory.fromPrefs(prefs()) is OtsuMaskEraser)
     }
 }

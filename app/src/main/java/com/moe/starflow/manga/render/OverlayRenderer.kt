@@ -267,7 +267,8 @@ object OverlayRenderer {
          */
         eraser: com.moe.starflow.manga.render.erase.BubbleEraser? = null,
         eraseContext: EraseRenderContext? = null,
-        preserveBaseSize: Boolean = false
+        preserveBaseSize: Boolean = false,
+        bubbleMask: BubbleMaskPage? = null
     ): Bitmap {
         val g = if(preserveBaseSize && eraseContext!=null) OverlayCanvasGeometry(
             eraseContext.source.width,eraseContext.source.height,original.width,original.height,
@@ -368,13 +369,20 @@ object OverlayRenderer {
             effectiveRegions.any { it.originalGeometry != null }
         val erasePlan=if(production) {
             val context=eraseContext!!
+            val maskSuffix=bubbleMask?.let { "|${it.version}:${it.width}x${it.height}:${it.mask.contentHashCode()}" } ?: ""
             val frameKey=effectiveRegions.joinToString(";") {
                 val geo=it.originalGeometry
                 "${geo?.source?.frameId}:${geo?.groupId}:${geo?.memberIds}:${it.translatedText.isNotBlank()}"
-            }+"|"+ErasePlanCache.POLICY_VERSION
-            ErasePlanCache.get(frameKey) ?: ErasePagePlanner.plan(g.spaceW,g.spaceH,effectiveRegions,{ roi ->
+            }+"|"+ErasePlanCache.POLICY_VERSION+maskSuffix
+            val read:(BoundaryRoi)->IntArray={ roi ->
                 IntArray(roi.area).also { context.source.getPixels(it,0,roi.width,roi.left,roi.top,roi.width,roi.height) }
-            },check=context.check).also { ErasePlanCache.put(frameKey,it) }
+            }
+            ErasePlanCache.get(frameKey) ?: (if(bubbleMask!=null) {
+                val boundaryPage=BubblePopBoundaryAdapter.build(g.spaceW,g.spaceH,effectiveRegions,bubbleMask,context.check)
+                ErasePagePlanner.planFromBoundary(g.spaceW,g.spaceH,effectiveRegions,boundaryPage,read,check=context.check)
+            } else {
+                ErasePagePlanner.plan(g.spaceW,g.spaceH,effectiveRegions,read,check=context.check)
+            }).also { ErasePlanCache.put(frameKey,it) }
         } else null
         // Expansion is layout only. It cannot authorize merging independent source groups.
         val groupOf = if (mergeOverlap) mergeOverlapping(params,erasePlan) else IntArray(params.size) { it }

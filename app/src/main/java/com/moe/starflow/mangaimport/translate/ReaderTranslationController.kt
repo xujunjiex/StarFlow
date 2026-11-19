@@ -3081,41 +3081,56 @@ class ReaderTranslationController(
         complete: Boolean = false,
         check: () -> Unit = {},
         preserveBaseSize: Boolean = false,
-    ): Bitmap = OverlayRenderer.renderOverlay(
-        original = base?.bitmap ?: original,
-        regions = bubbles,
-        fontSize = cfg.fontSize,
-        autoFit = cfg.autoFit,
-        textColor = cfg.textColor,
-        bgColor = cfg.bgColor,
-        useOriginalText = mode == TranslationCacheManager.OverlayMode.ORIGINAL,
-        // 渲染时的竖排方向覆盖：RT-DETR + manga-ocr 用「RT-DETR 渲染方向」（不看竖排方向设置，
-        // 日文竖排恒右→左）；PP/ML Kit 用竖排方向设置
-        verticalDirection = RtTextDirection.resolve(
-            det, RtTextDirection.load(appPrefs), cfg.textDirection
-        ),
-        // 阅读器译图渲染也要用自定义结果字体（Custom_Result_Font），否则恒为系统字体
-        fontTypeface = OverlayRenderer.loadResultTypeface(context, customPrefs),
-        align = cfg.horizontalAlign,
-        trackingRatio = cfg.trackingRatio,
-        leadingRatio = cfg.leadingRatio,
-        mergeOverlap = cfg.mergeOverlap,
-        // 用户译文替换表（渲染时套用 → 改完规则返回阅读器即生效，见 refreshIfRulesChanged）
-        replacementRules = cfg.replacementRules,
-        density = context.resources.displayMetrics.density,
-        // 超采样渲染（2026-10）：上屏译图按「显示宽 / 页图宽」栅格化，让**文字**在低分辨率
-        // 页上也清晰。底图不变（该多糊还多糊，那是图源决定的）；只有文字从"插值放大的像素"
-        // 变成"按最终分辨率栅格化"。
-        // ⚠️ 只有**上屏**这一条路径传 >1：导出 / Webtoon 预热都传默认 1f（见参数说明）。
-        renderScale = renderScale,
-        // 超分底图的倍率（v2）：底图 2x 时把 overlay 坐标空间反算回去。
-        // ⚠️ `resetScale` 与底图倍率无关，输出尺寸恒为 `坐标空间宽 × renderScale`。
-        baseScale = base?.scale ?: 1f,
-        // 原文擦除：与悬浮窗/历史同一档位；看原文时 renderOverlay 内部会自动跳过
-        eraser = com.moe.starflow.manga.render.erase.EraserFactory.fromMode(cfg.eraseMode),
-        eraseContext = if(complete) EraseRenderContext(original,check=check) else null,
-        preserveBaseSize = preserveBaseSize,
-    )
+    ): Bitmap {
+        val useOriginal = mode == TranslationCacheManager.OverlayMode.ORIGINAL
+        val eraseSelection = com.moe.starflow.manga.render.erase.BubblePopRenderHelper.resolveForBitmap(
+            context = context,
+            sourceBitmap = original,
+            regions = bubbles,
+            eraseMode = cfg.eraseMode,
+            bubbleModel = cfg.bubbleModel,
+            useOriginalText = useOriginal,
+            complete = complete,
+            pageKey = "reader:$mangaKey:${original.width}x${original.height}:${original.generationId}",
+            check = check
+        )
+        return OverlayRenderer.renderOverlay(
+            original = base?.bitmap ?: original,
+            regions = bubbles,
+            fontSize = cfg.fontSize,
+            autoFit = cfg.autoFit,
+            textColor = cfg.textColor,
+            bgColor = cfg.bgColor,
+            useOriginalText = useOriginal,
+            // 渲染时的竖排方向覆盖：RT-DETR + manga-ocr 用「RT-DETR 渲染方向」（不看竖排方向设置，
+            // 日文竖排恒右→左）；PP/ML Kit 用竖排方向设置
+            verticalDirection = RtTextDirection.resolve(
+                det, RtTextDirection.load(appPrefs), cfg.textDirection
+            ),
+            // 阅读器译图渲染也要用自定义结果字体（Custom_Result_Font），否则恒为系统字体
+            fontTypeface = OverlayRenderer.loadResultTypeface(context, customPrefs),
+            align = cfg.horizontalAlign,
+            trackingRatio = cfg.trackingRatio,
+            leadingRatio = cfg.leadingRatio,
+            mergeOverlap = cfg.mergeOverlap,
+            // 用户译文替换表（渲染时套用 → 改完规则返回阅读器即生效，见 refreshIfRulesChanged）
+            replacementRules = cfg.replacementRules,
+            density = context.resources.displayMetrics.density,
+            // 超采样渲染（2026-10）：上屏译图按「显示宽 / 页图宽」栅格化，让**文字**在低分辨率
+            // 页上也清晰。底图不变（该多糊还多糊，那是图源决定的）；只有文字从"插值放大的像素"
+            // 变成"按最终分辨率栅格化"。
+            // ⚠️ 只有**上屏**这一条路径传 >1：导出 / Webtoon 预热都传默认 1f（见参数说明）。
+            renderScale = renderScale,
+            // 超分底图的倍率（v2）：底图 2x 时把 overlay 坐标空间反算回去。
+            // ⚠️ `resetScale` 与底图倍率无关，输出尺寸恒为 `坐标空间宽 × renderScale`。
+            baseScale = base?.scale ?: 1f,
+            // 原文擦除：与悬浮窗/历史同一档位；看原文时 renderOverlay 内部会自动跳过
+            eraser = eraseSelection.eraser,
+            eraseContext = if(complete) EraseRenderContext(original,check=check) else null,
+            preserveBaseSize = preserveBaseSize,
+            bubbleMask = eraseSelection.bubbleMask,
+        )
+    }
 
     /** 解析该页底图后再渲染（分页路径的统一入口：底图 + 渲染一起做完）。 */
     private suspend fun renderPage(

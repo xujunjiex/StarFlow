@@ -266,13 +266,11 @@
     </string-array>
 
     <string-array name="manga_erase_mode_entries">
-        <item>@string/manga_erase_mode_off</item>
         <item>@string/manga_erase_mode_fast</item>
         <item>@string/manga_erase_mode_fine</item>
     </string-array>
 
     <string-array name="manga_erase_mode_values">
-        <item>0</item>
         <item>1</item>
         <item>2</item>
     </string-array>

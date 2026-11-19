@@ -228,7 +228,14 @@ PP 全量、REC 分批和调试合并借用当前干净源图。`SourceMergeBarr
 
 ### 原文擦除与边界排版
 
-`Manga_Erase_Mode`：0=关（默认）、1=快速、2=精细，禁止自动切档。正式擦除由档位控制，开发者开关只控制调试。`useOriginalText` 和关闭档位均不创建擦除 Mask、不调用边界分析；OCR 合并的原图分隔检查与擦除档位无关，只在本次 OCR 合并中运行。
+- 设置拆分为三项：`Manga_Erase_Enabled`（总开关，默认 `false`）、`Manga_Erase_Mode`（填充方式：`1`=快速、`2`=精细，默认 `2`，已移除“无”选项）、`Manga_Bubble_Mask_Model`（气泡掩膜来源：`false`=纯算法、`true`=BubblePop 模型）。旧版 `Manga_Erase_Mode` 在设置页首次打开时迁移：`0` → 总开关关 + 填充 `2`；`1`/`2` → 总开关开 + 保留原填充方式。未迁移时 `EraserFactory.isEraseEnabled` 仍兼容旧 `1`/`2` 数据。
+- 正式擦除由总开关与填充方式控制，开发者开关只控制调试。`useOriginalText` 和总开关关闭均不创建擦除 Mask、不调用边界分析、不加载或推理 BubblePop 模型；OCR 合并的原图分隔检查与擦除设置无关，只在本次 OCR 合并中运行。
+- **擦除与译文显示解耦、禁止静默跨方法回退**：
+  - 擦除只影响背景/原文像素，不得决定译文是否绘制；OCR 成功且译文非空时，无论擦除成功、拒绝、模型失败或填充失败，都必须绘制译文。
+  - 模型与纯算法、快速与精细填充均为用户显式选择，禁止静默自动互换（模型失败不切纯算法、纯算法失败不切模型、快速与精细不互切）。
+  - 需要回退时只回退到默认原始 overlay（`eraser = null`，不擦除、显示译文），并写入 `LogCollector` 及每页最多一次 Toast 提示（`manga_bubble_model_unavailable` / `manga_bubble_model_failed` / `manga_bubble_model_empty`），不自动关闭模型开关。
+  - 单个气泡 mask 覆盖不足（`textCoverage < 0.80`）仅拒绝该气泡擦除，译文照常显示，不换方法。
+- **BubblePop 模型分支**：`BubblePopMaskDetector`（`externalFilesDir/bubblepop/model.onnx`，`1×1024×768×1` FP16 letterbox 推理 + 按 `Bitmap` 弱引用缓存）只提供气泡掩膜 `BubbleMaskPage`，经 `BubblePopBoundaryAdapter.build(...)` 生成 `BoundaryPage`（`interior`、1px 边缘 `protection`、`textCoverage >= 0.80` 判据）后进入 `ErasePagePlanner.planFromBoundary(...)`；文字掩膜提取与快速/精细填充仍由 `ErasePagePlanner` / `EraseTargetMapping` 执行。`ErasePlanCache` 与 `TranslationCacheManager.overlayRenderFingerprint` 均包含模型开关/掩膜版本。
 
 - `ErasePagePlanner` 在干净源图上规划内部、描边保护和文字三个独立 Mask，使用真实原始 OCR 成员及完整 DET 名册；空识别、低分、尺寸过滤成员仍用于边界字迹证明，已认证同泡孔洞不再因 REC 过滤而漏擦。仅同次调用的原生框对象绑定成员身份，不按文本或矩形猜测。冷缓存缺几何或半成品结果不授权增强擦除，但已有译文仍通过显示覆盖回退呈现，不重新 OCR、不用旧形状假造增强擦除许可。关闭擦除仍使用普通覆盖显示。
 - `boundary-v3.5-enclosed-text` 保持源分辨率分析与 600k ROI / 6m 页面预算，硬拒绝不被评分抵消。`erase-v11-enclosed-text` 复用已通过的内部 Mask 与已验证字迹孔洞，并检查填充数据；不再对整泡追加字迹完整性或置信等级组合否决。低等级父组的调试候选不能授权生产。M3 四边背景证明已实现，但正式 `allowUnframed` 默认关闭，等待整页 M2 安全验收。

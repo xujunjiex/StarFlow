@@ -1,0 +1,330 @@
+package com.moe.starflow.manga.engine
+
+import ai.onnxruntime.OnnxJavaType
+import ai.onnxruntime.OnnxTensor
+import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtSession
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Rect
+import android.util.Half
+import com.moe.starflow.manga.render.erase.BubbleMaskPage
+import com.moe.starflow.utils.LogCollector
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.WeakHashMap
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
+import kotlin.math.exp
+import kotlin.math.floor
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+/**
+ * BubblePop 气泡掩膜检测结果。
+ *
+ * 严格区分模型未下载/不可用、推理异常、未识别到气泡与正常产出掩膜，禁止静默回退到纯算法。
+ */
+sealed class BubblePopDetectResult {
+    data class Success(val page: BubbleMaskPage) : BubblePopDetectResult()
+    object Unavailable : BubblePopDetectResult()
+    object Empty : BubblePopDetectResult()
+    data class Failed(val error: Throwable) : BubblePopDetectResult()
+}
+
+/**
+ * BubblePop（FP16 ONNX）气泡掩膜分割推理器。
+ *
+ * - 输入：`image` `1×1024×768×1` FP16，letterbox（白色填充 255），均值 `0.449`、标准差 `0.226`
+ * - 输出：`logits` `1×1024×768×3` FP16（通道 0 = mask，通道 1 = boundary，通道 2 = confidence）
+ * - 后处理：取 letterbox 有效区通道 0 → sigmoid → 双线性插值还原到源图尺寸 → 阈值 `0.5`
+ */
+object BubblePopMaskDetector {
+
+    private const val TAG = "BubblePopMaskDetector"
+    const val INPUT_WIDTH = 768
+    const val INPUT_HEIGHT = 1024
+    private const val MEAN = 0.449f
+    private const val STD = 0.226f
+    private const val MASK_THRESHOLD = 0.5f
+    private const val OUTPUT_CHANNELS = 3
+
+    private data class CachedEntry(
+        val width: Int,
+        val height: Int,
+        val generationId: Int,
+        val modelStamp: Long,
+        val page: BubbleMaskPage
+    )
+
+    private val sessionLock = ReentrantLock()
+    private var ortEnv: OrtEnvironment? = null
+    private var session: OrtSession? = null
+    private var loadedFileStamp: Long = 0L
+    private val cache = WeakHashMap<Bitmap, CachedEntry>()
+
+    /**
+     * 对整张源图执行 BubblePop 气泡掩膜推理（同页多次渲染复用弱引用缓存）。
+     */
+    fun detect(
+        context: Context,
+        bitmap: Bitmap,
+        check: () -> Unit = {}
+    ): BubblePopDetectResult {
+        check()
+        val modelFile = BubblePopModelFiles.getModelFile(context)
+        if (!modelFile.isFile || modelFile.length() <= 0L) {
+            release()
+            return BubblePopDetectResult.Unavailable
+        }
+        val stamp = fileStamp(modelFile)
+        val width = bitmap.width
+        val height = bitmap.height
+        if (width <= 0 || height <= 0 || bitmap.isRecycled) {
+            return BubblePopDetectResult.Failed(IllegalArgumentException("Invalid source bitmap"))
+        }
+
+        return sessionLock.withLock {
+            check()
+            if (!modelFile.isFile || modelFile.length() <= 0L) {
+                releaseLocked()
+                return@withLock BubblePopDetectResult.Unavailable
+            }
+            val currentGen = bitmap.generationId
+            val hit = synchronized(cache) { cache[bitmap] }
+            if (hit != null &&
+                hit.width == width &&
+                hit.height == height &&
+                hit.generationId == currentGen &&
+                hit.modelStamp == stamp
+            ) {
+                return@withLock if (hit.page.hasMask) {
+                    BubblePopDetectResult.Success(hit.page)
+                } else {
+                    BubblePopDetectResult.Empty
+                }
+            }
+
+            try {
+                val activeSession = ensureSessionLocked(modelFile, stamp)
+                check()
+                val page = inferMaskLocked(activeSession, bitmap, width, height, stamp, check)
+                synchronized(cache) {
+                    cache[bitmap] = CachedEntry(width, height, bitmap.generationId, stamp, page)
+                }
+                if (page.hasMask) {
+                    BubblePopDetectResult.Success(page)
+                } else {
+                    BubblePopDetectResult.Empty
+                }
+            } catch (cancelled: java.util.concurrent.CancellationException) {
+                throw cancelled
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (e: Throwable) {
+                LogCollector.e(TAG, "BubblePop 推理失败 (${width}x${height})", e)
+                BubblePopDetectResult.Failed(e)
+            }
+        }
+    }
+
+    /**
+     * 释放 ORT Session 与弱引用缓存（模型删除或文件变更时调用）。
+     */
+    fun release() {
+        sessionLock.withLock {
+            releaseLocked()
+        }
+    }
+
+    private fun releaseLocked() {
+        runCatching { session?.close() }
+        session = null
+        loadedFileStamp = 0L
+        synchronized(cache) { cache.clear() }
+    }
+
+    private fun fileStamp(file: File): Long =
+        (file.lastModified() xor (file.length() shl 16))
+
+    private fun ensureSessionLocked(modelFile: File, stamp: Long): OrtSession {
+        val existing = session
+        if (existing != null && loadedFileStamp == stamp) {
+            return existing
+        }
+        releaseLocked()
+        val env = ortEnv ?: OrtEnvironment.getEnvironment().also { ortEnv = it }
+        val options = OrtSession.SessionOptions().apply {
+            setMemoryPatternOptimization(false)
+            setCPUArenaAllocator(false)
+            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT)
+        }
+        return options.use {
+            env.createSession(modelFile.absolutePath, it).also { created ->
+                session = created
+                loadedFileStamp = stamp
+                LogCollector.d(TAG, "BubblePop 模型已加载: ${modelFile.absolutePath} (${modelFile.length()} bytes)")
+            }
+        }
+    }
+
+    private fun inferMaskLocked(
+        activeSession: OrtSession,
+        bitmap: Bitmap,
+        origW: Int,
+        origH: Int,
+        stamp: Long,
+        check: () -> Unit
+    ): BubbleMaskPage {
+        val scale = min(INPUT_WIDTH.toFloat() / origW, INPUT_HEIGHT.toFloat() / origH)
+        val rw = max(1, (origW * scale).roundToInt()).coerceAtMost(INPUT_WIDTH)
+        val rh = max(1, (origH * scale).roundToInt()).coerceAtMost(INPUT_HEIGHT)
+        val px = (INPUT_WIDTH - rw) / 2
+        val py = (INPUT_HEIGHT - rh) / 2
+
+        val resizedPixels = IntArray(rw * rh)
+        val scaledBitmap = Bitmap.createBitmap(rw, rh, Bitmap.Config.ARGB_8888)
+        try {
+            val canvas = Canvas(scaledBitmap)
+            val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+            canvas.drawBitmap(bitmap, null, Rect(0, 0, rw, rh), paint)
+            scaledBitmap.getPixels(resizedPixels, 0, rw, 0, 0, rw, rh)
+        } finally {
+            scaledBitmap.recycle()
+        }
+        check()
+
+        val totalInput = INPUT_HEIGHT * INPUT_WIDTH
+        val whiteHalf = Half.toHalf((1.0f - MEAN) / STD)
+        val grayHalfLut = ShortArray(256) { g ->
+            Half.toHalf(((g / 255.0f) - MEAN) / STD)
+        }
+        val rawByteBuffer = ByteBuffer
+            .allocateDirect(totalInput * 2)
+            .order(ByteOrder.nativeOrder())
+        val inputBuffer = rawByteBuffer.asShortBuffer()
+
+        for (y in 0 until INPUT_HEIGHT) {
+            if (y % 64 == 0) check()
+            val rowOffset = y * INPUT_WIDTH
+            if (y < py || y >= py + rh) {
+                for (x in 0 until INPUT_WIDTH) {
+                    inputBuffer.put(rowOffset + x, whiteHalf)
+                }
+            } else {
+                val srcRow = (y - py) * rw
+                for (x in 0 until px) {
+                    inputBuffer.put(rowOffset + x, whiteHalf)
+                }
+                for (x in 0 until rw) {
+                    val c = resizedPixels[srcRow + x]
+                    val r = (c ushr 16) and 0xFF
+                    val g = (c ushr 8) and 0xFF
+                    val b = c and 0xFF
+                    val gray = ((77 * r + 150 * g + 29 * b + 128) ushr 8).coerceIn(0, 255)
+                    inputBuffer.put(rowOffset + px + x, grayHalfLut[gray])
+                }
+                for (x in (px + rw) until INPUT_WIDTH) {
+                    inputBuffer.put(rowOffset + x, whiteHalf)
+                }
+            }
+        }
+        rawByteBuffer.position(0)
+        rawByteBuffer.limit(totalInput * 2)
+        check()
+
+        val env = ortEnv ?: OrtEnvironment.getEnvironment().also { ortEnv = it }
+        val probCrop = FloatArray(rw * rh)
+        OnnxTensor.createTensor(
+            env,
+            rawByteBuffer,
+            longArrayOf(1L, INPUT_HEIGHT.toLong(), INPUT_WIDTH.toLong(), 1L),
+            OnnxJavaType.FLOAT16
+        ).use { inputTensor: OnnxTensor ->
+            OcrExecution.run(activeSession, mapOf("image" to inputTensor)).use { result ->
+                check()
+                val outputTensor = result[0] as OnnxTensor
+                val outBuf = outputTensor.shortBuffer
+                for (y in 0 until rh) {
+                    if (y % 64 == 0) check()
+                    val modelY = py + y
+                    val dstRow = y * rw
+                    for (x in 0 until rw) {
+                        val modelX = px + x
+                        val logitHalf = outBuf.get((modelY * INPUT_WIDTH + modelX) * OUTPUT_CHANNELS)
+                        val logit = Half.toFloat(logitHalf)
+                        probCrop[dstRow + x] = if (logit.isNaN()) {
+                            0f
+                        } else {
+                            1.0f / (1.0f + exp(-logit))
+                        }
+                    }
+                }
+            }
+        }
+        check()
+
+        val maskBytes = resizeProbabilityToMask(probCrop, rw, rh, origW, origH, check)
+        return BubbleMaskPage(
+            width = origW,
+            height = origH,
+            mask = maskBytes,
+            version = "${BubbleMaskPage.DEFAULT_VERSION}:$stamp"
+        )
+    }
+
+    /**
+     * 将 letterbox 有效区域 (rw × rh) 的概率图双线性插值回源图尺寸 (origW × origH)，并按 0.5 阈值二值化。
+     */
+    internal fun resizeProbabilityToMask(
+        prob: FloatArray,
+        rw: Int,
+        rh: Int,
+        origW: Int,
+        origH: Int,
+        check: () -> Unit = {}
+    ): ByteArray {
+        val out = ByteArray(origW * origH)
+        if (rw <= 0 || rh <= 0) return out
+        val scaleX = rw.toFloat() / origW
+        val scaleY = rh.toFloat() / origH
+
+        val x0s = IntArray(origW)
+        val x1s = IntArray(origW)
+        val wxs = FloatArray(origW)
+        for (x in 0 until origW) {
+            val fx = ((x + 0.5f) * scaleX - 0.5f).coerceIn(0f, (rw - 1).toFloat())
+            val ix = floor(fx).toInt().coerceIn(0, rw - 1)
+            x0s[x] = ix
+            x1s[x] = min(rw - 1, ix + 1)
+            wxs[x] = fx - ix
+        }
+
+        for (y in 0 until origH) {
+            if (y % 64 == 0) check()
+            val fy = ((y + 0.5f) * scaleY - 0.5f).coerceIn(0f, (rh - 1).toFloat())
+            val y0 = floor(fy).toInt().coerceIn(0, rh - 1)
+            val y1 = min(rh - 1, y0 + 1)
+            val wy = fy - y0
+            val row0 = y0 * rw
+            val row1 = y1 * rw
+            val dstRow = y * origW
+            for (x in 0 until origW) {
+                val x0 = x0s[x]
+                val x1 = x1s[x]
+                val wx = wxs[x]
+                val top = prob[row0 + x0] * (1f - wx) + prob[row0 + x1] * wx
+                val bottom = prob[row1 + x0] * (1f - wx) + prob[row1 + x1] * wx
+                val p = top * (1f - wy) + bottom * wy
+                if (p >= MASK_THRESHOLD) {
+                    out[dstRow + x] = 1
+                }
+            }
+        }
+        return out
+    }
+}

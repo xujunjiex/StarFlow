@@ -43,6 +43,7 @@ class TranslationCacheManager(private val context: Context) {
                 append(config.leadingRatio).append('|')
                 append(config.mergeOverlap).append('|')
                 append(config.eraseMode).append('|')
+                append(config.bubbleModel).append('|')
                 append(com.moe.starflow.manga.render.erase.ErasePlanCache.POLICY_VERSION).append('|')
                 append(fontName)
             }
@@ -121,7 +122,9 @@ class TranslationCacheManager(private val context: Context) {
          */
         val replacementRules: List<com.moe.starflow.manga.config.ReplacementRule> = emptyList(),
         /** 原文擦除档位（[com.moe.starflow.manga.render.erase.EraserFactory]）：0=关 / 1=快速 / 2=精细。 */
-        val eraseMode: Int = 0
+        val eraseMode: Int = 0,
+        /** 是否使用 BubblePop 模型生成气泡 mask（总开关关闭或填充模式为 0 时恒为 false）。 */
+        val bubbleModel: Boolean = false
     )
 
     /**
@@ -161,6 +164,10 @@ class TranslationCacheManager(private val context: Context) {
         // 自定义字体（游戏/漫画共用 Custom_Result_Font），无则默认字体
         val fontTypeface = OverlayRenderer.loadResultTypeface(context, com.moe.starflow.utils.CustomPreference.getInstance(context))
 
+        val fullDetectResult = if (mode == OverlayMode.TRANSLATED && config.bubbleModel && config.eraseMode != 0) {
+            com.moe.starflow.manga.engine.BubblePopMaskDetector.detect(context, fullBitmap)
+        } else null
+
         // 3. 根据 forFullImage 决定渲染策略
         return@withContext if (forFullImage) {
             // MangaViewerActivity：在全屏原图上渲染，气泡坐标需映射
@@ -187,6 +194,21 @@ class TranslationCacheManager(private val context: Context) {
                         }
                     )
                 }
+                val eraseSelection = if (fullDetectResult != null) {
+                    com.moe.starflow.manga.render.erase.BubblePopRenderHelper.resolveFromDetectResult(
+                        context = context,
+                        detectResult = fullDetectResult,
+                        cropRect = null,
+                        regions = mappedBubbles,
+                        eraseMode = config.eraseMode,
+                        pageKey = "history-full:${history.id}"
+                    )
+                } else {
+                    com.moe.starflow.manga.render.erase.BubblePopRenderHelper.EraseSelection(
+                        eraser = com.moe.starflow.manga.render.erase.EraserFactory.fromMode(config.eraseMode),
+                        bubbleMask = null
+                    )
+                }
                 try {
                     OverlayRenderer.renderOverlay(
                         original = fullBitmap,
@@ -204,7 +226,8 @@ class TranslationCacheManager(private val context: Context) {
                         leadingRatio = config.leadingRatio,
                         mergeOverlap = config.mergeOverlap,
                         replacementRules = config.replacementRules,
-                        eraser = com.moe.starflow.manga.render.erase.EraserFactory.fromMode(config.eraseMode),
+                        eraser = eraseSelection.eraser,
+                        bubbleMask = eraseSelection.bubbleMask,
                         density = context.resources.displayMetrics.density
                     )
                 } finally {
@@ -231,6 +254,23 @@ class TranslationCacheManager(private val context: Context) {
                     // 复制出独立副本后再让原 full/cropped 安全回收。
                     croppedBitmap.copy(croppedBitmap.config ?: android.graphics.Bitmap.Config.ARGB_8888, false)
                 } else {
+                    val eraseSelection = if (fullDetectResult != null) {
+                        com.moe.starflow.manga.render.erase.BubblePopRenderHelper.resolveFromDetectResult(
+                            context = context,
+                            detectResult = fullDetectResult,
+                            cropRect = com.moe.starflow.manga.render.erase.BoundaryRoi(
+                                safeCropLeft, safeCropTop, safeCropLeft + cropW, safeCropTop + cropH
+                            ),
+                            regions = bubbles,
+                            eraseMode = config.eraseMode,
+                            pageKey = "history-crop:${history.id}"
+                        )
+                    } else {
+                        com.moe.starflow.manga.render.erase.BubblePopRenderHelper.EraseSelection(
+                            eraser = com.moe.starflow.manga.render.erase.EraserFactory.fromMode(config.eraseMode),
+                            bubbleMask = null
+                        )
+                    }
                     OverlayRenderer.renderOverlay(
                         original = croppedBitmap,
                         regions = bubbles,
@@ -247,7 +287,8 @@ class TranslationCacheManager(private val context: Context) {
                         leadingRatio = config.leadingRatio,
                         mergeOverlap = config.mergeOverlap,
                         replacementRules = config.replacementRules,
-                        eraser = com.moe.starflow.manga.render.erase.EraserFactory.fromMode(config.eraseMode),
+                        eraser = eraseSelection.eraser,
+                        bubbleMask = eraseSelection.bubbleMask,
                         density = context.resources.displayMetrics.density
                     )
                 }
@@ -278,12 +319,16 @@ class TranslationCacheManager(private val context: Context) {
         }
         // 存储是整数百分比（滑块 progress 1:1），读取时换算成 ×字号的倍率
         val spacing = MangaTextSpacing.read(prefs)
+        val effectiveEraseMode = com.moe.starflow.manga.render.erase.EraserFactory.effectiveModeFromPrefs(prefs)
+        val bubbleModel = effectiveEraseMode != 0 &&
+            com.moe.starflow.manga.render.erase.EraserFactory.isBubbleMaskModelEnabled(prefs)
         return OverlayConfig(
             fontSize, autoFit, textColor, bgColor, textDirection,
             showCacheMarker, horizontalAlign, spacing.trackingRatio, spacing.leadingRatio, mergeOverlap,
             // 替换表现读（与 mergeOverlap 同口径）：改完规则重新渲染即生效，不必重翻
             replacementRules = com.moe.starflow.manga.config.TranslationTextRules.load(prefs),
-            eraseMode = com.moe.starflow.manga.render.erase.EraserFactory.modeFromPrefs(prefs)
+            eraseMode = effectiveEraseMode,
+            bubbleModel = bubbleModel
         )
     }
 

@@ -3,38 +3,110 @@ package com.moe.starflow.manga.render.erase
 import android.content.SharedPreferences
 
 /**
- * 擦除档位（`Manga_Erase_Mode`）。
+ * 原文擦除配置与擦除器工厂。
  *
- * 用户可选的两档是 [SOLID]（快速）和 [MASK]（精细）；[OFF] 保持原渲染。
- * 档位之间**不自动切换**：精细档分不开字底时由擦除器返回 `false`，该气泡按原样渲染。
+ * - 总开关：`Manga_Erase_Enabled`（Boolean，默认 false）
+ * - 填充方式：`Manga_Erase_Mode`（String/Int：1 = [MODE_SOLID] 快速，2 = [MODE_MASK] 精细，默认 2）
+ * - 气泡掩膜来源：`Manga_Bubble_Mask_Model`（Boolean，默认 false = 纯算法，true = BubblePop 模型）
+ *
+ * 档位与方法之间**禁止静默自动切换**。
  */
 object EraserFactory {
 
+    const val KEY_ERASE_ENABLED = "Manga_Erase_Enabled"
     const val KEY_ERASE_MODE = "Manga_Erase_Mode"
+    const val KEY_BUBBLE_MASK_MODEL = "Manga_Bubble_Mask_Model"
+    const val KEY_BUBBLE_MASK_MODEL_DOWNLOAD = "Manga_Bubble_Mask_Model_Download"
 
     const val MODE_OFF = 0
     const val MODE_SOLID = 1
     const val MODE_MASK = 2
 
-    /** 现在读取（与 mergeOverlap / 缓存标记同口径），改设置即刻生效。 */
-    fun fromPrefs(prefs: SharedPreferences): BubbleEraser? = fromMode(modeFromPrefs(prefs))
+    /** 现读配置：总开关关闭时返回 null，开启时按所选填充方式返回擦除器。 */
+    fun fromPrefs(prefs: SharedPreferences): BubbleEraser? =
+        fromMode(effectiveModeFromPrefs(prefs))
 
     /**
-     * 读档位。**不能用 `getInt`**：设置页的 `ListPreference` 用 `persistString` 写入 String，
-     * 用 `getInt` 会在用户选过档位后抛 `ClassCastException`（已用测试复现）。
-     * 这里同时兼容 String / Int（旧数据或代码写入），未知值一律按关处理。
+     * 总开关是否开启。
+     * - 新键 `Manga_Erase_Enabled` 存在时直接读取；
+     * - 未迁移的旧数据按 `Manga_Erase_Mode` 推断：`1` 或 `2` 为 true，`0`/缺失/非法为 false。
      */
-    fun modeFromPrefs(prefs: SharedPreferences): Int {
-        val raw = prefs.all[KEY_ERASE_MODE]
-        val mode = when (raw) {
-            is Int -> raw
-            is String -> raw.toIntOrNull()
-            else -> null
+    fun isEraseEnabled(prefs: SharedPreferences): Boolean {
+        val all = prefs.all
+        if (all.containsKey(KEY_ERASE_ENABLED)) {
+            return when (val raw = all[KEY_ERASE_ENABLED]) {
+                is Boolean -> raw
+                is String -> raw.toBoolean()
+                else -> false
+            }
         }
-        return when (mode) {
-            MODE_OFF, MODE_SOLID, MODE_MASK -> mode
-            else -> MODE_OFF
+        val legacy = rawMode(all[KEY_ERASE_MODE])
+        return legacy == MODE_SOLID || legacy == MODE_MASK
+    }
+
+    /**
+     * 读取填充方式（仅 `1` 快速 / `2` 精细）。
+     * 旧值 `0`、缺失或未知值统一回落到默认精细档 [MODE_MASK]（2）。
+     */
+    fun fillModeFromPrefs(prefs: SharedPreferences): Int {
+        return when (val mode = rawMode(prefs.all[KEY_ERASE_MODE])) {
+            MODE_SOLID, MODE_MASK -> mode
+            else -> MODE_MASK
         }
+    }
+
+    /**
+     * 实际生效的擦除档位：总开关关闭时返回 [MODE_OFF]（0），开启时返回 [fillModeFromPrefs]（1 或 2）。
+     */
+    fun effectiveModeFromPrefs(prefs: SharedPreferences): Int =
+        if (isEraseEnabled(prefs)) fillModeFromPrefs(prefs) else MODE_OFF
+
+    /** 兼容入口：返回实际生效的 0 / 1 / 2 档位。 */
+    fun modeFromPrefs(prefs: SharedPreferences): Int = effectiveModeFromPrefs(prefs)
+
+    /**
+     * 读取用户持久化的 BubblePop 模型开关原始值（不含总开关门控）。
+     */
+    fun rawBubbleMaskModelPref(prefs: SharedPreferences): Boolean {
+        return when (val raw = prefs.all[KEY_BUBBLE_MASK_MODEL]) {
+            is Boolean -> raw
+            is String -> raw.toBoolean()
+            else -> false
+        }
+    }
+
+    /**
+     * 当前渲染是否启用 BubblePop 模型分支：要求总开关开启且模型开关开启。
+     */
+    fun isBubbleMaskModelEnabled(prefs: SharedPreferences): Boolean =
+        isEraseEnabled(prefs) && rawBubbleMaskModelPref(prefs)
+
+    /**
+     * 设置页首次打开或升级时执行一次性迁移：
+     * - 旧 `0` 或新安装缺失 → `Manga_Erase_Enabled = false`，`Manga_Erase_Mode = "2"`（精细）
+     * - 旧 `1` / `2` → `Manga_Erase_Enabled = true`，保留原填充方式 `"1"` / `"2"`
+     */
+    fun migrateIfNeeded(prefs: SharedPreferences) {
+        val all = prefs.all
+        val raw = rawMode(all[KEY_ERASE_MODE])
+        if (!all.containsKey(KEY_ERASE_ENABLED)) {
+            val enabled = raw == MODE_SOLID || raw == MODE_MASK
+            val fillMode = if (raw == MODE_SOLID || raw == MODE_MASK) raw else MODE_MASK
+            prefs.edit()
+                .putBoolean(KEY_ERASE_ENABLED, enabled)
+                .putString(KEY_ERASE_MODE, fillMode.toString())
+                .apply()
+        } else if (raw != MODE_SOLID && raw != MODE_MASK) {
+            prefs.edit()
+                .putString(KEY_ERASE_MODE, MODE_MASK.toString())
+                .apply()
+        }
+    }
+
+    private fun rawMode(raw: Any?): Int? = when (raw) {
+        is Int -> raw
+        is String -> raw.toIntOrNull()
+        else -> null
     }
 
     fun fromMode(mode: Int): BubbleEraser? = when (mode) {

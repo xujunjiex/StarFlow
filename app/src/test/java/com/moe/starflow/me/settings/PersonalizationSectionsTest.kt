@@ -2,9 +2,14 @@ package com.moe.starflow.me.settings
 
 import android.content.Intent
 import android.os.Looper
+import androidx.preference.ListPreference
 import androidx.preference.Preference
+import androidx.preference.SwitchPreference
 import com.google.android.material.tabs.TabLayout
 import com.moe.starflow.R
+import com.moe.starflow.manga.engine.BubblePopModelFiles
+import com.moe.starflow.manga.render.erase.EraserFactory
+import com.moe.starflow.utils.CustomPreference
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -34,11 +39,72 @@ class PersonalizationSectionsTest {
         assertEquals(1, tabs.selectedTabPosition)
         assertTrue(fragment.findPreference<Preference>("personalization_floating")!!.isVisible)
         assertFalse(fragment.findPreference<Preference>("personalization_manga_result")!!.isVisible)
+        assertFalse(fragment.findPreference<Preference>("personalization_manga_erase")!!.isVisible)
+        assertFalse(fragment.findPreference<Preference>("personalization_manga_ocr")!!.isVisible)
         tabs.getTabAt(2)!!.select()
         assertTrue(fragment.findPreference<Preference>("personalization_manga_result")!!.isVisible)
+        assertTrue(fragment.findPreference<Preference>("personalization_manga_erase")!!.isVisible)
+        assertTrue(fragment.findPreference<Preference>("personalization_manga_ocr")!!.isVisible)
         assertFalse(fragment.findPreference<Preference>("personalization_floating")!!.isVisible)
         assertFalse(fragment.findPreference<Preference>("personalization_game_result")!!.isVisible)
         assertNotNull(fragment.findPreference<Preference>(PpRegionSizeFilterPreferences.KEY_THRESHOLDS))
+    }
+
+    @Test
+    fun mangaEraseControlsFollowTotalSwitchAndBubblePopDownloadState() {
+        val app = RuntimeEnvironment.getApplication()
+        val sp = CustomPreference.getInstance(app).getSharedPreferences()
+        sp.edit().clear().commit()
+        val modelFile = BubblePopModelFiles.getModelFile(app)
+        modelFile.parentFile?.mkdirs()
+        if (modelFile.exists()) modelFile.delete()
+
+        val controller = launch(EraserFactory.KEY_ERASE_ENABLED)
+        val fragment = screen(controller.get())
+        val eraseSwitch = fragment.findPreference<SwitchPreference>(EraserFactory.KEY_ERASE_ENABLED)!!
+        val modelSwitch = fragment.findPreference<SwitchPreference>(EraserFactory.KEY_BUBBLE_MASK_MODEL)!!
+        val downloadPref = fragment.findPreference<Preference>(EraserFactory.KEY_BUBBLE_MASK_MODEL_DOWNLOAD)!!
+        val fillModePref = fragment.findPreference<ListPreference>(EraserFactory.KEY_ERASE_MODE)!!
+
+        // 填充方式只有“快速/精细”2 项，无“0”
+        assertEquals(listOf("1", "2"), fillModePref.entryValues.map { it.toString() })
+
+        // 默认总开关关闭：模型开关、填充方式、下载提示均不可调整（下载提示隐藏）
+        assertFalse(eraseSwitch.isChecked)
+        assertFalse(modelSwitch.isEnabled)
+        assertFalse(fillModePref.isEnabled)
+        assertFalse(downloadPref.isVisible)
+
+        // 开启总开关（模型未下载）：填充方式可用，模型开关置灰 + 下载提示可见
+        sp.edit().putBoolean(EraserFactory.KEY_ERASE_ENABLED, true).commit()
+        fragment.syncMangaEraseState()
+        assertTrue(eraseSwitch.isChecked)
+        assertTrue(fillModePref.isEnabled)
+        assertFalse(modelSwitch.isEnabled)
+        assertFalse(modelSwitch.isChecked)
+        assertTrue(downloadPref.isVisible)
+
+        // 模拟 BubblePop 下载完成并回到设置页：模型开关可用，下载提示消失
+        modelFile.writeBytes(ByteArray(128) { 1 })
+        try {
+            fragment.syncMangaEraseState()
+            assertTrue(modelSwitch.isEnabled)
+            assertFalse(downloadPref.isVisible)
+
+            // 用户开启模型开关后删除模型：UI 重新置灰，但不篡改已保存的 true 偏好
+            sp.edit().putBoolean(EraserFactory.KEY_BUBBLE_MASK_MODEL, true).commit()
+            fragment.syncMangaEraseState()
+            assertTrue(modelSwitch.isChecked)
+
+            modelFile.delete()
+            fragment.syncMangaEraseState()
+            assertFalse(modelSwitch.isEnabled)
+            assertFalse(modelSwitch.isChecked)
+            assertTrue("Deleting model must not silently overwrite stored preference to pure algorithm",
+                EraserFactory.rawBubbleMaskModelPref(sp))
+        } finally {
+            modelFile.delete()
+        }
     }
 
     @Test

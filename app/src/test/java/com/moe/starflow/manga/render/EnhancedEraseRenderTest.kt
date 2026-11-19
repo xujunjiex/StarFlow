@@ -621,4 +621,92 @@ class EnhancedEraseRenderTest {
         assertArrayEquals(before,pixels(source))
         assertFalse(source.isRecycled)
     }
+
+    @Test fun bubblePopMaskEntersPlanFromBoundaryAndErasesWithSelectedFillMethod() {
+        val source = image()
+        val maskBytes = ByteArray(180 * 180)
+        for (y in 23..156) for (x in 23..156) maskBytes[y * 180 + x] = 1
+        val maskPage = BubbleMaskPage(180, 180, maskBytes, "bubblepop-test-v1")
+        for (eraser in listOf(SolidFillEraser(), OtsuMaskEraser())) {
+            resetCanvasRecording()
+            val out = OverlayRenderer.renderOverlay(
+                original = source,
+                regions = listOf(bubble().copy(translatedText = "模型译文")),
+                bgColor = Color.TRANSPARENT,
+                fontSize = 8f,
+                autoFit = false,
+                eraser = eraser,
+                eraseContext = EraseRenderContext(source),
+                bubbleMask = maskPage
+            )
+            // 气泡内原文字迹被擦成白色，且译文正常绘制
+            assertEquals(Color.WHITE, out.getPixel(77, 75))
+            assertEquals("模型译文", RecordingCanvasFixture.texts.joinToString(""))
+            out.recycle()
+        }
+        source.recycle()
+    }
+
+    @Test fun bubblePopPartialCoverageRejectsBubbleErasureWhileKeepingTranslationVisible() {
+        val source = image()
+        val maskBytes = ByteArray(180 * 180)
+        // 仅覆盖局部，低于 0.80 覆盖率门槛
+        for (y in 25..70) for (x in 25..70) maskBytes[y * 180 + x] = 1
+        val maskPage = BubbleMaskPage(180, 180, maskBytes, "bubblepop-low-cov")
+        resetCanvasRecording()
+        val out = OverlayRenderer.renderOverlay(
+            original = source,
+            regions = listOf(bubble().copy(translatedText = "可见译文", direction = TextDirection.HORIZONTAL)),
+            bgColor = Color.WHITE,
+            fontSize = 8f,
+            autoFit = false,
+            eraser = SolidFillEraser(),
+            eraseContext = EraseRenderContext(source),
+            bubbleMask = maskPage
+        )
+        assertEquals("可见译文", RecordingCanvasFixture.texts.joinToString(""))
+        assertCoverAt(77, 103, Color.WHITE)
+        out.recycle()
+        source.recycle()
+    }
+
+    @Test fun bubblePopFailureFallsBackToOriginalOverlayAndNeverCallsPureAlgorithm() {
+        val ctx = org.robolectric.RuntimeEnvironment.getApplication()
+        val source = image()
+        BubblePopRenderHelper.clearNotifiedPages()
+        // 模型未下载 / 推理失败 / 掩膜为空 三种失败均返回 eraser=null, bubbleMask=null
+        val failures = listOf(
+            com.moe.starflow.manga.engine.BubblePopDetectResult.Unavailable,
+            com.moe.starflow.manga.engine.BubblePopDetectResult.Failed(RuntimeException("ORT failure")),
+            com.moe.starflow.manga.engine.BubblePopDetectResult.Empty
+        )
+        for ((idx, failure) in failures.withIndex()) {
+            val selection = BubblePopRenderHelper.resolveFromDetectResult(
+                context = ctx,
+                detectResult = failure,
+                regions = listOf(bubble().copy(translatedText = "回退译文")),
+                eraseMode = EraserFactory.MODE_MASK,
+                pageKey = "test-page-$idx"
+            )
+            assertNull("Model failure must fall back to raw overlay (eraser=null), never pure algorithm", selection.eraser)
+            assertNull(selection.bubbleMask)
+
+            resetCanvasRecording()
+            val out = OverlayRenderer.renderOverlay(
+                original = source,
+                regions = listOf(bubble().copy(translatedText = "回退译文", direction = TextDirection.HORIZONTAL)),
+                bgColor = Color.TRANSPARENT,
+                fontSize = 8f,
+                autoFit = false,
+                eraser = selection.eraser,
+                eraseContext = EraseRenderContext(source),
+                bubbleMask = selection.bubbleMask
+            )
+            // 纯算法原本会把 (77, 75) 擦成白色；模型失败回退原 overlay 时绝不调用纯算法，原字黑色像素必须保持原样
+            assertEquals("Pure algorithm must NOT run when BubblePop fails", Color.BLACK, out.getPixel(77, 75))
+            assertEquals("Translation must remain visible on model failure", "回退译文", RecordingCanvasFixture.texts.joinToString(""))
+            out.recycle()
+        }
+        source.recycle()
+    }
 }
