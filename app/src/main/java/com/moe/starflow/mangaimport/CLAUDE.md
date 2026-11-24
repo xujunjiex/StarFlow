@@ -15,7 +15,7 @@ Activity 配置重建通过 `ReaderTranslationHub` 保留控制器；真正退�
 - 阅读器结果窗口以同底色单行文字工具栏提供识别明细、PP参数滑块、同帧 OCR 图与“重新分析”，复用 `MangaDebugOverlays` 明细和 `MangaDebugSliders` 参数实现；边界面板已有关闭入口时不再重复添加底部关闭行。明细是当前帧快照，可选择复制；参数写入既有设置，显式重新分析才重跑OCR。气泡边界开关开启时仍可切回同帧OCR调试图；图层切换不重跑分析，回到气泡图层自动退出OCR图。工具子窗口由同一控制器持有，主窗口关闭、换页或切后台时一起撤下。
 
 - 当前 OCR 引擎的开发者调试开关开启时，单页翻译按钮由 `ReaderMangaDebugController` 接管；支持 PP-OCRv5/v6、ML Kit、RT-DETR。自动/增量保持手动，整章翻译入口也转为当前页调试，不写翻译记录、历史或缓存。
-- `manga/debug/MangaPageDebugRunner` 复用原引擎和 PP 合并入口；边界开关仅作用于 PP。阅读器使用 Activity 内可缩放原页窗口与截图共用边界控件，分析恒为源像素 1:1，不引入阅读器倍率。
+- `manga/debug/MangaPageDebugRunner` 复用原引擎和 PP 合并入口；边界开关仅作用于 PP，开启 `Manga_Bubble_Boundary_Debug` 时改走 `runDetForDebug` + `detOnlyOcrResult`（强制 score=1.0f 以免 DET 框被 REC 阈值过滤）跳过逐行 REC 推理并附带各阶段耗时。阅读器使用 Activity 内可缩放原页窗口与截图共用边界控件，分析恒为源像素 1:1，不引入阅读器倍率。
 - Activity 创建并取消调试任务；原图由调试会话持有，OCR 锁登记实际后台执行 Job。关闭、换页、切后台使代次失效，像素/原生任务实际退出后释放源图和锁；显示图先解除 View 引用再回收。人工 UI 和原生引擎结果仍需用户实测。
 
 **书架（`ImportMangaFragment`）**：
@@ -90,7 +90,7 @@ Activity 配置重建通过 `ReaderTranslationHub` 保留控制器；真正退�
   - 每页请求在 `starflow.log` 留两条 `ImageTranslate` 日志（`ctx=reader page=N`）：开始一条、结束一条（`✓/✗/⏹`），失败带 `stage`/服务商 `code`/`http`/耗时；不要在这里再加按页的第三行日志（300 行窗口会被冲干净）。
 - ⚠️ **在阅读器里跳「个性化设置」返回后必须 `recreate()`**：那一批参数（字号/颜色/字距行距/竖排方向/合并开关）是创建时读进缓存并被已渲染的译图固化的，就地刷新既漏项又容易只改一半。现场经 `onSaveInstanceState` 带过去（当前页 / 翻译模式 / 「这次是从设置返回」标记）。⚠️ 恢复模式的判据必须是 `restoredTranslateMode >= 0`（-1 = 不是从设置返回触发的重建）；写成 `!= MODE_MANUAL` 会把 -1 当模式塞进控制器 → **一进阅读器就自动开翻**（踩过，`ReaderMenuSheetTranslateTest` 有源码级守卫）
 - ⚠️ **阅读器面板（`ReaderMenuSheet`）新增任何控件必须做两件事**：① 接 `applyPanelTheme` —— 面板**不随全局主题**，按 `darkPanel`（跟阅读背景）翻转；「标签」进 `labelColor` 组、「值」进 `subColor` 组，**两组都要登记**（漏登记的控件在深色面板下保持布局默认深色字 → 压在同色背景上看不见）；② 字号与同面板邻居一致（说明行 12sp、正文行 14sp），**谨慎挂浅色背景 drawable**（如 `bg_preview_cell`，深色面板下就是一块白底）。文案一律双语（`values/` + `values-zh/`）。回归守卫：`ReaderMenuSheetTranslateTest`（面板底色 vs 文字色亮度差、与 OCR模型行字号相等）
-- **译文字号只有一个来源**：`utils/MangaFontSize.kt`（`PRESET_SIZES` 档位 / 自动开关都在它）。三个入口**都必须调它**：个性化设置页「字体大小」（**最初始的位置**）、悬浮窗菜单「字体大小」、阅读器翻译面板该行。直接写 `Manga_Font_Size`/`Manga_Auto_Font_Size` 的旧写法已收敛（游戏那套是独立的 `utils/CustomFontSize.kt`，两套**不要混用**——游戏是浮层 TextView 的 sp，漫画字号参与排版计算）。服务侧 `watchedKeys` 已含这两个键，改完实时生效
+- **译文字号只有一个来源**：`utils/MangaFontSize.kt`（`PRESET_SIZES` 档位 / 自动开关都在它）。三个入口**都必须调它**：个性化设置页「字体大小」（**最初始的位置**）、悬浮窗菜单「字体大小」、阅读器翻译面板该行。开启「原文擦除」（`Manga_Erase_Enabled`）时，三处入口统一禁用手动固定档位/滑块并展示锁定自动适配提示（保留用户原有偏好，关闭擦除后自动恢复），各业务渲染调用点在启用擦除（`eraser != null` 或流式擦除态）时锁定 `autoFit = true`，以免字号溢出擦除气泡范围（`OverlayRenderer` 底层单测直传参数保持不变）。直接写 `Manga_Font_Size`/`Manga_Auto_Font_Size` 的旧写法已收敛（游戏那套是独立的 `utils/CustomFontSize.kt`，两套**不要混用**——游戏是浮层 TextView 的 sp，漫画字号参与排版计算）。服务侧 `watchedKeys` 已含这两个键，改完实时生效
 - **三种翻译模式**（`ReaderTranslationController`）：`translateMode` = 0 手动 / 1 自动 / 2 增量。**每次进阅读器默认手动**，不持久化。自动与增量**共用同一个串行队列引擎**，只有窗口大小不同（自动 = 1 页；增量 = `[当前页, 当前页+N)`，N=1-10）
 - **队列引擎**：每轮 `delay(debounceMs)`（默认 500ms，面板可调 200-2000ms）→ 重读当前页 → 重算窗口 → 取窗口内第一个 `IDLE` 页 → 串行翻译。**翻页不重启队列**（窗口自动跟上）；正在翻的那页不被打断。⚠️ **跳过 `SUCCESS` 与 `FAILED`，只翻 `IDLE`** —— 不跳失败页会让内容性失败（空白页 OCR 为空）被每轮重挑 → 无限重试
 - 队列与按钮读取 `OcrLock.isRunning` 时同步检查已结束的持有者；原生调用未退出的取消任务保持互斥并显示“正在结束”。获取锁必须登记执行 `Job` 和来源，日志输出实际页号与持有者。

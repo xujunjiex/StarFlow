@@ -10,6 +10,7 @@ import com.moe.starflow.R
 import com.moe.starflow.manga.engine.BubblePopModelFiles
 import com.moe.starflow.manga.render.erase.EraserFactory
 import com.moe.starflow.utils.CustomPreference
+import com.moe.starflow.utils.MangaFontSize
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -126,5 +127,30 @@ class PersonalizationSectionsTest {
         assertEquals(0, restored.requireView().findViewById<TabLayout>(R.id.personalization_tabs).selectedTabPosition)
         assertTrue(restored.findPreference<Preference>("personalization_game_result")!!.isVisible)
         assertFalse(restored.findPreference<Preference>("personalization_floating")!!.isVisible)
+    }
+
+    @Test
+    fun mangaFontSizePreference_locksWithHintWhenEraseEnabledAndRestoresSavedSizeWhenDisabled() {
+        val app = RuntimeEnvironment.getApplication()
+        val sp = CustomPreference.getInstance(app).getSharedPreferences()
+        sp.edit().clear().commit()
+        MangaFontSize.setSize(app, 20f)
+        try {
+            sp.edit().putBoolean(EraserFactory.KEY_ERASE_ENABLED, true).commit()
+            val activity = launch().get()
+            val fragment = screen(activity)
+            val fontPref = fragment.findPreference<Preference>("manga_font_size")!!
+            assertFalse("开启原文擦除后字体大小应置灰禁用", fontPref.isEnabled)
+            assertEquals(app.getString(R.string.manga_font_size_erase_locked_hint), fontPref.summary.toString())
+            assertFalse("不得覆盖用户原本保存的自动/固定偏好", MangaFontSize.isAuto(app))
+            assertEquals(20f, MangaFontSize.size(app), 0.01f)
+
+            sp.edit().putBoolean(EraserFactory.KEY_ERASE_ENABLED, false).commit()
+            fragment.syncMangaEraseState()
+            assertTrue("关闭原文擦除后字体大小应恢复可用", fontPref.isEnabled)
+            assertEquals("20 sp", fontPref.summary.toString())
+        } finally {
+            sp.edit().clear().commit()
+        }
     }
 }

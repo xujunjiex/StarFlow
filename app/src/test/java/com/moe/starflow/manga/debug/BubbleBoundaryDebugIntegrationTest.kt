@@ -450,4 +450,68 @@ class BubbleBoundaryDebugIntegrationTest {
             source.recycle()
         }
     }
+
+    @Test fun detOnlyOcrResult_survivesOcrConversionAndPreservesOriginalGeometry() {
+        val box1 = floatArrayOf(40f, 30f, 220f, 30f, 220f, 60f, 40f, 60f)
+        val box2 = floatArrayOf(45f, 68f, 215f, 68f, 215f, 98f, 45f, 98f)
+        val ocr = BubbleBoundaryDebugOverlay.detOnlyOcrResult(
+            width = 400,
+            height = 300,
+            keptBoxes = listOf(box1, box2),
+            detElapsedSec = 0.05f
+        )
+        assertEquals(listOf(1.0f, 1.0f), ocr.scores)
+        assertEquals(listOf("det#1", "det#2"), ocr.texts)
+        assertEquals(2, ocr.originalGeometries.filterNotNull().size)
+
+        val v6Lines = com.moe.starflow.manga.engine.PPOcrV6Engine.ocrResultToTextLines(ocr, 400, 300)
+        val v5Lines = com.moe.starflow.manga.engine.PPOcrV5Engine.ocrResultToTextLines(ocr, 400, 300)
+        assertEquals(2, v6Lines.size)
+        assertEquals(2, v5Lines.size)
+
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val merged = com.moe.starflow.manga.merge.PPOcrPostProcessing.runTextLineMerge(
+            context = context,
+            ocrResult = ocr,
+            bitmapWidth = 400,
+            bitmapHeight = 300,
+            isV6 = true,
+            textDirection = com.moe.starflow.manga.types.TextDirection.VERTICAL_RL
+        )
+        assertEquals(1, merged.size)
+        assertEquals(listOf("det#1", "det#2"), merged[0].texts)
+    }
+
+    @Test fun renderAllAndBoundaryLayers_tintRgbWithoutModifyingOriginalAlpha() {
+        val f = BoundaryFixture().apply { bubble() }
+        val page = f.analyze()
+        val source = Bitmap.createBitmap(f.pixels, f.w, f.h, Bitmap.Config.ARGB_8888)
+        val boundaryRender = BubbleBoundaryDebugOverlay.render(source, page, BoundaryDebugLayer.BOUNDARY) {}
+        val allRender = BubbleBoundaryDebugOverlay.render(source, page, BoundaryDebugLayer.ALL) {}
+        try {
+            var boundaryChanged = 0
+            var allChanged = 0
+            for (y in 0 until f.h) {
+                for (x in 0 until f.w) {
+                    val srcPx = source.getPixel(x, y)
+                    val bPx = boundaryRender.getPixel(x, y)
+                    val aPx = allRender.getPixel(x, y)
+                    if (srcPx != bPx) {
+                        boundaryChanged++
+                        assertEquals(android.graphics.Color.alpha(srcPx), android.graphics.Color.alpha(bPx))
+                    }
+                    if (srcPx != aPx) {
+                        allChanged++
+                        assertEquals(android.graphics.Color.alpha(srcPx), android.graphics.Color.alpha(aPx))
+                    }
+                }
+            }
+            assertTrue("BOUNDARY layer should tint boundary pixels", boundaryChanged > 0)
+            assertTrue("ALL layer should tint at least interior+boundary pixels", allChanged >= boundaryChanged)
+        } finally {
+            boundaryRender.recycle()
+            allRender.recycle()
+            source.recycle()
+        }
+    }
 }

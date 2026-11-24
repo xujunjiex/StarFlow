@@ -620,6 +620,8 @@
     <string name="translating_progress">正在翻译…</string>
     <string name="manga_translate_failed">翻译失败：%s</string>
     <string name="manga_font_size_auto">自动</string>
+    <string name="manga_font_size_erase_locked_summary">自动（擦除已锁定）</string>
+    <string name="manga_font_size_erase_locked_hint">已开启原文擦除，字号自动适配气泡范围</string>
     <string name="stop_service_first">请先关闭翻译服务再修改设置</string>
     <string name="not_applies_to_manga">（不适用于漫画翻译）</string>
     <string name="manga_result_setting_title">翻译结果与排版</string>

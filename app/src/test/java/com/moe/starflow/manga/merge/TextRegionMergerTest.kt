@@ -1,7 +1,9 @@
 package com.moe.starflow.manga.merge
 
 import android.graphics.PointF
+import com.moe.starflow.manga.render.erase.BubbleMaskPage
 import com.moe.starflow.manga.types.QuadBox
+import com.moe.starflow.manga.types.TextDirection
 import com.moe.starflow.manga.types.TextRegion
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -86,14 +88,17 @@ class TextRegionMergerTest {
     }
 
 
-    /** 构造横排 QuadBox（isVertical=false）。 */
-    private fun hRegion(text: String, left: Int, top: Int, right: Int, bottom: Int): TextRegion {
+    /** 构造横排或竖排 QuadBox（支持浮点坐标，方向由 QuadBox 宽高比自动推导）。 */
+    private fun hRegion(text: String, left: Int, top: Int, right: Int, bottom: Int): TextRegion =
+        regionF(text, left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat())
+
+    private fun regionF(text: String, left: Float, top: Float, right: Float, bottom: Float): TextRegion {
         val quad = QuadBox(
             arrayOf(
-                PointF(left.toFloat(), top.toFloat()),
-                PointF(right.toFloat(), top.toFloat()),
-                PointF(right.toFloat(), bottom.toFloat()),
-                PointF(left.toFloat(), bottom.toFloat())
+                PointF(left, top),
+                PointF(right, top),
+                PointF(right, bottom),
+                PointF(left, bottom)
             ),
             text = text
         )
@@ -265,5 +270,116 @@ class TextRegionMergerTest {
         } finally {
             field.setBoolean(TextRegionMerger, oldValue)
         }
+    }
+
+    @Test
+    fun asterixPage9Bubble1_centeredShortLinesNestedInWideMiddleMergeAsOneParagraph() {
+        val regions = listOf(
+            regionF("LET ME DO THE", 90.6f, 29.8f, 277.7f, 64.1f),
+            regionF("TALKING... YOU DON'T KNOW", 72.4f, 56.6f, 383.3f, 86.4f),
+            regionF("THESE GAULS!", 110.2f, 79.0f, 283.7f, 113.3f)
+        )
+        val groups = TextRegionMerger.merge(regions)
+        assertEquals("同一手写气泡三行应合并为 1 组", 1, groups.size)
+        assertEquals(
+            listOf("LET ME DO THE", "TALKING... YOU DON'T KNOW", "THESE GAULS!"),
+            groups[0].texts
+        )
+    }
+
+    @Test
+    fun antiSkipOverBarrier_forbidsTopAndBottomSkippingOverIncompatibleMiddleLine() {
+        val regions = listOf(
+            regionF("top", 100f, 20f, 280f, 50f),
+            regionF("BIG MIDDLE", 70f, 38f, 360f, 118f),
+            regionF("bottom", 105f, 102f, 285f, 132f)
+        )
+        val groups = TextRegionMerger.merge(regions)
+        assertNotMerged(groups, "top", "bottom")
+        assertEquals("不可跳过不兼容中间框强行首尾直连", 3, groups.size)
+    }
+
+    @Test
+    fun asterixPage9Bubble2And3_overlappingHandLetteredLinesStayMerged() {
+        val bubble2 = listOf(
+            regionF("NOW, BE CAREFUL!", 120f, 520f, 320f, 550f),
+            regionF("ONE WORD OUT OF PLACE,", 90f, 544f, 345f, 574f),
+            regionF("AND WE'LL BE FOR", 95f, 567f, 330f, 597f),
+            regionF("IT!", 190f, 593f, 240f, 623f)
+        )
+        val g2 = TextRegionMerger.merge(bubble2)
+        assertEquals("气泡2 四行应合并为 1 组", 1, g2.size)
+        assertEquals(4, g2[0].texts.size)
+
+        val bubble3 = listOf(
+            regionF("TERRIBLY", 380f, 1005f, 500f, 1032f),
+            regionF("SORRY TO DISTURB", 320f, 1028f, 565f, 1055f),
+            regionF("YOU, CHIEF, BUT", 310f, 1052f, 550f, 1080f),
+            regionF("WE'D LIKE TO PICK UP", 355f, 1075f, 605f, 1104f),
+            regionF("A LITTLE BOY", 375f, 1098f, 558f, 1132f),
+            regionF("WHO...", 410f, 1126f, 495f, 1154f)
+        )
+        val g3 = TextRegionMerger.merge(bubble3)
+        assertEquals("气泡3 六行应合并为 1 组", 1, g3.size)
+        assertEquals(
+            listOf(
+                "TERRIBLY",
+                "SORRY TO DISTURB",
+                "YOU, CHIEF, BUT",
+                "WE'D LIKE TO PICK UP",
+                "A LITTLE BOY",
+                "WHO..."
+            ),
+            g3[0].texts
+        )
+    }
+
+    @Test
+    fun verticalTightOvalBubble_mergesWithoutMergingDistantLobe() {
+        val lines = listOf(
+            hRegion("v1", 200, 120, 232, 220),
+            hRegion("v2", 166, 80, 198, 280),
+            hRegion("v3", 130, 105, 162, 265),
+            hRegion("v4", 95, 145, 127, 230)
+        )
+        val groups = TextRegionMerger.merge(lines, verticalDirection = TextDirection.VERTICAL_RL)
+        assertEquals("竖排紧邻椭圆气泡四列应合并为 1 组", 1, groups.size)
+        assertEquals(listOf("v1", "v2", "v3", "v4"), groups[0].texts)
+    }
+
+    @Test
+    fun bubbleMaskAssist_mergesSameBubbleComponentAndSeparatesDistinctComponents() {
+        val regions = listOf(
+            hRegion("lineA", 50, 100, 200, 130),
+            hRegion("lineB", 110, 150, 260, 180)
+        )
+        assertEquals("无气泡掩膜时错位宽间隙行保持分离", 2, TextRegionMerger.merge(regions).size)
+
+        val w = 320
+        val h = 240
+        val sameMaskBytes = ByteArray(w * h)
+        for (y in 90..190) {
+            for (x in 40..270) {
+                sameMaskBytes[y * w + x] = 1
+            }
+        }
+        val mergedWithSame = TextRegionMerger.merge(
+            regions,
+            bubbleMask = BubbleMaskPage(width = w, height = h, mask = sameMaskBytes)
+        )
+        assertEquals("同一 BubblePop 连通气泡内可辅助合并", 1, mergedWithSame.size)
+
+        val splitMaskBytes = ByteArray(w * h)
+        for (y in 90..135) {
+            for (x in 40..270) splitMaskBytes[y * w + x] = 1
+        }
+        for (y in 145..190) {
+            for (x in 40..270) splitMaskBytes[y * w + x] = 1
+        }
+        val separatedByMask = TextRegionMerger.merge(
+            regions,
+            bubbleMask = BubbleMaskPage(width = w, height = h, mask = splitMaskBytes)
+        )
+        assertEquals("不同 BubblePop 连通气泡保持独立", 2, separatedByMask.size)
     }
 }

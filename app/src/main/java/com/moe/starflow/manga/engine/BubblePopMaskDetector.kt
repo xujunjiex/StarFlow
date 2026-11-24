@@ -159,18 +159,35 @@ object BubblePopMaskDetector {
         }
         releaseLocked()
         val env = ortEnv ?: OrtEnvironment.getEnvironment().also { ortEnv = it }
+        val loadStartNs = System.nanoTime()
+        val created = try {
+            createSessionWithOptions(env, modelFile, optimized = true)
+        } catch (optError: Throwable) {
+            LogCollector.w(TAG, "BubblePop 优化会话创建失败，回退 NO_OPT: ${optError.message}")
+            createSessionWithOptions(env, modelFile, optimized = false)
+        }
+        session = created
+        loadedFileStamp = stamp
+        val loadMs = (System.nanoTime() - loadStartNs) / 1_000_000L
+        LogCollector.d(TAG, "BubblePop 模型已加载: ${modelFile.absolutePath} (${modelFile.length()} bytes, ${loadMs}ms)")
+        return created
+    }
+
+    private fun createSessionWithOptions(
+        env: OrtEnvironment,
+        modelFile: File,
+        optimized: Boolean
+    ): OrtSession {
         val options = OrtSession.SessionOptions().apply {
-            setMemoryPatternOptimization(false)
-            setCPUArenaAllocator(false)
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT)
+            setMemoryPatternOptimization(optimized)
+            setCPUArenaAllocator(optimized)
+            setOptimizationLevel(
+                if (optimized) OrtSession.SessionOptions.OptLevel.ALL_OPT
+                else OrtSession.SessionOptions.OptLevel.NO_OPT
+            )
+            setIntraOpNumThreads(4)
         }
-        return options.use {
-            env.createSession(modelFile.absolutePath, it).also { created ->
-                session = created
-                loadedFileStamp = stamp
-                LogCollector.d(TAG, "BubblePop 模型已加载: ${modelFile.absolutePath} (${modelFile.length()} bytes)")
-            }
-        }
+        return options.use { env.createSession(modelFile.absolutePath, it) }
     }
 
     private fun inferMaskLocked(
@@ -181,6 +198,7 @@ object BubblePopMaskDetector {
         stamp: Long,
         check: () -> Unit
     ): BubbleMaskPage {
+        val totalStartNs = System.nanoTime()
         val scale = min(INPUT_WIDTH.toFloat() / origW, INPUT_HEIGHT.toFloat() / origH)
         val rw = max(1, (origW * scale).roundToInt()).coerceAtMost(INPUT_WIDTH)
         val rh = max(1, (origH * scale).roundToInt()).coerceAtMost(INPUT_HEIGHT)
@@ -208,39 +226,40 @@ object BubblePopMaskDetector {
             .allocateDirect(totalInput * 2)
             .order(ByteOrder.nativeOrder())
         val inputBuffer = rawByteBuffer.asShortBuffer()
+        val whiteRow = ShortArray(INPUT_WIDTH) { whiteHalf }
+        val rowShorts = ShortArray(INPUT_WIDTH)
 
         for (y in 0 until INPUT_HEIGHT) {
             if (y % 64 == 0) check()
-            val rowOffset = y * INPUT_WIDTH
             if (y < py || y >= py + rh) {
-                for (x in 0 until INPUT_WIDTH) {
-                    inputBuffer.put(rowOffset + x, whiteHalf)
-                }
+                inputBuffer.put(whiteRow)
             } else {
+                java.util.Arrays.fill(rowShorts, 0, px, whiteHalf)
                 val srcRow = (y - py) * rw
-                for (x in 0 until px) {
-                    inputBuffer.put(rowOffset + x, whiteHalf)
-                }
                 for (x in 0 until rw) {
                     val c = resizedPixels[srcRow + x]
                     val r = (c ushr 16) and 0xFF
                     val g = (c ushr 8) and 0xFF
                     val b = c and 0xFF
                     val gray = ((77 * r + 150 * g + 29 * b + 128) ushr 8).coerceIn(0, 255)
-                    inputBuffer.put(rowOffset + px + x, grayHalfLut[gray])
+                    rowShorts[px + x] = grayHalfLut[gray]
                 }
-                for (x in (px + rw) until INPUT_WIDTH) {
-                    inputBuffer.put(rowOffset + x, whiteHalf)
+                if (px + rw < INPUT_WIDTH) {
+                    java.util.Arrays.fill(rowShorts, px + rw, INPUT_WIDTH, whiteHalf)
                 }
+                inputBuffer.put(rowShorts)
             }
         }
         rawByteBuffer.position(0)
         rawByteBuffer.limit(totalInput * 2)
+        val preMs = (System.nanoTime() - totalStartNs) / 1_000_000L
         check()
 
         val env = ortEnv ?: OrtEnvironment.getEnvironment().also { ortEnv = it }
         val probCrop = FloatArray(rw * rh)
         val boundaryProbCrop = FloatArray(rw * rh)
+        val ortStartNs = System.nanoTime()
+        var ortMs = 0L
         OnnxTensor.createTensor(
             env,
             rawByteBuffer,
@@ -248,26 +267,36 @@ object BubblePopMaskDetector {
             OnnxJavaType.FLOAT16
         ).use { inputTensor: OnnxTensor ->
             OcrExecution.run(activeSession, mapOf("image" to inputTensor)).use { result ->
+                ortMs = (System.nanoTime() - ortStartNs) / 1_000_000L
                 check()
                 val outputTensor = result[0] as OnnxTensor
                 val outBuf = outputTensor.shortBuffer
+                val rowOutShorts = ShortArray(rw * OUTPUT_CHANNELS)
                 for (y in 0 until rh) {
                     if (y % 64 == 0) check()
                     val modelY = py + y
                     val dstRow = y * rw
+                    outBuf.position((modelY * INPUT_WIDTH + px) * OUTPUT_CHANNELS)
+                    outBuf.get(rowOutShorts)
                     for (x in 0 until rw) {
-                        val modelX = px + x
-                        val baseIdx = (modelY * INPUT_WIDTH + modelX) * OUTPUT_CHANNELS
-                        probCrop[dstRow + x] = halfLogitToProb(outBuf.get(baseIdx))
-                        boundaryProbCrop[dstRow + x] = halfLogitToProb(outBuf.get(baseIdx + 1))
+                        val baseIdx = x * OUTPUT_CHANNELS
+                        probCrop[dstRow + x] = halfLogitToProb(rowOutShorts[baseIdx])
+                        boundaryProbCrop[dstRow + x] = halfLogitToProb(rowOutShorts[baseIdx + 1])
                     }
                 }
             }
         }
         check()
 
+        val postStartNs = System.nanoTime()
         val maskBytes = resizeProbabilityToMask(probCrop, rw, rh, origW, origH, check, MASK_THRESHOLD)
         val boundaryBytes = resizeProbabilityToMask(boundaryProbCrop, rw, rh, origW, origH, check, BOUNDARY_THRESHOLD)
+        val postMs = (System.nanoTime() - postStartNs) / 1_000_000L
+        val totalMs = (System.nanoTime() - totalStartNs) / 1_000_000L
+        LogCollector.d(
+            TAG,
+            "BubblePop 推理完成 (${origW}x${origH} -> ${rw}x${rh}): pre=${preMs}ms ort=${ortMs}ms post=${postMs}ms total=${totalMs}ms"
+        )
         return BubbleMaskPage(
             width = origW,
             height = origH,

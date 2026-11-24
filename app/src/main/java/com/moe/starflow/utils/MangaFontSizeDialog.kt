@@ -9,10 +9,12 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.ArrayAdapter
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import com.moe.starflow.R
+import com.moe.starflow.manga.render.erase.EraserFactory
 
 /**
  * 漫画「字体大小」选择弹窗 —— **三个入口共用的唯一实现**。
@@ -42,17 +44,24 @@ object MangaFontSizeDialog {
         val textColor = if (dark) 0xFFE2E2E4.toInt() else 0xFF333333.toInt()
         val accent = 0xFF55AEEA.toInt()
 
+        val eraseLocked = EraserFactory.isEraseEnabled(
+            CustomPreference.getInstance(context).getSharedPreferences()
+        )
         val labels = arrayOf(context.getString(R.string.manga_font_size_auto)) +
             MangaFontSize.PRESET_SIZES.map { "$it sp" }
-        val checked = if (MangaFontSize.isAuto(context)) 0 else MangaFontSize.presetIndexOf(context) + 1
+        val checked = if (eraseLocked || MangaFontSize.isAuto(context)) 0 else MangaFontSize.presetIndexOf(context) + 1
 
         val list = ListView(context).apply {
             adapter = object : ArrayAdapter<String>(
                 context, android.R.layout.simple_list_item_1, labels
             ) {
+                override fun areAllItemsEnabled(): Boolean = !eraseLocked
+                override fun isEnabled(position: Int): Boolean = !eraseLocked || position == 0
                 override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                     val v = convertView ?: LayoutInflater.from(context)
                         .inflate(android.R.layout.simple_list_item_1, parent, false)
+                    val itemDisabled = eraseLocked && position > 0
+                    v.alpha = if (itemDisabled) 0.4f else 1f
                     v.findViewById<TextView>(android.R.id.text1).apply {
                         text = labels[position]
                         setTextColor(if (position == checked) accent else textColor)
@@ -68,11 +77,29 @@ object MangaFontSizeDialog {
             (context.resources.displayMetrics.heightPixels * 0.5f).toInt(),
             dp(MAX_LIST_HEIGHT_DP)
         )
-        val container = FrameLayout(context).apply {
+        val listFrame = FrameLayout(context).apply {
             addView(list, FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 minOf(dp(ITEM_HEIGHT_DP) * labels.size, maxListHeight)
             ))
+        }
+        val container: View = if (eraseLocked) {
+            LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(TextView(context).apply {
+                    text = context.getString(R.string.manga_font_size_erase_locked_hint)
+                    setTextColor(if (dark) 0xFF9A9A9F.toInt() else 0xFF666666.toInt())
+                    textSize = 12f
+                    setPadding(dp(16), dp(4), dp(16), dp(8))
+                    gravity = Gravity.CENTER_HORIZONTAL
+                })
+                addView(listFrame, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ))
+            }
+        } else {
+            listFrame
         }
 
         val dialog = AlertDialog.Builder(context)
@@ -88,6 +115,10 @@ object MangaFontSizeDialog {
             .create()
 
         list.setOnItemClickListener { _, _, position, _ ->
+            if (eraseLocked) {
+                dialog.dismiss()
+                return@setOnItemClickListener
+            }
             if (position == 0) MangaFontSize.setAuto(context, true)
             else MangaFontSize.setSize(context, MangaFontSize.PRESET_SIZES[position - 1].toFloat())
             onPicked()

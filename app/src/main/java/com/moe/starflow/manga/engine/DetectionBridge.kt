@@ -1078,13 +1078,27 @@ object DetectionBridge {
             }
 
             // 识别后合并（对齐参考项目 merge_bboxes_text_region）
-            TextRegionMerger.refreshParams(context)
             // 竖排书写流向遵循用户配置（Manga_Text_Direction）；解析统一走 VerticalFlow
             val textDirection = VerticalFlow
                 .fromPref(com.moe.starflow.utils.CustomPreference.getInstance(context).getString("Manga_Text_Direction", "0"))
                 .toTextDirection()
-            val allMerged = TextRegionMerger.merge(textLines.map { TextRegion(quad = QuadBox(it.quadPoints), text = it.text, score = it.score,
-                sourceMemberId = it.originalGeometry?.memberIds?.singleOrNull()) }, verticalDirection = textDirection,source=bitmap)
+            val allMerged = withContext(Dispatchers.Default) {
+                TextRegionMerger.refreshParams(context)
+                val bubbleMask = PPOcrPostProcessing.resolveBubbleMaskForMerge(context, bitmap)
+                TextRegionMerger.merge(
+                    textLines.map {
+                        TextRegion(
+                            quad = QuadBox(it.quadPoints),
+                            text = it.text,
+                            score = it.score,
+                            sourceMemberId = it.originalGeometry?.memberIds?.singleOrNull()
+                        )
+                    },
+                    verticalDirection = textDirection,
+                    source = bitmap,
+                    bubbleMask = bubbleMask
+                )
+            }
             // 合并后内容过滤：丢弃空白、单字符、纯符号、短数字
             val mergedRegions = allMerged.filter { region ->
                 val text = region.texts.joinToString("").trim()
@@ -1205,13 +1219,27 @@ object DetectionBridge {
             }
 
             // 识别后合并（对齐参考项目 merge_bboxes_text_region）
-            TextRegionMerger.refreshParams(context)
             // 竖排书写流向遵循用户配置（Manga_Text_Direction）；解析统一走 VerticalFlow
             val textDirection = VerticalFlow
                 .fromPref(com.moe.starflow.utils.CustomPreference.getInstance(context).getString("Manga_Text_Direction", "0"))
                 .toTextDirection()
-            val allMerged = TextRegionMerger.merge(textLines.map { TextRegion(quad = QuadBox(it.quadPoints), text = it.text, score = it.score,
-                sourceMemberId = it.originalGeometry?.memberIds?.singleOrNull()) }, verticalDirection = textDirection,source=bitmap)
+            val allMerged = withContext(Dispatchers.Default) {
+                TextRegionMerger.refreshParams(context)
+                val bubbleMask = PPOcrPostProcessing.resolveBubbleMaskForMerge(context, bitmap)
+                TextRegionMerger.merge(
+                    textLines.map {
+                        TextRegion(
+                            quad = QuadBox(it.quadPoints),
+                            text = it.text,
+                            score = it.score,
+                            sourceMemberId = it.originalGeometry?.memberIds?.singleOrNull()
+                        )
+                    },
+                    verticalDirection = textDirection,
+                    source = bitmap,
+                    bubbleMask = bubbleMask
+                )
+            }
             // 合并后内容过滤：丢弃空白、单字符、纯符号、短数字
             val mergedRegions = allMerged.filter { region ->
                 val text = region.texts.joinToString("").trim()

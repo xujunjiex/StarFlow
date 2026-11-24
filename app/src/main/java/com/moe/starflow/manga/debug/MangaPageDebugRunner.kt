@@ -51,10 +51,28 @@ internal object MangaPageDebugRunner {
             else -> Unit
         }
         val v6 = engine == DetEngine.PP_OCR_V6
+        val bubbleDebug = prefs.getBoolean(BubbleBoundaryDebugOverlay.KEY_ENABLED, false)
         val filter = PpRegionSizeFilter.read(prefs)
         lateinit var v6Det: PPOcrV6Engine.DebugDetResult
         lateinit var v5Det: PPOcrV5Engine.DebugDetResult
-        val ocr = if (v6) {
+        val detStartNs = System.nanoTime()
+        val ocr = if (bubbleDebug) {
+            if (v6) {
+                PPOcrV6Engine.initialize(context)
+                v6Det = PPOcrV6Engine.runDetForDebug(context, source, mangaSizeFilter = filter)
+                val detSec = (System.nanoTime() - detStartNs) / 1_000_000_000f
+                BubbleBoundaryDebugOverlay.detOnlyOcrResult(
+                    source.width, source.height, v6Det.keptBoxes, v6Det.sourceMembers, detSec
+                )
+            } else {
+                PPOcrV5Engine.initialize(context)
+                v5Det = PPOcrV5Engine.runDetForDebug(context, source, mangaSizeFilter = filter)
+                val detSec = (System.nanoTime() - detStartNs) / 1_000_000_000f
+                BubbleBoundaryDebugOverlay.detOnlyOcrResult(
+                    source.width, source.height, v5Det.keptBoxes, v5Det.sourceMembers, detSec
+                )
+            }
+        } else if (v6) {
             PPOcrV6Engine.initialize(context)
             PPOcrV6Engine.runOCR(context,source,useDet=true,mangaSizeFilter=filter,onDetection={ v6Det=it })
         } else {
@@ -63,14 +81,26 @@ internal object MangaPageDebugRunner {
                 ?: error(context.getString(com.moe.starflow.R.string.toast_lang_unsupported_v5,lang))
             PPOcrV5Engine.runOCR(context,source,recLang,useDet=true,mangaSizeFilter=filter,onDetection={ v5Det=it })
         }
+        val detMs = (System.nanoTime() - detStartNs) / 1_000_000L
         check()
         val direction = VerticalFlow.fromPref(prefs.getString("Manga_Text_Direction","0")).toTextDirection()
-        val (merged, groupDiscarded) = PPOcrPostProcessing.filterMergedRegions(PPOcrPostProcessing.runTextLineMerge(context,ocr,source.width,source.height,
-            isV6=v6,textDirection=direction,source=source))
-        val actualModels = if(v6) PPOcrV6Engine.loadedDetModel to PPOcrV6Engine.loadedRecModel
-            else "det_v5.onnx · mobile · downloaded" to "rec_${PPOcrV5Engine.resolveRecLang(context,lang).first?.let { if(it==PPOcrV5Engine.RecLang.JA) "zh" else it.code }}.onnx · downloaded"
+        val mergeStartNs = System.nanoTime()
+        val rawMerged = PPOcrPostProcessing.runTextLineMerge(context, ocr, source.width, source.height,
+            isV6 = v6, textDirection = direction, source = source)
+        val mergeMs = (System.nanoTime() - mergeStartNs) / 1_000_000L
+        val (merged, groupDiscarded) = if (bubbleDebug) {
+            rawMerged to emptyList()
+        } else {
+            PPOcrPostProcessing.filterMergedRegions(rawMerged)
+        }
+        val actualModels = when {
+            bubbleDebug && v6 -> PPOcrV6Engine.loadedDetModel to "已跳过 REC（气泡边界调试）"
+            bubbleDebug -> "det_v5.onnx · mobile · downloaded" to "已跳过 REC（气泡边界调试）"
+            v6 -> PPOcrV6Engine.loadedDetModel to PPOcrV6Engine.loadedRecModel
+            else -> "det_v5.onnx · mobile · downloaded" to "rec_${PPOcrV5Engine.resolveRecLang(context,lang).first?.let { if(it==PPOcrV5Engine.RecLang.JA) "zh" else it.code }}.onnx · downloaded"
+        }
         val detSize=if(v6) PPOcrV6Engine.lastDetSize else PPOcrV5Engine.lastDetSize
-        val recCount=if(v6) PPOcrV6Engine.lastRecInputCount else PPOcrV5Engine.lastRecInputCount
+        val recCount=if(bubbleDebug) 0 else if(v6) PPOcrV6Engine.lastRecInputCount else PPOcrV5Engine.lastRecInputCount
         // Native inference has exited. Boundary/glyph analysis must not block the next OCR page.
         afterOcr()
         // Reuse the production roster/IDs; weak debug proposals never become OCR members.
@@ -79,7 +109,7 @@ internal object MangaPageDebugRunner {
             TranslatedBubble(group.rect,group.texts.joinToString(""),"debug",Color.WHITE,group.fontSize,group.direction,
                 originalGeometry=geometry?.let { group.originalGeometryFrom(it) })
         }
-        val boundaryAnalysis = if (prefs.getBoolean(BubbleBoundaryDebugOverlay.KEY_ENABLED,false)) {
+        val boundaryAnalysis = if (bubbleDebug) {
             BubbleBoundaryDebugOverlay.analyzePageForDebug(
                 context = context,
                 source = source,
@@ -106,7 +136,10 @@ internal object MangaPageDebugRunner {
         }
         val plan = boundaryAnalysis?.erasePlan
         val boundaryStatus = boundaryAnalysis?.let { "${it.methodLabel} (${it.statusLabel})" } ?: "off"
-        val diagnostics = PpPageDiagnostics.lines(if(v6) "PP-OCRv6" else "PP-OCRv5",actualModels.first,actualModels.second,
+        val timingLine = if (boundaryAnalysis != null) {
+            listOf("调试耗时: DET=${detMs}ms | 合并=${mergeMs}ms | 气泡检测=${boundaryAnalysis.bubbleMs}ms | 规划=${boundaryAnalysis.planMs}ms (已跳过REC)")
+        } else emptyList()
+        val diagnostics = timingLine + PpPageDiagnostics.lines(if(v6) "PP-OCRv6" else "PP-OCRv5",actualModels.first,actualModels.second,
             detSize,
             if(v6) v6Det.keptBoxes.size else v5Det.keptBoxes.size,discarded.first.size,ocr,groupDiscarded.size,merged.size,page,
             recCount, eraseSummary = boundaryAnalysis?.eraseConfigSummary ?: eraseConfigLine, boundaryStatus = boundaryStatus)

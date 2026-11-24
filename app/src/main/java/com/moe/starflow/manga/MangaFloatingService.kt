@@ -2509,126 +2509,178 @@ class MangaFloatingService : LifecycleService() {
                         showMLKitDebugView(bitmap, mlKitResult)
                     }
                     DetEngine.PP_OCR_V6 -> {
-                        LogCollector.d(TAG, "PP-OCRv6 Debug Mode: 开始检测+识别")
                         val sizeFilter = PpRegionSizeFilter.read(prefs.getSharedPreferences())
+                        val bubbleDebug = prefs.getBoolean(BubbleBoundaryDebugOverlay.KEY_ENABLED, false)
                         engineManager.initPPOcrV6IfNeeded()
-                        lateinit var debugDet: PPOcrV6Engine.DebugDetResult
-                        val ocrResult = withContext(Dispatchers.IO) {
-                            PPOcrV6Engine.runOCR(this@MangaFloatingService, bitmap, useDet = true,
-                                mangaSizeFilter = sizeFilter, onDetection = { debugDet = it })
-                        }
-                        val recDisc = ocrResult.recDebug
-                        val scoreDisc = recDisc?.discardedReasons?.count { it == "score" } ?: 0
-                        val contentDisc = recDisc?.discardedReasons?.count { it != "score" } ?: 0
-                        LogCollector.d(TAG, "PP-OCRv6 Debug: det=${ocrResult.boxes.size}, rec=${ocrResult.texts.size}, det丢弃=${debugDet.discardedBoxes.size}, 识别丢弃=$scoreDisc, 内容丢弃=$contentDisc")
-                        val allMerged = try {
-                            TextRegionMerger.enableDebugLogging(true)  // 合并判定详细日志（debug 模式）
-                            PPOcrPostProcessing.runTextLineMerge(this, ocrResult, bitmap.width, bitmap.height, isV6 = true, textDirection = config.textDirection,source=bitmap)
-                        } finally {
-                            TextRegionMerger.enableDebugLogging(false)
-                        }
-                        val (mergedRegions, contentDiscarded) = PPOcrPostProcessing.filterMergedRegions(allMerged)
-                        LogCollector.d(TAG, "PP-OCRv6 Debug: merged=${allMerged.size}, 内容丢弃=${contentDiscarded.size}, 输出=${mergedRegions.size}")
-                        if (prefs.getBoolean(BubbleBoundaryDebugOverlay.KEY_ENABLED, false)) {
+                        if (bubbleDebug) {
+                            LogCollector.d(TAG, "PP-OCRv6 Debug Mode: 气泡边界调试跳过 REC，仅运行 DET")
+                            val debugDet = withContext(Dispatchers.IO) {
+                                PPOcrV6Engine.runDetForDebug(this@MangaFloatingService, bitmap, mangaSizeFilter = sizeFilter)
+                            }
+                            val ocrResult = BubbleBoundaryDebugOverlay.detOnlyOcrResult(
+                                width = bitmap.width,
+                                height = bitmap.height,
+                                keptBoxes = debugDet.keptBoxes,
+                                rosterBoxes = debugDet.sourceMembers
+                            )
+                            val mergedRegions = withContext(Dispatchers.Default) {
+                                try {
+                                    TextRegionMerger.enableDebugLogging(true)
+                                    PPOcrPostProcessing.runTextLineMerge(
+                                        this@MangaFloatingService, ocrResult, bitmap.width, bitmap.height,
+                                        isV6 = true, textDirection = config.textDirection, source = bitmap
+                                    )
+                                } finally {
+                                    TextRegionMerger.enableDebugLogging(false)
+                                }
+                            }
                             showBubbleBoundaryDebug(bitmap, mergedRegions, DetEngine.PP_OCR_V6, ocrResult.originalGeometries.firstNotNullOfOrNull { it?.source })
-                        } else showPPOcrV6DebugView(bitmap, ocrResult, mergedRegions, debugDet)
-                    }
-                    DetEngine.PP_OCR_V5 -> {
-                        LogCollector.d(TAG, "PP-OCRv5 Debug Mode: 开始检测+识别")
-                        val sizeFilter = PpRegionSizeFilter.read(prefs.getSharedPreferences())
-                        engineManager.initPPOcrV5IfNeeded()
-                        val (recLang, hint) = PPOcrV5Engine.resolveRecLang(this@MangaFloatingService, config.sourceLang)
-                        if (hint != null) {
-                            showToast(hint, true)
-                        }
-                        // 非默认模型时提示
-                        if (recLang != null && recLang != PPOcrV5Engine.RecLang.ZH && recLang != PPOcrV5Engine.RecLang.JA) {
-                            showToast(getString(R.string.toast_using_dedicated_model, recLang.code), false)
-                        }
-                        if (recLang != null) {
-                            lateinit var debugDet: PPOcrV5Engine.DebugDetResult
+                        } else {
+                            LogCollector.d(TAG, "PP-OCRv6 Debug Mode: 开始检测+识别")
+                            lateinit var debugDet: PPOcrV6Engine.DebugDetResult
                             val ocrResult = withContext(Dispatchers.IO) {
-                                PPOcrV5Engine.runOCR(this@MangaFloatingService, bitmap, recLang, useDet = true,
+                                PPOcrV6Engine.runOCR(this@MangaFloatingService, bitmap, useDet = true,
                                     mangaSizeFilter = sizeFilter, onDetection = { debugDet = it })
                             }
                             val recDisc = ocrResult.recDebug
                             val scoreDisc = recDisc?.discardedReasons?.count { it == "score" } ?: 0
                             val contentDisc = recDisc?.discardedReasons?.count { it != "score" } ?: 0
-                            LogCollector.d(TAG, "PP-OCRv5 Debug Mode: det=${ocrResult.boxes.size}, rec=${ocrResult.texts.size}, det丢弃=${debugDet.discardedBoxes.size}, 识别丢弃=$scoreDisc, 内容丢弃=$contentDisc")
-                            // 原始识别详情
-                            for (i in ocrResult.texts.indices) {
-                                val text = ocrResult.texts[i]
-                                val score = ocrResult.scores.getOrElse(i) { 0f }
-                                val box = ocrResult.boxes.getOrNull(i)
-                                if (box != null && box.size >= 8) {
-                                    val topDx = box[2] - box[0]
-                                    val topDy = box[3] - box[1]
-                                    val leftDx = box[6] - box[0]
-                                    val leftDy = box[7] - box[1]
-                                    val topLen = kotlin.math.sqrt((topDx * topDx + topDy * topDy).toDouble()).toFloat()
-                                    val leftLen = kotlin.math.sqrt((leftDx * leftDx + leftDy * leftDy).toDouble()).toFloat()
-                                    var angle = kotlin.math.atan2(topDy, topDx) * 180f / Math.PI.toFloat()
-                                    if (abs(angle) <= 3f) angle = 0f
-                                    val isVertical = leftLen > topLen * 1.5f
-                                    val fontSize = if (isVertical) topLen else leftLen
-                                    val dirLabel = if (isVertical) "V" else "H"
-                                    val angleStr = if (abs(angle) > 0.5f) "∠${String.format("%.1f°", angle)}" else "∠0°"
-                                    val quadStr = "TL(${box[0].toInt()},${box[1].toInt()}) TR(${box[2].toInt()},${box[3].toInt()}) BR(${box[4].toInt()},${box[5].toInt()}) BL(${box[6].toInt()},${box[7].toInt()})"
-                                    LogCollector.d(TAG, "PP-OCRv5 RAW[$i]: ${String.format("%.2f", score)} $dirLabel fs=${String.format("%.0f", fontSize)} $angleStr $quadStr \"$text\"")
+                            LogCollector.d(TAG, "PP-OCRv6 Debug: det=${ocrResult.boxes.size}, rec=${ocrResult.texts.size}, det丢弃=${debugDet.discardedBoxes.size}, 识别丢弃=$scoreDisc, 内容丢弃=$contentDisc")
+                            val allMerged = withContext(Dispatchers.Default) {
+                                try {
+                                    TextRegionMerger.enableDebugLogging(true)  // 合并判定详细日志（debug 模式）
+                                    PPOcrPostProcessing.runTextLineMerge(this@MangaFloatingService, ocrResult, bitmap.width, bitmap.height, isV6 = true, textDirection = config.textDirection, source = bitmap)
+                                } finally {
+                                    TextRegionMerger.enableDebugLogging(false)
                                 }
                             }
-                            // 被丢弃选区详情
-                            for (i in debugDet.discardedBoxes.indices) {
-                                val box = debugDet.discardedBoxes[i]
-                                val score = debugDet.discardedScores.getOrElse(i) { 0f }
-                                val reason = debugDet.discardedReasons.getOrElse(i) { "" }
-                                LogCollector.d(TAG, "PP-OCRv5 DISCARDED[$i]: ${String.format("%.2f", score)} [${box[0].toInt()},${box[1].toInt()}→${box[4].toInt()},${box[5].toInt()}] $reason")
+                            val (mergedRegions, contentDiscarded) = PPOcrPostProcessing.filterMergedRegions(allMerged)
+                            LogCollector.d(TAG, "PP-OCRv6 Debug: merged=${allMerged.size}, 内容丢弃=${contentDiscarded.size}, 输出=${mergedRegions.size}")
+                            showPPOcrV6DebugView(bitmap, ocrResult, mergedRegions, debugDet)
+                        }
+                    }
+                    DetEngine.PP_OCR_V5 -> {
+                        val sizeFilter = PpRegionSizeFilter.read(prefs.getSharedPreferences())
+                        val bubbleDebug = prefs.getBoolean(BubbleBoundaryDebugOverlay.KEY_ENABLED, false)
+                        engineManager.initPPOcrV5IfNeeded()
+                        if (bubbleDebug) {
+                            LogCollector.d(TAG, "PP-OCRv5 Debug Mode: 气泡边界调试跳过 REC，仅运行 DET")
+                            val debugDet = withContext(Dispatchers.IO) {
+                                PPOcrV5Engine.runDetForDebug(this@MangaFloatingService, bitmap, mangaSizeFilter = sizeFilter)
                             }
-                            // 识别/内容丢弃详情
-                            if (recDisc != null) {
-                                for (i in recDisc.discardedBoxes.indices) {
-                                    val box = recDisc.discardedBoxes[i]
-                                    val score = recDisc.discardedScores.getOrElse(i) { 0f }
-                                    val text = recDisc.discardedTexts.getOrElse(i) { "" }
-                                    val reason = recDisc.discardedReasons.getOrElse(i) { "score" }
-                                    val boxStr = "[${box[0].toInt()},${box[1].toInt()}→${box[4].toInt()},${box[5].toInt()}]"
-                                    if (reason == "score") {
-                                        LogCollector.d(TAG, "PP-OCRv5 REC_DISCARD[$i]: ${String.format("%.2f", score)}<thresh $boxStr \"${text.take(20)}\"")
-                                    } else {
-                                        LogCollector.d(TAG, "PP-OCRv5 CONTENT_DISCARD[$i]: $reason $boxStr \"${text.take(20)}\"")
+                            val ocrResult = BubbleBoundaryDebugOverlay.detOnlyOcrResult(
+                                width = bitmap.width,
+                                height = bitmap.height,
+                                keptBoxes = debugDet.keptBoxes,
+                                rosterBoxes = debugDet.sourceMembers
+                            )
+                            val mergedRegions = withContext(Dispatchers.Default) {
+                                try {
+                                    TextRegionMerger.enableDebugLogging(true)
+                                    PPOcrPostProcessing.runTextLineMerge(
+                                        this@MangaFloatingService, ocrResult, bitmap.width, bitmap.height,
+                                        textDirection = config.textDirection, source = bitmap
+                                    )
+                                } finally {
+                                    TextRegionMerger.enableDebugLogging(false)
+                                }
+                            }
+                            showBubbleBoundaryDebug(bitmap, mergedRegions, DetEngine.PP_OCR_V5, ocrResult.originalGeometries.firstNotNullOfOrNull { it?.source })
+                        } else {
+                            LogCollector.d(TAG, "PP-OCRv5 Debug Mode: 开始检测+识别")
+                            val (recLang, hint) = PPOcrV5Engine.resolveRecLang(this@MangaFloatingService, config.sourceLang)
+                            if (hint != null) {
+                                showToast(hint, true)
+                            }
+                            // 非默认模型时提示
+                            if (recLang != null && recLang != PPOcrV5Engine.RecLang.ZH && recLang != PPOcrV5Engine.RecLang.JA) {
+                                showToast(getString(R.string.toast_using_dedicated_model, recLang.code), false)
+                            }
+                            if (recLang != null) {
+                                lateinit var debugDet: PPOcrV5Engine.DebugDetResult
+                                val ocrResult = withContext(Dispatchers.IO) {
+                                    PPOcrV5Engine.runOCR(this@MangaFloatingService, bitmap, recLang, useDet = true,
+                                        mangaSizeFilter = sizeFilter, onDetection = { debugDet = it })
+                                }
+                                val recDisc = ocrResult.recDebug
+                                val scoreDisc = recDisc?.discardedReasons?.count { it == "score" } ?: 0
+                                val contentDisc = recDisc?.discardedReasons?.count { it != "score" } ?: 0
+                                LogCollector.d(TAG, "PP-OCRv5 Debug Mode: det=${ocrResult.boxes.size}, rec=${ocrResult.texts.size}, det丢弃=${debugDet.discardedBoxes.size}, 识别丢弃=$scoreDisc, 内容丢弃=$contentDisc")
+                                // 原始识别详情
+                                for (i in ocrResult.texts.indices) {
+                                    val text = ocrResult.texts[i]
+                                    val score = ocrResult.scores.getOrElse(i) { 0f }
+                                    val box = ocrResult.boxes.getOrNull(i)
+                                    if (box != null && box.size >= 8) {
+                                        val topDx = box[2] - box[0]
+                                        val topDy = box[3] - box[1]
+                                        val leftDx = box[6] - box[0]
+                                        val leftDy = box[7] - box[1]
+                                        val topLen = kotlin.math.sqrt((topDx * topDx + topDy * topDy).toDouble()).toFloat()
+                                        val leftLen = kotlin.math.sqrt((leftDx * leftDx + leftDy * leftDy).toDouble()).toFloat()
+                                        var angle = kotlin.math.atan2(topDy, topDx) * 180f / Math.PI.toFloat()
+                                        if (abs(angle) <= 3f) angle = 0f
+                                        val isVertical = leftLen > topLen * 1.5f
+                                        val fontSize = if (isVertical) topLen else leftLen
+                                        val dirLabel = if (isVertical) "V" else "H"
+                                        val angleStr = if (abs(angle) > 0.5f) "∠${String.format("%.1f°", angle)}" else "∠0°"
+                                        val quadStr = "TL(${box[0].toInt()},${box[1].toInt()}) TR(${box[2].toInt()},${box[3].toInt()}) BR(${box[4].toInt()},${box[5].toInt()}) BL(${box[6].toInt()},${box[7].toInt()})"
+                                        LogCollector.d(TAG, "PP-OCRv5 RAW[$i]: ${String.format("%.2f", score)} $dirLabel fs=${String.format("%.0f", fontSize)} $angleStr $quadStr \"$text\"")
                                     }
                                 }
+                                // 被丢弃选区详情
+                                for (i in debugDet.discardedBoxes.indices) {
+                                    val box = debugDet.discardedBoxes[i]
+                                    val score = debugDet.discardedScores.getOrElse(i) { 0f }
+                                    val reason = debugDet.discardedReasons.getOrElse(i) { "" }
+                                    LogCollector.d(TAG, "PP-OCRv5 DISCARDED[$i]: ${String.format("%.2f", score)} [${box[0].toInt()},${box[1].toInt()}→${box[4].toInt()},${box[5].toInt()}] $reason")
+                                }
+                                // 识别/内容丢弃详情
+                                if (recDisc != null) {
+                                    for (i in recDisc.discardedBoxes.indices) {
+                                        val box = recDisc.discardedBoxes[i]
+                                        val score = recDisc.discardedScores.getOrElse(i) { 0f }
+                                        val text = recDisc.discardedTexts.getOrElse(i) { "" }
+                                        val reason = recDisc.discardedReasons.getOrElse(i) { "score" }
+                                        val boxStr = "[${box[0].toInt()},${box[1].toInt()}→${box[4].toInt()},${box[5].toInt()}]"
+                                        if (reason == "score") {
+                                            LogCollector.d(TAG, "PP-OCRv5 REC_DISCARD[$i]: ${String.format("%.2f", score)}<thresh $boxStr \"${text.take(20)}\"")
+                                        } else {
+                                            LogCollector.d(TAG, "PP-OCRv5 CONTENT_DISCARD[$i]: $reason $boxStr \"${text.take(20)}\"")
+                                        }
+                                    }
+                                }
+                                // 运行 TextLineMerger 合并（debug 模式开详细判定日志）
+                                val allMerged = withContext(Dispatchers.Default) {
+                                    try {
+                                        TextRegionMerger.enableDebugLogging(true)
+                                        PPOcrPostProcessing.runTextLineMerge(this@MangaFloatingService, ocrResult, bitmap.width, bitmap.height, textDirection = config.textDirection, source = bitmap)
+                                    } finally {
+                                        TextRegionMerger.enableDebugLogging(false)
+                                    }
+                                }
+                                // 合并后内容过滤
+                                val (mergedRegions, contentDiscarded) = PPOcrPostProcessing.filterMergedRegions(allMerged)
+                                LogCollector.d(TAG, "PP-OCRv5 Debug Mode: merged=${allMerged.size}, 内容丢弃=${contentDiscarded.size}, 输出=${mergedRegions.size}")
+                                // 合并区域详情
+                                for ((idx, region) in mergedRegions.withIndex()) {
+                                    val dirLabel = if (region.direction == TextDirection.VERTICAL_RL || region.direction == TextDirection.VERTICAL_LR) "竖排" else "横排"
+                                    val r = region.rect
+                                    val merged = region.texts.joinToString("｜")
+                                    val angleStr = if (abs(region.angle) > 0.5f) " ∠${String.format("%.1f°", region.angle)}" else ""
+                                    LogCollector.d(TAG, "PP-OCRv5 MERGED[$idx]: $dirLabel ×${region.texts.size}$angleStr fs=${String.format("%.0f", region.fontSize)} [${r.left},${r.top},${r.right},${r.bottom}] \"$merged\"")
+                                }
+                                // 内容丢弃详情
+                                for ((region, reason) in contentDiscarded) {
+                                    val text = region.texts.joinToString("")
+                                    val r = region.rect
+                                    LogCollector.d(TAG, "PP-OCRv5 CONTENT_DISCARD: $reason [${r.left},${r.top},${r.right},${r.bottom}] \"${text.take(20)}\"")
+                                }
+                                showPPOcrV5DebugView(bitmap, ocrResult, mergedRegions, debugDet)
+                            } else {
+                                LogCollector.w(TAG, "PP-OCRv5 Debug Mode: 不支持的语言 ${config.sourceLang}")
+                                showToast(getString(R.string.toast_lang_unsupported_v5, config.sourceLang), true)
                             }
-                            // 运行 TextLineMerger 合并（debug 模式开详细判定日志）
-                            val allMerged = try {
-                                TextRegionMerger.enableDebugLogging(true)
-                                PPOcrPostProcessing.runTextLineMerge(this, ocrResult, bitmap.width, bitmap.height, textDirection = config.textDirection,source=bitmap)
-                            } finally {
-                                TextRegionMerger.enableDebugLogging(false)
-                            }
-                            // 合并后内容过滤
-                            val (mergedRegions, contentDiscarded) = PPOcrPostProcessing.filterMergedRegions(allMerged)
-                            LogCollector.d(TAG, "PP-OCRv5 Debug Mode: merged=${allMerged.size}, 内容丢弃=${contentDiscarded.size}, 输出=${mergedRegions.size}")
-                            // 合并区域详情
-                            for ((idx, region) in mergedRegions.withIndex()) {
-                                val dirLabel = if (region.direction == TextDirection.VERTICAL_RL || region.direction == TextDirection.VERTICAL_LR) "竖排" else "横排"
-                                val r = region.rect
-                                val merged = region.texts.joinToString("｜")
-                                val angleStr = if (abs(region.angle) > 0.5f) " ∠${String.format("%.1f°", region.angle)}" else ""
-                                LogCollector.d(TAG, "PP-OCRv5 MERGED[$idx]: $dirLabel ×${region.texts.size}$angleStr fs=${String.format("%.0f", region.fontSize)} [${r.left},${r.top},${r.right},${r.bottom}] \"$merged\"")
-                            }
-                            // 内容丢弃详情
-                            for ((region, reason) in contentDiscarded) {
-                                val text = region.texts.joinToString("")
-                                val r = region.rect
-                                LogCollector.d(TAG, "PP-OCRv5 CONTENT_DISCARD: $reason [${r.left},${r.top},${r.right},${r.bottom}] \"${text.take(20)}\"")
-                            }
-                            if (prefs.getBoolean(BubbleBoundaryDebugOverlay.KEY_ENABLED, false)) {
-                                showBubbleBoundaryDebug(bitmap, mergedRegions, DetEngine.PP_OCR_V5, ocrResult.originalGeometries.firstNotNullOfOrNull { it?.source })
-                            } else showPPOcrV5DebugView(bitmap, ocrResult, mergedRegions, debugDet)
-                        } else {
-                            LogCollector.w(TAG, "PP-OCRv5 Debug Mode: 不支持的语言 ${config.sourceLang}")
-                            showToast(getString(R.string.toast_lang_unsupported_v5, config.sourceLang), true)
                         }
                     }
                 }
@@ -2947,7 +2999,7 @@ class MangaFloatingService : LifecycleService() {
                 original = original,
                 regions = newBubbles,
                 fontSize = config.fontSize,
-                autoFit = config.autoFontSize,
+                autoFit = if (com.moe.starflow.manga.render.erase.EraserFactory.isEraseEnabled(prefs.getSharedPreferences())) true else config.autoFontSize,
                 textColor = config.textColor,
                 bgColor = config.bgColor,
                 verticalDirection = config.renderTextDirection,   // RT-DETR 用 RT 渲染方向；PP 用竖排方向
@@ -3033,7 +3085,7 @@ class MangaFloatingService : LifecycleService() {
                 original = original,
                 regions = newBubbles,
                 fontSize = config.fontSize,
-                autoFit = config.autoFontSize,
+                autoFit = if (eraser != null) true else config.autoFontSize,
                 textColor = config.textColor,
                 bgColor = config.bgColor,
                 verticalDirection = config.renderTextDirection,   // RT-DETR 用 RT 渲染方向；PP 用竖排方向
@@ -3657,7 +3709,7 @@ class MangaFloatingService : LifecycleService() {
                         original = original,
                         regions = bubbles,
                         fontSize = config.fontSize,
-                        autoFit = config.autoFontSize,
+                        autoFit = if (eraser != null) true else config.autoFontSize,
                         textColor = config.textColor,
                         bgColor = config.bgColor,
                         useOriginalText = renderOriginal,

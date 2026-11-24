@@ -683,6 +683,8 @@
     <string name="translating_progress">Translating…</string>
     <string name="manga_translate_failed">Translation failed: %s</string>
     <string name="manga_font_size_auto">Auto</string>
+    <string name="manga_font_size_erase_locked_summary">Auto (erasure on)</string>
+    <string name="manga_font_size_erase_locked_hint">Original text erasure is on; font size auto-fits inside bubbles</string>
     <string name="stop_service_first">Please stop the translation service before changing settings</string>
     <string name="not_applies_to_manga">(Not applicable to manga translation)</string>
     <string name="manga_result_setting_title">Translation Result &amp; Layout</string>

@@ -3128,7 +3128,7 @@ class ReaderTranslationController(
             original = base?.bitmap ?: original,
             regions = bubbles,
             fontSize = cfg.fontSize,
-            autoFit = cfg.autoFit,
+            autoFit = if (eraser != null) true else cfg.autoFit,
             textColor = cfg.textColor,
             bgColor = cfg.bgColor,
             useOriginalText = useOriginal,

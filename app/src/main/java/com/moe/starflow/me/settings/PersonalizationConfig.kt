@@ -851,7 +851,16 @@ class PersonalizationConfig : PreferenceFragmentCompat() {
     }
 
     private fun updateMangaFontSizeSummary() {
-        findPreference<Preference>("manga_font_size")?.summary = MangaFontSize.summary(requireContext())
+        val ctx = context ?: return
+        val eraseEnabled = EraserFactory.isEraseEnabled(prefs.getSharedPreferences())
+        findPreference<Preference>("manga_font_size")?.let { pref ->
+            pref.isEnabled = !eraseEnabled
+            pref.summary = if (eraseEnabled) {
+                getString(R.string.manga_font_size_erase_locked_hint)
+            } else {
+                MangaFontSize.summary(ctx)
+            }
+        }
     }
 
     /**
@@ -940,6 +949,8 @@ class PersonalizationConfig : PreferenceFragmentCompat() {
                 pref.isEnabled = showDownloadHint
             }
         }
+
+        updateMangaFontSizeSummary()
     }
 
     /** 「同时显示最近多条翻译」是否开启。 */

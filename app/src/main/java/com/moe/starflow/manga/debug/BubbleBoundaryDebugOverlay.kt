@@ -9,6 +9,8 @@ import android.graphics.Paint
 import com.moe.starflow.manga.engine.BubblePopDetectResult
 import com.moe.starflow.manga.engine.BubblePopMaskDetector
 import com.moe.starflow.manga.render.erase.*
+import com.moe.starflow.manga.types.OcrResult
+import com.moe.starflow.manga.types.OcrSourceGeometry
 import com.moe.starflow.manga.types.TextRegionGroup
 import com.moe.starflow.manga.types.TranslatedBubble
 import java.util.Locale
@@ -22,7 +24,9 @@ internal data class DebugBoundaryAnalysis(
     val usingModel: Boolean,
     val methodLabel: String,
     val statusLabel: String,
-    val eraseConfigSummary: String
+    val eraseConfigSummary: String,
+    val bubbleMs: Long = 0L,
+    val planMs: Long = 0L
 )
 
 internal object BubbleBoundaryDebugOverlay {
@@ -137,6 +141,28 @@ internal object BubbleBoundaryDebugOverlay {
         }
     }
 
+    /** Builds a synthetic DET-only [OcrResult] so boundary debug can skip per-line REC inference. */
+    fun detOnlyOcrResult(
+        width: Int,
+        height: Int,
+        keptBoxes: List<FloatArray>,
+        rosterBoxes: List<FloatArray> = keptBoxes,
+        detElapsedSec: Float = 0f
+    ): OcrResult {
+        // DET scores can be < 0.5f (e.g. V5 default box_thresh=0.3f); force 1.0f so REC gate never drops DET boxes.
+        val scores = List(keptBoxes.size) { 1.0f }
+        val texts = List(keptBoxes.size) { i -> "det#${i + 1}" }
+        val geometries = com.moe.starflow.manga.types.captureOriginalGeometry(width, height, rosterBoxes, keptBoxes)
+        return OcrResult(
+            boxes = keptBoxes,
+            texts = texts,
+            scores = scores,
+            elapseList = listOf(detElapsedSec, 0f, 0f, 0f, detElapsedSec),
+            recDebug = null,
+            originalGeometries = geometries
+        )
+    }
+
     /** 根据设置严格选择 BubblePop 模型或纯算法生成调试气泡边界与擦除计划；模型失败时绝不回退纯算法。 */
     fun analyzePageForDebug(
         context: Context,
@@ -151,6 +177,7 @@ internal object BubbleBoundaryDebugOverlay {
     ): DebugBoundaryAnalysis {
         val configLine = describeEraseConfig(prefs)
         if (EraserFactory.isBubbleMaskModelEnabled(prefs)) {
+            val bubbleStartNs = System.nanoTime()
             return when (val detectResult = BubblePopMaskDetector.detect(context, source, check)) {
                 is BubblePopDetectResult.Success -> {
                     val page = BubblePopBoundaryAdapter.build(
@@ -160,6 +187,8 @@ internal object BubbleBoundaryDebugOverlay {
                         maskPage = detectResult.page,
                         check = check
                     )
+                    val bubbleMs = (System.nanoTime() - bubbleStartNs) / 1_000_000L
+                    val planStartNs = System.nanoTime()
                     val plan = ErasePagePlanner.planFromBoundary(
                         width = source.width,
                         height = source.height,
@@ -168,6 +197,7 @@ internal object BubbleBoundaryDebugOverlay {
                         read = read,
                         check = check
                     )
+                    val planMs = (System.nanoTime() - planStartNs) / 1_000_000L
                     val status = "成功(${detectResult.page.version})"
                     DebugBoundaryAnalysis(
                         page = page,
@@ -175,7 +205,9 @@ internal object BubbleBoundaryDebugOverlay {
                         usingModel = true,
                         methodLabel = METHOD_MODEL,
                         statusLabel = status,
-                        eraseConfigSummary = "$configLine | 状态=$status"
+                        eraseConfigSummary = "$configLine | 状态=$status",
+                        bubbleMs = bubbleMs,
+                        planMs = planMs
                     )
                 }
                 is BubblePopDetectResult.Unavailable -> DebugBoundaryAnalysis(
@@ -184,7 +216,8 @@ internal object BubbleBoundaryDebugOverlay {
                     usingModel = true,
                     methodLabel = METHOD_MODEL,
                     statusLabel = "未下载或不可用（未回退纯算法）",
-                    eraseConfigSummary = "$configLine | 状态=未下载或不可用（未回退纯算法）"
+                    eraseConfigSummary = "$configLine | 状态=未下载或不可用（未回退纯算法）",
+                    bubbleMs = (System.nanoTime() - bubbleStartNs) / 1_000_000L
                 )
                 is BubblePopDetectResult.Empty -> DebugBoundaryAnalysis(
                     page = null,
@@ -192,7 +225,8 @@ internal object BubbleBoundaryDebugOverlay {
                     usingModel = true,
                     methodLabel = METHOD_MODEL,
                     statusLabel = "整页无可用掩膜（未回退纯算法）",
-                    eraseConfigSummary = "$configLine | 状态=整页无可用掩膜（未回退纯算法）"
+                    eraseConfigSummary = "$configLine | 状态=整页无可用掩膜（未回退纯算法）",
+                    bubbleMs = (System.nanoTime() - bubbleStartNs) / 1_000_000L
                 )
                 is BubblePopDetectResult.Failed -> {
                     val reason = detectResult.error.message ?: detectResult.error.javaClass.simpleName
@@ -202,20 +236,27 @@ internal object BubbleBoundaryDebugOverlay {
                         usingModel = true,
                         methodLabel = METHOD_MODEL,
                         statusLabel = "推理失败: $reason（未回退纯算法）",
-                        eraseConfigSummary = "$configLine | 状态=推理失败:$reason（未回退纯算法）"
+                        eraseConfigSummary = "$configLine | 状态=推理失败:$reason（未回退纯算法）",
+                        bubbleMs = (System.nanoTime() - bubbleStartNs) / 1_000_000L
                     )
                 }
             }
         }
+        val bubbleStartNs = System.nanoTime()
         val page = BubbleBoundaryAnalyzer.analyzePage(source.width, source.height, groups, read, check)
+        val bubbleMs = (System.nanoTime() - bubbleStartNs) / 1_000_000L
+        val planStartNs = System.nanoTime()
         val plan = ErasePagePlanner.planFromBoundary(source.width, source.height, regions, page, read, check)
+        val planMs = (System.nanoTime() - planStartNs) / 1_000_000L
         return DebugBoundaryAnalysis(
             page = page,
             erasePlan = plan,
             usingModel = false,
             methodLabel = METHOD_ALGO,
             statusLabel = BoundaryPolicy.VERSION,
-            eraseConfigSummary = "$configLine | 算法版本=${BoundaryPolicy.VERSION}"
+            eraseConfigSummary = "$configLine | 算法版本=${BoundaryPolicy.VERSION}",
+            bubbleMs = bubbleMs,
+            planMs = planMs
         )
     }
 
@@ -231,11 +272,10 @@ internal object BubbleBoundaryDebugOverlay {
     private fun fmt(v: Float) = String.format(Locale.ROOT, "%.2f", v)
     private fun ms(n: Long) = String.format(Locale.ROOT, "%.1f", n / 1_000_000.0)
     private fun tint(p: Int, c: Int, alpha: Int): Int {
-        var out = p and (0xff shl 24)
-        for (shift in intArrayOf(0, 8, 16)) {
-            val value = (((p ushr shift) and 255) * (255 - alpha) + ((c ushr shift) and 255) * alpha) / 255
-            out = out or (value shl shift)
-        }
-        return out
+        val inv = 255 - alpha
+        val r = (((p ushr 16) and 0xFF) * inv + ((c ushr 16) and 0xFF) * alpha) / 255
+        val g = (((p ushr 8) and 0xFF) * inv + ((c ushr 8) and 0xFF) * alpha) / 255
+        val b = ((p and 0xFF) * inv + (c and 0xFF) * alpha) / 255
+        return (p and (0xFF shl 24)) or (r shl 16) or (g shl 8) or b
     }
 }

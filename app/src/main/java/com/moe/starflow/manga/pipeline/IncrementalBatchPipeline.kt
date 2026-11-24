@@ -496,10 +496,16 @@ class IncrementalBatchPipeline(
         }
         // TextRegionMerger 识别后合并
         val mergedInput = PPOcrV5Engine.recResultsToTextLines(recResults, rects, angles, centers, batch.map { it.originalGeometry })
-        TextRegionMerger.refreshParams(host.context)
-        val allMerged = TextRegionMerger.merge(
-            mergedInput.map { it.toTextRegion() }, verticalDirection = config.textDirection, source=source
-        )
+        val allMerged = withContext(Dispatchers.Default) {
+            TextRegionMerger.refreshParams(host.context)
+            val bubbleMask = PPOcrPostProcessing.resolveBubbleMaskForMerge(host.context, source)
+            TextRegionMerger.merge(
+                mergedInput.map { it.toTextRegion() },
+                verticalDirection = config.textDirection,
+                source = source,
+                bubbleMask = bubbleMask
+            )
+        }
         // 合并后内容过滤
         val (mergedRegions, contentDiscarded) = PPOcrPostProcessing.filterMergedRegions(allMerged)
         LogCollector.d(
@@ -537,10 +543,16 @@ class IncrementalBatchPipeline(
             crops.forEach { if (!it.isRecycled) it.recycle() }
         }
         val mergedInput = PPOcrV6Engine.recResultsToTextLines(recResults, rects, angles, centers, batch.map { it.originalGeometry })
-        TextRegionMerger.refreshParams(host.context)
-        val allMerged = TextRegionMerger.merge(
-            mergedInput.map { it.toTextRegion() }, verticalDirection = config.textDirection, source=source
-        )
+        val allMerged = withContext(Dispatchers.Default) {
+            TextRegionMerger.refreshParams(host.context)
+            val bubbleMask = PPOcrPostProcessing.resolveBubbleMaskForMerge(host.context, source)
+            TextRegionMerger.merge(
+                mergedInput.map { it.toTextRegion() },
+                verticalDirection = config.textDirection,
+                source = source,
+                bubbleMask = bubbleMask
+            )
+        }
         val (mergedRegions, contentDiscarded) = PPOcrPostProcessing.filterMergedRegions(allMerged)
         LogCollector.d(
             TAG,

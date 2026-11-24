@@ -913,45 +913,51 @@ object PPOcrV5Engine {
         if (!isInitialized) throw IllegalStateException("PPOcrV5Engine 未初始化")
         refreshParams(context)
 
-        val (input, detH, detW) = preprocessDet(bitmap)
-        val buffer = FloatBuffer.wrap(input)
-        val inputTensor = OnnxTensor.createTensor(
-            ortEnv!!, buffer,
-            longArrayOf(1, 3, detH.toLong(), detW.toLong())
-        )
-        val results = try {
-            OcrExecution.run(detSession!!, mapOf("x" to inputTensor))
-        } finally {
-            inputTensor.close()
-        }
-
-        try {
-            var detOutputTensor: OnnxTensor? = null
-            for (name in detSession!!.outputNames) {
-                val value = results.get(name)
-                if (value.isPresent && value.get() is OnnxTensor) {
-                    detOutputTensor = value.get() as OnnxTensor
-                    break
-                }
-            }
-            val outputData = detOutputTensor!!.floatBuffer.array()
-            val outputShape = detOutputTensor.info.shape
-
-            val predH = outputShape[2].toInt()
-            val predW = outputShape[3].toInt()
-            val pred = outputData
-
-            val debug = postprocessDetDebug(pred, predH, predW, bitmap.height, bitmap.width)
-            val selection = PpRegionSizeFilter.selectPage(debug.keptBoxes, mangaSizeFilter, TAG)
-            return debug.copy(
-                keptBoxes = selection.keptIndices.map { debug.keptBoxes[it] },
-                keptScores = selection.keptIndices.map { debug.keptScores[it] },
-                discardedBoxes = debug.discardedBoxes + selection.discarded.map { debug.keptBoxes[it.index] },
-                discardedScores = debug.discardedScores + selection.discarded.map { debug.keptScores[it.index] },
-                discardedReasons = debug.discardedReasons + selection.discarded.map { selection.reasonText(it) }
+        synchronized(lock) {
+            val (input, detH, detW) = preprocessDet(bitmap)
+            lastDetSize = "${bitmap.width}×${bitmap.height} → ${detW}×${detH}"
+            val buffer = FloatBuffer.wrap(input)
+            val inputTensor = OnnxTensor.createTensor(
+                ortEnv!!, buffer,
+                longArrayOf(1, 3, detH.toLong(), detW.toLong())
             )
-        } finally {
-            results.close()
+            val results = try {
+                OcrExecution.run(detSession!!, mapOf("x" to inputTensor))
+            } finally {
+                inputTensor.close()
+            }
+
+            try {
+                var detOutputTensor: OnnxTensor? = null
+                for (name in detSession!!.outputNames) {
+                    val value = results.get(name)
+                    if (value.isPresent && value.get() is OnnxTensor) {
+                        detOutputTensor = value.get() as OnnxTensor
+                        break
+                    }
+                }
+                val outputData = detOutputTensor!!.floatBuffer.array()
+                val outputShape = detOutputTensor.info.shape
+
+                val predH = outputShape[2].toInt()
+                val predW = outputShape[3].toInt()
+                val pred = outputData
+
+                val debug = postprocessDetDebug(pred, predH, predW, bitmap.height, bitmap.width)
+                val sorted = PPOcrDetGeometry.sortDetCandidates(
+                    debug.keptBoxes, debug.keptScores, PPOcrDetGeometry.verticalScanFlowIsLr
+                )
+                val selection = PpRegionSizeFilter.selectPage(sorted.boxes, mangaSizeFilter, TAG)
+                return debug.copy(
+                    keptBoxes = selection.keptIndices.map { sorted.boxes[it] },
+                    keptScores = selection.keptIndices.map { sorted.scores[it] },
+                    discardedBoxes = debug.discardedBoxes + selection.discarded.map { sorted.boxes[it.index] },
+                    discardedScores = debug.discardedScores + selection.discarded.map { sorted.scores[it.index] },
+                    discardedReasons = debug.discardedReasons + selection.discarded.map { selection.reasonText(it) }
+                )
+            } finally {
+                results.close()
+            }
         }
     }
 
