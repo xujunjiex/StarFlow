@@ -163,6 +163,67 @@ internal object BubblePopBoundaryAdapter {
             if (y + 1 < h) push(i + w)
         }
 
+        // 填实气泡内部因粗黑字造成的封闭空洞：从 ROI 四周边界向外洪泛，未到达且 interior == 0 的区域并入 interior
+        val outside = ByteArray(area)
+        var outHead = 0
+        var outTail = 0
+        fun pushOutside(idx: Int) {
+            if (interior[idx].toInt() == 0 && outside[idx].toInt() == 0) {
+                outside[idx] = 1
+                queue[outTail++] = idx
+            }
+        }
+        for (x in 0 until w) {
+            pushOutside(x)
+            pushOutside((h - 1) * w + x)
+        }
+        for (y in 0 until h) {
+            pushOutside(y * w)
+            pushOutside(y * w + w - 1)
+        }
+        while (outHead < outTail) {
+            if (outHead % 4096 == 0) check()
+            val i = queue[outHead++]
+            val x = i % w
+            val y = i / w
+            if (x > 0) pushOutside(i - 1)
+            if (x + 1 < w) pushOutside(i + 1)
+            if (y > 0) pushOutside(i - w)
+            if (y + 1 < h) pushOutside(i + w)
+        }
+        for (i in 0 until area) {
+            if (i % 4096 == 0) check()
+            if (interior[i].toInt() == 0 && outside[i].toInt() == 0) {
+                interior[i] = 1
+                interiorArea++
+                val x = i % w
+                val y = i / w
+                left = min(left, x)
+                right = max(right, x + 1)
+                top = min(top, y)
+                bottom = max(bottom, y + 1)
+            }
+        }
+
+        val rawBoundary = maskPage.boundary?.let { boundaryMask ->
+            ByteArray(area).also { dst ->
+                for (y in 0 until h) {
+                    if (y % 64 == 0) check()
+                    val pageY = roi.top + y
+                    if (pageY !in 0 until maskPage.height) continue
+                    val srcRow = pageY * maskPage.width
+                    val dstRow = y * w
+                    for (x in 0 until w) {
+                        val pageX = roi.left + x
+                        if (pageX !in 0 until maskPage.width) continue
+                        if (boundaryMask[srcRow + pageX].toInt() != 0) {
+                            dst[dstRow + x] = 1
+                        }
+                    }
+                }
+            }
+        }
+
         val protection = ByteArray(area)
         for (y in 0 until h) {
             if (y % 64 == 0) check()
@@ -175,7 +236,22 @@ internal object BubblePopBoundaryAdapter {
                     interior[i + 1].toInt() == 0 ||
                     interior[i - w].toInt() == 0 ||
                     interior[i + w].toInt() == 0
-                if (isEdge) {
+                val nearEdgeWithModelBoundary = if (rawBoundary != null && rawBoundary[i].toInt() != 0 && !isEdge) {
+                    var near = false
+                    for (yy in max(0, y - 2)..min(h - 1, y + 2)) {
+                        for (xx in max(0, x - 2)..min(w - 1, x + 2)) {
+                            if (xx == 0 || xx == w - 1 || yy == 0 || yy == h - 1 ||
+                                interior[yy * w + xx].toInt() == 0
+                            ) {
+                                near = true
+                                break
+                            }
+                        }
+                        if (near) break
+                    }
+                    near
+                } else false
+                if (isEdge || nearEdgeWithModelBoundary) {
                     protection[i] = 1
                 }
             }

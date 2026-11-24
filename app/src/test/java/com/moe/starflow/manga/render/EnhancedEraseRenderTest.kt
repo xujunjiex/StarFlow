@@ -308,7 +308,7 @@ class EnhancedEraseRenderTest {
         source.recycle()
     }
 
-    @Test fun acceptedErasureUsesConfiguredReadabilityBackgroundWithoutChangingItsAlpha() {
+    @Test fun acceptedErasureForcesTransparentOverlayRegardlessOfTextContrast() {
         val source=image()
         for(eraser in listOf(SolidFillEraser(),OtsuMaskEraser())) {
             resetCanvasRecording()
@@ -316,7 +316,8 @@ class EnhancedEraseRenderTest {
                 textColor=Color.WHITE,bgColor=0xc8000000.toInt(),eraser=eraser,eraseContext=EraseRenderContext(source))
             val log=org.robolectric.shadows.ShadowLog.getLogsForTag("MangaErase").last().msg
             assertTrue(log,log.contains("committed=1") && log.contains("covered=0"))
-            assertCoverAt(80,89,0xc8000000.toInt())
+            assertTrue("Successful erasure must never draw overlay background on top of erased pixels",
+                RecordingCanvasFixture.backgrounds.isEmpty())
             assertTrue(RecordingCanvasFixture.textPaints.all { it.color==Color.WHITE })
             result.recycle()
         }
@@ -431,11 +432,12 @@ class EnhancedEraseRenderTest {
         source.recycle()
     }
 
-    @Test fun actualBaseMappingChangesOnlyScaledTextMaskAndNeverOutline() {
+    @Test fun actualBaseMappingChangesOnlyScaledWriteMaskAndNeverOutline() {
         val source=image();val entry=ErasePagePlanner.plan(180,180,listOf(bubble()),{ roi ->
             IntArray(roi.area).also { source.getPixels(it,0,roi.width,roi.left,roi.top,roi.width,roi.height) }
         }).entries.single()
         assertTrue(entry.reason.toString(),entry.accepted)
+        val writeMask=ErasePagePlanner.writeMask(entry,EraserFactory.MODE_SOLID)!!
         val target=Bitmap.createScaledBitmap(source,360,360,false).copy(Bitmap.Config.ARGB_8888,true)
         val before=pixels(target)
         val patch=EraseTargetMapping.prepare(entry,target,180,180,EraserFactory.MODE_SOLID)!!
@@ -445,7 +447,7 @@ class EnhancedEraseRenderTest {
         for(i in after.indices) if(before[i]!=after[i]) {
             val x=(i%360)/2-entry.roi!!.left;val y=(i/360)/2-entry.roi.top
             assertTrue(x in 0 until entry.roi.width && y in 0 until entry.roi.height)
-            assertEquals(1,entry.textMask!![y*entry.roi.width+x].toInt())
+            assertEquals(1,writeMask[y*entry.roi.width+x].toInt())
             assertEquals(0,entry.protection!![y*entry.roi.width+x].toInt())
         }
     }
@@ -535,10 +537,72 @@ class EnhancedEraseRenderTest {
             assertEquals(Color.WHITE,result.getPixel(80,90))
             assertEquals("OK",RecordingCanvasFixture.texts.joinToString(""))
             assertTrue(RecordingCanvasFixture.textPaints.all { it.color==Color.WHITE })
-            assertCoverAt(80,89,bg)
+            assertTrue("Erased bubbles stay transparent without drawing bg overlay",
+                RecordingCanvasFixture.backgrounds.isEmpty())
             result.recycle()
         }
         assertArrayEquals(before,pixels(source));source.recycle()
+    }
+
+    @Test fun mixedPrecomputedAndRejectedGroupsNeverStackOverlayOnErasedGroup() {
+        val tile=image()
+        val source=Bitmap.createBitmap(360,180,Bitmap.Config.ARGB_8888)
+        for(y in 0 until 180)for(x in 0 until 360)source.setPixel(x,y,tile.getPixel(x%180,y))
+        for(y in 45..55)for(x in 295..302)source.setPixel(x,y,Color.BLACK)
+        for(y in 0 until 180)for(x in 336 until 360)source.setPixel(x,y,Color.WHITE)
+        tile.recycle()
+        val geo=OcrSourceGeometry.fromBoxes(360,180,listOf(
+            floatArrayOf(67f,63f,110f,63f,110f,115f,67f,115f),
+            floatArrayOf(247f,63f,290f,63f,290f,115f,247f,115f)))
+        val regions=listOf(
+            bubble().copy(translatedText="A",direction=TextDirection.HORIZONTAL,originalGeometry=geo.group(0,listOf(0))),
+            bubble().copy(rect=Rect(247,63,290,115),translatedText="OK",direction=TextDirection.HORIZONTAL,originalGeometry=geo.group(1,listOf(1)))
+        )
+        val plan=ErasePagePlanner.plan(360,180,regions,{ roi ->
+            IntArray(roi.area).also { source.getPixels(it,0,roi.width,roi.left,roi.top,roi.width,roi.height) }
+        })
+        assertTrue(plan.entries[0].accepted)
+        assertFalse(plan.entries[1].accepted)
+        val snapshot=PersistedEraseSnapshot(
+            payloadHash="p",
+            pixelHash="px",
+            sourceWidth=360,
+            sourceHeight=180,
+            eraseMode=EraserFactory.MODE_MASK,
+            bubbleModel=false,
+            entries=listOf(
+                PersistedEraseEntry(
+                    regionIndex=0,
+                    reason=EraseRefusal.ACCEPTED,
+                    roi=plan.entries[0].roi,
+                    backgroundColor=Color.WHITE,
+                    interior=plan.entries[0].interior,
+                    textMask=plan.entries[0].textMask,
+                    filledTextColors=IntArray(plan.entries[0].textMask!!.count { it.toInt()!=0 }) { Color.WHITE }
+                ),
+                PersistedEraseEntry(regionIndex=1,reason=EraseRefusal.BOUNDARY_REJECTED)
+            )
+        )
+        resetCanvasRecording()
+        val overlayBg=Color.argb(200,40,90,180)
+        val out=OverlayRenderer.renderOverlay(
+            original=source,
+            regions=regions,
+            mergeOverlap=false,
+            textColor=Color.WHITE,
+            bgColor=overlayBg,
+            fontSize=8f,
+            autoFit=false,
+            eraser=OtsuMaskEraser(),
+            eraseContext=EraseRenderContext(source,precomputedPlan=snapshot.toErasePagePlan())
+        )
+        assertEquals(Color.WHITE,out.getPixel(77,75))
+        assertTrue("Erased group must remain transparent even when textColor=WHITE on WHITE",
+            RecordingCanvasFixture.backgrounds.none { it.covers(80,89) })
+        // Refused group covers union of OCR member box and translation layout box
+        assertCoverAt(257,70,overlayBg)
+        assertCoverAt(257,103,overlayBg)
+        out.recycle();source.recycle()
     }
 
     @Test fun sameOriginalMembersAndOverlappingWriteMasksRemainAtomic() {

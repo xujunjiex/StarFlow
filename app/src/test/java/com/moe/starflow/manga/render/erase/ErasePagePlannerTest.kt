@@ -71,14 +71,16 @@ class ErasePagePlannerTest {
         assertFalse(plan(f,listOf(r.copy(originalGeometry=bad.group(0,listOf(0))))).entries.single().accepted)
     }
 
-    @Test fun isolatedLowContrastCompressionPixelIsPreservedOutsideTextMask() {
+    @Test fun isolatedLowContrastCompressionPixelIsPreservedOutsideFineMaskButFlattenedInSolidMode() {
         val f=BoundaryFixture();f.bubble();f.box(92,75,128,115,-16777216)
         f.pixels[55*f.w+70]=0xffeeeeee.toInt()
         val entry=plan(f).entries.single()
         assertTrue(entry.reason.toString(),entry.accepted)
         val i=(55-entry.roi!!.top)*entry.roi.width+70-entry.roi.left
         assertEquals(0,entry.textMask!![i].toInt())
-        assertEquals(0xffeeeeee.toInt(),ErasePagePlanner.fill(entry,EraserFactory.MODE_SOLID)!![i])
+        assertEquals(1,entry.solidMask!![i].toInt())
+        assertEquals(0xffeeeeee.toInt(),ErasePagePlanner.fill(entry,EraserFactory.MODE_MASK)!![i])
+        assertEquals(-1,ErasePagePlanner.fill(entry,EraserFactory.MODE_SOLID)!![i])
     }
     private fun regions(f: BoundaryFixture, boxes: List<FloatArray> = listOf(f.quad().points), translated: Int = boxes.size): List<TranslatedBubble> {
         val source = OcrSourceGeometry.fromBoxes(f.w, f.h, boxes)
@@ -88,19 +90,26 @@ class ErasePagePlannerTest {
     private fun plan(f: BoundaryFixture, regions: List<TranslatedBubble> = regions(f)) =
         ErasePagePlanner.plan(f.w,f.h,regions,f::read,allowUnframed=true)
 
-    @Test fun closedBubbleSharesExactWriteMaskAcrossBothFillModes() {
+    @Test fun fastModeFillsEntireSafeInteriorWhileFineModeOnlyFillsExpandedTextMask() {
         val f=BoundaryFixture(); f.bubble(); f.box(92,75,128,115,-16777216)
+        f.pixels[45*f.w+50]=0xffeeeeee.toInt()
         val entry=plan(f).entries.single()
         assertTrue("${entry.reason}",entry.accepted)
         val quick=ErasePagePlanner.fill(entry,EraserFactory.MODE_SOLID)!!
         val fine=ErasePagePlanner.fill(entry,EraserFactory.MODE_MASK)!!
+        val roi=entry.roi!!
         for (i in quick.indices) {
+            if (entry.solidMask!![i].toInt()==0 || entry.protection!![i].toInt()!=0) {
+                assertEquals(entry.sourcePixels!![i],quick[i])
+            }
             if (entry.textMask!![i].toInt()==0 || entry.protection!![i].toInt()!=0) {
-                assertEquals(entry.sourcePixels!![i],quick[i]); assertEquals(entry.sourcePixels[i],fine[i])
+                assertEquals(entry.sourcePixels!![i],fine[i])
             }
         }
-        val roi=entry.roi!!; val center=(90-roi.top)*roi.width+100-roi.left
-        assertEquals(-1,quick[center]); assertEquals(-1,fine[center])
+        val textCenter=(90-roi.top)*roi.width+100-roi.left
+        val bgSpot=(45-roi.top)*roi.width+50-roi.left
+        assertEquals(-1,quick[textCenter]); assertEquals(-1,fine[textCenter])
+        assertEquals(-1,quick[bgSpot]); assertEquals(0xffeeeeee.toInt(),fine[bgSpot])
     }
 
     @Test fun filteredIndependentHalfInACertifiedBubbleIsAlsoErased() {
@@ -230,7 +239,7 @@ class ErasePagePlannerTest {
             (95-entry.roi!!.top)*entry.roi.width+110-entry.roi.left])
     }
 
-    @Test fun acceptedInteriorLimitsInkToTheRealQuadWithoutAComponentCoverageVeto() {
+    @Test fun acceptedInteriorDifferentiatesWholeInteriorSolidFromBoundedFineMask() {
         val f=BoundaryFixture();f.bubble()
         val accepted=f.analyze()
         assertEquals(BoundaryReason.ACCEPTED,accepted.results.single().reason)
@@ -238,16 +247,17 @@ class ErasePagePlannerTest {
         val entry=ErasePagePlanner.planFromBoundary(f.w,f.h,regions(f),accepted,f::read).entries.single()
         assertTrue("Accepted interior plus exact DET geometry must produce a local mask: ${entry.reason}",entry.accepted)
         val roi=entry.roi!!
-        for(mode in listOf(EraserFactory.MODE_SOLID,EraserFactory.MODE_MASK)) {
-            val out=ErasePagePlanner.fill(entry,mode)!!
-            assertEquals(-1,out[(90-roi.top)*roi.width+110-roi.left])
-            assertEquals("Outside the original quad is not authorized",-16777216,out[(90-roi.top)*roi.width+160-roi.left])
-            for(i in out.indices)if(out[i]!=entry.sourcePixels!![i]) {
-                val x=roi.left+i%roi.width;val y=roi.top+i/roi.width
-                assertTrue(x in 85 until 135 && y in 65 until 125)
-                assertEquals(0,entry.protection!![i].toInt())
-            }
+        val fine=ErasePagePlanner.fill(entry,EraserFactory.MODE_MASK)!!
+        assertEquals(-1,fine[(90-roi.top)*roi.width+110-roi.left])
+        assertEquals("Outside fine reach stays untouched in fine mode",-16777216,fine[(90-roi.top)*roi.width+170-roi.left])
+        for(i in fine.indices)if(fine[i]!=entry.sourcePixels!![i]) {
+            assertEquals(1,entry.textMask!![i].toInt())
+            assertEquals(0,entry.protection!![i].toInt())
         }
+        val quick=ErasePagePlanner.fill(entry,EraserFactory.MODE_SOLID)!!
+        assertEquals(-1,quick[(90-roi.top)*roi.width+110-roi.left])
+        assertEquals("Solid mode clears entire safe bubble interior",-1,quick[(90-roi.top)*roi.width+170-roi.left])
+        assertEquals("Bubble outline stays protected",-16777216,quick[(90-roi.top)*roi.width+35-roi.left])
     }
 
     @Test fun untranslatedOverlappingDetectionDoesNotWithdrawRecognizedTextPermission() {
@@ -333,6 +343,115 @@ class ErasePagePlannerTest {
             assertEquals("base=($baseR,$baseG,$baseB) ${modelEntry.reason}",EraseRefusal.ACCEPTED,modelEntry.reason)
             assertNotNull(ErasePagePlanner.fill(modelEntry,EraserFactory.MODE_SOLID))
             assertNotNull(ErasePagePlanner.fill(modelEntry,EraserFactory.MODE_MASK))
+        }
+    }
+
+    @Test fun gradientBubbleDistinguishesSolidFlatFillFromFineSmoothInterpolation() {
+        val w = 220; val h = 180
+        val pixels = IntArray(w * h) { 0xff222222.toInt() }
+        val mask = ByteArray(w * h)
+        for (y in 25 until 155) {
+            for (x in 25 until 195) {
+                val t = (x - 25f) / 169f
+                val r = (180 + (255 - 180) * t).toInt()
+                val g = (210 + (255 - 210) * t).toInt()
+                pixels[y * w + x] = (0xff shl 24) or (r shl 16) or (g shl 8) or 255
+                mask[y * w + x] = 1
+            }
+        }
+        for (y in 70 until 110) {
+            for (x in 85 until 135) {
+                pixels[y * w + x] = 0xff101010.toInt()
+            }
+        }
+        val quad = floatArrayOf(82f, 68f, 138f, 68f, 138f, 112f, 82f, 112f)
+        val region = TranslatedBubble(
+            Rect(82, 68, 138, 112), "src", "译", android.graphics.Color.WHITE, 20f,
+            originalGeometry = OcrSourceGeometry.fromBoxes(w, h, listOf(quad)).group(0, listOf(0))
+        )
+        val boundary = BubblePopBoundaryAdapter.build(w, h, listOf(region), BubbleMaskPage(w, h, mask))
+        val entry = ErasePagePlanner.planFromBoundary(w, h, listOf(region), boundary, { roi ->
+            IntArray(roi.area).also { out ->
+                for (yy in 0 until roi.height) System.arraycopy(pixels, (roi.top + yy) * w + roi.left, out, yy * roi.width, roi.width)
+            }
+        }).entries.single()
+        assertEquals("Gradient bubble must be accepted instead of TEXTURE_OR_GRADIENT", EraseRefusal.ACCEPTED, entry.reason)
+        val roi = entry.roi!!
+        val quick = ErasePagePlanner.fill(entry, EraserFactory.MODE_SOLID)!!
+        val fine = ErasePagePlanner.fill(entry, EraserFactory.MODE_MASK)!!
+
+        // 1. 快速模式整块平涂单一主色，左右相同
+        val leftIdx = (90 - roi.top) * roi.width + (40 - roi.left)
+        val rightIdx = (90 - roi.top) * roi.width + (180 - roi.left)
+        assertEquals(entry.backgroundColor, quick[leftIdx])
+        assertEquals(entry.backgroundColor, quick[rightIdx])
+
+        // 2. 精细模式保留选区外渐变，且选区内文字清空并呈左暗右亮平滑渐变
+        assertEquals(pixels[90 * w + 40], fine[leftIdx])
+        assertEquals(pixels[90 * w + 180], fine[rightIdx])
+        val clearedLeftRed = (fine[(90 - roi.top) * roi.width + (90 - roi.left)] ushr 16) and 255
+        val clearedMidRed = (fine[(90 - roi.top) * roi.width + (110 - roi.left)] ushr 16) and 255
+        val clearedRightRed = (fine[(90 - roi.top) * roi.width + (130 - roi.left)] ushr 16) and 255
+        assertTrue("All text ink must be removed (got R=$clearedLeftRed,$clearedMidRed,$clearedRightRed)",
+            clearedLeftRed > 180 && clearedMidRed > clearedLeftRed && clearedRightRed > clearedMidRed)
+    }
+
+    @Test fun edgeTouchingTextClearsCompletelyWhileRealDarkBorderRemainsProtected() {
+        val w = 180; val h = 160
+        val pixels = IntArray(w * h) { 0xff808080.toInt() }
+        val mask = ByteArray(w * h)
+        // 气泡黑框在 x=20..21，气泡白色内区从 x=22 开始；但模型 mask 重叠了最内侧黑框 x=21
+        for (y in 20 until 140) {
+            for (x in 20 until 160) {
+                val isBorder = x < 22 || x >= 158 || y < 22 || y >= 138
+                pixels[y * w + x] = if (isBorder) 0xff000000.toInt() else -1
+                if (x in 21..158 && y in 21..138) mask[y * w + x] = 1
+            }
+        }
+        // 文字紧贴白色内沿 x=22 处（仅在 x=22..38 绘制）
+        for (y in 60 until 100) for (x in 22 until 38) pixels[y * w + x] = 0xff000000.toInt()
+        val quad = floatArrayOf(22f, 58f, 45f, 58f, 45f, 102f, 22f, 102f)
+        val region = TranslatedBubble(
+            Rect(22, 58, 45, 102), "src", "译", android.graphics.Color.WHITE, 20f,
+            originalGeometry = OcrSourceGeometry.fromBoxes(w, h, listOf(quad)).group(0, listOf(0))
+        )
+        val boundary = BubblePopBoundaryAdapter.build(w, h, listOf(region), BubbleMaskPage(w, h, mask))
+        val entry = ErasePagePlanner.planFromBoundary(w, h, listOf(region), boundary, { roi ->
+            IntArray(roi.area).also { out ->
+                for (yy in 0 until roi.height) System.arraycopy(pixels, (roi.top + yy) * w + roi.left, out, yy * roi.width, roi.width)
+            }
+        }).entries.single()
+        assertEquals(EraseRefusal.ACCEPTED, entry.reason)
+        val roi = entry.roi!!
+        for (mode in listOf(EraserFactory.MODE_SOLID, EraserFactory.MODE_MASK)) {
+            val out = ErasePagePlanner.fill(entry, mode)!!
+            for (y in 60 until 100) {
+                assertEquals("Real dark border at x=21 must remain intact", 0xff000000.toInt(),
+                    out[(y - roi.top) * roi.width + (21 - roi.left)])
+                assertEquals("Edge-touching text at x=22 must be completely cleared", -1,
+                    out[(y - roi.top) * roi.width + (22 - roi.left)])
+            }
+        }
+    }
+
+    @Test fun antialiasedLightGrayHalosInsideExpandedTextZoneAreCompletelyCleared() {
+        val f = BoundaryFixture(); f.bubble()
+        // 外圈 3px 极浅灰抗锯齿（色差 13..23）+ 内圈黑字
+        f.box(87, 72, 133, 118, 0xfff2f2f2.toInt())
+        f.box(89, 74, 131, 116, 0xffe8e8e8.toInt())
+        f.box(92, 77, 128, 113, 0xff000000.toInt())
+        val quad = f.quad(85f, 65f, 135f, 125f).points
+        val entry = plan(f, regions(f, listOf(quad))).entries.single()
+        assertEquals("${entry.reason}/${entry.boundaryReason}", EraseRefusal.ACCEPTED, entry.reason)
+        val roi = entry.roi!!
+        for (mode in listOf(EraserFactory.MODE_SOLID, EraserFactory.MODE_MASK)) {
+            val out = ErasePagePlanner.fill(entry, mode)!!
+            for (y in 72 until 118) {
+                for (x in 87 until 133) {
+                    assertEquals("AA halo at ($x,$y) must be cleared in mode=$mode", -1,
+                        out[(y - roi.top) * roi.width + (x - roi.left)])
+                }
+            }
         }
     }
 }

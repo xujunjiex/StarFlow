@@ -83,6 +83,7 @@ internal object EraseTransactions {
     }
 }
 
+/** 生产渲染已改为严格二选一（成功强制透明 `ERASED_NO_BG`，失败回退 `NOT_ERASED`）；`ERASED_NEEDS_BG` 与 [EraseReadability] 仅保留诊断与兼容符号。 */
 internal enum class EraseDisplayState { NOT_ERASED, ERASED_NO_BG, ERASED_NEEDS_BG }
 internal object EraseReadability {
     private fun composite(front:Int,back:Int):Int {

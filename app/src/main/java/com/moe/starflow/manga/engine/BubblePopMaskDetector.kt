@@ -239,6 +239,7 @@ object BubblePopMaskDetector {
 
         val env = ortEnv ?: OrtEnvironment.getEnvironment().also { ortEnv = it }
         val probCrop = FloatArray(rw * rh)
+        val boundaryProbCrop = FloatArray(rw * rh)
         OnnxTensor.createTensor(
             env,
             rawByteBuffer,
@@ -255,13 +256,9 @@ object BubblePopMaskDetector {
                     val dstRow = y * rw
                     for (x in 0 until rw) {
                         val modelX = px + x
-                        val logitHalf = outBuf.get((modelY * INPUT_WIDTH + modelX) * OUTPUT_CHANNELS)
-                        val logit = Half.toFloat(logitHalf)
-                        probCrop[dstRow + x] = if (logit.isNaN()) {
-                            0f
-                        } else {
-                            1.0f / (1.0f + exp(-logit))
-                        }
+                        val baseIdx = (modelY * INPUT_WIDTH + modelX) * OUTPUT_CHANNELS
+                        probCrop[dstRow + x] = halfLogitToProb(outBuf.get(baseIdx))
+                        boundaryProbCrop[dstRow + x] = halfLogitToProb(outBuf.get(baseIdx + 1))
                     }
                 }
             }
@@ -269,12 +266,19 @@ object BubblePopMaskDetector {
         check()
 
         val maskBytes = resizeProbabilityToMask(probCrop, rw, rh, origW, origH, check)
+        val boundaryBytes = resizeProbabilityToMask(boundaryProbCrop, rw, rh, origW, origH, check)
         return BubbleMaskPage(
             width = origW,
             height = origH,
             mask = maskBytes,
-            version = "${BubbleMaskPage.DEFAULT_VERSION}:$stamp"
+            version = "${BubbleMaskPage.DEFAULT_VERSION}:$stamp",
+            boundary = boundaryBytes
         )
+    }
+
+    private fun halfLogitToProb(logitHalf: Short): Float {
+        val logit = Half.toFloat(logitHalf)
+        return if (logit.isNaN()) 0f else 1.0f / (1.0f + exp(-logit))
     }
 
     /**

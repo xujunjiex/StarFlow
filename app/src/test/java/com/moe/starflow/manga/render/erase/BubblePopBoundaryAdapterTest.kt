@@ -180,4 +180,59 @@ class BubblePopBoundaryAdapterTest {
         assertNotNull(ErasePagePlanner.fill(entry, EraserFactory.MODE_SOLID))
         assertNotNull(ErasePagePlanner.fill(entry, EraserFactory.MODE_MASK))
     }
+
+    @Test
+    fun enclosedHoleInsideMaskFromThickText_isFilledIntoInterior() {
+        val w = 180
+        val h = 180
+        val mask = ByteArray(w * h)
+        for (y in 40..140) {
+            for (x in 40..140) {
+                mask[y * w + x] = 1
+            }
+        }
+        // 模拟粗黑字中心在模型输出里留下封闭空洞
+        for (y in 80..100) {
+            for (x in 80..100) {
+                mask[y * w + x] = 0
+            }
+        }
+        val page = BubblePopBoundaryAdapter.build(w, h, listOf(testRegion(w, h)), BubbleMaskPage(w, h, mask))
+        val result = page.results.single()
+        assertEquals(BoundaryReason.ACCEPTED, result.reason)
+        val roi = result.roi!!
+        assertEquals(1, result.interior!![(90 - roi.top) * roi.width + (90 - roi.left)].toInt())
+        assertEquals(0, result.boundary!![(90 - roi.top) * roi.width + (90 - roi.left)].toInt())
+    }
+
+    @Test
+    fun cropAndBoundaryChannel_preserveModelBoundaryNearEdgeWhileIgnoringInteriorNoise() {
+        val w = 220
+        val h = 220
+        val mask = ByteArray(w * h)
+        val modelBoundary = ByteArray(w * h)
+        for (y in 60..160) {
+            for (x in 60..160) {
+                mask[y * w + x] = 1
+                // 气泡内沿 2px 处有模型 boundary 信号
+                if (x in 60..61 || x in 159..160 || y in 60..61 || y in 159..160) {
+                    modelBoundary[y * w + x] = 1
+                }
+            }
+        }
+        // 气泡正中心误报的 boundary 噪点不应进入 protection
+        modelBoundary[110 * w + 110] = 1
+        val full = BubbleMaskPage(w, h, mask, boundary = modelBoundary)
+        val cropped = full.crop(20, 20, 200, 200)
+        assertNotNull(cropped.boundary)
+        val page = BubblePopBoundaryAdapter.build(180, 180, listOf(testRegion(180, 180)), cropped)
+        val result = page.results.single()
+        assertEquals(BoundaryReason.ACCEPTED, result.reason)
+        val roi = result.roi!!
+        val edgeInnerIdx = (90 - roi.top) * roi.width + (41 - roi.left)
+        val centerIdx = (90 - roi.top) * roi.width + (90 - roi.left)
+        val boundary = result.boundary!!
+        assertEquals(1, boundary[edgeInnerIdx].toInt())
+        assertEquals(0, boundary[centerIdx].toInt())
+    }
 }

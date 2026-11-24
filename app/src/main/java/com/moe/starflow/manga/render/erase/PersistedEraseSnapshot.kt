@@ -216,8 +216,8 @@ internal object EraseSnapshotPlanner {
             check()
             val roi = entry.roi
             val interior = entry.interior
-            val textMask = entry.textMask
-            if (!entry.accepted || roi == null || interior == null || textMask == null) {
+            val activeMask = ErasePagePlanner.writeMask(entry, eraseMode)
+            if (!entry.accepted || roi == null || interior == null || activeMask == null) {
                 PersistedEraseEntry(
                     regionIndex = entry.regionIndex,
                     reason = entry.reason,
@@ -233,11 +233,11 @@ internal object EraseSnapshotPlanner {
                     )
                 } else {
                     val fineColors = if (eraseMode == EraserFactory.MODE_MASK) {
-                        val count = textMask.count { it.toInt() != 0 }
+                        val count = activeMask.count { it.toInt() != 0 }
                         val arr = IntArray(count)
                         var idx = 0
                         for (i in 0 until roi.area) {
-                            if (textMask[i].toInt() != 0) {
+                            if (activeMask[i].toInt() != 0) {
                                 arr[idx++] = filledRoi[i]
                             }
                         }
@@ -251,7 +251,7 @@ internal object EraseSnapshotPlanner {
                         unframed = entry.unframed,
                         layoutCandidates = entry.layoutCandidates,
                         interior = interior,
-                        textMask = textMask,
+                        textMask = activeMask,
                         filledTextColors = fineColors
                     )
                 }

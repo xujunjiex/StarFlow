@@ -2145,10 +2145,10 @@
     <string name="import_desc_saved">Description saved</string>
     <string name="import_desc_too_long">Description is too long to save.</string>
     <string name="manga_erase_enabled_title">Erase original text</string>
-    <string name="manga_erase_enabled_summary">Erase original text inside speech bubbles before drawing translations; when off or unsafe to erase, display translations over the configured background</string>
+    <string name="manga_erase_enabled_summary">Erased bubbles render translations directly with transparent background; failed or unsupported bubbles fall back to your configured overlay background</string>
     <string name="manga_fill_mode_title">Fill method</string>
     <string name="manga_erase_mode_title">Erase original text</string>
-    <string name="manga_erase_mode_summary">Fast fills text pixels with a verified background color; Fine repairs them from nearby background. Unsupported areas use your configured translation background and opacity.</string>
+    <string name="manga_erase_mode_summary">Fast (solid) fills the safe bubble interior uniformly; Fine (mask) clears expanded text zones and smoothly interpolates and feathers from surrounding background, preserving gradients and textures. Un-erased regions use your configured overlay background.</string>
     <string name="manga_erase_mode_off">Off</string>
     <string name="manga_erase_mode_fast">Fast (solid)</string>
     <string name="manga_erase_mode_fine">Fine (mask)</string>

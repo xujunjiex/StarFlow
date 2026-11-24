@@ -586,23 +586,8 @@ object OverlayRenderer {
                 // a pixel-proven text Mask; that would leave original ink under translations.
                 val patches=ids.map { EraseTargetMapping.prepare(plan!!.entries[it],result,g.spaceW,g.spaceH,mode,check) }
                 if(patches.any { it==null }) { refused(ids,"TARGET_FILL");continue }
-                val proposed=mutableMapOf<Int,EraseDisplayState>()
-                sorted.forEachIndexed { i,item ->
-                    if(item.sourceIndices.any { it in ids }) {
-                        val state=EraseReadability.decidePixels(textColor,
-                            EraseTargetMapping.backgrounds(result,plannedRects[i],g.spaceW,g.spaceH,patches.filterNotNull(),
-                                item.angle,item.centerX,item.centerY,check))
-                        item.sourceIndices.forEach { proposed[it]=state }
-                    }
-                }
-                /* 停用规则（保留备查）：排版/对比度失败不再回滚已通过的文字像素擦除；背景颜色和透明度仍由用户配置。
-                if(ids.any { proposed[it]==null || proposed[it]==EraseDisplayState.NOT_ERASED }) {
-                    LogCollector.d("MangaEraseLayout","refused groups=$ids layouts="+sorted.indices.filter { sorted[it].sourceIndices.any { id -> id in ids } }
-                        .map { "${sorted[it].sourceIndices}:${plannedRects[it]}:${layouts[it].fontSize}:${layouts[it].isEmpty}" })
-                    refused(ids,"LAYOUT_OR_CONTRAST");continue
-                }
-                */
-                ids.forEach { states[it]=proposed.getValue(it) }
+                // 擦除成功的气泡直接保持透明，不再根据对比度叠回半透明 overlay 背景块
+                ids.forEach { states[it]=EraseDisplayState.ERASED_NO_BG }
                 staged += ids to patches.filterNotNull()
             }
             check()
@@ -616,16 +601,18 @@ object OverlayRenderer {
                 "coverCollisions=${desired.indices.sumOf { i -> (i+1 until desired.size).count { j -> Rect.intersects(desired[i],desired[j]) } }} " +
                 "plan=${plan?.entries?.groupingBy { it.reason.name }?.eachCount() ?: emptyMap<String,Int>()} refused=$transactionRefusals refusedGroups=$refusedGroups " +
                 "pixels=${plan?.boundaryPage?.analyzedPixels ?: 0}")
-            // Processed base -> all readability backgrounds -> all text. No original is reblitted.
+            // 擦除成功的气泡保持强制透明；仅擦除失败/被拒绝的气泡按原始 overlay 颜色覆盖「原 OCR 成员框 ∪ 译文排版框」并集
             val bgPaint=Paint().apply { color=bgColor;style=Paint.Style.FILL }
             // One winding fill for the union: intersecting source members and translated layouts
             // must not compound the configured alpha. This path belongs only to this render.
             val background=Path().apply { fillType=Path.FillType.WINDING }
+            var hasFallback=false
             sorted.forEachIndexed { i,item ->
                 check()
-                if(fallback[i])TranslationCover.sourceRects(effectiveRegions,item.sourceIndices,g.spaceW,g.spaceH)
-                    .forEach { background.addRect(it.left.toFloat(),it.top.toFloat(),it.right.toFloat(),it.bottom.toFloat(),Path.Direction.CW) }
-                if(fallback[i] || item.sourceIndices.any { states[it]==EraseDisplayState.ERASED_NEEDS_BG }) {
+                if(fallback[i]) {
+                    hasFallback=true
+                    TranslationCover.sourceRects(effectiveRegions,item.sourceIndices,g.spaceW,g.spaceH)
+                        .forEach { background.addRect(it.left.toFloat(),it.top.toFloat(),it.right.toFloat(),it.bottom.toFloat(),Path.Direction.CW) }
                     val rect=plannedRects[i]
                     val layoutBackground=Path().apply { addRect(rect.left.toFloat(),rect.top.toFloat(),
                         rect.right.toFloat(),rect.bottom.toFloat(),Path.Direction.CW) }
@@ -635,7 +622,7 @@ object OverlayRenderer {
                     background.addPath(layoutBackground,transform)
                 }
             }
-            canvas.drawPath(background,bgPaint)
+            if(hasFallback) canvas.drawPath(background,bgPaint)
             sorted.forEachIndexed { i,item ->
                 check();canvas.save()
                 if(kotlin.math.abs(item.angle)>.5f)canvas.rotate(item.angle,item.centerX,item.centerY)

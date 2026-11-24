@@ -88,6 +88,8 @@ internal object EraseTargetMapping {
             }
             return EraseTargetPatch(out, colors, mappedMask)
         }
+        val srcWriteMask = ErasePagePlanner.writeMask(entry, mode) ?: return null
+        val mappedWriteMask = mapped(srcWriteMask)
         val pixels=IntArray(out.area)
         target.getPixels(pixels,0,out.width,out.left,out.top,out.width,out.height)
         val known=mapped(entry.safeBackground)
@@ -97,12 +99,17 @@ internal object EraseTargetMapping {
             if(i%4096==0) check()
             if(known[i].toInt()!=0) { val p=pixels[i];r+=(p ushr 16)and 255;g+=(p ushr 8)and 255;b+=p and 255;count++ }
         }
-        if(count==0) return null
-        val bg=0xff000000.toInt() or ((r/count).toInt() shl 16) or ((g/count).toInt() shl 8) or (b/count).toInt()
+        val bg = if (count > 0) {
+            0xff000000.toInt() or ((r/count).toInt() shl 16) or ((g/count).toInt() shl 8) or (b/count).toInt()
+        } else {
+            entry.backgroundColor
+        }
         val mapped=entry.copy(roi=out,sourcePixels=pixels,interior=mapped(entry.interior),
-            protection=mapped(entry.protection),textMask=mapped(entry.textMask),safeBackground=known,backgroundColor=bg)
+            protection=mapped(entry.protection),textMask=mappedWriteMask,
+            solidMask=if(mode==EraserFactory.MODE_SOLID) mappedWriteMask else null,
+            safeBackground=known,backgroundColor=bg)
         val colors=ErasePagePlanner.fill(mapped,mode,check) ?: return null
-        return EraseTargetPatch(out,colors,mapped.textMask!!)
+        return EraseTargetPatch(out,colors,mappedWriteMask)
     }
 
     fun commit(target:Bitmap,patch:EraseTargetPatch,check:()->Unit={}) {
@@ -130,7 +137,7 @@ internal object ErasePlanCache {
         fun result(r:BoundaryResult):Long=array(r.interior)+array(r.boundary)+array(r.enclosedText)+r.candidates.sumOf { result(it) }
         return p.entries.sumOf { e ->
             (if(e.sourcePixels!=null && seen.add(e.sourcePixels))e.sourcePixels.size*4L else 0L)+
-                array(e.interior)+array(e.protection)+array(e.textMask)+array(e.safeBackground)
+                array(e.interior)+array(e.protection)+array(e.textMask)+array(e.solidMask)+array(e.safeBackground)
         }+p.boundaryPage.results.sumOf { result(it) }
     }
     @Synchronized fun get(key:String)=plans[key]

@@ -2142,10 +2142,10 @@
     <string name="import_desc_saved">简介已保存</string>
     <string name="import_desc_too_long">简介过长，无法保存。</string>
     <string name="manga_erase_enabled_title">原文擦除</string>
-    <string name="manga_erase_enabled_summary">在绘制译文前擦除气泡内原文字迹；关闭或无法安全擦除时使用译文背景叠加显示</string>
+    <string name="manga_erase_enabled_summary">擦除成功的气泡直接透明显示译文，不叠加背景块；未成功时使用设定的译文背景覆盖</string>
     <string name="manga_fill_mode_title">填充方式</string>
     <string name="manga_erase_mode_title">原文擦除</string>
-    <string name="manga_erase_mode_summary">快速按验证底色填补文字；精细用邻近背景修补文字。无法安全擦除时使用设定的译文背景，透明度仍生效。</string>
+    <string name="manga_erase_mode_summary">快速（纯色）整块涂平气泡安全内区；精细（掩膜）清空外扩文字区并用周围背景平滑插值与羽化，保留渐变与底纹。未擦除区域使用设定的译文背景覆盖。</string>
     <string name="manga_erase_mode_off">关闭</string>
     <string name="manga_erase_mode_fast">快速（纯色）</string>
     <string name="manga_erase_mode_fine">精细（掩膜）</string>

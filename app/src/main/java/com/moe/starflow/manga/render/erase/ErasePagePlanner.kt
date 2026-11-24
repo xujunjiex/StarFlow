@@ -6,8 +6,10 @@ import com.moe.starflow.manga.types.TranslatedBubble
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /** Source-pixel policy values. Safety evidence is independent of the selected fill mode. */
 internal object ErasePolicy {
@@ -56,7 +58,8 @@ internal data class ErasePlanEntry(
     val layoutCandidates: List<BoundaryRoi> = emptyList(),
     val unframed: Boolean = false,
     val detail: String? = null,
-    val precomputedFill: IntArray? = null
+    val precomputedFill: IntArray? = null,
+    val solidMask: ByteArray? = null
 ) { val accepted get() = reason == EraseRefusal.ACCEPTED }
 
 /** Owned by one render invocation. Arrays are source-resolution ROI pixels, never target pixels. */
@@ -65,7 +68,13 @@ internal data class ErasePagePlan(val sourceWidth: Int, val sourceHeight: Int,
 
 /** Pure analysis/fill. The caller owns source reads, cancellation, target mapping and atomic commit. */
 internal object ErasePagePlanner {
-    const val POLICY_VERSION = "erase-v11-enclosed-text"
+    const val POLICY_VERSION = "erase-v12-full-clear"
+
+    fun writeMask(entry: ErasePlanEntry, mode: Int): ByteArray? = when (mode) {
+        EraserFactory.MODE_SOLID -> entry.solidMask ?: entry.textMask
+        EraserFactory.MODE_MASK -> entry.textMask
+        else -> null
+    }
     fun plan(width: Int, height: Int, regions: List<TranslatedBubble>, read: (BoundaryRoi) -> IntArray,
              check: () -> Unit = {}, allowUnframed: Boolean = false): ErasePagePlan {
         val groups = regions.mapIndexedNotNull { i, r -> boundaryGroup(i,r.originalGeometry) }
@@ -168,130 +177,299 @@ internal object ErasePagePlanner {
                 continue
             }
         }
+        val fontSize=geometry.members.minOf { it.fontSize }.coerceAtLeast(8f)
+        val padPx=(fontSize*0.18f).roundToInt().coerceIn(4,12)
+        val expandedOwn=dilateBox(own,w,h,padPx,check)
+        val expandedAllText=dilateBox(allText,w,h,max(2,padPx/2),check)
         val samples=IntArray(roi.area); var sampleCount=0
         for(i in pixels.indices) {
             if(i%4096==0) check()
-            if(interior[i].toInt()!=0 && protection[i].toInt()==0 && allText[i].toInt()==0) samples[sampleCount++]=pixels[i]
+            if(interior[i].toInt()!=0 && protection[i].toInt()==0 && expandedAllText[i].toInt()==0) samples[sampleCount++]=pixels[i]
         }
-        // Reuse the accepted interior to estimate fill color, excluding all OCR foreground.
+        if(sampleCount<BoundaryPolicy.MIN_BACKGROUND_SAMPLES) {
+            sampleCount=0
+            for(i in pixels.indices) {
+                if(i%4096==0) check()
+                if(interior[i].toInt()!=0 && protection[i].toInt()==0 && allText[i].toInt()==0) samples[sampleCount++]=pixels[i]
+            }
+        }
+        if(sampleCount<BoundaryPolicy.MIN_BACKGROUND_SAMPLES) {
+            sampleCount=0
+            for(i in pixels.indices) {
+                if(i%4096==0) check()
+                if(interior[i].toInt()!=0 && protection[i].toInt()==0) samples[sampleCount++]=pixels[i]
+            }
+        }
+        val bgCluster=if(unframed) null else bubbleBackground(samples,sampleCount)
         val bgEstimate = if (unframed) {
             uniform(samples, sampleCount)?.let { it to ErasePolicy.BACKGROUND_P95 }
+                ?: return base.copy(reason = EraseRefusal.TEXTURE_OR_GRADIENT)
         } else {
-            bubbleBackground(samples, sampleCount)
-        } ?: return base.copy(reason = EraseRefusal.TEXTURE_OR_GRADIENT)
-        val (bg, bgTolerance) = bgEstimate
-        /* 停用规则（保留备查）：未译框及其中心/墨迹不再对其他已识别四边形触发整段否决。
-        // A DET quad includes whitespace. An outside, filtered member's empty corner is not
-        // missing text in this bubble. Every actual ink pixel under that corner still vetoes;
-        // the contour itself remains protected and can never become a fill permission.
-        for(member in geometry.source.members.filter { it.isReliable && it.id !in represented }) {
-            check()
-            val p=member.points
-            val cx=floor((p[0]+p[2]+p[4]+p[6])/4f).toInt();val cy=floor((p[1]+p[3]+p[5]+p[7])/4f).toInt()
-            if(cx in roi.left until roi.right && cy in roi.top until roi.bottom && interior[(cy-roi.top)*w+cx-roi.left].toInt()!=0)
-                return base.copy(reason=EraseRefusal.INCOMPLETE_ROSTER,detail="untranslated core member=${member.id}")
-            var ink=false
-            raster(member,roi,check) { i ->
-                if(interior[i].toInt()!=0 && protection[i].toInt()==0 &&
-                    distance(pixels[i],bg)>ErasePolicy.BACKGROUND_P95) ink=true
+            if (sampleCount < BoundaryPolicy.MIN_BACKGROUND_SAMPLES) {
+                return base.copy(reason = EraseRefusal.TEXTURE_OR_GRADIENT)
             }
-            if(ink)return base.copy(reason=EraseRefusal.INCOMPLETE_ROSTER,detail="untranslated ink member=${member.id}")
+            bgCluster ?: (channelMedianColor(samples, sampleCount) to ErasePolicy.MAX_ADAPTIVE_BG_TOLERANCE)
         }
-        */
-        val raw=ByteArray(roi.area)
-        val enclosed=result.enclosedText?.takeIf { !unframed && it.size==roi.area }
+        val (bg, bgTolerance) = bgEstimate
+
+        // 实际写入保护带：保留真实高对比气泡边框线，不让空白内沿缓冲带拦住贴边文字；排版候选仍使用原始 protection。
+        val writeProtection = if (unframed) {
+            protection
+        } else {
+            val borderAdj=ByteArray(roi.area)
+            for(y in 0 until h) {
+                if(y%64==0) check()
+                val row=y*w
+                for(x in 0 until w) {
+                    val i=row+x
+                    if(interior[i].toInt()==0) continue
+                    var adj=x==0 || x==w-1 || y==0 || y==h-1
+                    if(!adj) {
+                        loop@ for(yy in y-1..y+1) for(xx in x-1..x+1) {
+                            if(interior[yy*w+xx].toInt()==0) { adj=true; break@loop }
+                        }
+                    }
+                    if(adj) borderAdj[i]=1
+                }
+            }
+            val strongBorder=ByteArray(roi.area)
+            for(i in pixels.indices) {
+                if(i%4096==0) check()
+                if(protection[i].toInt()!=0 && borderAdj[i].toInt()!=0 &&
+                    distance(pixels[i],bg)>=BoundaryPolicy.STRONG_EDGE) {
+                    strongBorder[i]=1
+                }
+            }
+            ByteArray(roi.area).also { wp ->
+                for(y in 0 until h) {
+                    if(y%64==0) check()
+                    val row=y*w
+                    for(x in 0 until w) {
+                        val i=row+x
+                        if(protection[i].toInt()==0 || distance(pixels[i],bg)<BoundaryPolicy.STRONG_EDGE) continue
+                        var keep=strongBorder[i].toInt()!=0
+                        if(!keep) {
+                            loop@ for(yy in max(0,y-1)..min(h-1,y+1)) for(xx in max(0,x-1)..min(w-1,x+1)) {
+                                if(strongBorder[yy*w+xx].toInt()!=0) { keep=true; break@loop }
+                            }
+                        }
+                        if(keep) wp[i]=1
+                    }
+                }
+            }
+        }
+
+        val untranslatedOwn=ByteArray(roi.area)
+        val otherTranslatedOwn=ByteArray(roi.area)
+        for((otherIndex,otherRegion) in regions.withIndex()) {
+            if(otherIndex==base.regionIndex) continue
+            val otherGeo=otherRegion.originalGeometry ?: continue
+            if(!otherGeo.isReliable || otherGeo.source.frameId!=geometry.source.frameId) continue
+            if(otherGeo.memberIds.any { it in geometry.memberIds }) continue
+            val dst=if(otherRegion.translatedText.isBlank()) untranslatedOwn else otherTranslatedOwn
+            for(member in otherGeo.members) raster(member,roi,check) { i -> dst[i]=1 }
+        }
+
+        // 精细掩膜：外扩文字选区在气泡安全内区无条件清空，同时吸纳孔洞、越界连通笔画及泡内遗漏小字
+        val fineMask=ByteArray(roi.area)
         for(i in pixels.indices) {
             if(i%4096==0) check()
-            // 停用规则（保留备查）：仅本组保留的 REC 四边形授权会留下已认证同泡中的漏检/过滤文字。
-            // if(own[i].toInt()!=0 && interior[i].toInt()!=0 && protection[i].toInt()==0 && distance(pixels[i],bg)>ErasePolicy.BACKGROUND_P95) raw[i]=1
-            if((own[i].toInt()!=0 || enclosed?.get(i)?.toInt()==1) && interior[i].toInt()!=0 &&
-                protection[i].toInt()==0 && distance(pixels[i],bg)>bgTolerance) raw[i]=1
-        }
-        /* 停用规则（保留备查）：整泡连通块 95% 归属、粗体占比和连接保护带不再重复否决；当前直接由三个像素 Mask 限制写入。
-        // Reject a drawing/unknown stroke rather than hiding it in a large OCR rectangle.
-        val seen=ByteArray(roi.area); val queue=IntArray(roi.area)
-        var glyphPixels=0; var outsideOwn=0
-        for(seed in raw.indices) {
-            if(seed%4096==0) check()
-            if(raw[seed].toInt()==0 || seen[seed].toInt()!=0) continue
-            var head=0; var tail=0; var supported=0
-            fun push(i:Int) { if(raw[i].toInt()!=0 && seen[i].toInt()==0) { seen[i]=1; queue[tail++]=i } }
-            push(seed)
-            while(head<tail) {
-                if(head%4096==0) check()
-                val i=queue[head++]; val x=i%w; val y=i/w
-                if(own[i].toInt()!=0) supported++
-                // Trace actual ink into protection, rather than treating OCR whitespace over
-                // an isolated outline as text. Neither the outline nor its padding is erased.
-                fun crossing(j:Int)=(interior[j].toInt()==0 || protection[j].toInt()!=0) && distance(pixels[j],bg)>ErasePolicy.BACKGROUND_P95
-                if((x>0 && crossing(i-1)) || (x+1<w && crossing(i+1)) ||
-                    (y>0 && crossing(i-w)) || (y+1<h && crossing(i+w)))
-                    return base.copy(reason=EraseRefusal.PROTECTION_CROSSING)
-                if(x>0) push(i-1); if(x+1<w) push(i+1); if(y>0) push(i-w); if(y+1<h) push(i+w)
+            if(expandedOwn[i].toInt()!=0 && interior[i].toInt()!=0 &&
+                writeProtection[i].toInt()==0 && untranslatedOwn[i].toInt()==0) {
+                fineMask[i]=1
             }
-            val siblingSupport=(0 until tail).count { otherText[queue[it]].toInt()!=0 }
-            val harmlessAA=supported==0 && tail<=ErasePolicy.PRESERVED_AA_COMPONENT_PIXELS && (0 until tail).all { distance(pixels[queue[it]],bg)<ErasePolicy.MIN_INK_CONTRAST }
-            if((supported.toFloat()/tail<ErasePolicy.MIN_GLYPH_SUPPORT && siblingSupport.toFloat()/tail>=ErasePolicy.MIN_GLYPH_SUPPORT) || harmlessAA) {
-                for(j in 0 until tail) raw[queue[j]]=0
-                continue
-            }
-            if(supported==0 || supported.toFloat()/tail<ErasePolicy.MIN_GLYPH_SUPPORT) return base.copy(reason=EraseRefusal.UNSUPPORTED_INK,
-                detail="ink=$tail own=$supported roster=${(0 until tail).count { allText[queue[it]].toInt()!=0 }}")
-            glyphPixels+=tail; outsideOwn+=tail-supported
         }
-        if(glyphPixels==0) return base.copy(reason=EraseRefusal.NO_GLYPH)
-        if(glyphPixels>own.count { it.toInt()!=0 }*ErasePolicy.MAX_INK_OCCUPANCY) return base.copy(reason=EraseRefusal.UNSUPPORTED_INK,detail="ink occupancy too high")
-        */
-        val glyphPixels=raw.count { it.toInt()!=0 }
-        if(glyphPixels==0)return base.copy(reason=EraseRefusal.NO_GLYPH)
-        val textMask=raw.copyOf()
-        /* 停用规则（保留备查）：一像素边缘扩展直接限制在原始四边形、内部与非保护带交集，不再因边缘相邻字迹整段否决。
-        // One source pixel includes low contrast AA; never clip a crossing mask to protection.
+        val enclosed=result.enclosedText?.takeIf { !unframed && it.size==roi.area }
+        if(enclosed!=null) {
+            val expandedEnclosed=dilateBox(enclosed,w,h,2,check)
+            for(i in pixels.indices) {
+                if(i%4096==0) check()
+                if(expandedEnclosed[i].toInt()!=0 && interior[i].toInt()!=0 &&
+                    writeProtection[i].toInt()==0 && untranslatedOwn[i].toInt()==0) {
+                    fineMask[i]=1
+                }
+            }
+        }
+
+        // 渐变气泡用局部极值对比判墨迹，纯色气泡用全局聚类色差判墨迹，避免渐变底色被误当墨迹追踪
+        val useLocalInk = !unframed && bgCluster == null
+        val localLum = if (useLocalInk) {
+            FloatArray(roi.area) { i ->
+                val p = pixels[i]
+                ((77 * ((p ushr 16) and 255) + 150 * ((p ushr 8) and 255) + 29 * (p and 255)) shr 8).toFloat()
+            }
+        } else null
+        val localRadius = (fontSize * 0.4f).toInt().coerceIn(4, 12)
+        val bgDark = localLum?.let { GlyphMasker.extrema(it, w, h, localRadius, true) }
+        val bgLight = localLum?.let { GlyphMasker.extrema(it, w, h, localRadius, false) }
+        val inkTol = max(bgTolerance, 24)
+        fun isInk(idx: Int): Boolean = if (localLum != null && bgDark != null && bgLight != null) {
+            (bgDark[idx] - localLum[idx] >= 24f) || (localLum[idx] - bgLight[idx] >= 24f)
+        } else {
+            distance(pixels[idx], bg) > inkTol
+        }
+
+        // 从 expandedOwn 边缘高对比墨迹出发，在气泡安全内区适度追踪越界连通笔画
+        val maxReach=ceil(fontSize*0.4f).toInt().coerceIn(4,16)
+        val inkTrace=ByteArray(roi.area)
+        val traceDist=IntArray(roi.area) { -1 }
+        val queue=IntArray(roi.area)
+        var traceHead=0; var traceTail=0
         for(y in 0 until h) {
-            check()
-            for(x in 0 until w) if(raw[y*w+x].toInt()!=0) {
-                for(yy in max(0,y-1)..min(h-1,y+1)) for(xx in max(0,x-1)..min(w-1,x+1)) {
-                    val i=yy*w+xx
-                    if(interior[i].toInt()==0 || protection[i].toInt()!=0) {
-                        if(distance(pixels[i],bg)>ErasePolicy.BACKGROUND_P95)return base.copy(reason=EraseRefusal.PROTECTION_CROSSING)
-                        continue // Already proven background needs no AA replacement.
+            if(y%64==0) check()
+            val row=y*w
+            for(x in 0 until w) {
+                val i=row+x
+                if(expandedOwn[i].toInt()==0 || interior[i].toInt()==0 || writeProtection[i].toInt()!=0 ||
+                    untranslatedOwn[i].toInt()!=0 || !isInk(i)) continue
+                var onEdge=false
+                loop@ for(yy in max(0,y-1)..min(h-1,y+1)) for(xx in max(0,x-1)..min(w-1,x+1)) {
+                    if(expandedOwn[yy*w+xx].toInt()==0) { onEdge=true; break@loop }
+                }
+                if(onEdge) { traceDist[i]=0; queue[traceTail++]=i }
+            }
+        }
+        while(traceHead<traceTail) {
+            if(traceHead%4096==0) check()
+            val i=queue[traceHead++]
+            val nextDist=traceDist[i]+1
+            if(nextDist>maxReach) continue
+            val x=i%w; val y=i/w
+            for(yy in max(0,y-1)..min(h-1,y+1)) for(xx in max(0,x-1)..min(w-1,x+1)) {
+                val j=yy*w+xx
+                if(traceDist[j]==-1 && expandedOwn[j].toInt()==0 && interior[j].toInt()!=0 &&
+                    writeProtection[j].toInt()==0 && untranslatedOwn[j].toInt()==0 &&
+                    otherTranslatedOwn[j].toInt()==0 && isInk(j)) {
+                    traceDist[j]=nextDist
+                    inkTrace[j]=1
+                    queue[traceTail++]=j
+                }
+            }
+        }
+        if(traceTail>0) {
+            val expandedTrace=dilateBox(inkTrace,w,h,2,check)
+            for(i in pixels.indices) {
+                if(i%4096==0) check()
+                if(expandedTrace[i].toInt()!=0 && interior[i].toInt()!=0 &&
+                    writeProtection[i].toInt()==0 && untranslatedOwn[i].toInt()==0) {
+                    fineMask[i]=1
+                }
+            }
+        }
+
+        // BubblePop 分支下 enclosed 为 null：收集泡内紧邻已识别区的遗漏孤立小字/标点（非大块插图）
+        if(enclosed==null && !unframed) {
+            var ownMinX=w; var ownMaxX=-1; var ownMinY=h; var ownMaxY=-1
+            for(y in 0 until h) {
+                val row=y*w
+                for(x in 0 until w) {
+                    if(expandedOwn[row+x].toInt()!=0) {
+                        ownMinX=min(ownMinX,x); ownMaxX=max(ownMaxX,x)
+                        ownMinY=min(ownMinY,y); ownMaxY=max(ownMaxY,y)
                     }
-                    textMask[i]=1
+                }
+            }
+            if(ownMaxX>=ownMinX) {
+                val seen=ByteArray(roi.area)
+                val isolatedMask=ByteArray(roi.area)
+                var hasIsolated=false
+                val maxGlyphSide=fontSize*2.5f
+                val maxGlyphArea=fontSize*fontSize*2f
+                val maxGlyphGap=fontSize*1.5
+                for(seed in pixels.indices) {
+                    if(seed%4096==0) check()
+                    if(seen[seed].toInt()!=0 || fineMask[seed].toInt()!=0 || interior[seed].toInt()==0 ||
+                        writeProtection[seed].toInt()!=0 || untranslatedOwn[seed].toInt()!=0 ||
+                        otherTranslatedOwn[seed].toInt()!=0 || !isInk(seed)) continue
+                    var head=0; var tail=0
+                    var minX=w; var maxX=0; var minY=h; var maxY=0
+                    var touchesBlocked=false
+                    seen[seed]=1; queue[tail++]=seed
+                    while(head<tail) {
+                        if(head%4096==0) check()
+                        val i=queue[head++]; val x=i%w; val y=i/w
+                        minX=min(minX,x); maxX=max(maxX,x); minY=min(minY,y); maxY=max(maxY,y)
+                        for(yy in max(0,y-1)..min(h-1,y+1)) for(xx in max(0,x-1)..min(w-1,x+1)) {
+                            val j=yy*w+xx
+                            if(otherTranslatedOwn[j].toInt()!=0 || untranslatedOwn[j].toInt()!=0 ||
+                                (fineMask[j].toInt()!=0 && isInk(j))) {
+                                touchesBlocked=true
+                            }
+                            if(seen[j].toInt()==0 && fineMask[j].toInt()==0 && interior[j].toInt()!=0 &&
+                                writeProtection[j].toInt()==0 && untranslatedOwn[j].toInt()==0 &&
+                                otherTranslatedOwn[j].toInt()==0 && isInk(j)) {
+                                seen[j]=1; queue[tail++]=j
+                            }
+                        }
+                    }
+                    if(touchesBlocked) continue
+                    val compW=maxX-minX+1; val compH=maxY-minY+1
+                    val dx=maxOf(0,ownMinX-maxX-1,minX-ownMaxX-1)
+                    val dy=maxOf(0,ownMinY-maxY-1,minY-ownMaxY-1)
+                    if(max(compW,compH)<=maxGlyphSide && tail<=maxGlyphArea &&
+                        hypot(dx.toDouble(),dy.toDouble())<=maxGlyphGap) {
+                        hasIsolated=true
+                        for(k in 0 until tail) isolatedMask[queue[k]]=1
+                    }
+                }
+                if(hasIsolated) {
+                    val expandedIsolated=dilateBox(isolatedMask,w,h,2,check)
+                    for(i in pixels.indices) {
+                        if(i%4096==0) check()
+                        if(expandedIsolated[i].toInt()!=0 && interior[i].toInt()!=0 &&
+                            writeProtection[i].toInt()==0 && untranslatedOwn[i].toInt()==0) {
+                            fineMask[i]=1
+                        }
+                    }
                 }
             }
         }
-        */
-        // The boundary pass has already certified enclosed glyph holes, independently of
-        // REC retention. Include their AA fringe; interior/protection still bound every write.
-        for(y in 0 until h) {
-            check()
-            for(x in 0 until w) if(raw[y*w+x].toInt()!=0)
-                for(yy in max(0,y-1)..min(h-1,y+1)) for(xx in max(0,x-1)..min(w-1,x+1)) {
-                    val i=yy*w+xx
-                    // if(own[i].toInt()!=0 && interior[i].toInt()!=0 && protection[i].toInt()==0)textMask[i]=1
-                    if(interior[i].toInt()!=0 && protection[i].toInt()==0 &&
-                        (own[i].toInt()!=0 || enclosed?.get(y*w+x)?.toInt()==1))textMask[i]=1
+
+        val finePixels=fineMask.count { it.toInt()!=0 }
+        if(finePixels==0) return base.copy(reason=EraseRefusal.NO_GLYPH)
+
+        val solidMask=if(unframed) fineMask else ByteArray(roi.area) { i ->
+            if(interior[i].toInt()!=0 && writeProtection[i].toInt()==0 && untranslatedOwn[i].toInt()==0) 1 else 0
+        }
+
+        val safe=ByteArray(roi.area)
+        var hasAdjacentSafe=false
+        for(i in pixels.indices) {
+            if(i%4096==0) check()
+            if(interior[i].toInt()!=0 && writeProtection[i].toInt()==0 &&
+                fineMask[i].toInt()==0 && expandedAllText[i].toInt()==0) {
+                safe[i]=1
+                if(!hasAdjacentSafe) {
+                    val x=i%w; val y=i/w
+                    if((x>0 && fineMask[i-1].toInt()!=0) || (x+1<w && fineMask[i+1].toInt()!=0) ||
+                        (y>0 && fineMask[i-w].toInt()!=0) || (y+1<h && fineMask[i+w].toInt()!=0)) {
+                        hasAdjacentSafe=true
+                    }
                 }
+            }
         }
-        val safe=ByteArray(roi.area) { if(interior[it].toInt()!=0 && protection[it].toInt()==0 && textMask[it].toInt()==0 && distance(pixels[it],bg)<=bgTolerance) 1 else 0 }
-        var strongInk=0; var maximumContrast=0
-        for(i in raw.indices) if(raw[i].toInt()!=0) {
-            val contrast=distance(pixels[i],bg); maximumContrast=max(maximumContrast,contrast)
-            if(contrast>=ErasePolicy.MIN_INK_CONTRAST) strongInk++
+        if(!hasAdjacentSafe) {
+            val fallbackTol=max(bgTolerance,40)
+            for(i in pixels.indices) {
+                if(i%4096==0) check()
+                if(safe[i].toInt()==0 && interior[i].toInt()!=0 && writeProtection[i].toInt()==0 &&
+                    fineMask[i].toInt()==0 && distance(pixels[i],bg)<=fallbackTol) {
+                    safe[i]=1
+                }
+            }
         }
-        if(maximumContrast<ErasePolicy.MIN_INK_CONTRAST) return base.copy(reason=EraseRefusal.NO_GLYPH)
+
+        var inkPixels=0
+        var strongInk=0
+        for(i in fineMask.indices) if(fineMask[i].toInt()!=0) {
+            val d=distance(pixels[i],bg)
+            if(d>bgTolerance) inkPixels++
+            if(d>=ErasePolicy.MIN_INK_CONTRAST) strongInk++
+        }
         val boundaryConfidence=if(unframed) BoundaryConfidence.HIGH else result.confidence
-        val glyphConfidence=if(strongInk>=glyphPixels*ErasePolicy.HIGH_INK_RATIO) BoundaryConfidence.HIGH else BoundaryConfidence.MEDIUM
-        /* 停用规则（保留备查）：边界已通过，等级组合和逐像素四向支撑不再重复否决。
-        if(boundaryConfidence==BoundaryConfidence.MEDIUM && glyphConfidence==BoundaryConfidence.MEDIUM)
-            return base.copy(reason=EraseRefusal.LOW_CONFIDENCE)
-        if((boundaryConfidence==BoundaryConfidence.MEDIUM || glyphConfidence==BoundaryConfidence.MEDIUM) &&
-            !oppositeSupport(textMask,safe,w,h,check)) return base.copy(reason=EraseRefusal.LOW_CONFIDENCE)
-        */
-        // Confidence grades describe already-checked evidence. They cannot override a
-        // passed boundary and local ink proof with another global confidence veto.
+        val glyphConfidence=if(inkPixels>0 && strongInk>=inkPixels*ErasePolicy.HIGH_INK_RATIO) BoundaryConfidence.HIGH else BoundaryConfidence.MEDIUM
         return base.copy(reason=EraseRefusal.ACCEPTED,boundaryConfidence=boundaryConfidence,glyphConfidence=glyphConfidence,
-            interior=interior,protection=protection,textMask=textMask,safeBackground=safe,sourcePixels=pixels,
+            interior=interior,protection=writeProtection,textMask=fineMask,solidMask=solidMask,safeBackground=safe,sourcePixels=pixels,
             backgroundColor=bg,metrics=if(unframed) BoundaryMetrics(interiorArea=interior.count { it.toInt()!=0 },textCoverage=1f,
                 sourceBounds=maskBounds(roi,interior)) else base.metrics,
             layoutCandidates=if(unframed) emptyList() else certifiedRectangles(roi,interior,protection,check,
@@ -475,37 +653,134 @@ internal object ErasePagePlanner {
     }
     private fun rank(rects:List<BoundaryRoi>)=rects.distinct().sortedWith(compareByDescending<BoundaryRoi> { it.longArea }.thenBy { it.top }.thenBy { it.left }.thenBy { it.bottom }.thenBy { it.right })
 
+    private fun dilateBox(mask: ByteArray, w: Int, h: Int, radius: Int, check: () -> Unit): ByteArray {
+        if (w <= 0 || h <= 0 || radius <= 0) return mask.copyOf()
+        val tmp = ByteArray(mask.size)
+        val out = ByteArray(mask.size)
+        for (y in 0 until h) {
+            if (y % 64 == 0) check()
+            val row = y * w
+            var count = 0
+            val initEnd = min(w - 1, radius)
+            for (x in 0..initEnd) if (mask[row + x].toInt() != 0) count++
+            for (x in 0 until w) {
+                if (count > 0) tmp[row + x] = 1
+                val removeIdx = x - radius
+                if (removeIdx >= 0 && mask[row + removeIdx].toInt() != 0) count--
+                val addIdx = x + radius + 1
+                if (addIdx < w && mask[row + addIdx].toInt() != 0) count++
+            }
+        }
+        for (x in 0 until w) {
+            if (x % 64 == 0) check()
+            var count = 0
+            val initEnd = min(h - 1, radius)
+            for (y in 0..initEnd) if (tmp[y * w + x].toInt() != 0) count++
+            for (y in 0 until h) {
+                if (count > 0) out[y * w + x] = 1
+                val removeY = y - radius
+                if (removeY >= 0 && tmp[removeY * w + x].toInt() != 0) count--
+                val addY = y + radius + 1
+                if (addY < h && tmp[addY * w + x].toInt() != 0) count++
+            }
+        }
+        return out
+    }
+
     /** Returns a staged ROI, or null. No source/target bitmap is mutated, including cancellation. */
     fun fill(entry:ErasePlanEntry,mode:Int,check:()->Unit={}):IntArray? {
         if(!entry.accepted || (mode!=EraserFactory.MODE_SOLID && mode!=EraserFactory.MODE_MASK)) return null
         val roi=entry.roi ?: return null; val colors=entry.sourcePixels ?: return null
-        val text=entry.textMask ?: return null; val protection=entry.protection ?: return null
+        val mask=writeMask(entry,mode) ?: return null; val protection=entry.protection ?: return null
         val inside=entry.interior ?: return null; val known=entry.safeBackground ?: return null
         val n=roi.area; val w=roi.width; val h=roi.height
-        if(listOf(colors.size,text.size,protection.size,inside.size,known.size).any { it!=n }) return null
-        for(i in 0 until n) if(text[i].toInt()!=0 && (protection[i].toInt()!=0 || inside[i].toInt()==0)) return null
+        if(listOf(colors.size,mask.size,protection.size,inside.size,known.size).any { it!=n }) return null
+        for(i in 0 until n) if(mask[i].toInt()!=0 && (protection[i].toInt()!=0 || inside[i].toInt()==0)) return null
         val out=colors.copyOf()
-        if(mode==EraserFactory.MODE_SOLID) { for(i in 0 until n) { if(i%4096==0) check(); if(text[i].toInt()!=0) out[i]=entry.backgroundColor }; return out }
+        if(mode==EraserFactory.MODE_SOLID) {
+            for(i in 0 until n) {
+                if(i%4096==0) check()
+                if(mask[i].toInt()!=0) out[i]=entry.backgroundColor
+            }
+            return out
+        }
         val filled=known.copyOf(); val queue=IntArray(n); var head=0; var tail=0
         for(i in 0 until n) if(known[i].toInt()!=0 && protection[i].toInt()==0 && inside[i].toInt()!=0) queue[tail++]=i
-        fun visit(i:Int,color:Int) { if(filled[i].toInt()==0 && text[i].toInt()!=0 && protection[i].toInt()==0 && inside[i].toInt()!=0) { out[i]=color; filled[i]=1; queue[tail++]=i } }
-        while(head<tail) { if(head%4096==0) check(); val i=queue[head++]; val x=i%w; val y=i/w
-            if(x>0) visit(i-1,out[i]); if(x+1<w) visit(i+1,out[i]); if(y>0) visit(i-w,out[i]); if(y+1<h) visit(i+w,out[i]) }
-        for(i in text.indices) {
-            if(text[i].toInt()!=0 && filled[i].toInt()==0) {
-                out[i]=entry.backgroundColor; filled[i]=1
+        fun visit(i:Int,color:Int) {
+            if(filled[i].toInt()==0 && mask[i].toInt()!=0 && protection[i].toInt()==0 && inside[i].toInt()!=0) {
+                out[i]=color; filled[i]=1; queue[tail++]=i
             }
         }
-        repeat(2) { val src=out.copyOf(); for(y in 0 until h) { check(); for(x in 0 until w) {
-            val i=y*w+x; if(text[i].toInt()==0) continue
-            var r=0; var g=0; var b=0; var count=0
-            for(yy in max(0,y-1)..min(h-1,y+1)) for(xx in max(0,x-1)..min(w-1,x+1)) {
-                val j=yy*w+xx
-                if(protection[j].toInt()!=0 || inside[j].toInt()==0 || filled[j].toInt()==0 || (text[j].toInt()==0 && known[j].toInt()==0)) continue
-                val p=src[j]; r+=(p ushr 16) and 255; g+=(p ushr 8) and 255; b+=p and 255; count++
+        while(head<tail) {
+            if(head%4096==0) check()
+            val i=queue[head++]; val x=i%w; val y=i/w
+            if(x>0) visit(i-1,out[i]); if(x+1<w) visit(i+1,out[i])
+            if(y>0) visit(i-w,out[i]); if(y+1<h) visit(i+w,out[i])
+        }
+        var maskCount=0
+        for(i in 0 until n) if(mask[i].toInt()!=0) maskCount++
+        if(maskCount==0) return out
+        val maskIndices=IntArray(maskCount)
+        var cursor=0
+        for(i in 0 until n) {
+            if(i%4096==0) check()
+            if(mask[i].toInt()!=0) {
+                maskIndices[cursor++]=i
+                if(filled[i].toInt()==0) {
+                    out[i]=entry.backgroundColor; filled[i]=1
+                }
             }
-            if(count>0) out[i]=0xff000000.toInt() or ((r/count) shl 16) or ((g/count) shl 8) or (b/count)
-        } } }
+        }
+        val valid=ByteArray(n) { i ->
+            if(inside[i].toInt()!=0 && protection[i].toInt()==0 && filled[i].toInt()!=0 &&
+                (mask[i].toInt()!=0 || known[i].toInt()!=0)) 1 else 0
+        }
+        val rf=FloatArray(n) { ((out[it] ushr 16) and 255).toFloat() }
+        val gf=FloatArray(n) { ((out[it] ushr 8) and 255).toFloat() }
+        val bf=FloatArray(n) { (out[it] and 255).toFloat() }
+        val iterations=(max(w,h)/6).coerceIn(10,24)
+        for(iter in 0 until iterations) {
+            check()
+            val forward=(iter and 1)==0
+            for(step in 0 until maskCount) {
+                if(step%4096==0) check()
+                val i=maskIndices[if(forward) step else maskCount-1-step]
+                val x=i%w; val y=i/w
+                var sr=0f; var sg=0f; var sb=0f; var cnt=0
+                if(x>0 && valid[i-1].toInt()!=0) { sr+=rf[i-1]; sg+=gf[i-1]; sb+=bf[i-1]; cnt++ }
+                if(x+1<w && valid[i+1].toInt()!=0) { sr+=rf[i+1]; sg+=gf[i+1]; sb+=bf[i+1]; cnt++ }
+                if(y>0 && valid[i-w].toInt()!=0) { sr+=rf[i-w]; sg+=gf[i-w]; sb+=bf[i-w]; cnt++ }
+                if(y+1<h && valid[i+w].toInt()!=0) { sr+=rf[i+w]; sg+=gf[i+w]; sb+=bf[i+w]; cnt++ }
+                if(cnt>0) {
+                    rf[i]=sr/cnt; gf[i]=sg/cnt; bf[i]=sb/cnt
+                }
+            }
+        }
+        for(step in 0 until maskCount) {
+            if(step%4096==0) check()
+            val i=maskIndices[step]
+            val x=i%w; val y=i/w
+            val ir=rf[i].roundToInt().coerceIn(0,255)
+            val ig=gf[i].roundToInt().coerceIn(0,255)
+            val ib=bf[i].roundToInt().coerceIn(0,255)
+            val inpainted=(0xff shl 24) or (ir shl 16) or (ig shl 8) or ib
+            val outerEdge=((x>0 && inside[i-1].toInt()!=0 && protection[i-1].toInt()==0 && mask[i-1].toInt()==0) ||
+                (x+1<w && inside[i+1].toInt()!=0 && protection[i+1].toInt()==0 && mask[i+1].toInt()==0) ||
+                (y>0 && inside[i-w].toInt()!=0 && protection[i-w].toInt()==0 && mask[i-w].toInt()==0) ||
+                (y+1<h && inside[i+w].toInt()!=0 && protection[i+w].toInt()==0 && mask[i+w].toInt()==0))
+            // 仅当外沿像素本身属于接近底色的背景过渡时才做 1px 羽化，防止紧贴保护带的原始墨迹回渗
+            if(outerEdge && distance(colors[i],inpainted)<=ErasePolicy.MAX_ADAPTIVE_BG_TOLERANCE) {
+                val sr=(colors[i] ushr 16) and 255
+                val sg=(colors[i] ushr 8) and 255
+                val sb=colors[i] and 255
+                val br=(ir*0.65f+sr*0.35f).roundToInt().coerceIn(0,255)
+                val bg=(ig*0.65f+sg*0.35f).roundToInt().coerceIn(0,255)
+                val bb=(ib*0.65f+sb*0.35f).roundToInt().coerceIn(0,255)
+                out[i]=(0xff shl 24) or (br shl 16) or (bg shl 8) or bb
+            } else {
+                out[i]=inpainted
+            }
+        }
         return out
     }
     private fun distance(a:Int,b:Int)=maxOf(abs(((a ushr 16) and 255)-((b ushr 16) and 255)),abs(((a ushr 8) and 255)-((b ushr 8) and 255)),abs((a and 255)-(b and 255)))

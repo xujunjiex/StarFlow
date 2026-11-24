@@ -230,24 +230,30 @@ class ReaderEraseSessionTest {
             assertEquals(1, snapshot.entries.size)
             val entry = snapshot.entries.single()
             assertTrue(entry.accepted)
+            val roi = entry.roi!!
+            val bgSampleIdx = (40 - roi.top) * roi.width + (40 - roi.left)
             if (mode == EraserFactory.MODE_MASK) {
                 assertNotNull(entry.filledTextColors)
                 assertTrue(entry.filledTextColors!!.isNotEmpty())
+                assertEquals(0, entry.textMask!![bgSampleIdx].toInt())
             } else {
                 assertNull(entry.filledTextColors)
+                assertEquals(1, entry.textMask!![bgSampleIdx].toInt())
             }
 
-            // 使用持久化快照渲染（不重新运行边界分析或 BFS 填充）
+            // 使用持久化快照渲染（不重新运行边界分析或 BFS 填充，且擦除成功时强制透明不叠半透明背景）
             val out = OverlayRenderer.renderOverlay(
                 original = source,
                 regions = restoredBubbles,
-                bgColor = Color.TRANSPARENT,
+                textColor = Color.WHITE,
+                bgColor = Color.argb(200, 255, 0, 0),
                 fontSize = 8f,
                 autoFit = false,
                 eraser = EraserFactory.fromMode(snapshot.eraseMode),
                 eraseContext = EraseRenderContext(source, precomputedPlan = snapshot.toErasePagePlan())
             )
             assertEquals("Original ink must be erased directly from persisted snapshot fill", Color.WHITE, out.getPixel(77, 75))
+            assertEquals("Erased bubble must stay transparent without bgColor overlay", Color.WHITE, out.getPixel(80, 89))
             out.recycle()
         }
         source.recycle()
