@@ -6,22 +6,23 @@ import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * 将 BubblePop 整页/裁剪掩膜转换为 [BoundaryPage]，供 [ErasePagePlanner.planFromBoundary] 直接消费。
  *
  * - 每个 group 使用 [BoundaryGeometry.pageRois] 规划 ROI；
- * - 从 [BubbleMaskPage] 裁剪 ROI 作为 `interior`；
- * - `interior` 的 1px 内边缘作为 `protection`（`boundary`）；
+ * - 从 [BubbleMaskPage] 裁剪 ROI 并提取与文字连通的 `interior`，经形态学闭运算与内部填洞修复文字处的凹陷缺口；
+ * - `interior` 边缘及附近模型边界信号作为 `protection`（`boundary`）；
  * - 对 group 成员四边形采样计算 `textCoverage`：
- *   - `textCoverage >= 0.80f` → `MEDIUM`/`HIGH` + `ACCEPTED`
- *   - `0 < interiorArea` 且 `textCoverage < 0.80f` → `LOW` + `INSUFFICIENT_TEXT_COVERAGE`
+ *   - `textCoverage >= 0.30f` → `MEDIUM`/`HIGH` + `ACCEPTED`
+ *   - `0 < interiorArea` 且 `textCoverage < 0.30f` → `LOW` + `INSUFFICIENT_TEXT_COVERAGE`
  *   - 空掩膜（`interiorArea == 0`）→ `LOW` + `NO_BACKGROUND`
  */
 internal object BubblePopBoundaryAdapter {
 
-    const val MIN_TEXT_COVERAGE = 0.50f
-    const val HIGH_TEXT_COVERAGE = 0.85f
+    const val MIN_TEXT_COVERAGE = 0.30f
+    const val HIGH_TEXT_COVERAGE = 0.75f
 
     fun build(
         width: Int,
@@ -163,7 +164,34 @@ internal object BubblePopBoundaryAdapter {
             if (y + 1 < h) push(i + w)
         }
 
-        // 填实气泡内部因粗黑字造成的封闭空洞：从 ROI 四周边界向外洪泛，未到达且 interior == 0 的区域并入 interior
+        // 形态学闭运算：填平彩漫/低清页气泡边缘因文字贴边导致的 20-40px 非封闭凹陷缺口，并保持与原始掩膜的并集
+        val closeR = (group.fontSize * 0.75f).roundToInt().coerceIn(8, 28)
+        val topTouch = (0 until w).any { interior[it].toInt() != 0 }
+        val bottomTouch = (0 until w).any { interior[(h - 1) * w + it].toInt() != 0 }
+        val leftTouch = (0 until h).any { interior[it * w].toInt() != 0 }
+        val rightTouch = (0 until h).any { interior[it * w + w - 1].toInt() != 0 }
+        val closed = erodeBox(
+            dilateBox(interior, w, h, closeR, check),
+            w, h, closeR,
+            topOobOne = topTouch, bottomOobOne = bottomTouch,
+            leftOobOne = leftTouch, rightOobOne = rightTouch,
+            check = check
+        )
+        for (i in 0 until area) {
+            if (i % 4096 == 0) check()
+            if (closed[i].toInt() != 0 && interior[i].toInt() == 0) {
+                interior[i] = 1
+                interiorArea++
+                val x = i % w
+                val y = i / w
+                left = min(left, x)
+                right = max(right, x + 1)
+                top = min(top, y)
+                bottom = max(bottom, y + 1)
+            }
+        }
+
+        // 填实气泡内部因粗黑字或闭运算收口造成的封闭空洞：从 ROI 四周边界向外洪泛，未到达且 interior == 0 的区域并入 interior
         val outside = ByteArray(area)
         var outHead = 0
         var outTail = 0
@@ -327,5 +355,108 @@ internal object BubblePopBoundaryAdapter {
                 }
             }
         }
+    }
+
+    private fun dilateBox(mask: ByteArray, w: Int, h: Int, radius: Int, check: () -> Unit): ByteArray {
+        if (w <= 0 || h <= 0 || radius <= 0) return mask.copyOf()
+        val tmp = ByteArray(mask.size)
+        val out = ByteArray(mask.size)
+        for (y in 0 until h) {
+            if (y % 64 == 0) check()
+            val row = y * w
+            var count = 0
+            val initEnd = min(w - 1, radius)
+            for (x in 0..initEnd) if (mask[row + x].toInt() != 0) count++
+            for (x in 0 until w) {
+                if (count > 0) tmp[row + x] = 1
+                val removeIdx = x - radius
+                if (removeIdx >= 0 && mask[row + removeIdx].toInt() != 0) count--
+                val addIdx = x + radius + 1
+                if (addIdx < w && mask[row + addIdx].toInt() != 0) count++
+            }
+        }
+        for (x in 0 until w) {
+            if (x % 64 == 0) check()
+            var count = 0
+            val initEnd = min(h - 1, radius)
+            for (y in 0..initEnd) if (tmp[y * w + x].toInt() != 0) count++
+            for (y in 0 until h) {
+                if (count > 0) out[y * w + x] = 1
+                val removeY = y - radius
+                if (removeY >= 0 && tmp[removeY * w + x].toInt() != 0) count--
+                val addY = y + radius + 1
+                if (addY < h && tmp[addY * w + x].toInt() != 0) count++
+            }
+        }
+        return out
+    }
+
+    private fun erodeBox(
+        mask: ByteArray,
+        w: Int,
+        h: Int,
+        radius: Int,
+        topOobOne: Boolean,
+        bottomOobOne: Boolean,
+        leftOobOne: Boolean,
+        rightOobOne: Boolean,
+        check: () -> Unit
+    ): ByteArray {
+        if (w <= 0 || h <= 0 || radius <= 0) return mask.copyOf()
+        val tmp = ByteArray(mask.size)
+        val out = ByteArray(mask.size)
+        val win = 2 * radius + 1
+        for (y in 0 until h) {
+            if (y % 64 == 0) check()
+            val row = y * w
+            var count = if (leftOobOne) radius else 0
+            for (x in 0..radius) {
+                val sample = if (x < w) mask[row + x].toInt() != 0 else rightOobOne
+                if (sample) count++
+            }
+            for (x in 0 until w) {
+                if (count == win) tmp[row + x] = 1
+                val removeX = x - radius
+                val removeSample = when {
+                    removeX < 0 -> leftOobOne
+                    removeX >= w -> rightOobOne
+                    else -> mask[row + removeX].toInt() != 0
+                }
+                if (removeSample) count--
+                val addX = x + radius + 1
+                val addSample = when {
+                    addX < 0 -> leftOobOne
+                    addX >= w -> rightOobOne
+                    else -> mask[row + addX].toInt() != 0
+                }
+                if (addSample) count++
+            }
+        }
+        for (x in 0 until w) {
+            if (x % 64 == 0) check()
+            var count = if (topOobOne) radius else 0
+            for (y in 0..radius) {
+                val sample = if (y < h) tmp[y * w + x].toInt() != 0 else bottomOobOne
+                if (sample) count++
+            }
+            for (y in 0 until h) {
+                if (count == win) out[y * w + x] = 1
+                val removeY = y - radius
+                val removeSample = when {
+                    removeY < 0 -> topOobOne
+                    removeY >= h -> bottomOobOne
+                    else -> tmp[removeY * w + x].toInt() != 0
+                }
+                if (removeSample) count--
+                val addY = y + radius + 1
+                val addSample = when {
+                    addY < 0 -> topOobOne
+                    addY >= h -> bottomOobOne
+                    else -> tmp[addY * w + x].toInt() != 0
+                }
+                if (addSample) count++
+            }
+        }
+        return out
     }
 }

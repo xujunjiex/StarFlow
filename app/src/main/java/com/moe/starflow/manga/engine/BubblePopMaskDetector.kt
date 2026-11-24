@@ -41,7 +41,7 @@ sealed class BubblePopDetectResult {
  *
  * - 输入：`image` `1×1024×768×1` FP16，letterbox（白色填充 255），均值 `0.449`、标准差 `0.226`
  * - 输出：`logits` `1×1024×768×3` FP16（通道 0 = mask，通道 1 = boundary，通道 2 = confidence）
- * - 后处理：取 letterbox 有效区通道 0 → sigmoid → 双线性插值还原到源图尺寸 → 阈值 `0.5`
+ * - 后处理：取 letterbox 有效区通道 0/1 → sigmoid → 双线性插值还原到源图尺寸 → 掩膜阈值 `0.30`、边界阈值 `0.50`
  */
 object BubblePopMaskDetector {
 
@@ -50,7 +50,8 @@ object BubblePopMaskDetector {
     const val INPUT_HEIGHT = 1024
     private const val MEAN = 0.449f
     private const val STD = 0.226f
-    private const val MASK_THRESHOLD = 0.5f
+    private const val MASK_THRESHOLD = 0.30f
+    private const val BOUNDARY_THRESHOLD = 0.50f
     private const val OUTPUT_CHANNELS = 3
 
     private data class CachedEntry(
@@ -265,8 +266,8 @@ object BubblePopMaskDetector {
         }
         check()
 
-        val maskBytes = resizeProbabilityToMask(probCrop, rw, rh, origW, origH, check)
-        val boundaryBytes = resizeProbabilityToMask(boundaryProbCrop, rw, rh, origW, origH, check)
+        val maskBytes = resizeProbabilityToMask(probCrop, rw, rh, origW, origH, check, MASK_THRESHOLD)
+        val boundaryBytes = resizeProbabilityToMask(boundaryProbCrop, rw, rh, origW, origH, check, BOUNDARY_THRESHOLD)
         return BubbleMaskPage(
             width = origW,
             height = origH,
@@ -282,7 +283,7 @@ object BubblePopMaskDetector {
     }
 
     /**
-     * 将 letterbox 有效区域 (rw × rh) 的概率图双线性插值回源图尺寸 (origW × origH)，并按 0.5 阈值二值化。
+     * 将 letterbox 有效区域 (rw × rh) 的概率图双线性插值回源图尺寸 (origW × origH)，并按 [threshold] 二值化。
      */
     internal fun resizeProbabilityToMask(
         prob: FloatArray,
@@ -290,7 +291,8 @@ object BubblePopMaskDetector {
         rh: Int,
         origW: Int,
         origH: Int,
-        check: () -> Unit = {}
+        check: () -> Unit = {},
+        threshold: Float = MASK_THRESHOLD
     ): ByteArray {
         val out = ByteArray(origW * origH)
         if (rw <= 0 || rh <= 0) return out
@@ -324,7 +326,7 @@ object BubblePopMaskDetector {
                 val top = prob[row0 + x0] * (1f - wx) + prob[row0 + x1] * wx
                 val bottom = prob[row1 + x0] * (1f - wx) + prob[row1 + x1] * wx
                 val p = top * (1f - wy) + bottom * wy
-                if (p >= MASK_THRESHOLD) {
+                if (p >= threshold) {
                     out[dstRow + x] = 1
                 }
             }

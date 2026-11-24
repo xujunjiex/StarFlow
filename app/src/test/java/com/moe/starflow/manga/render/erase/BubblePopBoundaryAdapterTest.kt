@@ -235,4 +235,26 @@ class BubblePopBoundaryAdapterTest {
         assertEquals(1, boundary[edgeInnerIdx].toInt())
         assertEquals(0, boundary[centerIdx].toInt())
     }
+
+    @Test
+    fun concaveBayOverBoldTextAtBubbleEdge_isClosedAndFilledIntoInterior() {
+        val w = 220
+        val h = 200
+        val mask = ByteArray(w * h)
+        // 气泡在 (20..180, 30..160)，但在顶部中央文字区 (75..110, 30..62) 被模型啃出 35x32 非封闭凹陷缺口
+        for (y in 30..160) {
+            for (x in 20..180) {
+                if (x in 75..110 && y in 30..62) continue
+                mask[y * w + x] = 1
+            }
+        }
+        val textRect = Rect(65, 36, 120, 76) // fontSize = 40 -> closeR = 28 -> 足以闭合 35px 宽凹陷
+        val region = testRegion(w, h, textRect).copy(fontSize = 40f)
+        val page = BubblePopBoundaryAdapter.build(w, h, listOf(region), BubbleMaskPage(w, h, mask))
+        val result = page.results.single()
+        assertEquals(BoundaryReason.ACCEPTED, result.reason)
+        val roi = result.roi!!
+        // 原本顶部凹陷缺口中心 (92, 46) 必须被闭运算填实成 interior = 1
+        assertEquals(1, result.interior!![(46 - roi.top) * roi.width + (92 - roi.left)].toInt())
+    }
 }

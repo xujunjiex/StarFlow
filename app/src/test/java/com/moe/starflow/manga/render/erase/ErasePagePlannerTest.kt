@@ -454,4 +454,57 @@ class ErasePagePlannerTest {
             }
         }
     }
+
+    @Test fun bubblePopDentedMaskOverBoldTextAndMissedWord_clearsCompletelyInBothModes() {
+        val w = 260; val h = 240
+        val warmPaper = 0xfff6f4ee.toInt()
+        val pixels = IntArray(w * h) { 0xff303030.toInt() }
+        val mask = ByteArray(w * h)
+        // 暖白气泡 (30..230, 30..200)
+        for (y in 30..200) {
+            for (x in 30..230) {
+                val isBorder = x < 32 || x > 228 || y < 32 || y > 198
+                pixels[y * w + x] = if (isBorder) 0xff101010.toInt() else warmPaper
+                if (!isBorder) {
+                    // 模拟顶部中央被贴边粗文字啃出非封闭凹陷缺口 (100..150, 32..60)
+                    if (x in 100..150 && y in 32..60) continue
+                    mask[y * w + x] = 1
+                }
+            }
+        }
+        // 顶部已识别粗体文字（部分落入模型掩膜凹陷区）
+        for (y in 38..68) for (x in 85..170) pixels[y * w + x] = 0xff121212.toInt()
+        // 泡内底部存在 OCR 漏检的粗体词（约 72x26，超过旧 2.5*fontSize 限制）
+        for (y in 120..146) for (x in 85..157) pixels[y * w + x] = 0xff121212.toInt()
+
+        val quad = floatArrayOf(82f, 36f, 172f, 36f, 172f, 70f, 82f, 70f)
+        val region = TranslatedBubble(
+            Rect(82, 36, 172, 70), "src", "译文", android.graphics.Color.WHITE, 34f,
+            originalGeometry = OcrSourceGeometry.fromBoxes(w, h, listOf(quad)).group(0, listOf(0))
+        )
+        val boundary = BubblePopBoundaryAdapter.build(w, h, listOf(region), BubbleMaskPage(w, h, mask))
+        val entry = ErasePagePlanner.planFromBoundary(w, h, listOf(region), boundary, { roi ->
+            IntArray(roi.area).also { out ->
+                for (yy in 0 until roi.height) System.arraycopy(pixels, (roi.top + yy) * w + roi.left, out, yy * roi.width, roi.width)
+            }
+        }).entries.single()
+        assertEquals("${entry.reason}/${entry.boundaryReason}", EraseRefusal.ACCEPTED, entry.reason)
+        val roi = entry.roi!!
+        for (mode in listOf(EraserFactory.MODE_SOLID, EraserFactory.MODE_MASK)) {
+            val out = ErasePagePlanner.fill(entry, mode)!!
+            // 1. 顶部模型凹陷区的粗文字 100% 清除
+            for (y in 38..68) for (x in 85..170) {
+                assertEquals("Top text at ($x,$y) must be cleared in mode=$mode", warmPaper,
+                    out[(y - roi.top) * roi.width + (x - roi.left)])
+            }
+            // 2. 泡内漏检的粗体词（如 YOUR）也 100% 清除
+            for (y in 120..146) for (x in 85..157) {
+                assertEquals("Missed bold word at ($x,$y) must be cleared in mode=$mode", warmPaper,
+                    out[(y - roi.top) * roi.width + (x - roi.left)])
+            }
+            // 3. 气泡顶部黑框线保持完整
+            assertEquals("Top border must stay intact", 0xff101010.toInt(),
+                out[(31 - roi.top) * roi.width + (125 - roi.left)])
+        }
+    }
 }

@@ -68,7 +68,7 @@ internal data class ErasePagePlan(val sourceWidth: Int, val sourceHeight: Int,
 
 /** Pure analysis/fill. The caller owns source reads, cancellation, target mapping and atomic commit. */
 internal object ErasePagePlanner {
-    const val POLICY_VERSION = "erase-v12-full-clear"
+    const val POLICY_VERSION = "erase-v13-aggressive-clear"
 
     fun writeMask(entry: ErasePlanEntry, mode: Int): ByteArray? = when (mode) {
         EraserFactory.MODE_SOLID -> entry.solidMask ?: entry.textMask
@@ -178,9 +178,9 @@ internal object ErasePagePlanner {
             }
         }
         val fontSize=geometry.members.minOf { it.fontSize }.coerceAtLeast(8f)
-        val padPx=(fontSize*0.18f).roundToInt().coerceIn(4,12)
+        val padPx=(fontSize*0.28f).roundToInt().coerceIn(6,18)
         val expandedOwn=dilateBox(own,w,h,padPx,check)
-        val expandedAllText=dilateBox(allText,w,h,max(2,padPx/2),check)
+        val expandedAllText=dilateBox(allText,w,h,max(4,padPx/2),check)
         val samples=IntArray(roi.area); var sampleCount=0
         for(i in pixels.indices) {
             if(i%4096==0) check()
@@ -270,21 +270,39 @@ internal object ErasePagePlanner {
             for(member in otherGeo.members) raster(member,roi,check) { i -> dst[i]=1 }
         }
 
+        val enclosed=result.enclosedText?.takeIf { !unframed && it.size==roi.area }
+        // BubblePop 分支：若模型掩膜在文字处仍留局部缺口，由贴近气泡内区的 OCR 选区直接补洞兜底，确保已识别文字必清；
+        // 为避免侵蚀气泡黑框，own 之外的邻近区域仅纳入非强边缘像素，且永不跨过 writeProtection。
+        val effectiveInterior = if (enclosed == null && !unframed) {
+            val mandatoryRadius = max(3, padPx / 2)
+            val mandatoryText = dilateBox(own, w, h, mandatoryRadius, check)
+            val nearInterior = dilateBox(interior, w, h, padPx, check)
+            ByteArray(roi.area) { i ->
+                if (i % 4096 == 0) check()
+                if (interior[i].toInt() != 0 ||
+                    (nearInterior[i].toInt() != 0 && untranslatedOwn[i].toInt() == 0 && writeProtection[i].toInt() == 0 &&
+                        (own[i].toInt() != 0 ||
+                            (mandatoryText[i].toInt() != 0 && distance(pixels[i], bg) < BoundaryPolicy.STRONG_EDGE)))
+                ) 1 else 0
+            }
+        } else {
+            interior
+        }
+
         // 精细掩膜：外扩文字选区在气泡安全内区无条件清空，同时吸纳孔洞、越界连通笔画及泡内遗漏小字
         val fineMask=ByteArray(roi.area)
         for(i in pixels.indices) {
             if(i%4096==0) check()
-            if(expandedOwn[i].toInt()!=0 && interior[i].toInt()!=0 &&
+            if(expandedOwn[i].toInt()!=0 && effectiveInterior[i].toInt()!=0 &&
                 writeProtection[i].toInt()==0 && untranslatedOwn[i].toInt()==0) {
                 fineMask[i]=1
             }
         }
-        val enclosed=result.enclosedText?.takeIf { !unframed && it.size==roi.area }
         if(enclosed!=null) {
             val expandedEnclosed=dilateBox(enclosed,w,h,2,check)
             for(i in pixels.indices) {
                 if(i%4096==0) check()
-                if(expandedEnclosed[i].toInt()!=0 && interior[i].toInt()!=0 &&
+                if(expandedEnclosed[i].toInt()!=0 && effectiveInterior[i].toInt()!=0 &&
                     writeProtection[i].toInt()==0 && untranslatedOwn[i].toInt()==0) {
                     fineMask[i]=1
                 }
@@ -320,7 +338,7 @@ internal object ErasePagePlanner {
             val row=y*w
             for(x in 0 until w) {
                 val i=row+x
-                if(expandedOwn[i].toInt()==0 || interior[i].toInt()==0 || writeProtection[i].toInt()!=0 ||
+                if(expandedOwn[i].toInt()==0 || effectiveInterior[i].toInt()==0 || writeProtection[i].toInt()!=0 ||
                     untranslatedOwn[i].toInt()!=0 || !isInk(i)) continue
                 var onEdge=false
                 loop@ for(yy in max(0,y-1)..min(h-1,y+1)) for(xx in max(0,x-1)..min(w-1,x+1)) {
@@ -337,7 +355,7 @@ internal object ErasePagePlanner {
             val x=i%w; val y=i/w
             for(yy in max(0,y-1)..min(h-1,y+1)) for(xx in max(0,x-1)..min(w-1,x+1)) {
                 val j=yy*w+xx
-                if(traceDist[j]==-1 && expandedOwn[j].toInt()==0 && interior[j].toInt()!=0 &&
+                if(traceDist[j]==-1 && expandedOwn[j].toInt()==0 && effectiveInterior[j].toInt()!=0 &&
                     writeProtection[j].toInt()==0 && untranslatedOwn[j].toInt()==0 &&
                     otherTranslatedOwn[j].toInt()==0 && isInk(j)) {
                     traceDist[j]=nextDist
@@ -350,14 +368,14 @@ internal object ErasePagePlanner {
             val expandedTrace=dilateBox(inkTrace,w,h,2,check)
             for(i in pixels.indices) {
                 if(i%4096==0) check()
-                if(expandedTrace[i].toInt()!=0 && interior[i].toInt()!=0 &&
+                if(expandedTrace[i].toInt()!=0 && effectiveInterior[i].toInt()!=0 &&
                     writeProtection[i].toInt()==0 && untranslatedOwn[i].toInt()==0) {
                     fineMask[i]=1
                 }
             }
         }
 
-        // BubblePop 分支下 enclosed 为 null：收集泡内紧邻已识别区的遗漏孤立小字/标点（非大块插图）
+        // BubblePop 分支下 enclosed 为 null：收集泡内紧邻已识别区的遗漏孤立字/粗体词（非大块插图）
         if(enclosed==null && !unframed) {
             var ownMinX=w; var ownMaxX=-1; var ownMinY=h; var ownMaxY=-1
             for(y in 0 until h) {
@@ -373,12 +391,12 @@ internal object ErasePagePlanner {
                 val seen=ByteArray(roi.area)
                 val isolatedMask=ByteArray(roi.area)
                 var hasIsolated=false
-                val maxGlyphSide=fontSize*2.5f
-                val maxGlyphArea=fontSize*fontSize*2f
-                val maxGlyphGap=fontSize*1.5
+                val maxGlyphSide=fontSize*5.0f
+                val maxGlyphArea=fontSize*fontSize*8f
+                val maxGlyphGap=fontSize*3.0
                 for(seed in pixels.indices) {
                     if(seed%4096==0) check()
-                    if(seen[seed].toInt()!=0 || fineMask[seed].toInt()!=0 || interior[seed].toInt()==0 ||
+                    if(seen[seed].toInt()!=0 || fineMask[seed].toInt()!=0 || effectiveInterior[seed].toInt()==0 ||
                         writeProtection[seed].toInt()!=0 || untranslatedOwn[seed].toInt()!=0 ||
                         otherTranslatedOwn[seed].toInt()!=0 || !isInk(seed)) continue
                     var head=0; var tail=0
@@ -395,7 +413,7 @@ internal object ErasePagePlanner {
                                 (fineMask[j].toInt()!=0 && isInk(j))) {
                                 touchesBlocked=true
                             }
-                            if(seen[j].toInt()==0 && fineMask[j].toInt()==0 && interior[j].toInt()!=0 &&
+                            if(seen[j].toInt()==0 && fineMask[j].toInt()==0 && effectiveInterior[j].toInt()!=0 &&
                                 writeProtection[j].toInt()==0 && untranslatedOwn[j].toInt()==0 &&
                                 otherTranslatedOwn[j].toInt()==0 && isInk(j)) {
                                 seen[j]=1; queue[tail++]=j
@@ -413,10 +431,10 @@ internal object ErasePagePlanner {
                     }
                 }
                 if(hasIsolated) {
-                    val expandedIsolated=dilateBox(isolatedMask,w,h,2,check)
+                    val expandedIsolated=dilateBox(isolatedMask,w,h,3,check)
                     for(i in pixels.indices) {
                         if(i%4096==0) check()
-                        if(expandedIsolated[i].toInt()!=0 && interior[i].toInt()!=0 &&
+                        if(expandedIsolated[i].toInt()!=0 && effectiveInterior[i].toInt()!=0 &&
                             writeProtection[i].toInt()==0 && untranslatedOwn[i].toInt()==0) {
                             fineMask[i]=1
                         }
@@ -429,15 +447,15 @@ internal object ErasePagePlanner {
         if(finePixels==0) return base.copy(reason=EraseRefusal.NO_GLYPH)
 
         val solidMask=if(unframed) fineMask else ByteArray(roi.area) { i ->
-            if(interior[i].toInt()!=0 && writeProtection[i].toInt()==0 && untranslatedOwn[i].toInt()==0) 1 else 0
+            if(effectiveInterior[i].toInt()!=0 && writeProtection[i].toInt()==0 && untranslatedOwn[i].toInt()==0) 1 else 0
         }
 
         val safe=ByteArray(roi.area)
         var hasAdjacentSafe=false
         for(i in pixels.indices) {
             if(i%4096==0) check()
-            if(interior[i].toInt()!=0 && writeProtection[i].toInt()==0 &&
-                fineMask[i].toInt()==0 && expandedAllText[i].toInt()==0) {
+            if(effectiveInterior[i].toInt()!=0 && writeProtection[i].toInt()==0 &&
+                fineMask[i].toInt()==0 && expandedAllText[i].toInt()==0 && !isInk(i)) {
                 safe[i]=1
                 if(!hasAdjacentSafe) {
                     val x=i%w; val y=i/w
@@ -452,7 +470,7 @@ internal object ErasePagePlanner {
             val fallbackTol=max(bgTolerance,40)
             for(i in pixels.indices) {
                 if(i%4096==0) check()
-                if(safe[i].toInt()==0 && interior[i].toInt()!=0 && writeProtection[i].toInt()==0 &&
+                if(safe[i].toInt()==0 && effectiveInterior[i].toInt()!=0 && writeProtection[i].toInt()==0 &&
                     fineMask[i].toInt()==0 && distance(pixels[i],bg)<=fallbackTol) {
                     safe[i]=1
                 }
@@ -469,9 +487,9 @@ internal object ErasePagePlanner {
         val boundaryConfidence=if(unframed) BoundaryConfidence.HIGH else result.confidence
         val glyphConfidence=if(inkPixels>0 && strongInk>=inkPixels*ErasePolicy.HIGH_INK_RATIO) BoundaryConfidence.HIGH else BoundaryConfidence.MEDIUM
         return base.copy(reason=EraseRefusal.ACCEPTED,boundaryConfidence=boundaryConfidence,glyphConfidence=glyphConfidence,
-            interior=interior,protection=writeProtection,textMask=fineMask,solidMask=solidMask,safeBackground=safe,sourcePixels=pixels,
-            backgroundColor=bg,metrics=if(unframed) BoundaryMetrics(interiorArea=interior.count { it.toInt()!=0 },textCoverage=1f,
-                sourceBounds=maskBounds(roi,interior)) else base.metrics,
+            interior=effectiveInterior,protection=writeProtection,textMask=fineMask,solidMask=solidMask,safeBackground=safe,sourcePixels=pixels,
+            backgroundColor=bg,metrics=if(unframed) BoundaryMetrics(interiorArea=effectiveInterior.count { it.toInt()!=0 },textCoverage=1f,
+                sourceBounds=maskBounds(roi,effectiveInterior)) else base.metrics,
             layoutCandidates=if(unframed) emptyList() else certifiedRectangles(roi,interior,protection,check,
                 geometry.members.map { m -> m.points.let { p -> (p[0]+p[2]+p[4]+p[6])/4f to (p[1]+p[3]+p[5]+p[7])/4f } },
                 paragraphBounds(geometry,regions,roi,interior)),unframed=unframed)
