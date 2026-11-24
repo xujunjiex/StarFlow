@@ -813,6 +813,24 @@ class MangaViewerActivity : AppCompatActivity() {
                                 newTranslatorName = translatorName
                             )
                             if (!ok) throw Exception("原地更新失败：historyId=${entry.id} 不存在或 cache 缺失")
+                            val sp = prefs.getSharedPreferences()
+                            val lockedEraseMode = com.moe.starflow.manga.render.erase.EraserFactory.effectiveModeFromPrefs(sp)
+                            val lockedBubbleModel = com.moe.starflow.manga.render.erase.EraserFactory.isBubbleMaskModelEnabled(sp)
+                            if (lockedEraseMode != com.moe.starflow.manga.render.erase.EraserFactory.MODE_OFF) {
+                                val snapshot = com.moe.starflow.manga.render.erase.EraseSnapshotPlanner.compute(
+                                    context = this@MangaViewerActivity,
+                                    sourceBitmap = cropped,
+                                    regions = translatedBubbles,
+                                    eraseMode = lockedEraseMode,
+                                    bubbleModel = lockedBubbleModel,
+                                    payloadHash = "viewer-retranslate:${entry.id}",
+                                    pixelHash = "${cropped.width}x${cropped.height}:${cropped.generationId}",
+                                    pageKey = "viewer:${entry.id}:${cropped.width}x${cropped.height}"
+                                )
+                                cacheManager.saveEraseSnapshot(entry.id, snapshot)
+                            } else {
+                                cacheManager.deleteEraseSnapshot(entry.id)
+                            }
                         } finally {
                             // 每次重译新建的本地模型实例（Hy-MT2 440MB / NLLB）用完即释放，否则泄漏常驻内存
                             translator.release()

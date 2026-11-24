@@ -2235,7 +2235,10 @@ class MangaFloatingService : LifecycleService() {
      * 保存翻译缓存（不渲染 overlay）。
      * 用于分批渲染场景：用户关闭 overlay 后仍保存完整缓存。
      */
-    private suspend fun saveCacheEntry(allBubbles: List<TranslatedBubble>) {
+    private suspend fun saveCacheEntry(
+        allBubbles: List<TranslatedBubble>,
+        eraseSnapshot: com.moe.starflow.manga.render.erase.PersistedEraseSnapshot? = null
+    ) {
         try {
             val translatorName = translatorDisplayName()
             val ocrTexts = allBubbles.mapIndexed { i, b -> "[${i + 1}] ${b.originalText}" }.joinToString("\n")
@@ -2265,15 +2268,19 @@ class MangaFloatingService : LifecycleService() {
                     TranslationCacheUtils.serializeBubbleRects(allBubbles)
                 } else null
             )
-            if (isForceRefreshActive) {
+            val savedHistoryId = if (isForceRefreshActive) {
                 // 只删除同页面的缓存（pHash 匹配），避免误删其他页面
                 val historyIdToDelete = if (currentPHash == lastCachedPHash) lastCachedHistoryId else 0L
-                cacheManager.refreshCache(historyIdToDelete, entry, originalBitmap = pendingFullBitmap)
-                lastCachedHistoryId = 0
-                lastCachedPHash = 0
-                isForceRefreshActive = false
+                cacheManager.refreshCache(historyIdToDelete, entry, originalBitmap = pendingFullBitmap).also {
+                    lastCachedHistoryId = 0
+                    lastCachedPHash = 0
+                    isForceRefreshActive = false
+                }
             } else {
                 cacheManager.saveToCache(entry, originalBitmap = pendingFullBitmap)
+            }
+            if (savedHistoryId > 0L && eraseSnapshot != null) {
+                cacheManager.saveEraseSnapshot(savedHistoryId, eraseSnapshot)
             }
         } catch (e: Exception) {
             LogCollector.e(TAG, "saveCacheEntry 失败", e)
@@ -2399,14 +2406,14 @@ class MangaFloatingService : LifecycleService() {
             return
         }
         if (allTranslated.isNotEmpty()) {
-            renderAndShowMergedOverlay(bitmap, allTranslated, saveCache = false)
+            val snapshot = renderAndShowMergedOverlay(bitmap, allTranslated, saveCache = false)
             LogCollector.d(TAG, "finalizeIncremental: 最终渲染完成，共 ${allTranslated.size} 个气泡")
             // Translating 状态已在分批翻译入口处设置（第一批翻译开始时），
             // 此处不再重复设置，避免图标在翻译完成后才短暂闪过。
             // 统一保存完整缓存
             if (translationCancelled) return
             LogCollector.d(TAG, "finalizeIncremental: 保存完整缓存，共 ${allTranslated.size} 个气泡")
-            saveCacheEntry(allTranslated)
+            saveCacheEntry(allTranslated, eraseSnapshot = snapshot)
             ballStateManager?.setState(BallStateManager.State.Completed)
         }
         statusOverlay.showImmediate(getString(R.string.translating_done))
@@ -3041,14 +3048,14 @@ class MangaFloatingService : LifecycleService() {
         cropRight: Int = 0,
         cropBottom: Int = 0,
         showCopyButton: Boolean = true  // 分批中间结果不显示复制按钮
-    ) {
+    ): com.moe.starflow.manga.render.erase.PersistedEraseSnapshot? {
         if (translationCancelled) {
             LogCollector.d(TAG, "renderAndShowMergedOverlay: 翻译已取消，跳过渲染")
-            return
+            return null
         }
         if (newBubbles.isEmpty()) {
             LogCollector.d(TAG, "renderAndShowMergedOverlay: no content to render")
-            return
+            return null
         }
 
         // 更新进度
@@ -3126,7 +3133,7 @@ class MangaFloatingService : LifecycleService() {
             currentOverlayBitmapH = resultBitmap.height
         }
 
-        if (translationCancelled) return
+        if (translationCancelled) return computedSnapshot
         // 保存到缓存和历史（分批翻译时由 finalizeIncremental 统一保存，避免保存中间结果）
         if (saveCache && !translationCancelled) {
             try {
@@ -3147,7 +3154,7 @@ class MangaFloatingService : LifecycleService() {
                     entryCropRight = cropRight
                     entryCropBottom = cropBottom
                 } else {
-                    val mapping = processingMapping ?: return
+                    val mapping = processingMapping ?: return computedSnapshot
                     entryCropLeft = mapping.left
                     entryCropTop = mapping.top
                     entryCropRight = mapping.right
@@ -3202,6 +3209,7 @@ class MangaFloatingService : LifecycleService() {
                 LogCollector.e(TAG, "保存缓存失败", e)
             }
         }
+        return computedSnapshot
     }
 
     // ---------- Result overlay ----------

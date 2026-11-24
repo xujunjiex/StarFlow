@@ -7,13 +7,15 @@ class EraseRenderContext internal constructor(
     val source: Bitmap,
     val complete: Boolean = true,
     val check: () -> Unit = {},
-    internal val precomputedPlan: ErasePagePlan? = null
+    internal val precomputedPlan: ErasePagePlan? = null,
+    val edgeConfig: EraseEdgeConfig = EraseEdgeConfig.NONE
 ) {
     constructor(
         source: Bitmap,
         complete: Boolean = true,
-        check: () -> Unit = {}
-    ) : this(source, complete, check, null)
+        check: () -> Unit = {},
+        edgeConfig: EraseEdgeConfig = EraseEdgeConfig.NONE
+    ) : this(source, complete, check, null, edgeConfig)
 }
 
 internal data class EraseTargetPatch(val roi: BoundaryRoi, val colors: IntArray, val mask: ByteArray)
@@ -175,7 +177,8 @@ internal object EraseTargetMapping {
     }
 
     fun prepare(entry: ErasePlanEntry, target: Bitmap, sourceWidth: Int, sourceHeight: Int,
-                mode: Int, check: () -> Unit = {}): EraseTargetPatch? {
+                mode: Int, edgeConfig: EraseEdgeConfig = EraseEdgeConfig.NONE,
+                check: () -> Unit = {}): EraseTargetPatch? {
         if(!entry.accepted || sourceWidth<=0 || sourceHeight<=0) return null
         val roi=entry.roi ?: return null
         val sx=target.width.toDouble()/sourceWidth; val sy=target.height.toDouble()/sourceHeight
@@ -246,8 +249,8 @@ internal object EraseTargetMapping {
             protection=mapped(entry.protection),textMask=mappedWriteMask,
             solidMask=if(mode==EraserFactory.MODE_SOLID) mappedWriteMask else null,
             safeBackground=known,backgroundColor=bg)
-        val colors=ErasePagePlanner.fill(mapped,mode,check) ?: return null
-        return EraseTargetPatch(out,colors,mappedWriteMask)
+        val fillResult = ErasePagePlanner.fillWithMask(mapped, mode, edgeConfig, check) ?: return null
+        return EraseTargetPatch(out, fillResult.pixels, fillResult.writeMask)
     }
 
     fun commit(target:Bitmap,patch:EraseTargetPatch,check:()->Unit={}) {

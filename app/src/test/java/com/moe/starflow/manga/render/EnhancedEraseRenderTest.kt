@@ -848,4 +848,64 @@ class EnhancedEraseRenderTest {
         }
         source.recycle()
     }
+
+    @Test fun nonPrecomputedFallbackPropagatesEraseEdgeConfigToOutwardFeather() {
+        val innerPaper = 0xfff5eed8.toInt()
+        val ringTone = 0xffdfd4b8.toInt()
+        val w = 180
+        val h = 180
+        val source = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(ringTone)
+            for (y in 40..115) for (x in 40..115) setPixel(x, y, innerPaper)
+            for (y in 65..95) for (x in 65..95) setPixel(x, y, 0xff101010.toInt())
+        }
+        val bubbleMask = ByteArray(w * h)
+        for (y in 40..115) for (x in 40..115) bubbleMask[y * w + x] = 1
+        val quad = floatArrayOf(62f, 62f, 98f, 62f, 98f, 98f, 62f, 98f)
+        val region = TranslatedBubble(
+            rect = Rect(62, 62, 98, 98),
+            originalText = "原",
+            translatedText = "译",
+            backgroundColor = Color.WHITE,
+            fontSize = 18f,
+            originalGeometry = OcrSourceGeometry.fromBoxes(w, h, listOf(quad)).group(0, listOf(0))
+        )
+
+        val noEdgeOut = OverlayRenderer.renderOverlay(
+            original = source,
+            regions = listOf(region),
+            bgColor = Color.TRANSPARENT,
+            fontSize = 8f,
+            autoFit = false,
+            eraser = SolidFillEraser(),
+            eraseContext = EraseRenderContext(source, edgeConfig = EraseEdgeConfig.NONE),
+            bubbleMask = BubbleMaskPage(w, h, bubbleMask)
+        )
+        val featherOut = OverlayRenderer.renderOverlay(
+            original = source,
+            regions = listOf(region),
+            bgColor = Color.TRANSPARENT,
+            fontSize = 8f,
+            autoFit = false,
+            eraser = SolidFillEraser(),
+            eraseContext = EraseRenderContext(source, edgeConfig = EraseEdgeConfig(expandPx = 0, featherPx = 4)),
+            bubbleMask = BubbleMaskPage(w, h, bubbleMask)
+        )
+
+        assertEquals("Core ink must be 100% cleared with outward feather", innerPaper, featherOut.getPixel(80, 80))
+        val noneRedAt117 = Color.red(noEdgeOut.getPixel(117, 80))
+        val featherRedAt117 = Color.red(featherOut.getPixel(117, 80))
+        val featherRedAt119 = Color.red(featherOut.getPixel(119, 80))
+        val featherOutside124 = featherOut.getPixel(124, 80)
+        assertEquals(Color.red(ringTone), noneRedAt117)
+        assertTrue(
+            "Fallback prepare() must apply outward feather at 1..3px outside mask ($featherRedAt117 > $featherRedAt119 > $noneRedAt117)",
+            featherRedAt117 > featherRedAt119 && featherRedAt119 > noneRedAt117
+        )
+        assertEquals("Outside feather radius must remain untouched", ringTone, featherOutside124)
+
+        noEdgeOut.recycle()
+        featherOut.recycle()
+        source.recycle()
+    }
 }

@@ -596,7 +596,17 @@ object OverlayRenderer {
                     ids.forEach { states[it] = EraseDisplayState.ERASED_NO_BG }
                     stagedPrecomputed += ids.map { plan!!.entries[it] }
                 } else {
-                    val patches=ids.map { EraseTargetMapping.prepare(plan!!.entries[it],result,g.spaceW,g.spaceH,mode,check) }
+                    val patches=ids.map {
+                        EraseTargetMapping.prepare(
+                            plan!!.entries[it],
+                            result,
+                            g.spaceW,
+                            g.spaceH,
+                            mode,
+                            eraseContext?.edgeConfig ?: EraseEdgeConfig.NONE,
+                            check
+                        )
+                    }
                     if(patches.any { it==null }) { refused(ids,"TARGET_FILL");continue }
                     // 擦除成功的气泡直接保持透明，不再根据对比度叠回半透明 overlay 背景块
                     ids.forEach { states[it]=EraseDisplayState.ERASED_NO_BG }

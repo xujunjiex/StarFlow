@@ -1123,6 +1123,7 @@ class TranslationCacheManager(private val context: Context) {
         // 删除图片文件
         history.imagePath?.let { File(it).delete() }
         history.thumbnailPath?.let { File(it).delete() }
+        deleteEraseSnapshot(id)
         // 删除缓存条目
         dao.deleteCacheByHistoryId(id)
         // 删除历史记录
@@ -1148,6 +1149,7 @@ class TranslationCacheManager(private val context: Context) {
         for (entity in entities) {
             entity.imagePath?.let { File(it).delete() }
             entity.thumbnailPath?.let { File(it).delete() }
+            deleteEraseSnapshot(entity.id)
         }
         dao.deleteHistoryByType(type)
         LogCollector.d(TAG, "clearHistory: type=$type, deleted ${entities.size} entries")
@@ -1161,6 +1163,7 @@ class TranslationCacheManager(private val context: Context) {
         for (entity in allEntities) {
             entity.imagePath?.let { File(it).delete() }
             entity.thumbnailPath?.let { File(it).delete() }
+            deleteEraseSnapshot(entity.id)
         }
         dao.deleteAllHistory()
         LogCollector.d(TAG, "clearAllCache: deleted ${allEntities.size} entries")
@@ -1193,6 +1196,7 @@ class TranslationCacheManager(private val context: Context) {
                 if (history != null) {
                     history.imagePath?.let { File(it).delete() }
                     history.thumbnailPath?.let { File(it).delete() }
+                    deleteEraseSnapshot(history.id)
                     dao.deleteHistoryById(history.id.toInt())
                 }
                 LogCollector.d(TAG, "evictIfNeeded: 淘汰 cache id=${oldest.id}, historyId=${oldest.historyId}, mode=$mode")
