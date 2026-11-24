@@ -59,7 +59,9 @@ internal data class ErasePlanEntry(
     val unframed: Boolean = false,
     val detail: String? = null,
     val precomputedFill: IntArray? = null,
-    val solidMask: ByteArray? = null
+    val solidMask: ByteArray? = null,
+    val precomputedCompactColors: IntArray? = null,
+    val hasPrecomputedFill: Boolean = false
 ) { val accepted get() = reason == EraseRefusal.ACCEPTED }
 
 /** Owned by one render invocation. Arrays are source-resolution ROI pixels, never target pixels. */

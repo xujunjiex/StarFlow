@@ -775,4 +775,77 @@ class EnhancedEraseRenderTest {
         }
         source.recycle()
     }
+
+    @Test fun precomputedSnapshotUsesStreamingCommitWithoutDenseArrayAcrossScales() {
+        val ctx = org.robolectric.RuntimeEnvironment.getApplication()
+        val source = image()
+        val regions = listOf(bubble().copy(translatedText = "流式"))
+        for (mode in listOf(EraserFactory.MODE_SOLID, EraserFactory.MODE_MASK)) {
+            val snapshot = com.moe.starflow.manga.render.erase.EraseSnapshotPlanner.compute(
+                context = ctx,
+                sourceBitmap = source,
+                regions = regions,
+                eraseMode = mode,
+                bubbleModel = false,
+                payloadHash = "payload",
+                pixelHash = "pixel",
+                pageKey = "stream-$mode"
+            )
+            val plan = snapshot.toErasePagePlan()!!
+            val entry = plan.entries.single()
+            assertNull("toErasePagePlan must not inflate a dense IntArray per ROI", entry.precomputedFill)
+            assertTrue("toErasePagePlan must mark precomputed availability for streaming commit", entry.hasPrecomputedFill)
+
+            // 1:1 源分辨率渲染
+            val out1x = OverlayRenderer.renderOverlay(
+                original = source,
+                regions = regions,
+                bgColor = Color.TRANSPARENT,
+                fontSize = 8f,
+                autoFit = false,
+                eraser = EraserFactory.fromMode(mode),
+                eraseContext = EraseRenderContext(source, precomputedPlan = plan)
+            )
+            assertEquals("1x ink must be erased in mode=$mode", Color.WHITE, out1x.getPixel(77, 75))
+            assertEquals("1x bubble border must remain intact", Color.BLACK, out1x.getPixel(21, 21))
+            out1x.recycle()
+
+            // 1.5x 上屏超采样放大渲染
+            val outUp = OverlayRenderer.renderOverlay(
+                original = source,
+                regions = regions,
+                bgColor = Color.TRANSPARENT,
+                fontSize = 8f,
+                autoFit = false,
+                renderScale = 1.5f,
+                eraser = EraserFactory.fromMode(mode),
+                eraseContext = EraseRenderContext(source, precomputedPlan = plan)
+            )
+            assertEquals("1.5x ink must be erased in mode=$mode", Color.WHITE,
+                outUp.getPixel((77 * 1.5f).toInt(), (75 * 1.5f).toInt()))
+            outUp.recycle()
+
+            // Webtoon 缩小采样底图映射渲染 (180 -> 90, baseScale=0.5, preserveBaseSize=true)
+            val sampled = Bitmap.createScaledBitmap(source, 90, 90, false)
+            val outDown = OverlayRenderer.renderOverlay(
+                original = sampled,
+                regions = regions.map {
+                    it.copy(rect = Rect(it.rect.left / 2, it.rect.top / 2, it.rect.right / 2, it.rect.bottom / 2),
+                        fontSize = it.fontSize / 2f)
+                },
+                bgColor = Color.TRANSPARENT,
+                fontSize = 8f,
+                autoFit = false,
+                baseScale = 0.5f,
+                preserveBaseSize = true,
+                eraser = EraserFactory.fromMode(mode),
+                eraseContext = EraseRenderContext(source, precomputedPlan = plan)
+            )
+            assertEquals("0.5x Webtoon ink must be erased in mode=$mode", Color.WHITE,
+                outDown.getPixel(77 / 2, 75 / 2))
+            outDown.recycle()
+            sampled.recycle()
+        }
+        source.recycle()
+    }
 }

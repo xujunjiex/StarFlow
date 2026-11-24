@@ -573,6 +573,7 @@ object OverlayRenderer {
             val states=Array(effectiveRegions.size) { EraseDisplayState.NOT_ERASED }
             val transactions=plan?.let { EraseTransactions.groups(it,effectiveRegions,sorted.map { item -> item.sourceIndices },check) } ?: emptyList()
             val staged=mutableListOf<Pair<List<Int>,List<EraseTargetPatch>>>()
+            val stagedPrecomputed=mutableListOf<List<ErasePlanEntry>>()
             val transactionRefusals=linkedMapOf<String,Int>()
             val refusedGroups=linkedMapOf<Int,String>()
             fun refused(ids:List<Int>,reason:String) {
@@ -584,19 +585,34 @@ object OverlayRenderer {
                 if(ids.any { it !in visible || !plan!!.entries[it].accepted }) { refused(ids,"PLAN_OR_INCOMPLETE");continue }
                 // A layout conflict falls back to the paragraph anchor. It cannot veto
                 // a pixel-proven text Mask; that would leave original ink under translations.
-                val patches=ids.map { EraseTargetMapping.prepare(plan!!.entries[it],result,g.spaceW,g.spaceH,mode,check) }
-                if(patches.any { it==null }) { refused(ids,"TARGET_FILL");continue }
-                // 擦除成功的气泡直接保持透明，不再根据对比度叠回半透明 overlay 背景块
-                ids.forEach { states[it]=EraseDisplayState.ERASED_NO_BG }
-                staged += ids to patches.filterNotNull()
+                val allPrecomputed = ids.all {
+                    val entry = plan!!.entries[it]
+                    entry.hasPrecomputedFill || (entry.precomputedFill != null && entry.precomputedFill.size == entry.roi?.area)
+                }
+                if (allPrecomputed) {
+                    if (ids.any { !EraseTargetMapping.canCommitPrecomputed(plan!!.entries[it], result, g.spaceW, g.spaceH) }) {
+                        refused(ids, "TARGET_FILL"); continue
+                    }
+                    ids.forEach { states[it] = EraseDisplayState.ERASED_NO_BG }
+                    stagedPrecomputed += ids.map { plan!!.entries[it] }
+                } else {
+                    val patches=ids.map { EraseTargetMapping.prepare(plan!!.entries[it],result,g.spaceW,g.spaceH,mode,check) }
+                    if(patches.any { it==null }) { refused(ids,"TARGET_FILL");continue }
+                    // 擦除成功的气泡直接保持透明，不再根据对比度叠回半透明 overlay 背景块
+                    ids.forEach { states[it]=EraseDisplayState.ERASED_NO_BG }
+                    staged += ids to patches.filterNotNull()
+                }
             }
             check()
+            stagedPrecomputed.forEach { group ->
+                group.forEach { EraseTargetMapping.commitPrecomputed(result, it, g.spaceW, g.spaceH, check) }
+            }
             staged.forEach { (_,patches) -> patches.forEach { EraseTargetMapping.commit(result,it,check) } }
             val fallback=sorted.map { item -> item.sourceIndices.any { states[it]==EraseDisplayState.NOT_ERASED } }
             val desired=sorted.mapIndexed { i,item -> BubbleLayoutAllocation.rotatedBounds(plannedRects[i],item.angle,item.centerX,item.centerY) }
             LogCollector.d("MangaErase","mode=$mode regions=${effectiveRegions.size} " +
                 "geometry=${effectiveRegions.count { it.originalGeometry!=null }} accepted=${plan?.entries?.count { it.accepted } ?: 0} " +
-                "committed=${states.count { it!=EraseDisplayState.NOT_ERASED }} transactions=${staged.size}/${transactions.size} " +
+                "committed=${states.count { it!=EraseDisplayState.NOT_ERASED }} transactions=${staged.size + stagedPrecomputed.size}/${transactions.size} " +
                 "covered=${visible.count { states[it]==EraseDisplayState.NOT_ERASED }} " +
                 "coverCollisions=${desired.indices.sumOf { i -> (i+1 until desired.size).count { j -> Rect.intersects(desired[i],desired[j]) } }} " +
                 "plan=${plan?.entries?.groupingBy { it.reason.name }?.eachCount() ?: emptyMap<String,Int>()} refused=$transactionRefusals refusedGroups=$refusedGroups " +

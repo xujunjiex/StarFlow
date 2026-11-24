@@ -5,7 +5,6 @@ import android.graphics.Bitmap
 import android.util.AtomicFile
 import com.moe.starflow.manga.types.TranslatedBubble
 import com.moe.starflow.utils.LogCollector
-import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -17,7 +16,7 @@ import java.security.MessageDigest
 import java.util.concurrent.CancellationException
 import java.util.zip.Deflater
 import java.util.zip.DeflaterOutputStream
-import java.util.zip.InflaterInputStream
+import java.util.zip.Inflater
 
 /**
  * 单个气泡在翻译阶段定稿并持久化的擦除补丁。
@@ -50,18 +49,7 @@ internal data class PersistedEraseEntry(
                 reason = if (accepted) EraseRefusal.BOUNDARY_REJECTED else reason
             )
         }
-        val precomputedFill = IntArray(roi.area)
-        val colors = filledTextColors
-        var cursor = 0
-        for (i in 0 until roi.area) {
-            if (textMask[i].toInt() != 0) {
-                precomputedFill[i] = if (colors != null && cursor < colors.size) {
-                    colors[cursor++]
-                } else {
-                    backgroundColor
-                }
-            }
-        }
+        // 直接携带紧凑前景颜色切片与状态标记，渲染时按行流式提交，避免按每个 ROI 膨胀分配稠密 IntArray
         return ErasePlanEntry(
             regionIndex = regionIndex,
             frameId = null,
@@ -76,7 +64,9 @@ internal data class PersistedEraseEntry(
             backgroundColor = backgroundColor,
             layoutCandidates = layoutCandidates,
             unframed = unframed,
-            precomputedFill = precomputedFill
+            precomputedFill = null,
+            precomputedCompactColors = filledTextColors,
+            hasPrecomputedFill = true
         )
     }
 
@@ -382,49 +372,55 @@ internal object EraseSnapshotCodec {
                 val entryCount = input.readInt()
                 require(entryCount in 0..MAX_ENTRIES)
 
-                val entries = List(entryCount) {
-                    check()
-                    val regionIndex = input.readInt()
-                    val reasonName = input.readUTF()
-                    val reason = runCatching { EraseRefusal.valueOf(reasonName) }
-                        .getOrDefault(EraseRefusal.BOUNDARY_REJECTED)
-                    val hasPayload = input.readBoolean()
-                    if (!hasPayload) {
-                        PersistedEraseEntry(regionIndex = regionIndex, reason = reason)
-                    } else {
-                        val roi = BoundaryRoi(
-                            left = input.readInt(),
-                            top = input.readInt(),
-                            right = input.readInt(),
-                            bottom = input.readInt()
-                        )
-                        require(roi.width > 0 && roi.height > 0 && roi.longArea <= MAX_ROI_AREA)
-                        val bg = input.readInt()
-                        val unframed = input.readBoolean()
-                        val candCount = input.readInt()
-                        require(candCount in 0..MAX_CANDIDATES)
-                        val candidates = List(candCount) {
-                            BoundaryRoi(input.readInt(), input.readInt(), input.readInt(), input.readInt())
+                val inflater = Inflater()
+                val scratch = ByteArray(16 * 1024)
+                val entries = try {
+                    List(entryCount) {
+                        check()
+                        val regionIndex = input.readInt()
+                        val reasonName = input.readUTF()
+                        val reason = runCatching { EraseRefusal.valueOf(reasonName) }
+                            .getOrDefault(EraseRefusal.BOUNDARY_REJECTED)
+                        val hasPayload = input.readBoolean()
+                        if (!hasPayload) {
+                            PersistedEraseEntry(regionIndex = regionIndex, reason = reason)
+                        } else {
+                            val roi = BoundaryRoi(
+                                left = input.readInt(),
+                                top = input.readInt(),
+                                right = input.readInt(),
+                                bottom = input.readInt()
+                            )
+                            require(roi.width > 0 && roi.height > 0 && roi.longArea <= MAX_ROI_AREA)
+                            val bg = input.readInt()
+                            val unframed = input.readBoolean()
+                            val candCount = input.readInt()
+                            require(candCount in 0..MAX_CANDIDATES)
+                            val candidates = List(candCount) {
+                                BoundaryRoi(input.readInt(), input.readInt(), input.readInt(), input.readInt())
+                            }
+                            val interior = readCompressedBytes(input, roi.area, inflater)
+                            val textMask = readCompressedBytes(input, roi.area, inflater)
+                            val hasFineColors = input.readBoolean()
+                            val textPixelCount = textMask.count { b -> b.toInt() != 0 }
+                            val fineColors = if (hasFineColors) {
+                                readCompressedInts(input, textPixelCount, inflater, scratch)
+                            } else null
+                            PersistedEraseEntry(
+                                regionIndex = regionIndex,
+                                reason = reason,
+                                roi = roi,
+                                backgroundColor = bg,
+                                unframed = unframed,
+                                layoutCandidates = candidates,
+                                interior = interior,
+                                textMask = textMask,
+                                filledTextColors = fineColors
+                            )
                         }
-                        val interior = readCompressedBytes(input, roi.area)
-                        val textMask = readCompressedBytes(input, roi.area)
-                        val hasFineColors = input.readBoolean()
-                        val textPixelCount = textMask.count { b -> b.toInt() != 0 }
-                        val fineColors = if (hasFineColors) {
-                            readCompressedInts(input, textPixelCount)
-                        } else null
-                        PersistedEraseEntry(
-                            regionIndex = regionIndex,
-                            reason = reason,
-                            roi = roi,
-                            backgroundColor = bg,
-                            unframed = unframed,
-                            layoutCandidates = candidates,
-                            interior = interior,
-                            textMask = textMask,
-                            filledTextColors = fineColors
-                        )
                     }
+                } finally {
+                    inflater.end()
                 }
                 checked.on(false)
                 val expected = ByteArray(32)
@@ -458,17 +454,30 @@ internal object EraseSnapshotCodec {
         out.write(compressed)
     }
 
-    private fun readCompressedBytes(input: DataInputStream, expectedSize: Int): ByteArray {
+    private fun readCompressedBytes(input: DataInputStream, expectedSize: Int, inflater: Inflater): ByteArray {
         val rawSize = input.readInt()
         val compSize = input.readInt()
         require(rawSize == expectedSize && compSize in 1..(expectedSize * 2 + 1024))
         val compressed = ByteArray(compSize)
         input.readFully(compressed)
         val out = ByteArray(rawSize)
-        DataInputStream(InflaterInputStream(ByteArrayInputStream(compressed))).use { inflater ->
-            inflater.readFully(out)
-        }
+        inflateExactBytes(inflater, compressed, out)
         return out
+    }
+
+    private fun inflateExactBytes(inflater: Inflater, compressed: ByteArray, dst: ByteArray) {
+        if (dst.isEmpty()) return
+        inflater.reset()
+        inflater.setInput(compressed)
+        var offset = 0
+        while (offset < dst.size) {
+            val n = inflater.inflate(dst, offset, dst.size - offset)
+            if (n > 0) {
+                offset += n
+            } else if (inflater.finished() || inflater.needsInput() || inflater.needsDictionary()) {
+                throw java.io.EOFException("Unexpected end of compressed bytes: $offset/${dst.size}")
+            }
+        }
     }
 
     private fun writeCompressedInts(out: DataOutputStream, raw: IntArray) {
@@ -482,17 +491,59 @@ internal object EraseSnapshotCodec {
         out.write(compressed)
     }
 
-    private fun readCompressedInts(input: DataInputStream, expectedCount: Int): IntArray {
+    private fun readCompressedInts(
+        input: DataInputStream,
+        expectedCount: Int,
+        inflater: Inflater,
+        scratch: ByteArray
+    ): IntArray {
         val count = input.readInt()
         val compSize = input.readInt()
         require(count == expectedCount && count in 0..MAX_ROI_AREA && compSize in 1..(count * 8 + 1024))
         val compressed = ByteArray(compSize)
         input.readFully(compressed)
-        val rawBytes = ByteArray(count * 4)
-        DataInputStream(InflaterInputStream(ByteArrayInputStream(compressed))).use { inflater ->
-            inflater.readFully(rawBytes)
+        return inflateExactInts(inflater, compressed, count, scratch)
+    }
+
+    private fun inflateExactInts(
+        inflater: Inflater,
+        compressed: ByteArray,
+        expectedCount: Int,
+        scratch: ByteArray
+    ): IntArray {
+        if (expectedCount == 0) return IntArray(0)
+        inflater.reset()
+        inflater.setInput(compressed)
+        val out = IntArray(expectedCount)
+        val totalBytes = expectedCount * 4
+        var intPos = 0
+        var carry = 0
+        var bytesRead = 0
+        while (intPos < expectedCount) {
+            val remaining = totalBytes - bytesRead
+            val maxInflate = minOf(scratch.size - carry, remaining)
+            val n = inflater.inflate(scratch, carry, maxInflate)
+            if (n > 0) {
+                bytesRead += n
+                val avail = carry + n
+                val fullInts = avail / 4
+                var p = 0
+                for (k in 0 until fullInts) {
+                    out[intPos++] = ((scratch[p].toInt() and 0xFF) shl 24) or
+                        ((scratch[p + 1].toInt() and 0xFF) shl 16) or
+                        ((scratch[p + 2].toInt() and 0xFF) shl 8) or
+                        (scratch[p + 3].toInt() and 0xFF)
+                    p += 4
+                }
+                val rem = avail - p
+                if (rem > 0) {
+                    System.arraycopy(scratch, p, scratch, 0, rem)
+                }
+                carry = rem
+            } else if (inflater.finished() || inflater.needsInput() || inflater.needsDictionary()) {
+                throw java.io.EOFException("Unexpected end of compressed ints: $intPos/$expectedCount")
+            }
         }
-        val buf = ByteBuffer.wrap(rawBytes)
-        return IntArray(count) { buf.int }
+        return out
     }
 }

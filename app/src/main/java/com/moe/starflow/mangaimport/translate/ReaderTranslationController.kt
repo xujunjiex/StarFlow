@@ -2953,8 +2953,9 @@ class ReaderTranslationController(
         val bubbles = PageTranslationCodec.fromRow(row, config.fontSize, config.bgColor) ?: return null
         val orig = loadFull(pageIndex) ?: return null
         val restoreContext=currentCoroutineContext()
-        val attached = eraseSession.restore(pageIndex,row.bubbleRects,bubbles,orig) { restoreContext.ensureActive() }
-        val eraseSnapshot = eraseSession.restoreSnapshot(pageIndex,row.bubbleRects,attached.size,orig) { restoreContext.ensureActive() }
+        val (attached, eraseSnapshot) = eraseSession.restoreForRender(pageIndex, row.bubbleRects, bubbles, orig) {
+            restoreContext.ensureActive()
+        }
         val out = try {
             renderPage(pageIndex, orig, attached, mode, config, complete=true, eraseSnapshot=eraseSnapshot)
         } finally {
@@ -2993,8 +2994,7 @@ class ReaderTranslationController(
             source.recycle();return null
         }
         return try {
-            val attached=eraseSession.restore(pageIndex,row.bubbleRects,bubbles,source,check)
-            val eraseSnapshot=eraseSession.restoreSnapshot(pageIndex,row.bubbleRects,attached.size,source,check)
+            val (attached, eraseSnapshot) = eraseSession.restoreForRender(pageIndex, row.bubbleRects, bubbles, source, check)
             renderBubbles(original=source,bubbles=attached,mode=TranslationCacheManager.OverlayMode.TRANSLATED,
                 cfg=config,base=if(selected!==source) ReaderSuperResolution.SrBase(selected,scale,"export") else null,
                 det=lastDet,renderScale=scale,complete=true,check=check,preserveBaseSize=true,eraseSnapshot=eraseSnapshot)
@@ -3222,8 +3222,9 @@ class ReaderTranslationController(
         }
         val ctx=currentCoroutineContext()
         val payloadStr = PageTranslationCodec.bubbleRects(bubbles)
-        val attached=eraseSession.restore(pageIndex,payloadStr,bubbles,original) { ctx.ensureActive() }
-        val eraseSnapshot=eraseSession.restoreSnapshot(pageIndex,payloadStr,attached.size,original) { ctx.ensureActive() }
+        val (attached, eraseSnapshot) = eraseSession.restoreForRender(pageIndex, payloadStr, bubbles, original) {
+            ctx.ensureActive()
+        }
         val out = renderPage(pageIndex, original, attached, mode, cfg, det, complete=true, eraseSnapshot=eraseSnapshot)
         if(sig != baseSig(pageIndex) || gen != renderGeneration || previousPayload!=payloadOf(pageIndex)) {out.recycle();return}
         renderLru.put(renderKey(pageIndex, mode, sig,payload), out)
@@ -3375,8 +3376,11 @@ class ReaderTranslationController(
                     clean=if(eraseSession.hasSnapshot(p)) loadFull(p) else null
                     val source=clean
                     val ctx=currentCoroutineContext()
-                    val attached=source?.let { eraseSession.restore(p,row.bubbleRects,bubbles,it) { ctx.ensureActive() } }
-                    val eraseSnapshot=source?.let { eraseSession.restoreSnapshot(p,row.bubbleRects,bubbles.size,it) { ctx.ensureActive() } }
+                    val restored = source?.let {
+                        eraseSession.restoreForRender(p, row.bubbleRects, bubbles, it) { ctx.ensureActive() }
+                    }
+                    val attached = restored?.first
+                    val eraseSnapshot = restored?.second
                     if(source!=null && eraseSnapshot!=null && eraseSnapshot.eraseMode!=0) renderBubbles(
                         original=source,bubbles=attached ?: bubbles,mode=TranslationCacheManager.OverlayMode.TRANSLATED,cfg=cfg,
                         base=ReaderSuperResolution.SrBase(src,src.width.toFloat()/source.width,"webtoon"),
@@ -3397,6 +3401,28 @@ class ReaderTranslationController(
                 webtoonLru.put(webtoonKey(p, sig, target,payload), out)
                 withContext(Dispatchers.Main) { onVisual() }
             }
+        }
+    }
+
+    /** 低内存或 OOM 兜底时释放可再生内存缓存（保留磁盘快照与翻译记录）。 */
+    fun trimMemoryCaches() {
+        renderLru.evictAll()
+        webtoonLru.evictAll()
+        eraseSession.clearRamCaches()
+    }
+
+    /** 分页模式下后台预热单个已译邻页，使翻页直接命中 renderLru。 */
+    suspend fun prewarmPage(pageIndex: Int) {
+        if (!sourcePageAvailable(pageIndex)) return
+        if (stateOf(pageIndex) != ImportedPageTranslation.STATE_SUCCESS) return
+        val visual = currentVisual(pageIndex)
+        if (visual == TranslationCacheManager.OverlayMode.PLAIN) return
+        if (cachedDisplayBitmap(pageIndex) != null) return
+        try {
+            visualBitmap(pageIndex, visual)
+        } catch (oom: OutOfMemoryError) {
+            LogCollector.e(TAG, "预热邻页译图内存不足 page=$pageIndex", oom)
+            trimMemoryCaches()
         }
     }
 

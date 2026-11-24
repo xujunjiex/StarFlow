@@ -49,16 +49,137 @@ internal object EraseTargetMapping {
         }
         return colors.copyOf(n)
     }
+    private fun mappedTargetRoi(roi: BoundaryRoi, target: Bitmap, sourceWidth: Int, sourceHeight: Int): BoundaryRoi? {
+        if (sourceWidth <= 0 || sourceHeight <= 0 || target.width <= 0 || target.height <= 0) return null
+        val sx = target.width.toDouble() / sourceWidth
+        val sy = target.height.toDouble() / sourceHeight
+        val out = BoundaryRoi(
+            kotlin.math.floor(roi.left * sx).toInt().coerceIn(0, target.width),
+            kotlin.math.floor(roi.top * sy).toInt().coerceIn(0, target.height),
+            kotlin.math.ceil(roi.right * sx).toInt().coerceIn(0, target.width),
+            kotlin.math.ceil(roi.bottom * sy).toInt().coerceIn(0, target.height)
+        )
+        return if (out.longArea in 1L..6_000_000L) out else null
+    }
+
+    fun canCommitPrecomputed(entry: ErasePlanEntry, target: Bitmap, sourceWidth: Int, sourceHeight: Int): Boolean {
+        if (!entry.accepted || sourceWidth <= 0 || sourceHeight <= 0) return false
+        val roi = entry.roi ?: return false
+        val mask = entry.textMask ?: return false
+        if (mask.size != roi.area) return false
+        val dense = entry.precomputedFill
+        val hasPrecomputed = entry.hasPrecomputedFill || (dense != null && dense.size == roi.area)
+        if (!hasPrecomputed) return false
+        return mappedTargetRoi(roi, target, sourceWidth, sourceHeight) != null
+    }
+
+    /** 直接按源行/目标行流式写入预计算填充像素，不在渲染阶段按 ROI 面积分配稠密 IntArray。 */
+    fun commitPrecomputed(target: Bitmap, entry: ErasePlanEntry, sourceWidth: Int, sourceHeight: Int,
+                          check: () -> Unit = {}) {
+        if (!canCommitPrecomputed(entry, target, sourceWidth, sourceHeight)) return
+        val roi = entry.roi!!
+        val mask = entry.textMask!!
+        val dense = entry.precomputedFill?.takeIf { it.size == roi.area }
+        val compact = entry.precomputedCompactColors
+        val bg = entry.backgroundColor
+        if (target.width == sourceWidth && target.height == sourceHeight &&
+            roi.left >= 0 && roi.top >= 0 && roi.right <= target.width && roi.bottom <= target.height
+        ) {
+            val row = IntArray(roi.width)
+            var cursor = 0
+            for (y in 0 until roi.height) {
+                check()
+                val start = y * roi.width
+                if ((0 until roi.width).none { mask[start + it].toInt() != 0 }) continue
+                target.getPixels(row, 0, roi.width, roi.left, roi.top + y, roi.width, 1)
+                for (x in 0 until roi.width) {
+                    val i = start + x
+                    if (mask[i].toInt() != 0) {
+                        row[x] = when {
+                            dense != null -> dense[i]
+                            compact != null && cursor < compact.size -> compact[cursor++]
+                            else -> bg
+                        }
+                    }
+                }
+                target.setPixels(row, 0, roi.width, roi.left, roi.top + y, roi.width, 1)
+            }
+            return
+        }
+
+        val out = mappedTargetRoi(roi, target, sourceWidth, sourceHeight) ?: return
+        val sx = target.width.toDouble() / sourceWidth
+        val sy = target.height.toDouble() / sourceHeight
+        val xMap = IntArray(out.width) { x ->
+            val sourceX = kotlin.math.floor((out.left + x + 0.5) / sx).toInt()
+            if (sourceX in roi.left until roi.right) sourceX - roi.left else -1
+        }
+        val useCompact = dense == null && compact != null
+        val rowOffsets = if (useCompact) {
+            IntArray(roi.height).also { offsets ->
+                var cur = 0
+                for (ly in 0 until roi.height) {
+                    if (ly % 64 == 0) check()
+                    offsets[ly] = cur
+                    val start = ly * roi.width
+                    for (lx in 0 until roi.width) {
+                        if (mask[start + lx].toInt() != 0) cur++
+                    }
+                }
+            }
+        } else null
+        val srcRowColors = if (useCompact) IntArray(roi.width) else null
+        var cachedSourceY = -1
+        val row = IntArray(out.width)
+        for (y in 0 until out.height) {
+            check()
+            val sourceY = kotlin.math.floor((out.top + y + 0.5) / sy).toInt()
+            if (sourceY !in roi.top until roi.bottom) continue
+            val localY = sourceY - roi.top
+            val srcStart = localY * roi.width
+            var hasHit = false
+            for (x in 0 until out.width) {
+                val lx = xMap[x]
+                if (lx >= 0 && mask[srcStart + lx].toInt() != 0) {
+                    hasHit = true
+                    break
+                }
+            }
+            if (!hasHit) continue
+            if (useCompact && localY != cachedSourceY) {
+                cachedSourceY = localY
+                var rowCursor = rowOffsets!![localY]
+                val colorsOut = srcRowColors!!
+                val c = compact!!
+                for (lx in 0 until roi.width) {
+                    if (mask[srcStart + lx].toInt() != 0) {
+                        colorsOut[lx] = if (rowCursor < c.size) c[rowCursor++] else bg
+                    }
+                }
+            }
+            target.getPixels(row, 0, out.width, out.left, out.top + y, out.width, 1)
+            for (x in 0 until out.width) {
+                val lx = xMap[x]
+                if (lx < 0) continue
+                val srcIdx = srcStart + lx
+                if (mask[srcIdx].toInt() != 0) {
+                    row[x] = when {
+                        dense != null -> dense[srcIdx]
+                        srcRowColors != null -> srcRowColors[lx]
+                        else -> bg
+                    }
+                }
+            }
+            target.setPixels(row, 0, out.width, out.left, out.top + y, out.width, 1)
+        }
+    }
+
     fun prepare(entry: ErasePlanEntry, target: Bitmap, sourceWidth: Int, sourceHeight: Int,
                 mode: Int, check: () -> Unit = {}): EraseTargetPatch? {
         if(!entry.accepted || sourceWidth<=0 || sourceHeight<=0) return null
         val roi=entry.roi ?: return null
         val sx=target.width.toDouble()/sourceWidth; val sy=target.height.toDouble()/sourceHeight
-        val out=BoundaryRoi(kotlin.math.floor(roi.left*sx).toInt().coerceIn(0,target.width),
-            kotlin.math.floor(roi.top*sy).toInt().coerceIn(0,target.height),
-            kotlin.math.ceil(roi.right*sx).toInt().coerceIn(0,target.width),
-            kotlin.math.ceil(roi.bottom*sy).toInt().coerceIn(0,target.height))
-        if(out.longArea<=0 || out.longArea>6_000_000L) return null
+        val out=mappedTargetRoi(roi, target, sourceWidth, sourceHeight) ?: return null
         val sourceIndices=IntArray(out.area) { -1 }
         for(y in 0 until out.height) {
             check()
@@ -74,15 +195,32 @@ internal object EraseTargetMapping {
         }
         val precomputed = entry.precomputedFill
         val srcTextMask = entry.textMask
-        if (precomputed != null && srcTextMask != null && precomputed.size == roi.area && srcTextMask.size == roi.area) {
+        if (srcTextMask != null && srcTextMask.size == roi.area &&
+            (entry.hasPrecomputedFill || (precomputed != null && precomputed.size == roi.area))
+        ) {
             val mappedMask = mapped(srcTextMask)
             val colors = IntArray(out.area)
+            val compact = entry.precomputedCompactColors
+            val dense = when {
+                precomputed != null && precomputed.size == roi.area -> precomputed
+                compact != null -> {
+                    val bg = entry.backgroundColor
+                    var cursor = 0
+                    IntArray(roi.area) { k ->
+                        if (srcTextMask[k].toInt() != 0) {
+                            if (cursor < compact.size) compact[cursor++] else bg
+                        } else 0
+                    }
+                }
+                else -> null
+            }
+            val bg = entry.backgroundColor
             for (i in 0 until out.area) {
                 if (i % 4096 == 0) check()
                 if (mappedMask[i].toInt() != 0) {
                     val j = sourceIndices[i]
-                    if (j in 0 until precomputed.size) {
-                        colors[i] = precomputed[j]
+                    if (j in 0 until roi.area) {
+                        colors[i] = dense?.get(j) ?: bg
                     }
                 }
             }

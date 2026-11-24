@@ -261,6 +261,11 @@ class MangaReaderActivity : AppCompatActivity() {
     private val animState = ReaderAnimationState()
     private var webtoonTapDetector: GestureDetector? = null
     private var translationController: ReaderTranslationController? = null
+    private var pageVisualJob: Job? = null
+    private var adjacentPrewarmJob: Job? = null
+    @Volatile private var pendingProgressPage = -1
+    private var progressSaveJob: Job? = null
+    private var progressFlushJob: Job? = null
 
     private val libraryUse by lazy { com.moe.starflow.library.LibrarySessions.use() }
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -336,9 +341,7 @@ class MangaReaderActivity : AppCompatActivity() {
                 else -> manga.lastReadPage
             }
             goToPage(startPage.coerceIn(0, (source.size - 1).coerceAtLeast(0)))
-            if (source.size > 0) ImportedMangaStore.patch(applicationContext, manga) {
-                it.copy(lastReadPage = startPage.coerceIn(0, source.size - 1), lastReadAt = System.currentTimeMillis())
-            }
+            scheduleSaveReadProgress(startPage)
             com.moe.starflow.library.BookSourceChangeDialog.show(this@MangaReaderActivity, manga)
 
             // 阅读器内嵌翻译：载入每页记录（含失败/成功态），接右下角翻译按钮与进度条。
@@ -481,6 +484,11 @@ class MangaReaderActivity : AppCompatActivity() {
     override fun onStop() {
         pageDebug?.close()
         super.onStop()
+        pageVisualJob?.cancel()
+        pageVisualJob = null
+        adjacentPrewarmJob?.cancel()
+        adjacentPrewarmJob = null
+        flushReadProgress()
         dismissTranslateModePopup()
         cancelPendingManualTranslateClick()
         lastTranslateClickMs = 0L
@@ -703,7 +711,7 @@ class MangaReaderActivity : AppCompatActivity() {
             currentPage = target
             if (animationMode == 0) animState.anchorPage = target
             lastTranslateClickMs = 0L
-            ImportedMangaStore.patch(applicationContext, manga) { it.copy(lastReadPage = target, lastReadAt = System.currentTimeMillis()) }
+            scheduleSaveReadProgress(target)
             translationController?.onCurrentPageChanged()
             refreshOverlay()
         }
@@ -725,7 +733,21 @@ class MangaReaderActivity : AppCompatActivity() {
         refreshTranslationChrome()
     }
 
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            translationController?.trimMemoryCaches()
+        }
+    }
+
     override fun onDestroy() {
+        pageVisualJob?.cancel()
+        pageVisualJob = null
+        adjacentPrewarmJob?.cancel()
+        adjacentPrewarmJob = null
+        flushReadProgress()
+        val pendingFlush = progressFlushJob
         // 退出阅读器：停止前台队列并回退手动模式（章节后台任务保留）。
         // ⚠️ 提示统一在 onStop 里发（`isFinishing` 那条路径），这里**只兜底**：
         // Activity 正在销毁时弹的东西经常看不见
@@ -760,6 +782,7 @@ class MangaReaderActivity : AppCompatActivity() {
         val finishingLifecycle = lifecycleScope.coroutineContext[kotlinx.coroutines.Job]
         com.moe.starflow.library.LibrarySessions.release {
             finishingLifecycle?.join()
+            pendingFlush?.join()
             try { closingSource?.close() } finally { libraryUse.close() }
         }
         super.onDestroy()
@@ -812,7 +835,7 @@ class MangaReaderActivity : AppCompatActivity() {
             currentPage = position.coerceIn(0, (source.size - 1).coerceAtLeast(0))
             // 无动画模式：选中后锚点同步到新页，避免下次拖拽时还把上一页钉在中心
             if (animationMode == 0) animState.anchorPage = currentPage
-            ImportedMangaStore.patch(applicationContext, manga) { it.copy(lastReadPage = currentPage, lastReadAt = System.currentTimeMillis()) }
+            scheduleSaveReadProgress(currentPage)
             // 翻页后重置双击判定窗口：否则「单击 → 翻页 → 300ms 内再单击」会被当成双击，
             // 直接取消翻译（连击状态在 Activity 这侧，controller 的 onCurrentPageChanged 管不到）
             cancelPendingManualTranslateClick()
@@ -951,7 +974,7 @@ class MangaReaderActivity : AppCompatActivity() {
             // Webtoon：定位到顶部（scrollToPosition 不保证贴顶）
             (binding.webtoonList.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(p, 0)
             currentPage = p
-            ImportedMangaStore.patch(applicationContext, manga) { it.copy(lastReadPage = p, lastReadAt = System.currentTimeMillis()) }
+            scheduleSaveReadProgress(p)
             refreshOverlay()
             return
         }
@@ -1084,7 +1107,7 @@ class MangaReaderActivity : AppCompatActivity() {
         val page = first.coerceIn(0, (source.size - 1).coerceAtLeast(0))
         if (page == currentPage) return
         currentPage = page
-        ImportedMangaStore.patch(applicationContext, manga) { it.copy(lastReadPage = currentPage, lastReadAt = System.currentTimeMillis()) }
+        scheduleSaveReadProgress(currentPage)
         refreshOverlay()
         // 只预热当前位置上下几页：Webtoon 可能上百页，一次渲染全部会爆内存
         translationController?.prewarmWebtoon(currentPage)
@@ -2546,6 +2569,44 @@ class MangaReaderActivity : AppCompatActivity() {
         sheet.notifyTranslateChanged()
     }
 
+    private fun scheduleSaveReadProgress(page: Int) {
+        if (!::manga.isInitialized || !::source.isInitialized || source.size <= 0) return
+        val clamped = page.coerceIn(0, source.size - 1)
+        pendingProgressPage = clamped
+        progressSaveJob?.cancel()
+        progressSaveJob = lifecycleScope.launch(Dispatchers.IO) {
+            delay(300)
+            val target = pendingProgressPage
+            if (target < 0) return@launch
+            pendingProgressPage = -1
+            runCatching {
+                ImportedMangaStore.patch(applicationContext, manga) {
+                    it.copy(lastReadPage = target, lastReadAt = System.currentTimeMillis())
+                }
+            }
+        }
+    }
+
+    private fun flushReadProgress() {
+        progressSaveJob?.cancel()
+        progressSaveJob = null
+        if (!::manga.isInitialized) return
+        val target = pendingProgressPage
+        if (target < 0) return
+        pendingProgressPage = -1
+        val appCtx = applicationContext
+        val book = manga
+        val prevFlush = progressFlushJob
+        progressFlushJob = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO).launch {
+            prevFlush?.join()
+            runCatching {
+                ImportedMangaStore.patch(appCtx, book) {
+                    it.copy(lastReadPage = target, lastReadAt = System.currentTimeMillis())
+                }
+            }
+        }
+    }
+
     /** 把指定页显示切到 controller 的当前态（译文/原文/原图）。
      *  不直接写 visibleImage（它可能是邻页，写错视图 = 错图）；而是把该页当前态渲染图预热进缓存后
      *  `notifyItemChanged` 重绑，由适配器经「页图提供者」按【槽位】取回正确的图。 */
@@ -2564,18 +2625,55 @@ class MangaReaderActivity : AppCompatActivity() {
         val state = controller.stateOf(pageIndex)
         val hasOverlay = state == ImportedPageTranslation.STATE_SUCCESS || controller.hasOcr(pageIndex)
         val visual = if (hasOverlay) controller.currentVisual(pageIndex) else null
-        lifecycleScope.launch(Dispatchers.IO) {
+        adjacentPrewarmJob?.cancel()
+        adjacentPrewarmJob = null
+        if (visual != null && visual != TranslationCacheManager.OverlayMode.PLAIN &&
+            controller.cachedDisplayBitmap(pageIndex) != null
+        ) {
+            pageVisualJob?.cancel()
+            pageVisualJob = null
+            pageAdapter?.notifyItemChanged(pageIndex)
+            scheduleAdjacentPrewarm(pageIndex)
+            return
+        }
+        pageVisualJob?.cancel()
+        pageVisualJob = lifecycleScope.launch(Dispatchers.IO) {
             if (visual != null && visual != TranslationCacheManager.OverlayMode.PLAIN) {
-                controller.visualBitmap(pageIndex, visual) // 渲染 + 预热缓存
+                try {
+                    controller.visualBitmap(pageIndex, visual) // 渲染 + 预热缓存
+                } catch (oom: OutOfMemoryError) {
+                    LogCollector.e("MangaReader", "渲染译图内存不足 page=$pageIndex", oom)
+                    controller.trimMemoryCaches()
+                }
             } else {
                 // 没有 overlay 可渲染（未翻译 / 纯原图态）：仍要把**显示底图**预热进内存 ——
                 // 适配器取图走 `cachedDisplayBitmap`，它只读内存；不预热的话开着超分也只显示糊的原图。
                 controller.warmSrBase(pageIndex)
             }
-            runOnUiThread {
+            withContext(Dispatchers.Main) {
+                if (isFinishing || isDestroyed) return@withContext
                 // 底图的探测发生在 IO 侧（`srModelByPage` 在那里 seed）→ 回来后再刷一次右下角按钮
                 refreshTranslationChrome()
                 pageAdapter?.notifyItemChanged(pageIndex)
+                if (pageIndex == currentPage) {
+                    scheduleAdjacentPrewarm(pageIndex)
+                }
+            }
+        }
+    }
+
+    private fun scheduleAdjacentPrewarm(center: Int) {
+        if (mode == 3 || !::source.isInitialized || isFinishing || isDestroyed) return
+        val controller = translationController ?: return
+        val total = source.size
+        if (total <= 1) return
+        val targets = listOf(center + 1, center - 1).filter { it in 0 until total }.distinct()
+        if (targets.isEmpty()) return
+        adjacentPrewarmJob?.cancel()
+        adjacentPrewarmJob = lifecycleScope.launch(Dispatchers.IO) {
+            for (p in targets) {
+                if (!isActive) break
+                controller.prewarmPage(p)
             }
         }
     }
