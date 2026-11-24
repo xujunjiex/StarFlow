@@ -47,6 +47,7 @@ import com.moe.starflow.download.ModelDownloadRepository
 import com.moe.starflow.download.ModelKey
 import com.moe.starflow.manga.config.TranslationTextRules
 import com.moe.starflow.manga.config.MangaTextSpacing
+import com.moe.starflow.manga.render.erase.EraseEdgeConfig
 import com.moe.starflow.manga.render.erase.EraserFactory
 import com.moe.starflow.translate.screenshot.AccessibilityServiceManager
 import com.moe.starflow.translate.CustomLocale
@@ -284,6 +285,13 @@ class PersonalizationConfig : PreferenceFragmentCompat() {
                     .putExtra(SettingPageActivity.EXTRA_FRAGMENT_TYPE, SettingPageActivity.TYPE_FRAGMENT_MODEL_MANAGEMENT)
             )
             true
+        }
+        findPreference<Preference>(EraserFactory.KEY_ERASE_EDGE)?.let { p ->
+            updateEraseEdgeSummary(p)
+            p.setOnPreferenceClickListener {
+                showEraseEdgeDialog(p)
+                true
+            }
         }
         syncMangaEraseState()
 
@@ -950,7 +958,113 @@ class PersonalizationConfig : PreferenceFragmentCompat() {
             }
         }
 
+        findPreference<Preference>(EraserFactory.KEY_ERASE_EDGE)?.let { pref ->
+            if (pref.isEnabled != eraseEnabled) {
+                pref.isEnabled = eraseEnabled
+            }
+            updateEraseEdgeSummary(pref)
+        }
+
         updateMangaFontSizeSummary()
+    }
+
+    private fun formatExpandPx(expandPx: Int): String = when {
+        expandPx > 0 -> "+$expandPx px"
+        else -> "$expandPx px"
+    }
+
+    private fun updateEraseEdgeSummary(pref: Preference) {
+        val edge = EraserFactory.edgeConfigFromPrefs(prefs.getSharedPreferences())
+        pref.summary = getString(
+            R.string.manga_erase_edge_summary,
+            formatExpandPx(edge.expandPx),
+            edge.featherPx
+        )
+    }
+
+    private fun showEraseEdgeDialog(pref: Preference) {
+        val ctx = requireContext()
+        val density = ctx.resources.displayMetrics.density
+        val pad = (20 * density).toInt()
+        val edge = EraserFactory.edgeConfigFromPrefs(prefs.getSharedPreferences())
+        val container = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, (8 * density).toInt(), pad, pad)
+        }
+
+        val expandWrap = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, (8 * density).toInt(), 0, (12 * density).toInt())
+        }
+        val expandLabel = TextView(ctx).apply {
+            text = getString(R.string.manga_erase_expand_label, formatExpandPx(edge.expandPx))
+            textSize = 15f
+        }
+        val expandSeek = android.widget.SeekBar(ctx).apply {
+            max = EraseEdgeConfig.MAX_EXPAND_PX - EraseEdgeConfig.MIN_EXPAND_PX
+            progress = (edge.expandPx - EraseEdgeConfig.MIN_EXPAND_PX).coerceIn(0, max)
+            setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: android.widget.SeekBar?, p: Int, fromUser: Boolean) {
+                    val v = p + EraseEdgeConfig.MIN_EXPAND_PX
+                    expandLabel.text = getString(R.string.manga_erase_expand_label, formatExpandPx(v))
+                }
+                override fun onStartTrackingTouch(sb: android.widget.SeekBar?) = Unit
+                override fun onStopTrackingTouch(sb: android.widget.SeekBar?) = Unit
+            })
+        }
+        expandWrap.addView(expandLabel)
+        expandWrap.addView(expandSeek)
+
+        val featherWrap = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, (4 * density).toInt(), 0, (12 * density).toInt())
+        }
+        val featherLabel = TextView(ctx).apply {
+            text = getString(R.string.manga_erase_feather_label, "${edge.featherPx} px")
+            textSize = 15f
+        }
+        val featherSeek = android.widget.SeekBar(ctx).apply {
+            max = EraseEdgeConfig.MAX_FEATHER_PX - EraseEdgeConfig.MIN_FEATHER_PX
+            progress = (edge.featherPx - EraseEdgeConfig.MIN_FEATHER_PX).coerceIn(0, max)
+            setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: android.widget.SeekBar?, p: Int, fromUser: Boolean) {
+                    val v = p + EraseEdgeConfig.MIN_FEATHER_PX
+                    featherLabel.text = getString(R.string.manga_erase_feather_label, "$v px")
+                }
+                override fun onStartTrackingTouch(sb: android.widget.SeekBar?) = Unit
+                override fun onStopTrackingTouch(sb: android.widget.SeekBar?) = Unit
+            })
+        }
+        featherWrap.addView(featherLabel)
+        featherWrap.addView(featherSeek)
+
+        val hintView = TextView(ctx).apply {
+            text = getString(R.string.manga_erase_edge_dialog_hint)
+            textSize = 12f
+            alpha = 0.72f
+        }
+
+        container.addView(expandWrap)
+        container.addView(featherWrap)
+        container.addView(hintView)
+
+        val dialog = AlertDialog.Builder(ctx)
+            .setTitle(R.string.manga_erase_edge_title)
+            .setView(container)
+            .setPositiveButton(R.string.save) { _, _ ->
+                prefs.setInt(EraserFactory.KEY_ERASE_EXPAND_PX, expandSeek.progress + EraseEdgeConfig.MIN_EXPAND_PX)
+                prefs.setInt(EraserFactory.KEY_ERASE_FEATHER_PX, featherSeek.progress + EraseEdgeConfig.MIN_FEATHER_PX)
+                updateEraseEdgeSummary(pref)
+            }
+            .setNeutralButton(R.string.manga_erase_edge_reset) { _, _ ->
+                prefs.setInt(EraserFactory.KEY_ERASE_EXPAND_PX, EraseEdgeConfig.DEFAULT_EXPAND_PX)
+                prefs.setInt(EraserFactory.KEY_ERASE_FEATHER_PX, EraseEdgeConfig.DEFAULT_FEATHER_PX)
+                updateEraseEdgeSummary(pref)
+            }
+            .setNegativeButton(R.string.user_cancel, null)
+            .create()
+        dialog.show()
+        dialog.window?.setBackgroundDrawableResource(R.drawable.dialog_background)
     }
 
     /** 「同时显示最近多条翻译」是否开启。 */

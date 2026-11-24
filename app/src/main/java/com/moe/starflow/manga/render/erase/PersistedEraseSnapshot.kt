@@ -126,6 +126,9 @@ internal object EraseSnapshotPlanner {
         pixelHash: String,
         pageKey: String,
         showToastOnFailure: Boolean = true,
+        edgeConfig: EraseEdgeConfig = EraserFactory.edgeConfigFromPrefs(
+            androidx.preference.PreferenceManager.getDefaultSharedPreferences(context)
+        ),
         check: () -> Unit = {}
     ): PersistedEraseSnapshot {
         check()
@@ -206,45 +209,39 @@ internal object EraseSnapshotPlanner {
             check()
             val roi = entry.roi
             val interior = entry.interior
-            val activeMask = ErasePagePlanner.writeMask(entry, eraseMode)
-            if (!entry.accepted || roi == null || interior == null || activeMask == null) {
+            val fillResult = ErasePagePlanner.fillWithMask(entry, eraseMode, edgeConfig, check)
+            if (!entry.accepted || roi == null || interior == null || fillResult == null || fillResult.pixels.size != roi.area) {
                 PersistedEraseEntry(
                     regionIndex = entry.regionIndex,
-                    reason = entry.reason,
+                    reason = if (!entry.accepted || roi == null || interior == null) entry.reason else EraseRefusal.BACKGROUND_UNPROVEN,
                     roi = roi
                 )
             } else {
-                val filledRoi = ErasePagePlanner.fill(entry, eraseMode, check)
-                if (filledRoi == null || filledRoi.size != roi.area) {
-                    PersistedEraseEntry(
-                        regionIndex = entry.regionIndex,
-                        reason = EraseRefusal.BACKGROUND_UNPROVEN,
-                        roi = roi
-                    )
-                } else {
-                    val fineColors = if (eraseMode == EraserFactory.MODE_MASK) {
-                        val count = activeMask.count { it.toInt() != 0 }
-                        val arr = IntArray(count)
-                        var idx = 0
-                        for (i in 0 until roi.area) {
-                            if (activeMask[i].toInt() != 0) {
-                                arr[idx++] = filledRoi[i]
-                            }
+                val activeMask = fillResult.writeMask
+                val filledRoi = fillResult.pixels
+                val needPerPixelColors = eraseMode == EraserFactory.MODE_MASK || edgeConfig.featherPx > 0
+                val compactColors = if (needPerPixelColors) {
+                    val count = activeMask.count { it.toInt() != 0 }
+                    val arr = IntArray(count)
+                    var idx = 0
+                    for (i in 0 until roi.area) {
+                        if (activeMask[i].toInt() != 0) {
+                            arr[idx++] = filledRoi[i]
                         }
-                        arr
-                    } else null
-                    PersistedEraseEntry(
-                        regionIndex = entry.regionIndex,
-                        reason = EraseRefusal.ACCEPTED,
-                        roi = roi,
-                        backgroundColor = entry.backgroundColor,
-                        unframed = entry.unframed,
-                        layoutCandidates = entry.layoutCandidates,
-                        interior = interior,
-                        textMask = activeMask,
-                        filledTextColors = fineColors
-                    )
-                }
+                    }
+                    arr
+                } else null
+                PersistedEraseEntry(
+                    regionIndex = entry.regionIndex,
+                    reason = EraseRefusal.ACCEPTED,
+                    roi = roi,
+                    backgroundColor = entry.backgroundColor,
+                    unframed = entry.unframed,
+                    layoutCandidates = entry.layoutCandidates,
+                    interior = interior,
+                    textMask = activeMask,
+                    filledTextColors = compactColors
+                )
             }
         }
 

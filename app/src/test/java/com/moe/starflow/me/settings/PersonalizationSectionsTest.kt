@@ -153,4 +153,37 @@ class PersonalizationSectionsTest {
             sp.edit().clear().commit()
         }
     }
+
+    @Test
+    fun mangaEraseEdgePreference_syncsEnabledStateAndFormattedSummary() {
+        val app = RuntimeEnvironment.getApplication()
+        val sp = CustomPreference.getInstance(app).getSharedPreferences()
+        sp.edit().clear().commit()
+        try {
+            sp.edit().putBoolean(EraserFactory.KEY_ERASE_ENABLED, false).commit()
+            val activity = launch().get()
+            val fragment = screen(activity)
+            val edgePref = fragment.findPreference<Preference>(EraserFactory.KEY_ERASE_EDGE)!!
+            assertFalse("关闭原文擦除时选区扩缩与羽化应置灰禁用", edgePref.isEnabled)
+            assertEquals(app.getString(R.string.manga_erase_edge_summary, "0 px", 4), edgePref.summary.toString())
+
+            sp.edit()
+                .putBoolean(EraserFactory.KEY_ERASE_ENABLED, true)
+                .putInt(EraserFactory.KEY_ERASE_EXPAND_PX, 3)
+                .putInt(EraserFactory.KEY_ERASE_FEATHER_PX, 6)
+                .commit()
+            fragment.syncMangaEraseState()
+            assertTrue("开启原文擦除后选区扩缩与羽化应可用", edgePref.isEnabled)
+            assertEquals(app.getString(R.string.manga_erase_edge_summary, "+3 px", 6), edgePref.summary.toString())
+
+            sp.edit()
+                .putInt(EraserFactory.KEY_ERASE_EXPAND_PX, -2)
+                .putInt(EraserFactory.KEY_ERASE_FEATHER_PX, 0)
+                .commit()
+            fragment.syncMangaEraseState()
+            assertEquals(app.getString(R.string.manga_erase_edge_summary, "-2 px", 0), edgePref.summary.toString())
+        } finally {
+            sp.edit().clear().commit()
+        }
+    }
 }

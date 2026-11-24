@@ -298,6 +298,12 @@
             android:entries="@array/manga_erase_mode_entries"
             android:entryValues="@array/manga_erase_mode_values" />
 
+        <Preference
+            android:key="manga_erase_edge"
+            app:iconSpaceReserved="false"
+            android:dependency="Manga_Erase_Enabled"
+            android:title="@string/manga_erase_edge_title" />
+
     </PreferenceCategory>
 
     <PreferenceCategory

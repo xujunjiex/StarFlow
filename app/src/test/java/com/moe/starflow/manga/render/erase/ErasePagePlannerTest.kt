@@ -507,4 +507,147 @@ class ErasePagePlannerTest {
                 out[(31 - roi.top) * roi.width + (125 - roi.left)])
         }
     }
+
+    @Test fun fillWithMask_outwardFeatherKeepsCoreOpaqueAndBlendsOuterRing() {
+        val innerPaper = 0xfff5eed8.toInt()
+        val mildTone = 0xffe8e0c8.toInt() // 与内底差 13..16 (< bgTol)，不被误认作字迹的同时呈现明显羽化渐变
+        val ringTone = 0xffdfd4b8.toInt() // 差异 ~32 (< STRONG_EDGE + 24)，用于柔边纯色外羽化测试
+        val maskCfg = EraseEdgeConfig(expandPx = 0, featherPx = 5)
+        val cfg = EraseEdgeConfig(expandPx = 0, featherPx = 4)
+        val w = 200; val h = 200
+
+        // 1. 精细模式：泡内文本邻侧存在温和渐变底色，仅向外扩展羽化，原黑字核保持 100% 实心填充
+        val maskPixels = IntArray(w * h) { 0xff222222.toInt() }
+        val fullBubbleMask = ByteArray(w * h)
+        for (y in 30..160) for (x in 30..160) {
+            maskPixels[y * w + x] = innerPaper
+            fullBubbleMask[y * w + x] = 1
+        }
+        // 文字右侧间隔到 outerBaseX(=118) 后再分布阴影条，使核心边界为 innerPaper 并验证向外第 1..5px 渐变过渡
+        for (y in 88..102) for (x in 119..150) maskPixels[y * w + x] = mildTone
+        for (y in 80..110) for (x in 84..108) maskPixels[y * w + x] = 0xff101010.toInt()
+        val mQuad = floatArrayOf(82f, 78f, 110f, 78f, 110f, 112f, 82f, 112f)
+        val mRegion = TranslatedBubble(
+            Rect(82, 78, 110, 112), "src", "译", android.graphics.Color.WHITE, 20f,
+            originalGeometry = OcrSourceGeometry.fromBoxes(w, h, listOf(mQuad)).group(0, listOf(0))
+        )
+        val mBoundary = BubblePopBoundaryAdapter.build(w, h, listOf(mRegion), BubbleMaskPage(w, h, fullBubbleMask))
+        val maskEntry = ErasePagePlanner.planFromBoundary(w, h, listOf(mRegion), mBoundary, { roi ->
+            IntArray(roi.area).also { out ->
+                for (yy in 0 until roi.height) System.arraycopy(maskPixels, (roi.top + yy) * w + roi.left, out, yy * roi.width, roi.width)
+            }
+        }).entries.single()
+        assertEquals(EraseRefusal.ACCEPTED, maskEntry.reason)
+        val mRoi = maskEntry.roi!!
+        val maskBase = ErasePagePlanner.writeMask(maskEntry, EraserFactory.MODE_MASK)!!
+        val maskNoFeather = ErasePagePlanner.fillWithMask(maskEntry, EraserFactory.MODE_MASK, EraseEdgeConfig(0, 0))!!
+        val maskRes = ErasePagePlanner.fillWithMask(maskEntry, EraserFactory.MODE_MASK, maskCfg)!!
+        for (y in 80 until 110) for (x in 84 until 108) {
+            val idx = (y - mRoi.top) * mRoi.width + (x - mRoi.left)
+            assertEquals(1, maskRes.writeMask[idx].toInt())
+            val rgb = maskRes.pixels[idx]
+            val lum = (((rgb ushr 16) and 255) + ((rgb ushr 8) and 255) + (rgb and 255)) / 3
+            assertTrue("Original dark ink must not bleed back in MODE_MASK, lum=$lum", lum > 200)
+        }
+        var outerBaseX = 108
+        while (outerBaseX < 130 && maskBase[(95 - mRoi.top) * mRoi.width + (outerBaseX - mRoi.left)].toInt() != 0) {
+            outerBaseX++
+        }
+        assertTrue("Expected feather edge near x=109..122, got $outerBaseX", outerBaseX in 108..122)
+        val mRow = (95 - mRoi.top) * mRoi.width
+        assertEquals(0, maskNoFeather.writeMask[mRow + (outerBaseX - mRoi.left)].toInt())
+        val mildRed = (mildTone ushr 16) and 255
+        val md1 = (maskRes.pixels[mRow + (outerBaseX - mRoi.left)] ushr 16) and 255
+        val md2 = (maskRes.pixels[mRow + (outerBaseX + 1 - mRoi.left)] ushr 16) and 255
+        val md3 = (maskRes.pixels[mRow + (outerBaseX + 2 - mRoi.left)] ushr 16) and 255
+        val md4 = (maskRes.pixels[mRow + (outerBaseX + 3 - mRoi.left)] ushr 16) and 255
+        val md5 = (maskRes.pixels[mRow + (outerBaseX + 4 - mRoi.left)] ushr 16) and 255
+        val mOut = (maskRes.pixels[mRow + (outerBaseX + 6 - mRoi.left)] ushr 16) and 255
+        assertEquals(1, maskRes.writeMask[mRow + (outerBaseX - mRoi.left)].toInt())
+        assertEquals(1, maskRes.writeMask[mRow + (outerBaseX + 4 - mRoi.left)].toInt())
+        assertEquals(0, maskRes.writeMask[mRow + (outerBaseX + 6 - mRoi.left)].toInt())
+        assertTrue("MODE_MASK feather must fade outward monotonically ($md1 >= $md2 >= $md3 >= $md4 >= $md5 > $mildRed)",
+            md1 >= md2 && md2 >= md3 && md3 >= md4 && md4 >= md5 && md3 > mildRed)
+        assertEquals(mildRed, mOut)
+
+        // 2. 快速（纯色）模式：无黑框柔边气泡，核心保持 100% 纯色清除，仅向气泡外柔和羽化 1..4px
+        val softPixels = IntArray(w * h) { ringTone }
+        val softMask = ByteArray(w * h)
+        for (y in 40..135) for (x in 40..135) {
+            softPixels[y * w + x] = innerPaper
+            softMask[y * w + x] = 1
+        }
+        for (y in 75..105) for (x in 75..105) softPixels[y * w + x] = 0xff101010.toInt()
+        val quad = floatArrayOf(72f, 72f, 108f, 72f, 108f, 108f, 72f, 108f)
+        val region = TranslatedBubble(
+            Rect(72, 72, 108, 108), "src", "译", android.graphics.Color.WHITE, 20f,
+            originalGeometry = OcrSourceGeometry.fromBoxes(w, h, listOf(quad)).group(0, listOf(0))
+        )
+        val boundary = BubblePopBoundaryAdapter.build(w, h, listOf(region), BubbleMaskPage(w, h, softMask))
+        val solidEntry = ErasePagePlanner.planFromBoundary(w, h, listOf(region), boundary, { roi ->
+            IntArray(roi.area).also { out ->
+                for (yy in 0 until roi.height) System.arraycopy(softPixels, (roi.top + yy) * w + roi.left, out, yy * roi.width, roi.width)
+            }
+        }).entries.single()
+        assertEquals(EraseRefusal.ACCEPTED, solidEntry.reason)
+        val sRoi = solidEntry.roi!!
+        val solidBase = ErasePagePlanner.writeMask(solidEntry, EraserFactory.MODE_SOLID)!!
+        val solidRes = ErasePagePlanner.fillWithMask(solidEntry, EraserFactory.MODE_SOLID, cfg)!!
+        for (y in 75..105) for (x in 75..105) {
+            assertEquals("Core ink must stay 100% solid in MODE_SOLID", innerPaper,
+                solidRes.pixels[(y - sRoi.top) * sRoi.width + (x - sRoi.left)])
+        }
+        var sEdgeX = 106
+        while (sEdgeX < sRoi.right - 6 && solidBase[(90 - sRoi.top) * sRoi.width + (sEdgeX - sRoi.left)].toInt() != 0) {
+            sEdgeX++
+        }
+        assertTrue("Expected solid edge before ROI margin, got $sEdgeX (roi.right=${sRoi.right})", sEdgeX < sRoi.right - 5)
+        val sRow = (90 - sRoi.top) * sRoi.width
+        val sd1 = (solidRes.pixels[sRow + (sEdgeX - sRoi.left)] ushr 16) and 255
+        val sd2 = (solidRes.pixels[sRow + (sEdgeX + 1 - sRoi.left)] ushr 16) and 255
+        val sd4 = (solidRes.pixels[sRow + (sEdgeX + 3 - sRoi.left)] ushr 16) and 255
+        val sOut = solidRes.pixels[sRow + (sEdgeX + 5 - sRoi.left)]
+        assertEquals(1, solidRes.writeMask[sRow + (sEdgeX - sRoi.left)].toInt())
+        assertEquals(0, solidRes.writeMask[sRow + (sEdgeX + 5 - sRoi.left)].toInt())
+        assertTrue("MODE_SOLID outward feather must fade monotonically ($sd1 >= $sd2 >= $sd4)",
+            sd1 >= sd2 && sd2 >= sd4 && sd1 > ((ringTone ushr 16) and 255))
+        assertEquals(ringTone, sOut)
+    }
+
+    @Test fun fillWithMask_expandAndContractRespectProtectionAndThinStrokeFallback() {
+        val f = BoundaryFixture()
+        f.bubble()
+        // A: 紧贴左侧黑框线的文字（用于测试 expand 不越过保护带）+ 右侧粗块（用于测试收缩）
+        f.box(38, 72, 54, 88, f.ink)
+        f.box(96, 72, 120, 96, f.ink)
+        val boxes = listOf(f.quad(92f, 68f, 124f, 100f).points, f.quad(36f, 68f, 60f, 94f).points)
+        val entry = plan(f, regions(f, boxes, translated = 1)).entries.single()
+        assertTrue(entry.reason.toString(), entry.accepted)
+        val roi = entry.roi!!
+
+        val zeroRes = ErasePagePlanner.fillWithMask(entry, EraserFactory.MODE_MASK, EraseEdgeConfig(0, 0))!!
+        val expandRes = ErasePagePlanner.fillWithMask(entry, EraserFactory.MODE_MASK, EraseEdgeConfig(3, 0))!!
+        val contractRes = ErasePagePlanner.fillWithMask(entry, EraserFactory.MODE_MASK, EraseEdgeConfig(-2, 0))!!
+
+        val zeroArea = zeroRes.writeMask.count { it.toInt() != 0 }
+        val expandArea = expandRes.writeMask.count { it.toInt() != 0 }
+        val contractArea = contractRes.writeMask.count { it.toInt() != 0 }
+        assertTrue("expand=+3 should cover more area ($expandArea > $zeroArea)", expandArea > zeroArea)
+        assertTrue("expand=-2 should cover less area ($contractArea in 1..${zeroArea - 1})", contractArea in 1 until zeroArea)
+        for (y in 30 until 160) for (x in 35..36) {
+            assertEquals("Expanded erase must never touch bubble border", f.ink,
+                expandRes.pixels[(y - roi.top) * roi.width + (x - roi.left)])
+        }
+
+        // B: 极细 3px 竖直笔画，收缩 4px 后全灭时应安全回退保留原始 baseMask
+        val thinF = BoundaryFixture()
+        thinF.bubble()
+        thinF.box(106, 68, 109, 108, thinF.ink)
+        val thinEntry = plan(thinF, regions(thinF, listOf(thinF.quad(96f, 64f, 120f, 112f).points))).entries.single()
+        assertTrue("${thinEntry.reason}", thinEntry.accepted)
+        val thinRoi = thinEntry.roi!!
+        val thinRes = ErasePagePlanner.fillWithMask(thinEntry, EraserFactory.MODE_MASK, EraseEdgeConfig(-4, 0))!!
+        assertEquals("Thin stroke fallback must still erase ink", thinF.background,
+            thinRes.pixels[(88 - thinRoi.top) * thinRoi.width + (107 - thinRoi.left)])
+    }
 }

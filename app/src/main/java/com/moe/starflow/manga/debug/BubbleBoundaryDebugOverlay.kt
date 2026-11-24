@@ -131,13 +131,15 @@ internal object BubbleBoundaryDebugOverlay {
         val eraseEnabled = EraserFactory.isEraseEnabled(prefs)
         val fillMode = EraserFactory.fillModeFromPrefs(prefs)
         val fillLabel = if (fillMode == EraserFactory.MODE_SOLID) "快速填充" else "精细填充"
+        val edge = EraserFactory.edgeConfigFromPrefs(prefs)
+        val edgeLabel = "扩展${if (edge.expandPx > 0) "+${edge.expandPx}" else "${edge.expandPx}"}px/羽化${edge.featherPx}px"
         val useModel = EraserFactory.isBubbleMaskModelEnabled(prefs)
         val rawModel = EraserFactory.rawBubbleMaskModelPref(prefs)
         return when {
             !eraseEnabled && rawModel -> "原文擦除=关($fillLabel) | 气泡识别=纯算法(调试默认，BubblePop开关已保存但总开关关闭)"
             !eraseEnabled -> "原文擦除=关($fillLabel) | 气泡识别=纯算法(仅调试)"
-            useModel -> "原文擦除=开($fillLabel) | 气泡识别=$METHOD_MODEL"
-            else -> "原文擦除=开($fillLabel) | 气泡识别=$METHOD_ALGO"
+            useModel -> "原文擦除=开($fillLabel, $edgeLabel) | 气泡识别=$METHOD_MODEL"
+            else -> "原文擦除=开($fillLabel, $edgeLabel) | 气泡识别=$METHOD_ALGO"
         }
     }
 

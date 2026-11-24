@@ -2151,6 +2151,12 @@
     <string name="manga_erase_mode_off">关闭</string>
     <string name="manga_erase_mode_fast">快速（纯色）</string>
     <string name="manga_erase_mode_fine">精细（掩膜）</string>
+    <string name="manga_erase_edge_title">擦除边缘扩展与羽化</string>
+    <string name="manga_erase_expand_label">选区扩展 / 收缩：%s</string>
+    <string name="manga_erase_feather_label">向外羽化程度：%s</string>
+    <string name="manga_erase_edge_dialog_hint">羽化仅向擦除区外侧过渡，不会透出原字黑边轮廓；修改后需重新翻译页面生效。</string>
+    <string name="manga_erase_edge_summary">边缘 %1$s · 羽化 %2$d px</string>
+    <string name="manga_erase_edge_reset">恢复默认</string>
     <string name="manga_bubble_mask_model_title">使用 BubblePop 模型识别气泡 mask</string>
     <string name="manga_bubble_mask_model_summary_on">使用模型生成气泡 mask；关闭则用纯算法</string>
     <string name="manga_bubble_mask_model_summary_off">纯算法识别气泡边界</string>

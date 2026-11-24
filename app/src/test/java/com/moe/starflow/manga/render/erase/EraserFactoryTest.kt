@@ -126,4 +126,33 @@ class EraserFactoryTest {
         assertEquals("2", prefs().getString(EraserFactory.KEY_ERASE_MODE, null))
         assertTrue(EraserFactory.fromPrefs(prefs()) is OtsuMaskEraser)
     }
+
+    @Test
+    fun edgeConfigFromPrefs_defaultsAndClampsOutOfRangeValues() {
+        assertEquals(EraseEdgeConfig(expandPx = 0, featherPx = 4), EraserFactory.edgeConfigFromPrefs(prefs()))
+
+        prefs().edit()
+            .putInt(EraserFactory.KEY_ERASE_EXPAND_PX, 3)
+            .putInt(EraserFactory.KEY_ERASE_FEATHER_PX, 6)
+            .commit()
+        assertEquals(EraseEdgeConfig(expandPx = 3, featherPx = 6), EraserFactory.edgeConfigFromPrefs(prefs()))
+
+        prefs().edit()
+            .putInt(EraserFactory.KEY_ERASE_EXPAND_PX, -99)
+            .putInt(EraserFactory.KEY_ERASE_FEATHER_PX, -5)
+            .commit()
+        assertEquals(
+            EraseEdgeConfig(expandPx = EraseEdgeConfig.MIN_EXPAND_PX, featherPx = EraseEdgeConfig.MIN_FEATHER_PX),
+            EraserFactory.edgeConfigFromPrefs(prefs())
+        )
+
+        prefs().edit()
+            .putInt(EraserFactory.KEY_ERASE_EXPAND_PX, 99)
+            .putInt(EraserFactory.KEY_ERASE_FEATHER_PX, 50)
+            .commit()
+        assertEquals(
+            EraseEdgeConfig(expandPx = EraseEdgeConfig.MAX_EXPAND_PX, featherPx = EraseEdgeConfig.MAX_FEATHER_PX),
+            EraserFactory.edgeConfigFromPrefs(prefs())
+        )
+    }
 }

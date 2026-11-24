@@ -2154,6 +2154,12 @@
     <string name="manga_erase_mode_off">Off</string>
     <string name="manga_erase_mode_fast">Fast (solid)</string>
     <string name="manga_erase_mode_fine">Fine (mask)</string>
+    <string name="manga_erase_edge_title">Edge Expand &amp; Feather</string>
+    <string name="manga_erase_expand_label">Expand / Contract: %s</string>
+    <string name="manga_erase_feather_label">Outward feather: %s</string>
+    <string name="manga_erase_edge_dialog_hint">Feathering expands outward only so dark original strokes never bleed back. Re-translate pages to apply.</string>
+    <string name="manga_erase_edge_summary">Expand %1$s · Feather %2$d px</string>
+    <string name="manga_erase_edge_reset">Reset</string>
     <string name="manga_bubble_mask_model_title">Use BubblePop model for bubble mask</string>
     <string name="manga_bubble_mask_model_summary_on">Use BubblePop model to generate bubble mask; turn off to use pure algorithm</string>
     <string name="manga_bubble_mask_model_summary_off">Pure algorithm for bubble boundary detection</string>

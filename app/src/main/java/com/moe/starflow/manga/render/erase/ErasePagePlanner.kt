@@ -68,6 +68,8 @@ internal data class ErasePlanEntry(
 internal data class ErasePagePlan(val sourceWidth: Int, val sourceHeight: Int,
     val entries: List<ErasePlanEntry>, val boundaryPage: BoundaryPage)
 
+internal data class EraseFillResult(val pixels: IntArray, val writeMask: ByteArray)
+
 /** Pure analysis/fill. The caller owns source reads, cancellation, target mapping and atomic commit. */
 internal object ErasePagePlanner {
     const val POLICY_VERSION = "erase-v13-aggressive-clear"
@@ -707,101 +709,252 @@ internal object ErasePagePlanner {
         return out
     }
 
-    /** Returns a staged ROI, or null. No source/target bitmap is mutated, including cancellation. */
-    fun fill(entry:ErasePlanEntry,mode:Int,check:()->Unit={}):IntArray? {
-        if(!entry.accepted || (mode!=EraserFactory.MODE_SOLID && mode!=EraserFactory.MODE_MASK)) return null
-        val roi=entry.roi ?: return null; val colors=entry.sourcePixels ?: return null
-        val mask=writeMask(entry,mode) ?: return null; val protection=entry.protection ?: return null
-        val inside=entry.interior ?: return null; val known=entry.safeBackground ?: return null
-        val n=roi.area; val w=roi.width; val h=roi.height
-        if(listOf(colors.size,mask.size,protection.size,inside.size,known.size).any { it!=n }) return null
-        for(i in 0 until n) if(mask[i].toInt()!=0 && (protection[i].toInt()!=0 || inside[i].toInt()==0)) return null
-        val out=colors.copyOf()
-        if(mode==EraserFactory.MODE_SOLID) {
-            for(i in 0 until n) {
-                if(i%4096==0) check()
-                if(mask[i].toInt()!=0) out[i]=entry.backgroundColor
+    private fun erodeBox(mask: ByteArray, w: Int, h: Int, radius: Int, check: () -> Unit): ByteArray {
+        if (w <= 0 || h <= 0 || radius <= 0) return mask.copyOf()
+        val tmp = ByteArray(mask.size)
+        val out = ByteArray(mask.size)
+        for (y in 0 until h) {
+            if (y % 64 == 0) check()
+            val row = y * w
+            var zeroCount = 0
+            for (x in -radius..radius) {
+                if (x < 0 || x >= w || mask[row + x].toInt() == 0) zeroCount++
             }
-            return out
-        }
-        val filled=known.copyOf(); val queue=IntArray(n); var head=0; var tail=0
-        for(i in 0 until n) if(known[i].toInt()!=0 && protection[i].toInt()==0 && inside[i].toInt()!=0) queue[tail++]=i
-        fun visit(i:Int,color:Int) {
-            if(filled[i].toInt()==0 && mask[i].toInt()!=0 && protection[i].toInt()==0 && inside[i].toInt()!=0) {
-                out[i]=color; filled[i]=1; queue[tail++]=i
+            for (x in 0 until w) {
+                if (zeroCount == 0) tmp[row + x] = 1
+                val remX = x - radius
+                if (remX < 0 || remX >= w || mask[row + remX].toInt() == 0) zeroCount--
+                val addX = x + radius + 1
+                if (addX < 0 || addX >= w || mask[row + addX].toInt() == 0) zeroCount++
             }
         }
-        while(head<tail) {
-            if(head%4096==0) check()
-            val i=queue[head++]; val x=i%w; val y=i/w
-            if(x>0) visit(i-1,out[i]); if(x+1<w) visit(i+1,out[i])
-            if(y>0) visit(i-w,out[i]); if(y+1<h) visit(i+w,out[i])
-        }
-        var maskCount=0
-        for(i in 0 until n) if(mask[i].toInt()!=0) maskCount++
-        if(maskCount==0) return out
-        val maskIndices=IntArray(maskCount)
-        var cursor=0
-        for(i in 0 until n) {
-            if(i%4096==0) check()
-            if(mask[i].toInt()!=0) {
-                maskIndices[cursor++]=i
-                if(filled[i].toInt()==0) {
-                    out[i]=entry.backgroundColor; filled[i]=1
-                }
+        for (x in 0 until w) {
+            if (x % 64 == 0) check()
+            var zeroCount = 0
+            for (y in -radius..radius) {
+                if (y < 0 || y >= h || tmp[y * w + x].toInt() == 0) zeroCount++
             }
-        }
-        val valid=ByteArray(n) { i ->
-            if(inside[i].toInt()!=0 && protection[i].toInt()==0 && filled[i].toInt()!=0 &&
-                (mask[i].toInt()!=0 || known[i].toInt()!=0)) 1 else 0
-        }
-        val rf=FloatArray(n) { ((out[it] ushr 16) and 255).toFloat() }
-        val gf=FloatArray(n) { ((out[it] ushr 8) and 255).toFloat() }
-        val bf=FloatArray(n) { (out[it] and 255).toFloat() }
-        val iterations=(max(w,h)/6).coerceIn(10,24)
-        for(iter in 0 until iterations) {
-            check()
-            val forward=(iter and 1)==0
-            for(step in 0 until maskCount) {
-                if(step%4096==0) check()
-                val i=maskIndices[if(forward) step else maskCount-1-step]
-                val x=i%w; val y=i/w
-                var sr=0f; var sg=0f; var sb=0f; var cnt=0
-                if(x>0 && valid[i-1].toInt()!=0) { sr+=rf[i-1]; sg+=gf[i-1]; sb+=bf[i-1]; cnt++ }
-                if(x+1<w && valid[i+1].toInt()!=0) { sr+=rf[i+1]; sg+=gf[i+1]; sb+=bf[i+1]; cnt++ }
-                if(y>0 && valid[i-w].toInt()!=0) { sr+=rf[i-w]; sg+=gf[i-w]; sb+=bf[i-w]; cnt++ }
-                if(y+1<h && valid[i+w].toInt()!=0) { sr+=rf[i+w]; sg+=gf[i+w]; sb+=bf[i+w]; cnt++ }
-                if(cnt>0) {
-                    rf[i]=sr/cnt; gf[i]=sg/cnt; bf[i]=sb/cnt
-                }
-            }
-        }
-        for(step in 0 until maskCount) {
-            if(step%4096==0) check()
-            val i=maskIndices[step]
-            val x=i%w; val y=i/w
-            val ir=rf[i].roundToInt().coerceIn(0,255)
-            val ig=gf[i].roundToInt().coerceIn(0,255)
-            val ib=bf[i].roundToInt().coerceIn(0,255)
-            val inpainted=(0xff shl 24) or (ir shl 16) or (ig shl 8) or ib
-            val outerEdge=((x>0 && inside[i-1].toInt()!=0 && protection[i-1].toInt()==0 && mask[i-1].toInt()==0) ||
-                (x+1<w && inside[i+1].toInt()!=0 && protection[i+1].toInt()==0 && mask[i+1].toInt()==0) ||
-                (y>0 && inside[i-w].toInt()!=0 && protection[i-w].toInt()==0 && mask[i-w].toInt()==0) ||
-                (y+1<h && inside[i+w].toInt()!=0 && protection[i+w].toInt()==0 && mask[i+w].toInt()==0))
-            // 仅当外沿像素本身属于接近底色的背景过渡时才做 1px 羽化，防止紧贴保护带的原始墨迹回渗
-            if(outerEdge && distance(colors[i],inpainted)<=ErasePolicy.MAX_ADAPTIVE_BG_TOLERANCE) {
-                val sr=(colors[i] ushr 16) and 255
-                val sg=(colors[i] ushr 8) and 255
-                val sb=colors[i] and 255
-                val br=(ir*0.65f+sr*0.35f).roundToInt().coerceIn(0,255)
-                val bg=(ig*0.65f+sg*0.35f).roundToInt().coerceIn(0,255)
-                val bb=(ib*0.65f+sb*0.35f).roundToInt().coerceIn(0,255)
-                out[i]=(0xff shl 24) or (br shl 16) or (bg shl 8) or bb
-            } else {
-                out[i]=inpainted
+            for (y in 0 until h) {
+                if (zeroCount == 0) out[y * w + x] = 1
+                val remY = y - radius
+                if (remY < 0 || remY >= h || tmp[remY * w + x].toInt() == 0) zeroCount--
+                val addY = y + radius + 1
+                if (addY < 0 || addY >= h || tmp[addY * w + x].toInt() == 0) zeroCount++
             }
         }
         return out
     }
+
+    /** Returns a staged ROI, or null. No source/target bitmap is mutated, including cancellation. */
+    fun fill(entry: ErasePlanEntry, mode: Int, check: () -> Unit = {}): IntArray? =
+        fillWithMask(entry, mode, EraseEdgeConfig.NONE, check)?.pixels
+
+    /**
+     * Generates filled ROI pixels + actual write mask with optional PS-style expand/contract and
+     * outward-only feathering (core region stays 100% opaque so original ink never bleeds back).
+     */
+    fun fillWithMask(
+        entry: ErasePlanEntry,
+        mode: Int,
+        edgeConfig: EraseEdgeConfig = EraseEdgeConfig.NONE,
+        check: () -> Unit = {}
+    ): EraseFillResult? {
+        if (!entry.accepted || (mode != EraserFactory.MODE_SOLID && mode != EraserFactory.MODE_MASK)) return null
+        val roi = entry.roi ?: return null
+        val colors = entry.sourcePixels ?: return null
+        val baseMask = writeMask(entry, mode) ?: return null
+        val protection = entry.protection ?: return null
+        val inside = entry.interior ?: return null
+        val known = entry.safeBackground ?: return null
+        val n = roi.area
+        val w = roi.width
+        val h = roi.height
+        if (listOf(colors.size, baseMask.size, protection.size, inside.size, known.size).any { it != n }) return null
+        for (i in 0 until n) if (baseMask[i].toInt() != 0 && (protection[i].toInt() != 0 || inside[i].toInt() == 0)) return null
+
+        val cfg = edgeConfig.coerced
+        val coreMask = when {
+            cfg.expandPx > 0 -> {
+                val dilated = dilateBox(baseMask, w, h, cfg.expandPx, check)
+                ByteArray(n) { i ->
+                    if (i % 4096 == 0) check()
+                    if (baseMask[i].toInt() != 0 ||
+                        (dilated[i].toInt() != 0 && protection[i].toInt() == 0 &&
+                            (inside[i].toInt() != 0 || distance(colors[i], entry.backgroundColor) < BoundaryPolicy.STRONG_EDGE))
+                    ) 1 else 0
+                }
+            }
+            cfg.expandPx < 0 -> {
+                val eroded = erodeBox(baseMask, w, h, -cfg.expandPx, check)
+                if (eroded.any { it.toInt() != 0 }) eroded else baseMask.copyOf()
+            }
+            else -> baseMask.copyOf()
+        }
+
+        val out = colors.copyOf()
+        if (mode == EraserFactory.MODE_SOLID) {
+            for (i in 0 until n) {
+                if (i % 4096 == 0) check()
+                if (coreMask[i].toInt() != 0) out[i] = entry.backgroundColor
+            }
+        } else {
+            val filled = ByteArray(n) { i ->
+                if (known[i].toInt() != 0 && coreMask[i].toInt() == 0 && protection[i].toInt() == 0 && inside[i].toInt() != 0) 1 else 0
+            }
+            val queue = IntArray(n)
+            var head = 0
+            var tail = 0
+            for (i in 0 until n) if (filled[i].toInt() != 0) queue[tail++] = i
+            fun visit(i: Int, color: Int) {
+                if (filled[i].toInt() == 0 && coreMask[i].toInt() != 0 && protection[i].toInt() == 0) {
+                    out[i] = color
+                    filled[i] = 1
+                    queue[tail++] = i
+                }
+            }
+            while (head < tail) {
+                if (head % 4096 == 0) check()
+                val i = queue[head++]
+                val x = i % w
+                val y = i / w
+                if (x > 0) visit(i - 1, out[i])
+                if (x + 1 < w) visit(i + 1, out[i])
+                if (y > 0) visit(i - w, out[i])
+                if (y + 1 < h) visit(i + w, out[i])
+            }
+            var maskCount = 0
+            for (i in 0 until n) if (coreMask[i].toInt() != 0) maskCount++
+            if (maskCount > 0) {
+                val maskIndices = IntArray(maskCount)
+                var cursor = 0
+                for (i in 0 until n) {
+                    if (i % 4096 == 0) check()
+                    if (coreMask[i].toInt() != 0) {
+                        maskIndices[cursor++] = i
+                        if (filled[i].toInt() == 0) {
+                            out[i] = entry.backgroundColor
+                            filled[i] = 1
+                        }
+                    }
+                }
+                val valid = ByteArray(n) { i ->
+                    if (protection[i].toInt() == 0 && filled[i].toInt() != 0 &&
+                        (coreMask[i].toInt() != 0 || (inside[i].toInt() != 0 && known[i].toInt() != 0))
+                    ) 1 else 0
+                }
+                val rf = FloatArray(n) { ((out[it] ushr 16) and 255).toFloat() }
+                val gf = FloatArray(n) { ((out[it] ushr 8) and 255).toFloat() }
+                val bf = FloatArray(n) { (out[it] and 255).toFloat() }
+                val iterations = (max(w, h) / 6).coerceIn(10, 24)
+                for (iter in 0 until iterations) {
+                    check()
+                    val forward = (iter and 1) == 0
+                    for (step in 0 until maskCount) {
+                        if (step % 4096 == 0) check()
+                        val i = maskIndices[if (forward) step else maskCount - 1 - step]
+                        val x = i % w
+                        val y = i / w
+                        var sr = 0f; var sg = 0f; var sb = 0f; var cnt = 0
+                        if (x > 0 && valid[i - 1].toInt() != 0) { sr += rf[i - 1]; sg += gf[i - 1]; sb += bf[i - 1]; cnt++ }
+                        if (x + 1 < w && valid[i + 1].toInt() != 0) { sr += rf[i + 1]; sg += gf[i + 1]; sb += bf[i + 1]; cnt++ }
+                        if (y > 0 && valid[i - w].toInt() != 0) { sr += rf[i - w]; sg += gf[i - w]; sb += bf[i - w]; cnt++ }
+                        if (y + 1 < h && valid[i + w].toInt() != 0) { sr += rf[i + w]; sg += gf[i + w]; sb += bf[i + w]; cnt++ }
+                        if (cnt > 0) {
+                            rf[i] = sr / cnt; gf[i] = sg / cnt; bf[i] = sb / cnt
+                        }
+                    }
+                }
+                for (step in 0 until maskCount) {
+                    if (step % 4096 == 0) check()
+                    val i = maskIndices[step]
+                    val x = i % w
+                    val y = i / w
+                    val ir = rf[i].roundToInt().coerceIn(0, 255)
+                    val ig = gf[i].roundToInt().coerceIn(0, 255)
+                    val ib = bf[i].roundToInt().coerceIn(0, 255)
+                    val inpainted = (0xff shl 24) or (ir shl 16) or (ig shl 8) or ib
+                    if (cfg.featherPx == 0) {
+                        val outerEdge = ((x > 0 && inside[i - 1].toInt() != 0 && protection[i - 1].toInt() == 0 && coreMask[i - 1].toInt() == 0) ||
+                            (x + 1 < w && inside[i + 1].toInt() != 0 && protection[i + 1].toInt() == 0 && coreMask[i + 1].toInt() == 0) ||
+                            (y > 0 && inside[i - w].toInt() != 0 && protection[i - w].toInt() == 0 && coreMask[i - w].toInt() == 0) ||
+                            (y + 1 < h && inside[i + w].toInt() != 0 && protection[i + w].toInt() == 0 && coreMask[i + w].toInt() == 0))
+                        if (outerEdge && distance(colors[i], inpainted) <= ErasePolicy.MAX_ADAPTIVE_BG_TOLERANCE) {
+                            val sr = (colors[i] ushr 16) and 255
+                            val sg = (colors[i] ushr 8) and 255
+                            val sb = colors[i] and 255
+                            val br = (ir * 0.65f + sr * 0.35f).roundToInt().coerceIn(0, 255)
+                            val bg = (ig * 0.65f + sg * 0.35f).roundToInt().coerceIn(0, 255)
+                            val bb = (ib * 0.65f + sb * 0.35f).roundToInt().coerceIn(0, 255)
+                            out[i] = (0xff shl 24) or (br shl 16) or (bg shl 8) or bb
+                        } else {
+                            out[i] = inpainted
+                        }
+                    } else {
+                        out[i] = inpainted
+                    }
+                }
+            }
+        }
+
+        if (cfg.featherPx <= 0) {
+            return EraseFillResult(out, coreMask)
+        }
+
+        // Outward-only BFS feathering: keeps coreMask 100% opaque so original dark ink never leaks back.
+        val dist = IntArray(n) { -1 }
+        val nearestColor = IntArray(n)
+        val featherQueue = IntArray(n)
+        var fHead = 0
+        var fTail = 0
+        for (i in 0 until n) {
+            if (i % 4096 == 0) check()
+            if (coreMask[i].toInt() != 0) {
+                dist[i] = 0
+                nearestColor[i] = out[i]
+                featherQueue[fTail++] = i
+            }
+        }
+        val effectiveMask = coreMask.copyOf()
+        val featherMaxDiff = BoundaryPolicy.STRONG_EDGE + 24
+        val denom = (cfg.featherPx + 1).toFloat()
+        while (fHead < fTail) {
+            if (fHead % 4096 == 0) check()
+            val cur = featherQueue[fHead++]
+            val nextDist = dist[cur] + 1
+            if (nextDist > cfg.featherPx) continue
+            val cx = cur % w
+            val cy = cur / w
+            val fillCol = nearestColor[cur]
+
+            fun tryFeather(nb: Int) {
+                if (dist[nb] != -1) return
+                if (protection[nb].toInt() != 0) return
+                if (distance(colors[nb], fillCol) >= featherMaxDiff) return
+                dist[nb] = nextDist
+                nearestColor[nb] = fillCol
+                featherQueue[fTail++] = nb
+                effectiveMask[nb] = 1
+                val t = nextDist.toFloat() / denom
+                val alpha = 1f - (t * t * (3f - 2f * t))
+                out[nb] = blendColor(fillCol, colors[nb], alpha)
+            }
+
+            if (cx > 0) tryFeather(cur - 1)
+            if (cx + 1 < w) tryFeather(cur + 1)
+            if (cy > 0) tryFeather(cur - w)
+            if (cy + 1 < h) tryFeather(cur + w)
+        }
+        return EraseFillResult(out, effectiveMask)
+    }
+
+    private fun blendColor(fg: Int, bg: Int, fgWeight: Float): Int {
+        val w = fgWeight.coerceIn(0f, 1f)
+        val inv = 1f - w
+        val r = (((fg ushr 16) and 255) * w + ((bg ushr 16) and 255) * inv).roundToInt().coerceIn(0, 255)
+        val g = (((fg ushr 8) and 255) * w + ((bg ushr 8) and 255) * inv).roundToInt().coerceIn(0, 255)
+        val b = ((fg and 255) * w + (bg and 255) * inv).roundToInt().coerceIn(0, 255)
+        return (0xff shl 24) or (r shl 16) or (g shl 8) or b
+    }
+
     private fun distance(a:Int,b:Int)=maxOf(abs(((a ushr 16) and 255)-((b ushr 16) and 255)),abs(((a ushr 8) and 255)-((b ushr 8) and 255)),abs((a and 255)-(b and 255)))
 }
