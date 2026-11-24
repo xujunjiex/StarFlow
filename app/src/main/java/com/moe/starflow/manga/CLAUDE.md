@@ -77,7 +77,7 @@ PP 全量、REC 分批和调试合并借用当前干净源图。`SourceMergeBarr
 
 **识别后合并（`TextRegionMerger`，PP 全量、分批和调试共用）：**
 - 成对检查原始字号、方向、距离与真实四边形在共同文字轴上的对齐。横排允许左／中／右对齐，竖排允许顶／中对齐；误差不超过 `max(merge_char_gap2, 0.55×最小字号)`，列／行间隙小于最小字号的 0.6 倍。对于紧邻（行列间隙不超过 `0.35×最小字号`）且主轴高度嵌套或强双向重叠（`containment >= 0.88`，或 `IoU >= 0.65` 且 `containment >= 0.78`）的横/竖排手写气泡行，在相邻连贯与居中范围约束内放宽对齐容差；步骤一通过 `hasInterveningBox` 禁止跳过中间兼容或错位文本行直接跨行连接。倾斜仍检查角度和字号差，不能只因距离近直接合并。
-- 当开启 `BubblePop` 模型分支且存在干净源图时，合并入口（`PPOcrPostProcessing`、`IncrementalBatchPipeline`、`DetectionBridge`）通过 `resolveBubbleMaskForMerge` 获取/复用 `BubblePopMaskDetector` 缓存的整页掩膜并传入 `TextRegionMerger.merge(..., bubbleMask = ...)`：同连通气泡组件且同向、无跨行阻隔、间隙 `< 0.85×最小字号`（主轴重叠 `>= 20%`）的偏移行可作为辅助信号合并，但仍受 `SourceMergeBarrier` 墨线否决约束。
+- 当开启 `BubblePop` 模型分支且存在干净源图时，合并入口（`PPOcrPostProcessing`、`IncrementalBatchPipeline`、`DetectionBridge`）通过 `resolveBubbleMaskForMerge` 获取/复用 `BubblePopMaskDetector` 缓存的整页掩膜并传入 `TextRegionMerger.merge(..., bubbleMask = ...)`：`bubbleAssisted` 采用平衡模式，要求非同向阶梯错位（允许单瓣内居中短行 `overlap >= 0.80` 或适度对齐偏移 `<= 0.90×字号` 且整段漂移不超限）；`BubbleMaskComponents.isLobeSplit` 进一步通过截面凹腰缩颈（`< 72%` 参考跨度）或对角端点落出气泡掩膜来识别连体双瓣，防止跨瓣错误合并，并继续受 `SourceMergeBarrier` 墨线否决约束。
 - 连通分量按阅读顺序检查相邻成员；整段必须始终共享一致的对齐/紧邻手写/同气泡约束，最大／最小字号比不超过 2，禁止中间成员把错位段落串联。贴近并覆盖正文列的小注音可依附该列，不参与正文起点／中心投票，仍保留原始成员、字号比与描边分隔约束。
 - 无墨线分隔的连通气泡也可以包含多段文本；未开启气泡模型或气泡连通不等于跨线跳过/跨边框拼接。源图分隔线只用于否决，不授权合并或擦除。合并关闭时继续逐成员输出。
 - `BubblePopMaskDetector` 默认使用 `OptLevel.ALL_OPT` + Arena + MemoryPattern + 4 线程建立 ORT 会话（异常时回退 `NO_OPT`），并记录分阶段耗时；开启 `Manga_Bubble_Boundary_Debug` 时，`MangaPageDebugRunner` 与 `MangaFloatingService` 改走 `runDetForDebug` + `detOnlyOcrResult` 跳过逐行 REC 推理，`BubbleBoundaryDebugOverlay.render` 采用零分配位运算混合覆盖色。

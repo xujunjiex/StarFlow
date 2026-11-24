@@ -153,7 +153,8 @@ object TextRegionMerger {
         b: TextRegion,
         aIndex: Int,
         bIndex: Int,
-        sameBubble: Boolean = false
+        sameBubbleLobe: Boolean = false,
+        bubbleLobeSplit: Boolean = false
     ): Boolean {
         val charSize = min(a.quad.fontSize, b.quad.fontSize)
         if (charSize <= 0f) return false
@@ -201,14 +202,18 @@ object TextRegionMerger {
         val pa = projected(a,vertical,angle)
         val pb = projected(b,vertical,angle)
         if(rubyOf(a,b,pa,pb) || rubyOf(b,a,pb,pa))return true
+        if (bubbleLobeSplit) {
+            if (debugEnabled) LogCollector.d(TAG, "canMerge $tagA + $tagB → REJECT bubble lobe split")
+            return false
+        }
         val lineGap = max(0f,max(pa.crossStart-pb.crossEnd,pb.crossStart-pa.crossEnd))
         val aligned = aligned(listOf(pa,pb),charSize,vertical)
         val tightHandLettered = isTightOverlappingPair(pa, pb, charSize, lineGap)
-        val bubbleAssisted = sameBubble && lineGap < charSize * 0.85f && majorOverlapRatio(pa, pb) >= 0.20f
+        val bubbleAssisted = sameBubbleLobe && isBubbleAssistedPair(pa, pb, charSize, lineGap, vertical)
         val accepted = (lineGap < charSize * CHAR_GAP_TOLERANCE && (aligned || tightHandLettered)) || bubbleAssisted
         if (debugEnabled) LogCollector.d(
             TAG,
-            "canMerge $tagA + $tagB → $accepted gap=$lineGap aligned=$aligned tight=$tightHandLettered bubble=$bubbleAssisted"
+            "canMerge $tagA + $tagB → $accepted gap=$lineGap aligned=$aligned tight=$tightHandLettered bubble=$bubbleAssisted lobeSplit=$bubbleLobeSplit"
         )
         return accepted
     }
@@ -290,16 +295,59 @@ object TextRegionMerger {
         return (maxCenter - minCenter) <= max(widestLen * 0.40f, bodyMinFont * 1.8f)
     }
 
+    /**
+     * Staggered step offset check (balanced mode): detects when both ends of two lines/columns
+     * shift in the same direction along the major axis, avoiding false splits on centered/nested short lines.
+     */
+    private fun isStaggeredOffset(pa: Projection, pb: Projection, charSize: Float, lineGap: Float): Boolean {
+        if (charSize <= 0f) return false
+        val startDiff = pb.start - pa.start
+        val endDiff = pb.end - pa.end
+        val sameDirection = (startDiff > 0f && endDiff > 0f) || (startDiff < 0f && endDiff < 0f)
+        if (!sameDirection) return false
+        val centerDiff = abs(pa.center - pb.center)
+        val absStart = abs(startDiff)
+        val absEnd = abs(endDiff)
+        if (absStart > charSize * 0.90f && centerDiff > charSize * 0.90f && absEnd > charSize * 0.45f) {
+            return true
+        }
+        return min(absStart, absEnd) > charSize * 0.70f &&
+            centerDiff > charSize * 0.70f &&
+            (majorIou(pa, pb) < 0.65f || lineGap >= charSize * CHAR_GAP_TOLERANCE)
+    }
+
+    private fun isBubbleAssistedPair(
+        pa: Projection,
+        pb: Projection,
+        charSize: Float,
+        lineGap: Float,
+        vertical: Boolean
+    ): Boolean {
+        if (charSize <= 0f || lineGap >= charSize * 0.85f) return false
+        if (isStaggeredOffset(pa, pb, charSize, lineGap)) return false
+        val overlap = majorOverlapRatio(pa, pb)
+        val relaxedTol = max(charGapTolerance2, charSize * 0.90f)
+        val mildAligned = overlap >= 0.35f && (
+            abs(pa.start - pb.start) <= relaxedTol ||
+                abs(pa.center - pb.center) <= relaxedTol ||
+                (!vertical && abs(pa.end - pb.end) <= relaxedTol)
+            )
+        if (mildAligned) return true
+        val minLen = min(pa.end - pa.start, pb.end - pb.start)
+        return overlap >= 0.80f && abs(pa.center - pb.center) <= max(charSize * 1.4f, minLen * 0.40f)
+    }
+
     private fun bubbleAssistedParagraphOk(
         bodyIndices: List<Int>,
         regions: List<TextRegion>,
         projections: Map<Int, Projection>,
-        sameBubble: (Int, Int) -> Boolean
+        isVertical: Boolean,
+        sameBubbleLobe: (Int, Int) -> Boolean
     ): Boolean {
         if (bodyIndices.size < 2) return false
         val anchor = bodyIndices.first()
         for (idx in bodyIndices) {
-            if (!sameBubble(anchor, idx)) return false
+            if (!sameBubbleLobe(anchor, idx)) return false
         }
         for (i in 1 until bodyIndices.size) {
             val prevIdx = bodyIndices[i - 1]
@@ -309,9 +357,23 @@ object TextRegionMerger {
             val pairChar = min(regions[prevIdx].quad.fontSize, regions[curIdx].quad.fontSize)
             if (pairChar <= 0f) return false
             val pairGap = max(0f, max(prev.crossStart - cur.crossEnd, cur.crossStart - prev.crossEnd))
-            if (pairGap >= pairChar * 0.85f || majorOverlapRatio(prev, cur) < 0.20f) return false
+            if (!isBubbleAssistedPair(prev, cur, pairChar, pairGap, isVertical)) return false
         }
-        return true
+        val bodyProjs = bodyIndices.map { projections.getValue(it) }
+        val bodyMinFont = bodyIndices.minOf { regions[it].quad.fontSize }
+        val driftTol = max(charGapTolerance2, bodyMinFont * 1.15f)
+        fun range(value: (Projection) -> Float) = bodyProjs.maxOf(value) - bodyProjs.minOf(value)
+        if (range { it.start } <= driftTol ||
+            range { it.center } <= driftTol ||
+            (!isVertical && range { it.end } <= driftTol)
+        ) {
+            return true
+        }
+        val widest = bodyProjs.maxBy { it.end - it.start }
+        val widestLen = widest.end - widest.start
+        return widestLen > 0f &&
+            bodyProjs.all { it.center in widest.start..widest.end } &&
+            range { it.center } <= max(widestLen * 0.35f, bodyMinFont * 1.5f)
     }
 
     /**
@@ -380,12 +442,16 @@ object TextRegionMerger {
         regions: List<TextRegion>,
         connectedIndices: Set<Int>,
         verticalDirection: TextDirection = TextDirection.VERTICAL_RL,
-        sameBubble: (Int, Int) -> Boolean = { _, _ -> false }
+        sameBubbleLobe: (Int, Int) -> Boolean = { _, _ -> false },
+        bubbleLobeSplit: (Int, Int) -> Boolean = { _, _ -> false }
     ): List<Set<Int>> {
         val indices = connectedIndices.toList()
         if (indices.size == 1) return listOf(setOf(indices[0]))
 
         if (indices.size == 2) {
+            if (bubbleLobeSplit(indices[0], indices[1])) {
+                return listOf(setOf(indices[0]), setOf(indices[1]))
+            }
             // 2 元素组件无传递性：能组成连通分量说明 canMergeRegion 已认可这对
             // （投影行列间隙 < 0.6×字符宽 + 字号/方向/对齐校验）。阶段二在此没有"防过度合并"
             // 职责，直接保留——旧实现用中心距离 < 1.5×字号 重判，与 canMerge 的 AABB 间隙
@@ -428,16 +494,23 @@ object TextRegionMerger {
             val minFont=candidate.minOf { regions[it].quad.fontSize }
             val maxFont=candidate.maxOf { regions[it].quad.fontSize }
             val previous=current.lastOrNull()
-            val linked = previous == null ||
-                canMergeRegion(regions[previous], regions[index], previous, index, sameBubble(previous, index))
+            val crossesLobe = current.any { bubbleLobeSplit(it, index) }
+            val linked = previous == null || (!crossesLobe && canMergeRegion(
+                regions[previous],
+                regions[index],
+                previous,
+                index,
+                sameBubbleLobe(previous, index),
+                bubbleLobeSplit(previous, index)
+            ))
             val body=candidate.filter { small -> candidate.none { large -> small!=large &&
                 rubyOf(regions[small],regions[large],projections.getValue(small),projections.getValue(large)) } }
             val bodyProjs = body.map { projections.getValue(it) }
             val bodyMinFont = body.minOf { regions[it].quad.fontSize }
             val alignOk = aligned(bodyProjs, bodyMinFont, isVertical) ||
                 tightParagraphAligned(body.map { regions[it] }, bodyProjs, bodyMinFont) ||
-                bubbleAssistedParagraphOk(body, regions, projections, sameBubble)
-            if (current.isNotEmpty() && (!linked || minFont <= 0f || maxFont / minFont > FONT_SIZE_RATIO_AA || !alignOk)) {
+                bubbleAssistedParagraphOk(body, regions, projections, isVertical, sameBubbleLobe)
+            if (current.isNotEmpty() && (!linked || crossesLobe || minFont <= 0f || maxFont / minFont > FONT_SIZE_RATIO_AA || !alignOk)) {
                 result+=current
                 current=linkedSetOf()
             }
@@ -448,11 +521,139 @@ object TextRegionMerger {
     }
 
     private class BubbleMaskComponents(
-        private val regionLabels: IntArray
+        private val regionLabels: IntArray,
+        private val labels: IntArray,
+        private val gw: Int,
+        private val gh: Int,
+        private val step: Int,
+        private val w: Int,
+        private val h: Int
     ) {
         fun sameBubble(i: Int, j: Int): Boolean {
             val li = regionLabels[i]
             return li > 0 && li == regionLabels[j]
+        }
+
+        fun sameBubbleLobe(i: Int, j: Int, regions: List<TextRegion>): Boolean =
+            sameBubble(i, j) && !isLobeSplit(i, j, regions)
+
+        private fun labelAtProjected(
+            cross: Float,
+            major: Float,
+            vertical: Boolean,
+            cosA: Float,
+            sinA: Float
+        ): Int {
+            val rx = if (vertical) cross else major
+            val ry = if (vertical) major else cross
+            val imgX = (rx * cosA - ry * sinA).toInt()
+            val imgY = (rx * sinA + ry * cosA).toInt()
+            if (imgX !in 0 until w || imgY !in 0 until h) return 0
+            return labels[(imgY / step).coerceIn(0, gh - 1) * gw + (imgX / step).coerceIn(0, gw - 1)]
+        }
+
+        private fun maskSpanAt(
+            lbl: Int,
+            cross: Float,
+            majorSeed: Float,
+            majorMinLimit: Float,
+            majorMaxLimit: Float,
+            vertical: Boolean,
+            cosA: Float,
+            sinA: Float
+        ): Float {
+            val stepF = step.toFloat().coerceAtLeast(1f)
+            var seed = majorSeed
+            if (labelAtProjected(cross, seed, vertical, cosA, sinA) != lbl) {
+                var found = false
+                for (delta in listOf(-stepF, stepF, -2f * stepF, 2f * stepF)) {
+                    val candidate = majorSeed + delta
+                    if (candidate in majorMinLimit..majorMaxLimit &&
+                        labelAtProjected(cross, candidate, vertical, cosA, sinA) == lbl
+                    ) {
+                        seed = candidate
+                        found = true
+                        break
+                    }
+                }
+                if (!found) return 0f
+            }
+            var lo = seed
+            while (lo - stepF >= majorMinLimit && labelAtProjected(cross, lo - stepF, vertical, cosA, sinA) == lbl) {
+                lo -= stepF
+            }
+            var hi = seed
+            while (hi + stepF <= majorMaxLimit && labelAtProjected(cross, hi + stepF, vertical, cosA, sinA) == lbl) {
+                hi += stepF
+            }
+            return hi - lo + stepF
+        }
+
+        /**
+         * Detects a pinched waist or diagonal out-of-mask lobe step between two regions sharing
+         * one connected BubblePop component, preventing cross-lobe double-bubble merging.
+         */
+        fun isLobeSplit(i: Int, j: Int, regions: List<TextRegion>): Boolean {
+            val lbl = regionLabels[i]
+            if (lbl <= 0 || lbl != regionLabels[j]) return false
+            val a = regions[i]
+            val b = regions[j]
+            val charSize = min(a.quad.fontSize, b.quad.fontSize)
+            if (charSize <= 0f) return false
+            val aSquare = a.quad.aspectRatio < ASPECT_RATIO_TOL
+            val vertical = if (!aSquare) a.quad.isVertical else b.quad.isVertical
+            val angle = (quadTopEdgeAngle(a.quad) + quadTopEdgeAngle(b.quad)) / 2f
+            val cosA = kotlin.math.cos(angle)
+            val sinA = kotlin.math.sin(angle)
+            val pa = projected(a, vertical, angle)
+            val pb = projected(b, vertical, angle)
+            val cA = (pa.crossStart + pa.crossEnd) / 2f
+            val cB = (pb.crossStart + pb.crossEnd) / 2f
+            val crossDist = abs(cB - cA)
+            if (crossDist < step * 2f) return false
+
+            // 信号 A：两段之间的气泡掩膜截面显著收窄（凹腰缩颈）
+            val majorMin = min(pa.start, pb.start) - charSize * 2.5f
+            val majorMax = max(pa.end, pb.end) + charSize * 2.5f
+            val spanA = maskSpanAt(lbl, cA, pa.center, majorMin, majorMax, vertical, cosA, sinA)
+            val spanB = maskSpanAt(lbl, cB, pb.center, majorMin, majorMax, vertical, cosA, sinA)
+            val refSpan = min(spanA, spanB)
+            if (refSpan > charSize * 1.2f) {
+                val steps = max(4, (crossDist / step).toInt().coerceAtMost(24))
+                var minGapSpan = refSpan
+                for (k in 1 until steps) {
+                    val t = k.toFloat() / steps
+                    val c = cA + (cB - cA) * t
+                    val mSeed = pa.center + (pb.center - pa.center) * t
+                    val gapSpan = maskSpanAt(lbl, c, mSeed, majorMin, majorMax, vertical, cosA, sinA)
+                    if (gapSpan < minGapSpan) minGapSpan = gapSpan
+                }
+                if (minGapSpan < refSpan * 0.72f) return true
+            }
+
+            // 信号 B：同向错位下对角端点落出气泡掩膜之外（无明显缩腰的 Z 形/斜拼双瓣）
+            val startDiff = pb.start - pa.start
+            val endDiff = pb.end - pa.end
+            val sameDirection = (startDiff > 0f && endDiff > 0f) || (startDiff < 0f && endDiff < 0f)
+            if (sameDirection && max(abs(startDiff), abs(endDiff)) > charSize * 0.65f) {
+                val (hiP, hiC, loP, loC) = if (pa.start <= pb.start) {
+                    arrayOf(pa, cA, pb, cB)
+                } else {
+                    arrayOf(pb, cB, pa, cA)
+                }
+                val hiProj = hiP as Projection
+                val hiCross = hiC as Float
+                val loProj = loP as Projection
+                val loCross = loC as Float
+                val probeHiMajor = hiProj.start + min(charSize * 0.35f, (hiProj.end - hiProj.start) * 0.15f)
+                val probeLoMajor = loProj.end - min(charSize * 0.35f, (loProj.end - loProj.start) * 0.15f)
+                val hiOut = labelAtProjected(loCross, probeHiMajor, vertical, cosA, sinA) != lbl
+                val loOut = labelAtProjected(hiCross, probeLoMajor, vertical, cosA, sinA) != lbl
+                if ((hiOut && loOut) || ((hiOut || loOut) && abs(pa.center - pb.center) > charSize * 0.85f)) {
+                    return true
+                }
+            }
+            return false
         }
 
         companion object {
@@ -558,7 +759,7 @@ object TextRegionMerger {
                     }
                     regionLabels[rIdx] = bestLabel
                 }
-                return BubbleMaskComponents(regionLabels)
+                return BubbleMaskComponents(regionLabels, labels, gw, gh, step, w, h)
             }
         }
     }
@@ -646,13 +847,16 @@ object TextRegionMerger {
             // The source can veto an edge; geometric proximity alone cannot cross an outline.
             val barrier=source?.let { SourceMergeBarrier(it,regions) }
             val bubbleComponents = BubbleMaskComponents.build(regions, bubbleMask)
-            val sameBubble: (Int, Int) -> Boolean = bubbleComponents?.let { it::sameBubble } ?: { _, _ -> false }
+            val sameBubbleLobe: (Int, Int) -> Boolean =
+                bubbleComponents?.let { bc -> { i, j -> bc.sameBubbleLobe(i, j, regions) } } ?: { _, _ -> false }
+            val bubbleLobeSplit: (Int, Int) -> Boolean =
+                bubbleComponents?.let { bc -> { i, j -> bc.isLobeSplit(i, j, regions) } } ?: { _, _ -> false }
             // Step 1: canMergeRegion 建图 → 连通分量（禁止跳过中间框跨行直连）
             val n = regions.size
             val adjacency = Array(n) { mutableSetOf<Int>() }
             for (i in 0 until n) {
                 for (j in i + 1 until n) {
-                    if (canMergeRegion(regions[i], regions[j], i, j, sameBubble(i, j)) &&
+                    if (canMergeRegion(regions[i], regions[j], i, j, sameBubbleLobe(i, j), bubbleLobeSplit(i, j)) &&
                         !hasInterveningBox(regions, i, j) &&
                         barrier?.allows(i,j)!=false) {
                         adjacency[i].add(j)
@@ -683,19 +887,19 @@ object TextRegionMerger {
             }
             if (debugEnabled) LogCollector.d(TAG, "merge: 连通分量 ${connectedComponents.size} 个")
 
-            // Step 2: ordered splitting. A third member must not bridge an image veto.
+            // Step 2: ordered splitting. A third member must not bridge an image veto or double-lobe split.
             val regionIndices = mutableListOf<Set<Int>>()
             for (component in connectedComponents) {
-                for(segment in splitTextRegion(regions, component, verticalDirection, sameBubble)) {
-                    var current=linkedSetOf<Int>()
-                    for(index in segment) {
-                        if(current.any { barrier?.allows(it,index)==false }) {
-                            regionIndices+=current
-                            current=linkedSetOf()
+                for (segment in splitTextRegion(regions, component, verticalDirection, sameBubbleLobe, bubbleLobeSplit)) {
+                    var current = linkedSetOf<Int>()
+                    for (index in segment) {
+                        if (current.any { barrier?.allows(it, index) == false || bubbleLobeSplit(it, index) }) {
+                            regionIndices += current
+                            current = linkedSetOf()
                         }
-                        current+=index
+                        current += index
                     }
-                    if(current.isNotEmpty())regionIndices+=current
+                    if (current.isNotEmpty()) regionIndices += current
                 }
             }
             if (debugEnabled) LogCollector.d(TAG, "merge: 拆分后 ${regionIndices.size} 个区域")
