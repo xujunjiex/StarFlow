@@ -163,7 +163,7 @@ internal object NovelImageOverlay {
                 rect = Rect(left, top, right, bottom),
                 originalText = b.original,
                 translatedText = if (useOriginal) b.original else b.translated,
-                backgroundColor = Color.argb(200, 255, 255, 255),
+                backgroundColor = Color.argb(240, 255, 255, 255),
                 fontSize = (b.fontSize * scale).coerceAtLeast(1f),
                 direction = if (b.vertical) TextDirection.VERTICAL_RL else TextDirection.HORIZONTAL,
             )

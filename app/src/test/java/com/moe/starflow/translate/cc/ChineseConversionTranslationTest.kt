@@ -189,4 +189,30 @@ class ChineseConversionTranslationTest {
         latch.await(300, TimeUnit.MILLISECONDS)
         assertFalse("取消后不应再回调结果", called)
     }
+
+    @Test
+    fun conversionFailureMidFlightFallsBackToDelegateEngine() {
+        var created = 0
+        val router = ChineseConversionTranslation(app, prefs) {
+            created++
+            FakeEngine()
+        }
+        val latch = CountDownLatch(1)
+        var result: TranslationResult? = null
+        // convertibleNow() 通过后，在异步执行前移走词典夹具，模拟读取/转换失败
+        router.startTranslation(
+            "头发", "zh", "zh-TW",
+            onPhase = {
+                CcTestFixtures.remove(app)
+            },
+            callback = { r ->
+                result = r
+                latch.countDown()
+            },
+        )
+        assertTrue("回退回调超时", latch.await(10, TimeUnit.SECONDS))
+        assertEquals("engine:头发", (result as TranslationResult.Success).translatedText)
+        assertEquals("转换失败时必须创建并回退到委托引擎", 1, created)
+        CcTestFixtures.install(app)
+    }
 }

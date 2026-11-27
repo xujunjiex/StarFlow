@@ -246,7 +246,7 @@
         <com.jaredrummler.android.colorpicker.ColorPreferenceCompat
             android:key="manga_bg_color"
             app:iconSpaceReserved="false"
-            android:defaultValue="-922746881"
+            android:defaultValue="-251658241"
             app:cpv_dialogTitle="@string/manga_bg_color"
             android:title="@string/manga_bg_color"
             android:summary="@string/manga_bg_color_summary"

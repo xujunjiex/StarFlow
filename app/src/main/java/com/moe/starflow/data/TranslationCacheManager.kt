@@ -131,7 +131,7 @@ class TranslationCacheManager(private val context: Context) {
         val fontSize: Float = 16f,
         val autoFit: Boolean = true,
         val textColor: Int = android.graphics.Color.BLACK,
-        val bgColor: Int = android.graphics.Color.argb(200, 255, 255, 255),
+        val bgColor: Int = android.graphics.Color.argb(240, 255, 255, 255),
         val textDirection: com.moe.starflow.manga.types.TextDirection = com.moe.starflow.manga.types.TextDirection.VERTICAL_RL,
         val showCacheMarker: Boolean = false,  // 缓存命中标记（⚡，默认关闭）
         val horizontalAlign: com.moe.starflow.manga.types.TextAlign = com.moe.starflow.manga.types.TextAlign.CENTER,
@@ -314,7 +314,7 @@ class TranslationCacheManager(private val context: Context) {
         val fontSize = prefs.getFloat("Manga_Font_Size", 16f)
         val autoFit = prefs.getBoolean("Manga_Auto_Font_Size", true)
         val textColor = prefs.getInt("Manga_Text_Color", android.graphics.Color.BLACK)
-        val bgColor = prefs.getInt("Manga_BG_Color", android.graphics.Color.argb(200, 255, 255, 255))
+        val bgColor = prefs.getInt("Manga_BG_Color", android.graphics.Color.argb(240, 255, 255, 255))
         val textDirection = com.moe.starflow.manga.types.VerticalFlow
             .fromPref(prefs.getString("Manga_Text_Direction", "0"))
             .toTextDirection()

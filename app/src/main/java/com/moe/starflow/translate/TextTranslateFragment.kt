@@ -18,9 +18,12 @@ import com.moe.starflow.data.TranslationHistoryDatabase
 import com.moe.starflow.databinding.FragmentTextTranslateBinding
 import com.moe.starflow.manga.MangaFloatingService
 import com.moe.starflow.translate.TranslationResult
+import com.moe.starflow.translate.cc.CcPack
+import com.moe.starflow.translate.cc.ScriptVariant
 import com.moe.starflow.utils.CustomPreference
 import com.moe.starflow.utils.LogCollector
 import com.moe.starflow.utils.ServiceUtils
+import com.moe.starflow.utils.TranslationConcurrency
 import com.moe.starflow.utils.UiUtils
 import kotlinx.coroutines.launch
 import translationapi.TranslatorFactory
@@ -143,24 +146,39 @@ class TextTranslateFragment : Fragment() {
                 if (tgtCode == srcCode) srcCode = "ja"
             }
             persistLangSelection()
-            updateLangLabels(binding ?: return@LanguageSelectionDialog)
+            val currentBinding = binding ?: return@LanguageSelectionDialog
+            updateLangLabels(currentBinding)
+            updateEngineDisplay(currentBinding)
         }.show()
     }
 
     private fun setupEngine(b: FragmentTextTranslateBinding) {
         val prefs = CustomPreference.getInstance(requireContext())
-        val key = "api=${prefs.getInt("Text_API", 1)}|ai=${prefs.getInt("Text_AI", 0)}"
-        if (key == lastEngineKey && translator != null) return
-        lastEngineKey = key
-        translator?.release()
-        translator = TranslatorFactory.createForText(requireContext(), prefs)
+        val shared = prefs.getSharedPreferences()
+        val key = "api=${prefs.getInt("Text_API", 1)}|ai=${prefs.getInt("Text_AI", 0)}" +
+            "|cc=${CcPack.enabled(shared)}|ccAvail=${CcPack.isAvailable(requireContext())}"
+        if (key != lastEngineKey || translator == null) {
+            lastEngineKey = key
+            translator?.release()
+            translator = TranslatorFactory.createForText(requireContext(), prefs)
+        }
+        updateEngineDisplay(b)
+    }
+
+    private fun updateEngineDisplay(b: FragmentTextTranslateBinding) {
         val t = translator
         if (t != null) {
-            b.engineDisplay.text = TranslatorFactory.engineLabel(requireContext(), prefs)
-            b.engineBadge.text = if (TranslatorFactory.isLocal(t))
+            val ctx = requireContext()
+            val prefs = CustomPreference.getInstance(ctx)
+            val shared = prefs.getSharedPreferences()
+            val useCc = CcPack.enabled(shared) && CcPack.isAvailable(ctx) &&
+                ScriptVariant.directionOf(srcCode, tgtCode) != null
+            b.engineDisplay.text = TranslatorFactory.engineLabel(ctx, prefs, srcCode, tgtCode)
+            val isLocal = useCc || TranslationConcurrency.isLocalEngine(shared)
+            b.engineBadge.text = if (isLocal)
                 getString(R.string.text_translate_local_badge) else getString(R.string.text_translate_api_badge)
             b.engineBadge.setBackgroundColor(
-                if (TranslatorFactory.isLocal(t)) 0xFF2E7D32.toInt() else 0xFF1565C0.toInt()
+                if (isLocal) 0xFF2E7D32.toInt() else 0xFF1565C0.toInt()
             )
         } else {
             b.engineDisplay.text = getString(R.string.text_translate_engine_loading)
@@ -294,7 +312,7 @@ class TextTranslateFragment : Fragment() {
         val tStart = System.currentTimeMillis()
         // 内存诊断：确认是否因可用内存不足导致模型堆页被换出（解码极慢）
         logMemory("translate 前")
-        LogCollector.d(TAG, "translate: 开始 src=$srcCode→$tgtCode 引擎=${translationapi.TranslatorFactory.engineLabel(requireContext(), CustomPreference.getInstance(requireContext()))} (${t::class.simpleName}) text='$text'")
+        LogCollector.d(TAG, "translate: 开始 src=$srcCode→$tgtCode 引擎=${translationapi.TranslatorFactory.engineLabel(requireContext(), CustomPreference.getInstance(requireContext()), srcCode, tgtCode)} (${t::class.simpleName}) text='$text'")
         b.translateButton.isEnabled = false
         b.outputText.text = getString(R.string.text_translate_translating)
         // 预捕获字符串：回调可能在 fragment 脱离后触发，直接 getString 会抛 not attached
@@ -411,6 +429,7 @@ class TextTranslateFragment : Fragment() {
         tgtCode = tmp
         persistLangSelection()
         updateLangLabels(b)
+        updateEngineDisplay(b)
         // 只互换语言，绝不清空输入框；仅当输入框为空时把上次译文回填进去
         val out = b.outputText.text?.toString().orEmpty()
         if (out.isNotBlank() && b.inputEdit.text?.toString().isNullOrBlank()) {

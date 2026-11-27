@@ -788,7 +788,7 @@ class MangaFloatingService : LifecycleService() {
             sourceLang = prefs.getString("Source_Language", "ja"),
             targetLang = prefs.getString("Target_Language", "zh"),
             textColor = prefs.getInt("Manga_Text_Color", android.graphics.Color.BLACK),
-            bgColor = prefs.getInt("Manga_BG_Color", android.graphics.Color.argb(200, 255, 255, 255)),
+            bgColor = prefs.getInt("Manga_BG_Color", android.graphics.Color.argb(240, 255, 255, 255)),
             ocrEngine = group.mangaOcr,
             detEngine = detEngine,
             keepTextFree = prefs.getBoolean(

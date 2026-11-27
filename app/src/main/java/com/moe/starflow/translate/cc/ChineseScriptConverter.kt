@@ -35,11 +35,14 @@ object ChineseScriptConverter {
     fun isAvailable(context: Context): Boolean =
         runCatching { CcPack.isAvailable(context) }.getOrDefault(false)
 
-    /** 仅供单测：换夹具/删文件后清缓存（生产代码不要调）。 */
-    internal fun resetCacheForTest() = synchronized(cache) {
+    /** 清理已缓存的词典表（删除/重下后释放内存，避免继续读取旧表）。 */
+    fun clearCache() = synchronized(cache) {
         cache.clear()
-        cacheRoot = null
+        cacheRoot = ""
     }
+
+    /** 仅供单测：换夹具/删文件后清缓存（生产代码调 [clearCache]）。 */
+    internal fun resetCacheForTest() = clearCache()
 
     /**
      * 预热：把两种语向用到的 8 张表预先解析好（后台线程调用；重复调用幂等）。

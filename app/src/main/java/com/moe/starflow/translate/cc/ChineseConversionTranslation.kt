@@ -15,6 +15,7 @@ import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 简繁转换「路由器」：**按每次请求**决定走替换表还是走真正的翻译引擎。
@@ -129,7 +130,7 @@ class ChineseConversionTranslation(
         val direction = ScriptVariant.directionOf(sourceLanguage, targetLanguage)
         if (direction != null && enabled()) {
             if (convertibleNow()) {
-                return convertAsync(text, sourceLanguage, targetLanguage, onPhase, callback)
+                return convertAsync(text, sourceLanguage, targetLanguage, onPhase, onPartial, callback)
             }
             // 语向是简繁但表没下载：提示一次，然后照常回退翻译模型（不打断用户）
             ChineseConversionHint.showOnce(appContext, prefs)
@@ -184,24 +185,23 @@ class ChineseConversionTranslation(
         sourceLanguage: String,
         targetLanguage: String,
         onPhase: (String) -> Unit,
+        onPartial: (String) -> Unit,
         callback: (TranslationResult) -> Unit,
     ): TranslationRequest {
         val cancelled = AtomicBoolean(false)
+        val fallbackRef = AtomicReference<TranslationRequest?>()
         live.add(cancelled)
         onPhase("generate")
         executor.execute {
-            var result: TranslationResult = TranslationResult.Error(
-                IllegalStateException(appContext.getString(R.string.cc_convert_failed))
-            )
+            var converted: String? = null
             try {
-                val converted = ChineseScriptConverter.convert(
+                converted = ChineseScriptConverter.convert(
                     context = appContext,
                     text = text,
                     source = sourceLanguage,
                     target = targetLanguage,
                     twWording = ChineseScriptConverter.twWordingEnabled(prefs),
                 )
-                if (converted != null) result = TranslationResult.Success(converted)
             } catch (t: Throwable) {
                 LogCollector.w(TAG, "转换异常: ${t.javaClass.simpleName} ${t.message}")
             } finally {
@@ -211,9 +211,34 @@ class ChineseConversionTranslation(
                 LogCollector.d(TAG, "转换结果已取消，丢弃")
                 return@execute
             }
-            callback(result)
+            if (converted != null) {
+                callback(TranslationResult.Success(converted))
+                return@execute
+            }
+            // 词典转换失败（如文件在校验后被删/损坏）：回退到委托翻译模型，不直接中断用户
+            val engine = delegateOrCreate()
+            if (engine != null) {
+                LogCollector.w(TAG, "本地简繁替换失败，回退委托引擎")
+                val req = engine.startTranslation(
+                    text, sourceLanguage, targetLanguage, onPhase, onPartial, callback,
+                )
+                fallbackRef.set(req)
+                if (cancelled.get()) {
+                    fallbackRef.getAndSet(null)?.cancel()
+                }
+            } else {
+                callback(
+                    TranslationResult.Error(
+                        IllegalStateException(appContext.getString(R.string.cc_convert_failed))
+                    )
+                )
+            }
         }
-        return TranslationRequest { cancelled.set(true) }
+        return TranslationRequest {
+            cancelled.set(true)
+            live.remove(cancelled)
+            fallbackRef.getAndSet(null)?.cancel()
+        }
     }
 
     private fun delegateOrCreate(): TranslationTextAPI? {

@@ -294,6 +294,9 @@ class ModelDownloadRepository private constructor(private val context: Context) 
             if (modelKey == ModelKey.BUBBLE_POP) {
                 com.moe.starflow.manga.engine.BubblePopMaskDetector.release()
             }  // 取消排队中的下载，避免当前完成后又被自动重启
+            if (modelKey == ModelKey.ZH_SCRIPT_CC_GROUP) {
+                com.moe.starflow.translate.cc.ChineseScriptConverter.clearCache()
+            }
             for (fileInfo in info.files) {
                 val partFile = File(targetFileFor(modelKey).parentFile, fileInfo.fileName + ".part")
                 if (partFile.exists()) {
@@ -312,6 +315,9 @@ class ModelDownloadRepository private constructor(private val context: Context) 
             queuedKeys.remove(modelKey)
             if (modelKey == ModelKey.BUBBLE_POP) {
                 com.moe.starflow.manga.engine.BubblePopMaskDetector.release()
+            }
+            if (modelKey == ModelKey.ZH_SCRIPT_CC_GROUP) {
+                com.moe.starflow.translate.cc.ChineseScriptConverter.clearCache()
             }
             // ⚠️ 必须看 delete() 的返回值：删不掉（文件被占用 / 外部目录异常）却无条件写成 Idle，
             //    结果是「界面说没下载、磁盘上文件还在」—— 超分照样能用（`SrModelManager.isDownloaded`

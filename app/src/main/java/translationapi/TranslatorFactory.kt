@@ -226,11 +226,25 @@ object TranslatorFactory {
         } else t
     }
 
-    /** 引擎展示名：OpenAI 兼容显示实际模型名，本地 GGUF 显示当前模型名。用于页面引擎指示条。 */
-    fun engineLabel(context: Context, prefs: CustomPreference): String {
+    /**
+     * 引擎展示名：OpenAI 兼容显示实际模型名，本地 GGUF 显示当前模型名。用于页面引擎指示条。
+     * 传入 [sourceLang] / [targetLang] 时按实际语向判定是否命中简繁替换表（如文本翻译页独立语向）；
+     * 未传时按全局 `Source_Language` / `Target_Language` 判定。
+     */
+    fun engineLabel(
+        context: Context,
+        prefs: CustomPreference,
+        sourceLang: String? = null,
+        targetLang: String? = null,
+    ): String {
         // 简繁语向且替换表已就绪：这次翻译不走模型，名称也必须如实显示，否则用户会以为还在调模型
         val shared = prefs.getSharedPreferences()
-        if (CcPack.enabled(shared) && CcPack.isAvailable(context) && isSimplifiedTraditionalPair(shared)) {
+        val isCcPair = if (sourceLang != null && targetLang != null) {
+            ScriptVariant.directionOf(sourceLang, targetLang) != null
+        } else {
+            isSimplifiedTraditionalPair(shared)
+        }
+        if (CcPack.enabled(shared) && CcPack.isAvailable(context) && isCcPair) {
             return context.getString(R.string.cc_pack_name)
         }
         return when (prefs.getInt("Text_API", Constants.TextApi.BING.id)) {

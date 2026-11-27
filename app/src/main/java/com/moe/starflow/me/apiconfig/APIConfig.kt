@@ -235,7 +235,7 @@ class APIConfig : PreferenceFragmentCompat() {
         val manage = findPreference<Preference>(CC_MANAGE_KEY) ?: return
         val repo = ModelDownloadRepository.getInstance(requireContext())
 
-        enable?.isChecked = CcPack.enabled(shared)
+        enable?.isChecked = CcPack.isAvailable(requireContext()) && CcPack.enabled(shared)
         enable?.setOnPreferenceChangeListener { _, newValue ->
             val on = newValue as? Boolean ?: false
             // 没下载就打开没有意义（语向是简繁时只会回退模型），直接拦下并指路
@@ -314,18 +314,32 @@ class APIConfig : PreferenceFragmentCompat() {
         val appContext = requireContext().applicationContext
         viewLifecycleOwner.lifecycleScope.launch {
             repo.refreshFromDisk(CC_KEY)
+            var seenInitial = false
             var wasDone = false
             repo.observe().collect { snapshot ->
                 val state = snapshot.states[CC_KEY] ?: DownloadState.Idle
                 findPreference<Preference>(CC_MANAGE_KEY)?.summary = ccStateText(state)
-                // 下载刚完成：后台把表解析好，回翻译界面第一次用不必现读 1.2 MB
-                if (state is DownloadState.Done && !wasDone) {
+                val enableSwitch = findPreference<SwitchPreferenceCompat>(CcPack.KEY_ENABLED)
+                if (!seenInitial) {
+                    seenInitial = true
+                    wasDone = state is DownloadState.Done
+                    // 首次快照若已就绪：仅后台预热词典，不覆盖用户手动关闭的开关选择
+                    if (wasDone) {
+                        launch(kotlinx.coroutines.Dispatchers.IO) {
+                            ChineseScriptConverter.warmUp(appContext)
+                        }
+                    }
+                } else if (state is DownloadState.Done && !wasDone) {
+                    // 下载刚完成：预热词典并自动开启总开关
                     wasDone = true
+                    enableSwitch?.isChecked = true
                     launch(kotlinx.coroutines.Dispatchers.IO) {
                         ChineseScriptConverter.warmUp(appContext)
                     }
-                } else if (state !is DownloadState.Done) {
+                } else if (state !is DownloadState.Done && wasDone) {
+                    // 已删除/不再就绪：同步关闭总开关
                     wasDone = false
+                    enableSwitch?.isChecked = false
                 }
             }
         }
