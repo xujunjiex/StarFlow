@@ -74,6 +74,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -87,6 +88,29 @@ import kotlin.math.roundToInt
  * 右下角单个翻页按钮 + 右上角菜单键。横屏与竖屏同为单页（双页显示已移除）。
  */
 class MangaReaderActivity : AppCompatActivity() {
+    private var pageDebug: ReaderMangaDebugController? = null
+
+    private fun activeDebugEngine(): com.moe.starflow.manga.types.DetEngine? {
+        val prefs = PreferenceManager.getDefaultSharedPreferences(this)
+        val engine = com.moe.starflow.utils.OcrEngineManager.getOcrEngineGroup(prefs).mangaDet
+        return engine.takeIf { com.moe.starflow.manga.debug.MangaPageDebugRunner.enabled(prefs,it) }
+    }
+
+    private fun tryDebugCurrentPage(): Boolean {
+        val engine = activeDebugEngine() ?: return false
+        val controller = translationController ?: return true
+        controller.setMode(ReaderTranslationController.MODE_MANUAL)
+        if (controller.busySource() != BusySource.NONE) {
+            notifyUser(getString(R.string.reader_translate_ocr_busy))
+            return true
+        }
+        cancelPendingManualTranslateClick()
+        val debug = pageDebug ?: ReaderMangaDebugController(this,lifecycleScope,
+            { source.loadFull(it) },{ currentPage },::isDarkBackground,
+            { text,error -> notifyUser(text,if(error) AppNotice.Style.ERROR else AppNotice.Style.PROGRESS) }).also { pageDebug = it }
+        debug.toggle(currentPage,engine)
+        return true
+    }
     private val chapterNotificationAccess = com.moe.starflow.translate.batch.ChapterTaskNotificationAccess(this) { isDarkBackground() }
 
     companion object {
@@ -237,6 +261,11 @@ class MangaReaderActivity : AppCompatActivity() {
     private val animState = ReaderAnimationState()
     private var webtoonTapDetector: GestureDetector? = null
     private var translationController: ReaderTranslationController? = null
+    private var pageVisualJob: Job? = null
+    private var adjacentPrewarmJob: Job? = null
+    @Volatile private var pendingProgressPage = -1
+    private var progressSaveJob: Job? = null
+    private var progressFlushJob: Job? = null
 
     private val libraryUse by lazy { com.moe.starflow.library.LibrarySessions.use() }
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -312,9 +341,7 @@ class MangaReaderActivity : AppCompatActivity() {
                 else -> manga.lastReadPage
             }
             goToPage(startPage.coerceIn(0, (source.size - 1).coerceAtLeast(0)))
-            if (source.size > 0) ImportedMangaStore.patch(applicationContext, manga) {
-                it.copy(lastReadPage = startPage.coerceIn(0, source.size - 1), lastReadAt = System.currentTimeMillis())
-            }
+            scheduleSaveReadProgress(startPage)
             com.moe.starflow.library.BookSourceChangeDialog.show(this@MangaReaderActivity, manga)
 
             // 阅读器内嵌翻译：载入每页记录（含失败/成功态），接右下角翻译按钮与进度条。
@@ -382,7 +409,9 @@ class MangaReaderActivity : AppCompatActivity() {
             // 绝不能只看"模式 != 手动"：控制器是刚新建的，translateMode 恒为手动，
             // 而 `restoredTranslateMode` 在全新进入阅读器时是 **-1**，
             // `-1 != MODE_MANUAL` 为真 → 把 -1 当模式塞进控制器 → **一进阅读器就自动开翻**（踩过）。
-            if (restoredTranslateMode >= 0) {
+            if (activeDebugEngine() != null) {
+                controller.setMode(ReaderTranslationController.MODE_MANUAL)
+            } else if (restoredTranslateMode >= 0) {
                 translationController?.setMode(restoredTranslateMode)
             }
             lifecycleScope.launch {
@@ -446,13 +475,20 @@ class MangaReaderActivity : AppCompatActivity() {
         // 用户在那边换了模型，这里必须重读（真机反馈「切换超分模型返回后颜色面板没有刷新更新」）。
         refreshTranslationChrome()
         (supportFragmentManager.findFragmentByTag(ReaderMenuSheet.TAG) as? ReaderMenuSheet)?.notifySrChanged()
+        if (activeDebugEngine() != null) translationController?.setMode(ReaderTranslationController.MODE_MANUAL)
         translationController?.resumeFromBackground()
         if (TranslationJobService.hasActiveJobs()) TranslationJobService.start(applicationContext)
 
     }
 
     override fun onStop() {
+        pageDebug?.close()
         super.onStop()
+        pageVisualJob?.cancel()
+        pageVisualJob = null
+        adjacentPrewarmJob?.cancel()
+        adjacentPrewarmJob = null
+        flushReadProgress()
         dismissTranslateModePopup()
         cancelPendingManualTranslateClick()
         lastTranslateClickMs = 0L
@@ -675,7 +711,7 @@ class MangaReaderActivity : AppCompatActivity() {
             currentPage = target
             if (animationMode == 0) animState.anchorPage = target
             lastTranslateClickMs = 0L
-            ImportedMangaStore.patch(applicationContext, manga) { it.copy(lastReadPage = target, lastReadAt = System.currentTimeMillis()) }
+            scheduleSaveReadProgress(target)
             translationController?.onCurrentPageChanged()
             refreshOverlay()
         }
@@ -697,7 +733,21 @@ class MangaReaderActivity : AppCompatActivity() {
         refreshTranslationChrome()
     }
 
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            translationController?.trimMemoryCaches()
+        }
+    }
+
     override fun onDestroy() {
+        pageVisualJob?.cancel()
+        pageVisualJob = null
+        adjacentPrewarmJob?.cancel()
+        adjacentPrewarmJob = null
+        flushReadProgress()
+        val pendingFlush = progressFlushJob
         // 退出阅读器：停止前台队列并回退手动模式（章节后台任务保留）。
         // ⚠️ 提示统一在 onStop 里发（`isFinishing` 那条路径），这里**只兜底**：
         // Activity 正在销毁时弹的东西经常看不见
@@ -709,7 +759,7 @@ class MangaReaderActivity : AppCompatActivity() {
             jobFinishedListener?.let { l -> c.removeJobFinishedListener(l) }
             jobFinishedListener = null
             // ⚠️ 只停前台队列 + 解除 UI 绑定，**保留章节后台任务**（用户要求关掉阅读器也继续翻）
-            c.onReaderClosed()
+            c.onReaderClosed(recreating = isChangingConfigurations)
         }
         // ⚠️ 关闭后再问一次 hub 能不能回收：任务跑完就再也没有 `chapterJobs` 发射了，
         // 只靠那个收集协程等不到这次机会 → 控制器（renderLru 预算 100MB）+ 页图数据源常驻到进程结束。
@@ -732,6 +782,7 @@ class MangaReaderActivity : AppCompatActivity() {
         val finishingLifecycle = lifecycleScope.coroutineContext[kotlinx.coroutines.Job]
         com.moe.starflow.library.LibrarySessions.release {
             finishingLifecycle?.join()
+            pendingFlush?.join()
             try { closingSource?.close() } finally { libraryUse.close() }
         }
         super.onDestroy()
@@ -784,7 +835,7 @@ class MangaReaderActivity : AppCompatActivity() {
             currentPage = position.coerceIn(0, (source.size - 1).coerceAtLeast(0))
             // 无动画模式：选中后锚点同步到新页，避免下次拖拽时还把上一页钉在中心
             if (animationMode == 0) animState.anchorPage = currentPage
-            ImportedMangaStore.patch(applicationContext, manga) { it.copy(lastReadPage = currentPage, lastReadAt = System.currentTimeMillis()) }
+            scheduleSaveReadProgress(currentPage)
             // 翻页后重置双击判定窗口：否则「单击 → 翻页 → 300ms 内再单击」会被当成双击，
             // 直接取消翻译（连击状态在 Activity 这侧，controller 的 onCurrentPageChanged 管不到）
             cancelPendingManualTranslateClick()
@@ -923,7 +974,7 @@ class MangaReaderActivity : AppCompatActivity() {
             // Webtoon：定位到顶部（scrollToPosition 不保证贴顶）
             (binding.webtoonList.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(p, 0)
             currentPage = p
-            ImportedMangaStore.patch(applicationContext, manga) { it.copy(lastReadPage = p, lastReadAt = System.currentTimeMillis()) }
+            scheduleSaveReadProgress(p)
             refreshOverlay()
             return
         }
@@ -1056,7 +1107,7 @@ class MangaReaderActivity : AppCompatActivity() {
         val page = first.coerceIn(0, (source.size - 1).coerceAtLeast(0))
         if (page == currentPage) return
         currentPage = page
-        ImportedMangaStore.patch(applicationContext, manga) { it.copy(lastReadPage = currentPage, lastReadAt = System.currentTimeMillis()) }
+        scheduleSaveReadProgress(currentPage)
         refreshOverlay()
         // 只预热当前位置上下几页：Webtoon 可能上百页，一次渲染全部会爆内存
         translationController?.prewarmWebtoon(currentPage)
@@ -1217,6 +1268,7 @@ class MangaReaderActivity : AppCompatActivity() {
     }
 
     private fun refreshOverlay() {
+        pageDebug?.onPageChanged()
         refreshPageIndicator()
         // 进度条 = **当前章**口径（拖拽寻页 / 绿条 / 紫条都只表达本章），与胶囊的
         // 「章内第几页 / 本章共几页」同一个坐标系。整本口径下几百页挤在一条线上，一像素好几页，
@@ -1281,6 +1333,7 @@ class MangaReaderActivity : AppCompatActivity() {
      * 已有任务时不延迟，继续保留单击提示、双击取消的既有行为。
      */
     private fun onTranslateButtonTapped() {
+        if (tryDebugCurrentPage()) return
         val controller = translationController ?: return
         LogCollector.d(
             "ReaderTranslate",
@@ -1344,6 +1397,7 @@ class MangaReaderActivity : AppCompatActivity() {
     }
 
     private fun showTranslateModePopup() {
+        if (activeDebugEngine() != null) { tryDebugCurrentPage(); return }
         val controller = translationController ?: return
         if (isTranslateDisabledByMode()) return
         cancelPendingManualTranslateClick()
@@ -1920,6 +1974,7 @@ class MangaReaderActivity : AppCompatActivity() {
     }
 
     private fun startChapterBatch(chapterIndex: Int, pages: List<Int>) {
+        if (tryDebugCurrentPage()) return
         val controller = translationController ?: return
         val chapter = chapters.getOrNull(chapterIndex) ?: return
         if (pages.isEmpty()) {
@@ -2514,6 +2569,44 @@ class MangaReaderActivity : AppCompatActivity() {
         sheet.notifyTranslateChanged()
     }
 
+    private fun scheduleSaveReadProgress(page: Int) {
+        if (!::manga.isInitialized || !::source.isInitialized || source.size <= 0) return
+        val clamped = page.coerceIn(0, source.size - 1)
+        pendingProgressPage = clamped
+        progressSaveJob?.cancel()
+        progressSaveJob = lifecycleScope.launch(Dispatchers.IO) {
+            delay(300)
+            val target = pendingProgressPage
+            if (target < 0) return@launch
+            pendingProgressPage = -1
+            runCatching {
+                ImportedMangaStore.patch(applicationContext, manga) {
+                    it.copy(lastReadPage = target, lastReadAt = System.currentTimeMillis())
+                }
+            }
+        }
+    }
+
+    private fun flushReadProgress() {
+        progressSaveJob?.cancel()
+        progressSaveJob = null
+        if (!::manga.isInitialized) return
+        val target = pendingProgressPage
+        if (target < 0) return
+        pendingProgressPage = -1
+        val appCtx = applicationContext
+        val book = manga
+        val prevFlush = progressFlushJob
+        progressFlushJob = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO).launch {
+            prevFlush?.join()
+            runCatching {
+                ImportedMangaStore.patch(appCtx, book) {
+                    it.copy(lastReadPage = target, lastReadAt = System.currentTimeMillis())
+                }
+            }
+        }
+    }
+
     /** 把指定页显示切到 controller 的当前态（译文/原文/原图）。
      *  不直接写 visibleImage（它可能是邻页，写错视图 = 错图）；而是把该页当前态渲染图预热进缓存后
      *  `notifyItemChanged` 重绑，由适配器经「页图提供者」按【槽位】取回正确的图。 */
@@ -2532,18 +2625,55 @@ class MangaReaderActivity : AppCompatActivity() {
         val state = controller.stateOf(pageIndex)
         val hasOverlay = state == ImportedPageTranslation.STATE_SUCCESS || controller.hasOcr(pageIndex)
         val visual = if (hasOverlay) controller.currentVisual(pageIndex) else null
-        lifecycleScope.launch(Dispatchers.IO) {
+        adjacentPrewarmJob?.cancel()
+        adjacentPrewarmJob = null
+        if (visual != null && visual != TranslationCacheManager.OverlayMode.PLAIN &&
+            controller.cachedDisplayBitmap(pageIndex) != null
+        ) {
+            pageVisualJob?.cancel()
+            pageVisualJob = null
+            pageAdapter?.notifyItemChanged(pageIndex)
+            scheduleAdjacentPrewarm(pageIndex)
+            return
+        }
+        pageVisualJob?.cancel()
+        pageVisualJob = lifecycleScope.launch(Dispatchers.IO) {
             if (visual != null && visual != TranslationCacheManager.OverlayMode.PLAIN) {
-                controller.visualBitmap(pageIndex, visual) // 渲染 + 预热缓存
+                try {
+                    controller.visualBitmap(pageIndex, visual) // 渲染 + 预热缓存
+                } catch (oom: OutOfMemoryError) {
+                    LogCollector.e("MangaReader", "渲染译图内存不足 page=$pageIndex", oom)
+                    controller.trimMemoryCaches()
+                }
             } else {
                 // 没有 overlay 可渲染（未翻译 / 纯原图态）：仍要把**显示底图**预热进内存 ——
                 // 适配器取图走 `cachedDisplayBitmap`，它只读内存；不预热的话开着超分也只显示糊的原图。
                 controller.warmSrBase(pageIndex)
             }
-            runOnUiThread {
+            withContext(Dispatchers.Main) {
+                if (isFinishing || isDestroyed) return@withContext
                 // 底图的探测发生在 IO 侧（`srModelByPage` 在那里 seed）→ 回来后再刷一次右下角按钮
                 refreshTranslationChrome()
                 pageAdapter?.notifyItemChanged(pageIndex)
+                if (pageIndex == currentPage) {
+                    scheduleAdjacentPrewarm(pageIndex)
+                }
+            }
+        }
+    }
+
+    private fun scheduleAdjacentPrewarm(center: Int) {
+        if (mode == 3 || !::source.isInitialized || isFinishing || isDestroyed) return
+        val controller = translationController ?: return
+        val total = source.size
+        if (total <= 1) return
+        val targets = listOf(center + 1, center - 1).filter { it in 0 until total }.distinct()
+        if (targets.isEmpty()) return
+        adjacentPrewarmJob?.cancel()
+        adjacentPrewarmJob = lifecycleScope.launch(Dispatchers.IO) {
+            for (p in targets) {
+                if (!isActive) break
+                controller.prewarmPage(p)
             }
         }
     }
@@ -2715,7 +2845,8 @@ class MangaReaderActivity : AppCompatActivity() {
                 onTranslateMode = { m ->
                     cancelPendingManualTranslateClick()
                     lastTranslateClickMs = 0L
-                    translationController?.setMode(m)
+                    translationController?.setMode(if (activeDebugEngine() != null) ReaderTranslationController.MODE_MANUAL else m)
+                    if (activeDebugEngine() != null) notifyUser(getString(R.string.reader_debug_single_page))
                     // 切回手动时队列已停，「翻译中…」常驻芯片必须清掉，否则会一直挂在屏幕上
                     if (m == ReaderTranslationController.MODE_MANUAL) {
                         TranslationStatusOverlay.getInstance(this@MangaReaderActivity).dismiss()
@@ -2737,7 +2868,10 @@ class MangaReaderActivity : AppCompatActivity() {
                         showPausedToManualNotice()
                     }
                 },
-                onPanelClosed = { translationController?.setPanelOpen(false) },
+                onPanelClosed = {
+                    if (activeDebugEngine() != null) translationController?.setMode(ReaderTranslationController.MODE_MANUAL)
+                    translationController?.setPanelOpen(false)
+                },
                 onOpenExecutionModeSettings = {
                     startActivity(Intent(this@MangaReaderActivity, SettingPageActivity::class.java)
                         .putExtra(SettingPageActivity.EXTRA_FRAGMENT_TYPE, SettingPageActivity.TYPE_FRAGMENT_TRANSLATE_MODE))
@@ -3093,6 +3227,7 @@ class MangaReaderActivity : AppCompatActivity() {
     ): ExportOutcome {
         val display = displayNameFor(both)
         var outcome: ExportOutcome = ExportOutcome.Failed
+        val exportContext=kotlinx.coroutines.currentCoroutineContext()
         val ok = streamToDownloads(display, PDF_MIME) { out ->
             outcome = ReaderPdfExport.export(
                 pageCount = source.size,
@@ -3104,7 +3239,7 @@ class MangaReaderActivity : AppCompatActivity() {
                 },
                 renderTranslated = { page ->
                     val sr = if (preferSr) controller.loadSrForExport(page) else null
-                    try { controller.renderForExport(page, sr) } finally { sr?.recycle() }
+                    try { controller.renderForExport(page, sr) { exportContext.ensureActive() } } finally { sr?.recycle() }
                 },
                 both = both,
                 out = out,

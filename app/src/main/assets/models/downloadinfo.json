@@ -38,6 +38,18 @@
       ]
     },
     {
+      "model_key": "BUBBLE_POP",
+      "browser_url": "https://github.com/letmutex/bubble-pop",
+      "files": [
+        {
+          "file_name": "model.onnx",
+          "download_url": "https://raw.githubusercontent.com/letmutex/bubble-pop/main/model_fp16.onnx",
+          "file_size": 1904999,
+          "checksum": "ad3913a39a3fc15cd06107176b7f89be"
+        }
+      ]
+    },
+    {
       "model_key": "PP_OCR_V5_DET",
       "browser_url": "https://modelscope.cn/models/RapidAI/RapidOCR",
       "files": [

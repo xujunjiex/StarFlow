@@ -85,6 +85,35 @@ class TranslationCacheManager(private val context: Context) {
     private val dao = db.historyDao()
     private val historyDir = File(context.filesDir, "history").also { it.mkdirs() }
 
+    private fun eraseSnapshotFile(historyId: Long): File =
+        File(historyDir, "erase_${historyId}.bin")
+
+    internal fun saveEraseSnapshot(
+        historyId: Long,
+        snapshot: com.moe.starflow.manga.render.erase.PersistedEraseSnapshot,
+        check: () -> Unit = {}
+    ) {
+        if (historyId <= 0L) return
+        runCatching {
+            com.moe.starflow.manga.render.erase.EraseSnapshotCodec.write(eraseSnapshotFile(historyId), snapshot, check)
+        }.onFailure {
+            LogCollector.w(TAG, "saveEraseSnapshot failed for historyId=$historyId: ${it.message}")
+        }
+    }
+
+    internal fun loadEraseSnapshot(
+        historyId: Long,
+        check: () -> Unit = {}
+    ): com.moe.starflow.manga.render.erase.PersistedEraseSnapshot? {
+        if (historyId <= 0L) return null
+        return com.moe.starflow.manga.render.erase.EraseSnapshotCodec.read(eraseSnapshotFile(historyId), check)
+    }
+
+    internal fun deleteEraseSnapshot(historyId: Long) {
+        if (historyId <= 0L) return
+        com.moe.starflow.manga.render.erase.EraseSnapshotCodec.delete(eraseSnapshotFile(historyId))
+    }
+
     /** 获取用户设置的缓存数量上限，0 表示关闭缓存 */
     private fun getMaxCacheCount(): Int {
         return try {
@@ -117,7 +146,11 @@ class TranslationCacheManager(private val context: Context) {
          * 所以改完规则**不用重翻**，重新渲染该页即可（阅读器返回时自动作废译图缓存，
          * 见 `ReaderTranslationController.refreshIfRulesChanged`）。
          */
-        val replacementRules: List<com.moe.starflow.manga.config.ReplacementRule> = emptyList()
+        val replacementRules: List<com.moe.starflow.manga.config.ReplacementRule> = emptyList(),
+        /** 原文擦除档位（[com.moe.starflow.manga.render.erase.EraserFactory]）：0=关 / 1=快速 / 2=精细。 */
+        val eraseMode: Int = 0,
+        /** 是否使用 BubblePop 模型生成气泡 mask（总开关关闭或填充模式为 0 时恒为 false）。 */
+        val bubbleModel: Boolean = false
     )
 
     /**
@@ -156,6 +189,7 @@ class TranslationCacheManager(private val context: Context) {
 
         // 自定义字体（游戏/漫画共用 Custom_Result_Font），无则默认字体
         val fontTypeface = OverlayRenderer.loadResultTypeface(context, com.moe.starflow.utils.CustomPreference.getInstance(context))
+        val persistedSnapshot = if (mode == OverlayMode.TRANSLATED) loadEraseSnapshot(history.id) else null
 
         // 3. 根据 forFullImage 决定渲染策略
         return@withContext if (forFullImage) {
@@ -164,19 +198,38 @@ class TranslationCacheManager(private val context: Context) {
                 fullBitmap
             } else {
                 val mappedBubbles = bubbles.map { b ->
-                    b.copy(rect = android.graphics.Rect(
-                        pageCache.cropLeft + b.rect.left,
-                        pageCache.cropTop + b.rect.top,
-                        pageCache.cropLeft + b.rect.right,
-                        pageCache.cropTop + b.rect.bottom
-                    ))
+                    b.copy(
+                        rect = android.graphics.Rect(
+                            pageCache.cropLeft + b.rect.left,
+                            pageCache.cropTop + b.rect.top,
+                            pageCache.cropLeft + b.rect.right,
+                            pageCache.cropTop + b.rect.bottom
+                        ),
+                        // ⚠️ 气泡外框也必须一起平移：漏掉它会按裁剪空间坐标去擦全图，
+                        // 擦到完全不相干的位置（缩放/偏移都不一致）。
+                        balloonRect = b.balloonRect?.let { r ->
+                            android.graphics.Rect(
+                                pageCache.cropLeft + r.left,
+                                pageCache.cropTop + r.top,
+                                pageCache.cropLeft + r.right,
+                                pageCache.cropTop + r.bottom
+                            )
+                        }
+                    )
                 }
+                val fullSnapshot = persistedSnapshot?.translatedBy(
+                    pageCache.cropLeft, pageCache.cropTop, fullBitmap.width, fullBitmap.height
+                )
+                val fullPlan = fullSnapshot?.toErasePagePlan()
+                val fullEraser = if (fullPlan != null && fullSnapshot != null) {
+                    com.moe.starflow.manga.render.erase.EraserFactory.fromMode(fullSnapshot.eraseMode)
+                } else null
                 try {
                     OverlayRenderer.renderOverlay(
                         original = fullBitmap,
                         regions = mappedBubbles,
                         fontSize = config.fontSize,
-                        autoFit = config.autoFit,
+                        autoFit = if (fullEraser != null) true else config.autoFit,
                         textColor = config.textColor,
                         bgColor = config.bgColor,
                         useOriginalText = (mode == OverlayMode.ORIGINAL),
@@ -188,6 +241,10 @@ class TranslationCacheManager(private val context: Context) {
                         leadingRatio = config.leadingRatio,
                         mergeOverlap = config.mergeOverlap,
                         replacementRules = config.replacementRules,
+                        eraser = fullEraser,
+                        eraseContext = if (fullPlan != null) {
+                            com.moe.starflow.manga.render.erase.EraseRenderContext(fullBitmap, precomputedPlan = fullPlan)
+                        } else null,
                         density = context.resources.displayMetrics.density
                     )
                 } finally {
@@ -214,11 +271,17 @@ class TranslationCacheManager(private val context: Context) {
                     // 复制出独立副本后再让原 full/cropped 安全回收。
                     croppedBitmap.copy(croppedBitmap.config ?: android.graphics.Bitmap.Config.ARGB_8888, false)
                 } else {
+                    val cropPlan = persistedSnapshot?.takeIf {
+                        it.sourceWidth == cropW && it.sourceHeight == cropH
+                    }?.toErasePagePlan()
+                    val cropEraser = if (cropPlan != null && persistedSnapshot != null) {
+                        com.moe.starflow.manga.render.erase.EraserFactory.fromMode(persistedSnapshot.eraseMode)
+                    } else null
                     OverlayRenderer.renderOverlay(
                         original = croppedBitmap,
                         regions = bubbles,
                         fontSize = config.fontSize,
-                        autoFit = config.autoFit,
+                        autoFit = if (cropEraser != null) true else config.autoFit,
                         textColor = config.textColor,
                         bgColor = config.bgColor,
                         useOriginalText = (mode == OverlayMode.ORIGINAL),
@@ -230,6 +293,10 @@ class TranslationCacheManager(private val context: Context) {
                         leadingRatio = config.leadingRatio,
                         mergeOverlap = config.mergeOverlap,
                         replacementRules = config.replacementRules,
+                        eraser = cropEraser,
+                        eraseContext = if (cropPlan != null) {
+                            com.moe.starflow.manga.render.erase.EraseRenderContext(croppedBitmap, precomputedPlan = cropPlan)
+                        } else null,
                         density = context.resources.displayMetrics.density
                     )
                 }
@@ -260,11 +327,16 @@ class TranslationCacheManager(private val context: Context) {
         }
         // 存储是整数百分比（滑块 progress 1:1），读取时换算成 ×字号的倍率
         val spacing = MangaTextSpacing.read(prefs)
+        val effectiveEraseMode = com.moe.starflow.manga.render.erase.EraserFactory.effectiveModeFromPrefs(prefs)
+        val bubbleModel = effectiveEraseMode != 0 &&
+            com.moe.starflow.manga.render.erase.EraserFactory.isBubbleMaskModelEnabled(prefs)
         return OverlayConfig(
             fontSize, autoFit, textColor, bgColor, textDirection,
             showCacheMarker, horizontalAlign, spacing.trackingRatio, spacing.leadingRatio, mergeOverlap,
             // 替换表现读（与 mergeOverlap 同口径）：改完规则重新渲染即生效，不必重翻
-            replacementRules = com.moe.starflow.manga.config.TranslationTextRules.load(prefs)
+            replacementRules = com.moe.starflow.manga.config.TranslationTextRules.load(prefs),
+            eraseMode = effectiveEraseMode,
+            bubbleModel = bubbleModel
         )
     }
 
@@ -597,6 +669,7 @@ class TranslationCacheManager(private val context: Context) {
                 dao.deleteCacheById(oldCacheToDelete.id)
                 oldHistoryToDelete.imagePath?.let { f -> File(f).delete() }
                 oldHistoryToDelete.thumbnailPath?.let { f -> File(f).delete() }
+                deleteEraseSnapshot(oldHistoryToDelete.id)
                 dao.deleteHistoryById(oldHistoryToDelete.id.toInt())
                 LogCollector.d(TAG, "saveToCache: 替换同尺寸旧记录, historyId=${oldHistoryToDelete.id}")
             }
@@ -738,7 +811,7 @@ class TranslationCacheManager(private val context: Context) {
         true
     }
 
-    suspend fun refreshCache(historyIdToDelete: Long, newEntry: CacheEntry, originalBitmap: Bitmap? = null) = withContext(Dispatchers.IO) {
+    suspend fun refreshCache(historyIdToDelete: Long, newEntry: CacheEntry, originalBitmap: Bitmap? = null): Long = withContext(Dispatchers.IO) {
         var inheritedSessionId = newEntry.sessionId
         var inheritedCreatedAt = System.currentTimeMillis()
         val oldHistory = dao.getHistoryById(historyIdToDelete)
@@ -753,13 +826,15 @@ class TranslationCacheManager(private val context: Context) {
             }
             oldHistory.imagePath?.let { File(it).delete() }
             oldHistory.thumbnailPath?.let { File(it).delete() }
+            deleteEraseSnapshot(oldHistory.id)
             dao.deleteHistoryById(oldHistory.id.toInt())
             LogCollector.d(TAG, "refreshCache: 删除旧记录, historyId=$historyIdToDelete, sessionId=$inheritedSessionId, createdAt=$inheritedCreatedAt")
         }
 
         // lastSessionId 使用调用方的当前会话（不继承旧值），sessionId 和 createdAt 继承旧值
-        saveToCache(newEntry.copy(sessionId = inheritedSessionId), originalBitmap = originalBitmap, createdAt = inheritedCreatedAt)
+        val savedId = saveToCache(newEntry.copy(sessionId = inheritedSessionId), originalBitmap = originalBitmap, createdAt = inheritedCreatedAt)
         LogCollector.d(TAG, "refreshCache: 保存新结果, sessionId=$inheritedSessionId, lastSessionId=${newEntry.lastSessionId}, createdAt=$inheritedCreatedAt")
+        savedId
     }
 
     /**
@@ -1048,6 +1123,7 @@ class TranslationCacheManager(private val context: Context) {
         // 删除图片文件
         history.imagePath?.let { File(it).delete() }
         history.thumbnailPath?.let { File(it).delete() }
+        deleteEraseSnapshot(id)
         // 删除缓存条目
         dao.deleteCacheByHistoryId(id)
         // 删除历史记录
@@ -1073,6 +1149,7 @@ class TranslationCacheManager(private val context: Context) {
         for (entity in entities) {
             entity.imagePath?.let { File(it).delete() }
             entity.thumbnailPath?.let { File(it).delete() }
+            deleteEraseSnapshot(entity.id)
         }
         dao.deleteHistoryByType(type)
         LogCollector.d(TAG, "clearHistory: type=$type, deleted ${entities.size} entries")
@@ -1086,6 +1163,7 @@ class TranslationCacheManager(private val context: Context) {
         for (entity in allEntities) {
             entity.imagePath?.let { File(it).delete() }
             entity.thumbnailPath?.let { File(it).delete() }
+            deleteEraseSnapshot(entity.id)
         }
         dao.deleteAllHistory()
         LogCollector.d(TAG, "clearAllCache: deleted ${allEntities.size} entries")
@@ -1118,6 +1196,7 @@ class TranslationCacheManager(private val context: Context) {
                 if (history != null) {
                     history.imagePath?.let { File(it).delete() }
                     history.thumbnailPath?.let { File(it).delete() }
+                    deleteEraseSnapshot(history.id)
                     dao.deleteHistoryById(history.id.toInt())
                 }
                 LogCollector.d(TAG, "evictIfNeeded: 淘汰 cache id=${oldest.id}, historyId=${oldest.historyId}, mode=$mode")

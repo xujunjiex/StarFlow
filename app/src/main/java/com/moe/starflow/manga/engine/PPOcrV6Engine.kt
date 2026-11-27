@@ -147,6 +147,8 @@ object PPOcrV6Engine {
         private set
 
     /** 最近一次 det 的输入尺寸（原图→预处理后），用于调试面板显示 */
+    @Volatile var lastRecInputCount: Int = 0
+        private set
     @Volatile var lastDetSize: String = ""
         private set
 
@@ -230,16 +232,24 @@ object PPOcrV6Engine {
         }
     }
 
+    /** Actual loaded artifact, independent of a preference changed while a session is alive. */
+    @Volatile var loadedDetModel: String = "unloaded"
+        private set
+    @Volatile var loadedRecModel: String = "unloaded"
+        private set
+
     private fun loadDetModelBytes(context: Context): ByteArray {
         val tier = CustomPreference.getInstance(context).getString("ppocrv6_tier", "small") ?: "small"
         if (tier == "medium") {
             val file = File(PPOcrModelFiles.getV6ModelDir(context), "det_v6_medium.onnx")
             if (file.exists() && file.length() > 0) {
+                loadedDetModel = "det_v6_medium.onnx · medium · external"
                 LogCollector.d(TAG, "从外部存储加载 det medium 模型")
                 return file.readBytes()
             }
             LogCollector.w(TAG, "det medium 模型不存在，fallback 到 small")
         }
+        loadedDetModel = "det_v6_small.onnx · small · assets"
         LogCollector.d(TAG, "从 assets 加载 det small 模型")
         return context.assets.open("ppocrv6/det_v6_small.onnx").use { it.readBytes() }
     }
@@ -249,11 +259,13 @@ object PPOcrV6Engine {
         if (tier == "medium") {
             val file = File(PPOcrModelFiles.getV6ModelDir(context), "rec_v6_medium.onnx")
             if (file.exists() && file.length() > 0) {
+                loadedRecModel = "rec_v6_medium.onnx · medium · external"
                 LogCollector.d(TAG, "从外部存储加载 rec medium 模型")
                 return file.readBytes()
             }
             LogCollector.w(TAG, "rec medium 模型不存在，fallback 到 small")
         }
+        loadedRecModel = "rec_v6_small.onnx · small · assets"
         LogCollector.d(TAG, "从 assets 加载 rec small 模型")
         return context.assets.open("ppocrv6/rec_v6_small.onnx").use { it.readBytes() }
     }
@@ -293,6 +305,8 @@ object PPOcrV6Engine {
                 recSession = null
                 ortEnv = null
                 dictionary = emptyList()
+                loadedDetModel = "unloaded"; loadedRecModel = "unloaded"
+                lastDetSize = ""; lastRecInputCount = 0
                 isInitialized = false
             }
         }
@@ -353,8 +367,8 @@ object PPOcrV6Engine {
         // 2a. 安全保护：防止极薄横屏框选（如 2400x20）触发 min_side 缩放产生极端尺寸
         // 案例：min_side=20 → ratio=1.5 → resizeW=3529 → limit_side 阶段再 ratio=24.5 → 86,558x736
         // FloatArray(3*736*86558) ≈ 190M floats ≈ 760 MB → OOM
-        // Bitmap 硬件上限约 16384px，留余量设上限 4000
-        val absoluteMax = 4000
+        // All DET paths share the configured 2048 long-side ceiling, including min-side expansion.
+        val absoluteMax = PPOcrDefault.LIMIT_SIDE_MAX
         if (resizeW > absoluteMax || resizeH > absoluteMax) {
             val capRatio = absoluteMax.toFloat() / max(resizeW, resizeH)
             resizeH = (resizeH * capRatio).roundToInt()
@@ -487,7 +501,9 @@ object PPOcrV6Engine {
         val keptScores: List<Float>,
         val discardedBoxes: List<FloatArray>,
         val discardedScores: List<Float>,
-        val discardedReasons: List<String>
+        val discardedReasons: List<String>,
+        /** Same DET run before REC/page-size filtering; debug proposals are separate. */
+        val sourceMembers: List<FloatArray> = keptBoxes
     )
 
     /**
@@ -558,13 +574,15 @@ object PPOcrV6Engine {
      * @param recLang 识别语言
      * @param useDet 是否使用检测（false 则全图识别）
      * @param mangaSizeFilter 漫画整页尺寸过滤快照；未传入时不启用，游戏 OCR 保持原行为
+     * @param onDetection 捕获本次检测的候选明细；调试复用同一次推理，不额外检测。
      * @return OCR 结果
      */
     fun runOCR(
         context: Context,
         bitmap: Bitmap,
         useDet: Boolean = true,
-        mangaSizeFilter: PpRegionSizeFilter.Config? = null
+        mangaSizeFilter: PpRegionSizeFilter.Config? = null,
+        onDetection: ((DebugDetResult) -> Unit)? = null
     ): OcrResult = PpRecRecognizer.withMemoryGuard(context, TAG) {
         if (!isInitialized) throw IllegalStateException("PPOcrV6Engine 未初始化")
         if (bitmap.isRecycled) throw IllegalArgumentException("Bitmap 已回收")
@@ -587,12 +605,24 @@ object PPOcrV6Engine {
             true
         }
 
-        // 1. Det
+        // 1. Det. This request's unfiltered roster is independent of REC output filtering.
+        var detectedMembers=emptyList<FloatArray>()
         val (boxes, detTime) = if (effectiveUseDet && detSession != null) {
             val dt = System.currentTimeMillis()
-            val det = PpRegionSizeFilter.filterPage(runDet(bitmap), mangaSizeFilter, TAG)
+            val det = PpRegionSizeFilter.filterPage(runDet(bitmap) { debug ->
+                detectedMembers=debug.sourceMembers
+                val selection = PpRegionSizeFilter.selectPage(debug.keptBoxes, mangaSizeFilter, TAG)
+                onDetection?.invoke(debug.copy(
+                    keptBoxes = selection.keptIndices.map { debug.keptBoxes[it] },
+                    keptScores = selection.keptIndices.map { debug.keptScores[it] },
+                    discardedBoxes = debug.discardedBoxes + selection.discarded.map { debug.keptBoxes[it.index] },
+                    discardedScores = debug.discardedScores + selection.discarded.map { debug.keptScores[it.index] },
+                    discardedReasons = debug.discardedReasons + selection.discarded.map { selection.reasonText(it) }
+                ))
+            }, mangaSizeFilter, TAG)
             Pair(det, System.currentTimeMillis() - dt)
         } else {
+            onDetection?.invoke(DebugDetResult(emptyList(), emptyList(), emptyList(), emptyList(), emptyList()))
             // 无检测：全图作为一个 box
             Pair(listOf(floatArrayOf(
                 0f, 0f,
@@ -605,8 +635,8 @@ object PPOcrV6Engine {
         // 2. Crop + Cls + Rec
         val clsTime: Long
         val recTime: Long
-        val allTexts = mutableListOf<String>()
-        val allScores = mutableListOf<Float>()
+        val allTexts = MutableList(boxes.size) { "" }
+        val allScores = MutableList(boxes.size) { 0f }
 
         // 2a. 裁剪
         val cropT0 = System.currentTimeMillis()
@@ -632,6 +662,7 @@ object PPOcrV6Engine {
         clsTime = 0L
 
         // 2c. Rec
+        lastRecInputCount = cropResults.size
         val recT0 = System.currentTimeMillis()
         if (cropResults.isNotEmpty()) {
             val recResults = try {
@@ -641,11 +672,9 @@ object PPOcrV6Engine {
             }
             for (i in cropResults.indices) {
                 if (i < recResults.size) {
-                    allTexts.add(recResults[i].text)
-                    allScores.add(recResults[i].score)
-                } else {
-                    allTexts.add("")
-                    allScores.add(0f)
+                    val sourceIndex=cropResults[i].third
+                    allTexts[sourceIndex]=recResults[i].text
+                    allScores[sourceIndex]=recResults[i].score
                 }
             }
         }
@@ -682,7 +711,9 @@ object PPOcrV6Engine {
             texts = filtered.texts,
             scores = filtered.scores,
             elapseList = elapseList,
-            recDebug = recDebug
+            recDebug = recDebug,
+            originalGeometries = com.moe.starflow.manga.types.captureOriginalGeometry(
+                bitmap.width,bitmap.height,detectedMembers,filtered.boxes)
         )
     }
 
@@ -759,7 +790,8 @@ object PPOcrV6Engine {
             PPOcrTextLine(
                 rect = rect, text = text, fontSize = fontSize,
                 isVertical = isVertical, score = result.scores[i],
-                angle = angle, quadPoints = quadPoints, center = center
+                angle = angle, quadPoints = quadPoints, center = center,
+                originalGeometry = result.originalGeometries.getOrNull(i)
             )
         }
     }
@@ -776,7 +808,8 @@ object PPOcrV6Engine {
         recResults: List<RecResult>,
         rects: List<Rect>,
         angles: List<Float> = emptyList(),
-        centers: List<android.graphics.PointF> = emptyList()
+        centers: List<android.graphics.PointF> = emptyList(),
+        originalGeometries: List<OriginalTextGeometry?> = emptyList()
     ): List<PPOcrTextLine> {
         val mergedInput = mutableListOf<PPOcrTextLine>()
         for (i in recResults.indices) {
@@ -799,7 +832,8 @@ object PPOcrV6Engine {
                 mergedInput.add(PPOcrTextLine(
                     rect = rect, text = r.text, fontSize = fontSize,
                     isVertical = isVertical, score = r.score,
-                    angle = angle, quadPoints = quadPoints, center = center
+                    angle = angle, quadPoints = quadPoints, center = center,
+                    originalGeometry = originalGeometries.getOrNull(i)
                 ))
             }
         }
@@ -837,11 +871,14 @@ object PPOcrV6Engine {
      * 用于增量渲染场景的 det 阶段。
      */
     fun runDetForBoxes(
-        context: Context, bitmap: Bitmap, mangaSizeFilter: PpRegionSizeFilter.Config? = null
+        context: Context, bitmap: Bitmap, mangaSizeFilter: PpRegionSizeFilter.Config? = null,
+        captureRoster: ((List<FloatArray>)->Unit)? = null
     ): List<FloatArray> = PpRecRecognizer.withMemoryGuard(context, TAG) {
         if (!isInitialized) throw IllegalStateException("PPOcrV6Engine 未初始化")
         refreshParams(context)
-        val boxes = PpRegionSizeFilter.filterPage(runDet(bitmap), mangaSizeFilter, TAG)
+        val boxes = PpRegionSizeFilter.filterPage(runDet(bitmap,captureRoster?.let { capture ->
+            { debug -> capture(debug.sourceMembers) }
+        }), mangaSizeFilter, TAG)
         LogCollector.d(TAG, "runDetForBoxes: ${boxes.size} 个文字行")
         return boxes
     }
@@ -863,50 +900,53 @@ object PPOcrV6Engine {
             return DebugDetResult(emptyList(), emptyList(), emptyList(), emptyList(), emptyList())
         }
 
-        val (input, detH, detW) = preprocessDet(bitmap)
-        val buffer = FloatBuffer.wrap(input)
-        val inputTensor = OnnxTensor.createTensor(
-            ortEnv!!, buffer,
-            longArrayOf(1, 3, detH.toLong(), detW.toLong())
-        )
-        val results = try {
-            OcrExecution.run(detSession!!, mapOf("x" to inputTensor))
-        } finally {
-            inputTensor.close()
-        }
-
-        try {
-            var detOutputTensor: OnnxTensor? = null
-            for (name in detSession!!.outputNames) {
-                val value = results.get(name)
-                if (value.isPresent && value.get() is OnnxTensor) {
-                    detOutputTensor = value.get() as OnnxTensor
-                    break
-                }
-            }
-            val outputData = detOutputTensor!!.floatBuffer.array()
-            val outputShape = detOutputTensor.info.shape
-
-            val predH = outputShape[2].toInt()
-            val predW = outputShape[3].toInt()
-            val pred = outputData
-
-            val debug = postprocessDetDebug(pred, predH, predW, bitmap.height, bitmap.width)
-            val selection = PpRegionSizeFilter.selectPage(debug.keptBoxes, mangaSizeFilter, TAG)
-            return debug.copy(
-                keptBoxes = selection.keptIndices.map { debug.keptBoxes[it] },
-                keptScores = selection.keptIndices.map { debug.keptScores[it] },
-                discardedBoxes = debug.discardedBoxes + selection.discarded.map { debug.keptBoxes[it.index] },
-                discardedScores = debug.discardedScores + selection.discarded.map { debug.keptScores[it.index] },
-                discardedReasons = debug.discardedReasons + selection.discarded.map { selection.reasonText(it) }
+        synchronized(lock) {
+            val (input, detH, detW) = preprocessDet(bitmap)
+            lastDetSize = "${bitmap.width}×${bitmap.height} → ${detW}×${detH}"
+            val buffer = FloatBuffer.wrap(input)
+            val inputTensor = OnnxTensor.createTensor(
+                ortEnv!!, buffer,
+                longArrayOf(1, 3, detH.toLong(), detW.toLong())
             )
-        } finally {
-            results.close()
+            val results = try {
+                OcrExecution.run(detSession!!, mapOf("x" to inputTensor))
+            } finally {
+                inputTensor.close()
+            }
+
+            try {
+                var detOutputTensor: OnnxTensor? = null
+                for (name in detSession!!.outputNames) {
+                    val value = results.get(name)
+                    if (value.isPresent && value.get() is OnnxTensor) {
+                        detOutputTensor = value.get() as OnnxTensor
+                        break
+                    }
+                }
+                val outputData = detOutputTensor!!.floatBuffer.array()
+                val outputShape = detOutputTensor.info.shape
+
+                val predH = outputShape[2].toInt()
+                val predW = outputShape[3].toInt()
+                val pred = outputData
+
+                val debug = postprocessDetDebug(pred, predH, predW, bitmap.height, bitmap.width)
+                val sorted = PPOcrDetGeometry.sortDetCandidates(
+                    debug.keptBoxes, debug.keptScores, PPOcrDetGeometry.verticalScanFlowIsLr
+                )
+                val selection = PpRegionSizeFilter.selectPage(sorted.boxes, mangaSizeFilter, TAG)
+                return debug.copy(
+                    keptBoxes = selection.keptIndices.map { sorted.boxes[it] },
+                    keptScores = selection.keptIndices.map { sorted.scores[it] },
+                    discardedBoxes = debug.discardedBoxes + selection.discarded.map { sorted.boxes[it.index] },
+                    discardedScores = debug.discardedScores + selection.discarded.map { sorted.scores[it.index] },
+                    discardedReasons = debug.discardedReasons + selection.discarded.map { selection.reasonText(it) }
+                )
+            } finally {
+                results.close()
+            }
         }
     }
-
-    // 调试模式阈值（与正常模式一致）
-    private const val DET_DEBUG_THRESH = DET_THRESH
 
     /**
      * 调试版后处理：用更低阈值捕获弱检测区域，同时返回被丢弃的候选框
@@ -918,10 +958,10 @@ object PPOcrV6Engine {
         srcH: Int,
         srcW: Int
     ): DebugDetResult {
-        // 1. 阈值化（使用调试阈值 0.3，与正常模式一致）
+        // 1. 与正常检测使用同一可调阈值。
         val cBitmap = Bitmap.createBitmap(predW, predH, Bitmap.Config.ARGB_8888)
         for (i in 0 until predH * predW) {
-            val v = if (pred[i] > DET_DEBUG_THRESH) Color.WHITE else Color.BLACK
+            val v = if (pred[i] > detThresh) Color.WHITE else Color.BLACK
             cBitmap.setPixel(i % predW, i / predW, v)
         }
 
@@ -997,7 +1037,13 @@ object PPOcrV6Engine {
         }
 
         // 5. 过滤保留的
-        val filtered = PPOcrDetGeometry.filterDetRes(keptBoxes, keptScores, srcH, srcW, DET_MIN_SIZE, largeBoxEnabled, largeBoxRatio)
+        // Only candidates that passed the DET probability/unclip gates are OCR members.
+        // Keep later size rejects as veto evidence, without promoting weak debug proposals.
+        val sizeRejectedMembers = mutableListOf<FloatArray>()
+        val filtered = PPOcrDetGeometry.filterDetRes(keptBoxes, keptScores, srcH, srcW, DET_MIN_SIZE, largeBoxEnabled, largeBoxRatio) { box,score,reason ->
+            sizeRejectedMembers.add(box)
+            discBoxes.add(box);discScores.add(score);discReasons.add(reason)
+        }
 
         LogCollector.d(TAG, "det debug: 保留=${filtered.boxes.size}, 丢弃=${discBoxes.size} (连通域=${contours.size})")
         for (i in discBoxes.indices) {
@@ -1007,7 +1053,7 @@ object PPOcrV6Engine {
 
         return DebugDetResult(
             filtered.boxes, filtered.scores,
-            discBoxes, discScores, discReasons
+            discBoxes, discScores, discReasons, filtered.boxes + sizeRejectedMembers
         )
     }
 
@@ -1019,7 +1065,7 @@ object PPOcrV6Engine {
     /**
      * 运行检测，返回原始坐标系的 box 数组。
      */
-    private fun runDet(bitmap: Bitmap): List<FloatArray> = synchronized(lock) {
+    private fun runDet(bitmap: Bitmap, onDetection: ((DebugDetResult) -> Unit)? = null): List<FloatArray> = synchronized(lock) {
         val (input, detH, detW) = preprocessDet(bitmap)
         LogCollector.d(TAG, "det input: ${bitmap.width}x${bitmap.height} → ${detW}x${detH} (limit_side_len=$limitSideLen, $limitType)")
         lastDetSize = "${bitmap.width}×${bitmap.height} → ${detW}×${detH}"
@@ -1052,7 +1098,15 @@ object PPOcrV6Engine {
             val predW = outputShape[3].toInt()
             val pred = outputData
 
-            postprocessDet(pred, predH, predW, bitmap.height, bitmap.width).boxes
+            if (onDetection == null) {
+                postprocessDet(pred, predH, predW, bitmap.height, bitmap.width).boxes
+            } else {
+                val debug = postprocessDetDebug(pred, predH, predW, bitmap.height, bitmap.width)
+                val sorted = PPOcrDetGeometry.sortDetCandidates(debug.keptBoxes, debug.keptScores,
+                    PPOcrDetGeometry.verticalScanFlowIsLr)
+                onDetection(debug.copy(keptBoxes = sorted.boxes, keptScores = sorted.scores))
+                sorted.boxes
+            }
         } finally {
             results.close()
         }

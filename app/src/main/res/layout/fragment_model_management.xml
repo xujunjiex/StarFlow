@@ -466,6 +466,48 @@
         </LinearLayout>
 
         <!-- ════════════════════════════════════════════════════════
+             5. 气泡 Mask（可选，独立于 OCR 引擎组）
+             ════════════════════════════════════════════════════════ -->
+        <TextView
+            android:id="@+id/bubble_mask_group_title"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/model_group_bubble_mask"
+            android:textSize="14sp"
+            android:textStyle="bold"
+            android:padding="4dp"
+            android:layout_marginTop="16dp"/>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:background="@drawable/setting_shape"
+            android:padding="12dp"
+            android:layout_marginTop="8dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/model_group_bubble_mask_desc"
+                android:textSize="11sp"
+                android:textColor="#888"
+                android:layout_marginBottom="8dp"/>
+
+            <!-- BubblePop -->
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="BubblePop"
+                android:textSize="14sp"
+                android:textStyle="bold"/>
+
+            <include
+                layout="@layout/item_model_row_browser"
+                android:id="@+id/bubblepop_row"/>
+        </LinearLayout>
+
+        <!-- ════════════════════════════════════════════════════════
              底部提示
              ════════════════════════════════════════════════════════ -->
         <TextView

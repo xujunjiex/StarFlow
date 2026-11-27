@@ -23,6 +23,7 @@ import com.moe.starflow.R
 import com.moe.starflow.data.ImportedPageSr
 import com.moe.starflow.data.ImportedPageTranslation
 import com.moe.starflow.manga.config.OcrEngineGroup
+import com.moe.starflow.manga.render.erase.EraserFactory
 import com.moe.starflow.mangaimport.data.MangaChapter
 import com.moe.starflow.mangaimport.data.mangaChapterLabel
 import com.moe.starflow.translate.batch.ChapterJobState
@@ -269,6 +270,9 @@ class ReaderMenuSheet(
      */
     private var reapplyingMode = false
 
+    /** 刷新字号行（锁定态/值/滑块/提示），onCreateView 注册、onStart 与主题切换时复用。 */
+    private var refreshFontSizeRow: (() -> Unit)? = null
+
     /**
      * 每页/每章记录列表适配器。
      *
@@ -350,6 +354,7 @@ class ReaderMenuSheet(
         reapplySheetContainerBg()
         // 模型/语言 prefs 变化（跳设置页返回等）→ 即时刷新模型名；无需关面板
         refreshModelRows()
+        refreshFontSizeRow?.invoke()
         // 插件初始化期间可能没走到下面 onStart 的赋值，这里再补一次（幂等）
         setTranslateMode(cb.currentTranslateMode())
         view?.let { refreshLangRow(it) }
@@ -362,6 +367,8 @@ class ReaderMenuSheet(
                 notifyTranslateChanged()
             } else if (key == "Source_Language" || key == "Target_Language") {
                 view?.let { refreshLangRow(it) }
+            } else if (key == EraserFactory.KEY_ERASE_ENABLED || key == MangaFontSize.KEY_AUTO || key == MangaFontSize.KEY_SIZE) {
+                refreshFontSizeRow?.invoke()
             }
         }
         sp.registerOnSharedPreferenceChangeListener(appPrefsListener)
@@ -576,6 +583,7 @@ class ReaderMenuSheet(
             }
             darkPanel = isDarkBg(newBg)
             applyPanelTheme(view, root)
+            refreshFontSizeRow?.invoke()
             cb.onBackground(newBg)
         }
 
@@ -640,34 +648,62 @@ class ReaderMenuSheet(
         // ⚠️ 仍走 `MangaFontSize`（个性化设置页 / 悬浮窗菜单 / 这里三处同一份设置）；
         // 「自动」是漫画独有的，做成右侧小胶囊；滑块档位就是 `MangaFontSize.PRESET_SIZES` 的下标。
         val tvFontSizeValue = view.findViewById<TextView>(R.id.tv_font_size_value)
+        val tvFontSizeHint = view.findViewById<TextView>(R.id.tv_font_size_hint)
         val btnFontAuto = view.findViewById<TextView>(R.id.btn_font_auto)
         val sbFontSize = view.findViewById<SeekBar>(R.id.sb_font_size)
         sbFontSize.max = (MangaFontSize.PRESET_SIZES.size - 1).coerceAtLeast(1)
-        fun refreshFontSizeRow() {
-            val ctx = requireContext()
-            val auto = MangaFontSize.isAuto(ctx)
-            tvFontSizeValue.text = MangaFontSize.summary(ctx)
-            sbFontSize.progress = MangaFontSize.presetIndexOf(ctx).coerceIn(0, sbFontSize.max)
-            // 自动态：胶囊高亮；固定态：只留描边
-            btnFontAuto.setTextColor(if (auto) 0xFF55AEEA.toInt() else if (darkPanel) 0xFF9A9A9F.toInt() else 0xFF888888.toInt())
-            btnFontAuto.background = GradientDrawable().apply {
-                cornerRadius = 8f * resources.displayMetrics.density
-                setColor(if (auto) (if (darkPanel) 0x332E86C9 else 0x1A2E86C9) else 0x00000000)
-                setStroke((1f * resources.displayMetrics.density).toInt(), if (darkPanel) 0x33FFFFFF else 0x22000000)
+        val updateFontSizeRow = {
+            val ctx = context
+            if (ctx != null) {
+                val eraseLocked = EraserFactory.isEraseEnabled(
+                    CustomPreference.getInstance(ctx).getSharedPreferences()
+                )
+                val auto = eraseLocked || MangaFontSize.isAuto(ctx)
+                tvFontSizeValue.text = if (eraseLocked) {
+                    getString(R.string.manga_font_size_erase_locked_summary)
+                } else {
+                    MangaFontSize.summary(ctx)
+                }
+                tvFontSizeHint.text = getString(
+                    if (eraseLocked) R.string.manga_font_size_erase_locked_hint
+                    else R.string.reader_translate_font_size_hint
+                )
+                sbFontSize.progress = MangaFontSize.presetIndexOf(ctx).coerceIn(0, sbFontSize.max)
+                sbFontSize.isEnabled = !eraseLocked
+                sbFontSize.alpha = if (eraseLocked) 0.4f else 1f
+                btnFontAuto.isEnabled = !eraseLocked
+                btnFontAuto.alpha = if (eraseLocked) 0.65f else 1f
+                // 自动态：胶囊高亮；固定态：只留描边
+                btnFontAuto.setTextColor(if (auto) 0xFF55AEEA.toInt() else if (darkPanel) 0xFF9A9A9F.toInt() else 0xFF888888.toInt())
+                btnFontAuto.background = GradientDrawable().apply {
+                    cornerRadius = 8f * resources.displayMetrics.density
+                    setColor(if (auto) (if (darkPanel) 0x332E86C9 else 0x1A2E86C9) else 0x00000000)
+                    setStroke((1f * resources.displayMetrics.density).toInt(), if (darkPanel) 0x33FFFFFF else 0x22000000)
+                }
             }
         }
-        refreshFontSizeRow()
+        refreshFontSizeRow = updateFontSizeRow
+        updateFontSizeRow()
         btnFontAuto.setOnClickListener {
+            val ctx = requireContext()
+            if (EraserFactory.isEraseEnabled(CustomPreference.getInstance(ctx).getSharedPreferences())) {
+                return@setOnClickListener
+            }
             // 切自动：按气泡自适应（滑块位置保留上一次的固定值，切回来还在）
-            MangaFontSize.setAuto(requireContext(), !MangaFontSize.isAuto(requireContext()))
-            refreshFontSizeRow()
+            MangaFontSize.setAuto(ctx, !MangaFontSize.isAuto(ctx))
+            updateFontSizeRow()
             // ⚠️ 字号不在渲染缓存 key 里，改完必须作废已渲染译图，否则屏幕上还是旧字号
             cb.onFontSizeChanged()
         }
         sbFontSize.setOnSeekBarChangeListener(slider {
+            val ctx = requireContext()
+            if (EraserFactory.isEraseEnabled(CustomPreference.getInstance(ctx).getSharedPreferences())) {
+                updateFontSizeRow()
+                return@slider
+            }
             val index = sbFontSize.progress.coerceIn(0, sbFontSize.max)
-            MangaFontSize.setSize(requireContext(), MangaFontSize.PRESET_SIZES[index].toFloat())
-            refreshFontSizeRow()
+            MangaFontSize.setSize(ctx, MangaFontSize.PRESET_SIZES[index].toFloat())
+            updateFontSizeRow()
             cb.onFontSizeChanged()
         })
 

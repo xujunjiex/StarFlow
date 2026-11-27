@@ -24,6 +24,7 @@ import com.moe.starflow.manga.pipeline.BatchOutcome
 import com.moe.starflow.manga.pipeline.BatchPipelineConfig
 import com.moe.starflow.manga.pipeline.BatchPipelineHost
 import com.moe.starflow.manga.pipeline.IncrementalBatchPipeline
+import com.moe.starflow.manga.render.erase.EraseRenderContext
 import com.moe.starflow.manga.render.OverlayRenderer
 import com.moe.starflow.manga.render.readerRenderScale
 import com.moe.starflow.manga.state.RegionCacheManager
@@ -159,6 +160,17 @@ class ReaderTranslationController(
     private val scope: CoroutineScope,
 ) {
 
+    /** Exact immutable content identity; status/timestamps do not change displayed paragraphs. */
+    private data class RenderPayload(val source:String?,val translation:String?,val regions:String?) {
+        companion object {
+            fun from(row:ImportedPageTranslation)=RenderPayload(row.sourceText,row.translatedText,row.bubbleRects)
+            fun from(bubbles:List<TranslatedBubble>)=RenderPayload(PageTranslationCodec.sourceText(bubbles),
+                PageTranslationCodec.translatedText(bubbles),PageTranslationCodec.bubbleRects(bubbles))
+        }
+    }
+    private data class RenderKey(val page:Int,val variant:String,val base:String,val payload:RenderPayload?=null)
+    private fun payloadOf(page:Int)=rows.value[page]?.let(RenderPayload::from)
+
     companion object {
         private const val TAG = "ReaderTranslate"
         private const val RENDER_CACHE_KB = 100 * 1024 // 100MB 预算（原图同量级，够 3 态来回切）
@@ -179,8 +191,6 @@ class ReaderTranslationController(
         /** 队列每轮之间的等待下限，避免窗口内无活时死循环空转。 */
         private const val QUEUE_IDLE_TICK_MS = 200L
 
-        /** 渲染缓存 key 的页前缀（作废某页全部底图变体时按它前缀匹配）。 */
-        private fun pagePrefix(pageIndex: Int) = "page:$pageIndex:"
         /**
          * 等 OCR 引擎锁的最长时间 / 轮询间隔。
          *
@@ -190,11 +200,8 @@ class ReaderTranslationController(
         private const val OCR_LOCK_WAIT_TIMEOUT_MS = 60_000L
         private const val OCR_LOCK_POLL_MS = 50L
 
-        private fun renderKey(pageIndex: Int, mode: TranslationCacheManager.OverlayMode) =
-            "page:$pageIndex:${mode.name}"
-
         /**
-         * 渲染缓存 key。
+         * 渲染缓存 key：载荷使用精确值，避免旧原文与新译文的分组混用。
          *
          * ⚠️ **必须带底图签名** [baseSig]：同一页在「原图底图 / 超分底图 / Anime4K 底图」下
          * 渲出来的位图是不同的，key 不带它就会把旧底图的译图当成新底图的结果返回
@@ -204,10 +211,11 @@ class ReaderTranslationController(
             pageIndex: Int,
             mode: TranslationCacheManager.OverlayMode,
             baseSig: String,
-        ) = "page:$pageIndex:${mode.name}:b$baseSig"
+            payload: RenderPayload?,
+        ) = RenderKey(pageIndex,mode.name,baseSig,payload)
 
         /** 首批半成品的独立缓存 key（见 [cachedDisplayBitmap]）。同样带底图签名。 */
-        private fun partialKey(pageIndex: Int, baseSig: String) = "page:$pageIndex:PARTIAL:b$baseSig"
+        private fun partialKey(pageIndex: Int, baseSig: String) = RenderKey(pageIndex,"PARTIAL",baseSig)
 
         /**
          * Webtoon 译图 key：底图签名 + **上屏目标宽**。
@@ -215,8 +223,8 @@ class ReaderTranslationController(
          * ⚠️ 宽度必须进 key：同一页在旋转/分屏/连续滚动缩放后列表宽度会变，
          * 旧宽度渲染出来的译图被新行宽拉伸就是"整页糊"。换宽度后由预热按新宽度重渲。
          */
-        private fun webtoonKey(pageIndex: Int, baseSig: String, targetWidth: Int) =
-            "$pageIndex:w$targetWidth:b$baseSig"
+        private fun webtoonKey(pageIndex: Int, baseSig: String, targetWidth: Int, payload: RenderPayload?) =
+            RenderKey(pageIndex,"WEBTOON:w$targetWidth",baseSig,payload)
     }
 
     val version = MutableStateFlow(0L)
@@ -343,7 +351,7 @@ class ReaderTranslationController(
     /**
      * 作废已渲染译图（**渲染期参数**变了就用它：字号 / 自动字号 / 颜色 / 字距行距 / 合并重叠…）。
      *
-     * ⚠️ 这些参数**不在 `renderLru` 的 key 里**（key 只有 `page:idx:MODE`），所以改完不作废，
+     * ⚠️ 这些参数**不在 `renderLru` 的 key 里**（key 绑定页、模式、底图和载荷），所以改完不作废，
      * 屏幕上永远还是旧字号 —— 面板里的字号滑块必须调它。
      * 与 [refreshIfRulesChanged] 同一套动作（代次 +1、取消在途、清两级缓存），只是不做规则比较。
      */
@@ -382,8 +390,8 @@ class ReaderTranslationController(
         },
     )
 
-    private val renderLru = object : LruCache<String, Bitmap>(RENDER_CACHE_KB) {
-        override fun sizeOf(key: String, value: Bitmap) =
+    private val renderLru = object : LruCache<RenderKey, Bitmap>(RENDER_CACHE_KB) {
+        override fun sizeOf(key: RenderKey, value: Bitmap) =
             value.allocationByteCount.coerceAtLeast(value.rowBytes * value.height) / 1024
     }
 
@@ -443,8 +451,7 @@ class ReaderTranslationController(
     private fun maybeStartSrAfterTranslate(page: Int) { startAutoSr(page) }
 
     private fun evictPageRenders(pageIndex: Int) {
-        val prefix = pagePrefix(pageIndex)
-        renderLru.snapshot().keys.filter { it.startsWith(prefix) }.forEach { renderLru.remove(it) }
+        renderLru.snapshot().keys.filter { it.page==pageIndex }.forEach { renderLru.remove(it) }
     }
 
     private suspend fun evictAllRendersForChapter() = withContext(Dispatchers.Main) {
@@ -715,7 +722,17 @@ class ReaderTranslationController(
      *
      * 不弹提示，提示由调用方决定（见阅读器 `onDestroy`）。
      */
-    fun onReaderClosed() {
+    @Volatile var awaitingUiRecreation: Boolean = false
+        private set
+
+    fun endRecreationHold(expired:Boolean=false) {
+        awaitingUiRecreation = false
+        if(expired)eraseSession.clear()
+    }
+
+    fun onReaderClosed(recreating: Boolean = false) {
+        awaitingUiRecreation = recreating
+        if (!recreating) eraseSession.clear()
         superResolution.cancelPageTasks()
         cancelEverything()
         // 章节翻译和超分均由应用级宿主持有；关闭阅读器只解除 UI，通知栏继续提供控制。
@@ -737,6 +754,7 @@ class ReaderTranslationController(
     }
 
     fun shutdownAll() {
+        eraseSession.revokeAll()
         superResolution.stopPageWork()
         closed = true
         picTranslator?.release()
@@ -1251,6 +1269,7 @@ class ReaderTranslationController(
         val tgtLang: String,
         /** 图片模式产物；非空时 [bubbles] 必为空，普通 OCR 管线不会创建它。 */
         val image: ImageTranslationPayload? = null,
+        val eraseEpoch: Long? = null,
     )
 
     /**
@@ -1278,7 +1297,7 @@ class ReaderTranslationController(
         val (texts, _) = TranslationCacheUtils.readBubbleTexts(source, row.translatedText, row.bubbleRects)
         if (entries.isEmpty() || texts.isEmpty()) return null
         val bitmap = loadFull(page) ?: return null
-        val bubbles = entries.mapIndexed { index, entry ->
+        val decodedBubbles = entries.mapIndexed { index, entry ->
             BubbleRegion(
                 rect = entry.rect,
                 texts = listOf(texts.getOrElse(index) { "" }),
@@ -1286,6 +1305,11 @@ class ReaderTranslationController(
                 direction = entry.direction,
             )
         }
+        val restoreContext=currentCoroutineContext()
+        val attached = eraseSession.restore(page, row.bubbleRects, decodedBubbles.map {
+            TranslatedBubble(it.rect,it.texts.joinToString(""),"",Color.TRANSPARENT,it.fontSize,it.direction)
+        }, bitmap) { restoreContext.ensureActive() }
+        val bubbles = decodedBubbles.mapIndexed { i,b -> b.copy(originalGeometry=attached[i].originalGeometry) }
         return PreparedPage(
             bitmap = bitmap,
             bubbles = bubbles,
@@ -1293,6 +1317,7 @@ class ReaderTranslationController(
             ocr = lastOcr,
             srcLang = row.sourceLang ?: customPrefs.getString("Source_Language", "ja"),
             tgtLang = customPrefs.getString("Target_Language", "zh"),
+            eraseEpoch = eraseSession.token(page),
         )
     }
 
@@ -1302,6 +1327,8 @@ class ReaderTranslationController(
         bubbles: List<BubbleRegion>,
         sourceLang: String,
         targetLang: String,
+        source: Bitmap,
+        eraseEpoch: Long,
     ) {
         val originals = bubbles.map { bubble ->
             TranslatedBubble(
@@ -1315,10 +1342,13 @@ class ReaderTranslationController(
                 angle = bubble.angle,
                 centerX = bubble.centerX,
                 centerY = bubble.centerY,
+                balloonRect = bubble.balloonRect,
+                originalGeometry = bubble.originalGeometry,
             )
         }
         val sourceText = PageTranslationCodec.sourceText(originals)
         val bubbleRects = PageTranslationCodec.bubbleRects(originals)
+        eraseSession.commit(page, bubbleRects, originals, source,eraseEpoch)
         val old = rows.value[page]
         val row = ImportedPageTranslation(
             mangaId = manga.id,
@@ -1373,6 +1403,8 @@ class ReaderTranslationController(
                 angle = bubble.angle,
                 centerX = bubble.centerX,
                 centerY = bubble.centerY,
+                balloonRect = bubble.balloonRect,
+                originalGeometry = bubble.originalGeometry,
             )
         }
         try {
@@ -1515,6 +1547,7 @@ class ReaderTranslationController(
     }
 
     private suspend fun ocrPhaseLocked(page: Int, trackForegroundPage: Boolean): PreparedPage? {
+        val eraseEpoch=eraseSession.begin(page)
         // ⚠️ **等锁必须有超时，且超时要如实记账**（2026-09-28 用户报的"进度在涨、什么都没翻、
         // 正在翻译的卡片直接消失"就是这个静默 return null 造成的）：
         // 以前 `while (isRunning) delay()` 之后 `tryAcquire()` 一旦被别人抢先就**静默返回 null** ——
@@ -1578,8 +1611,8 @@ class ReaderTranslationController(
                     null
                 } else {
                     // OCR 成功立即落库：后续翻译失败、取消或切换模式，都可以复用这份 OCR。
-                    withContext(NonCancellable) { saveOcrRecord(page, bubbles, srcLang, tgtLang) }
-                    PreparedPage(bitmap, bubbles, det, ocr, srcLang, tgtLang)
+                    withContext(NonCancellable) { saveOcrRecord(page, bubbles, srcLang, tgtLang, bitmap,eraseEpoch) }
+                    PreparedPage(bitmap, bubbles, det, ocr, srcLang, tgtLang,eraseEpoch=eraseEpoch)
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 // ⚠️ **取消不是失败**：掐流水线/退出时，正在 OCR 的这一页会被取消 ——
@@ -1800,6 +1833,22 @@ class ReaderTranslationController(
                 result = "失败(译文空)"
                 return false
             }
+            currentCoroutineContext().ensureActive()
+            val lockedEraseMode = com.moe.starflow.manga.render.erase.EraserFactory.effectiveModeFromPrefs(appPrefs)
+            val lockedBubbleModel = com.moe.starflow.manga.render.erase.EraserFactory.isBubbleMaskModelEnabled(appPrefs)
+            prep.eraseEpoch?.let { epoch ->
+                eraseSession.commitTranslation(
+                    context = context,
+                    page = page,
+                    payload = PageTranslationCodec.bubbleRects(translated),
+                    bubbles = translated,
+                    source = prep.bitmap,
+                    eraseMode = lockedEraseMode,
+                    bubbleModel = lockedBubbleModel,
+                    epoch = epoch,
+                    check = currentCoroutineContext().let { ctx -> { ctx.ensureActive() } }
+                )
+            }
             // 只有"用户正在看的那一页"才渲染上屏（后台页只写库）
             if (uiAttached && page == currentPageProvider()) {
                 renderInto(
@@ -1902,6 +1951,7 @@ class ReaderTranslationController(
             return@withContext false
         }
         rows.update { it - pageIndex }
+        eraseSession.invalidate(pageIndex)
         evictPageCaches(pageIndex)
         version.value += 1
         withContext(Dispatchers.Main) { onVisual() }
@@ -1922,7 +1972,7 @@ class ReaderTranslationController(
             return@withContext 0
         }
         rows.update { it.filterKeys { page -> page !in from..to } }
-        affected.keys.forEach { evictPageCaches(it) }
+        affected.keys.forEach { eraseSession.invalidate(it);evictPageCaches(it) }
         version.value += 1
         withContext(Dispatchers.Main) { onVisual() }
         affected.size
@@ -1930,7 +1980,7 @@ class ReaderTranslationController(
 
     private fun evictPageCaches(pageIndex: Int) {
         evictPageRenders(pageIndex)
-        webtoonLru.snapshot().keys.filter { it.startsWith("$pageIndex:") }.forEach { webtoonLru.remove(it) }
+        webtoonLru.snapshot().keys.filter { it.page==pageIndex }.forEach { webtoonLru.remove(it) }
         currentVisualByPage.remove(pageIndex)
         superResolution.evictPageCache(pageIndex)
     }
@@ -2277,6 +2327,7 @@ class ReaderTranslationController(
                 return
             }
         }
+        val eraseEpoch=eraseSession.begin(page)
         val ocrToken = OcrLock.acquire(currentCoroutineContext()[Job], "reader OCR page=$page")
         if (ocrToken == 0L) {
             LogCollector.d(TAG, "runTranslate: OcrLock 被占用，跳过 page=$page")
@@ -2404,6 +2455,22 @@ class ReaderTranslationController(
                 return
             }
 
+            currentCoroutineContext().ensureActive()
+            val lockedEraseMode = com.moe.starflow.manga.render.erase.EraserFactory.effectiveModeFromPrefs(appPrefs)
+            val lockedBubbleModel = com.moe.starflow.manga.render.erase.EraserFactory.isBubbleMaskModelEnabled(appPrefs)
+            if(!cancel.get()) {
+                eraseSession.commitTranslation(
+                    context = context,
+                    page = page,
+                    payload = PageTranslationCodec.bubbleRects(translated),
+                    bubbles = translated,
+                    source = bitmap,
+                    eraseMode = lockedEraseMode,
+                    bubbleModel = lockedBubbleModel,
+                    epoch = eraseEpoch,
+                    check = currentCoroutineContext().let { ctx -> { ctx.ensureActive() } }
+                )
+            }
             // 渲染：仅"正在看的那页"才预热译文图
             if (shouldRender()) {
                 renderInto(page, translated, TranslationCacheManager.OverlayMode.TRANSLATED, bitmap, overlayConfig, det)
@@ -2746,6 +2813,7 @@ class ReaderTranslationController(
     /** 阅读器侧上下文历史（分批的批次间上下文用；阅读器按页翻译，正常不跨页复用）。 */
     private val readerContextHistory = LinkedList<Pair<String, String>>()
     private val readerTextCache = RegionCacheManager()
+    private val eraseSession = ReaderEraseSession(ReaderEraseGeometryStore.directory(context,mangaKey))
 
     /**
      * 一次翻译（管线路线 + 普通路线）的产物：气泡 + 缓存统计。
@@ -2771,7 +2839,7 @@ class ReaderTranslationController(
         // 纯原图态**没有 overlay**，不进 renderLru —— 返回 null 让调用方回落到超分/增强底图
         // （`cachedDisplayBitmap` 里"没有译图就看底图"那一步）
         if (mode == TranslationCacheManager.OverlayMode.PLAIN) return null
-        return renderLru.get(renderKey(pageIndex, mode, baseSig(pageIndex)))
+        return renderLru.get(renderKey(pageIndex, mode, baseSig(pageIndex),payloadOf(pageIndex)))
     }
 
     /** 该页行里是否还留着可渲染的译文载荷（取消/失败后 upsertState 会保留）。 */
@@ -2808,7 +2876,7 @@ class ReaderTranslationController(
             ImportedPageTranslation.STATE_OCR -> lastFullRender(pageIndex)
 
             ImportedPageTranslation.STATE_FAILED ->
-                renderLru.get(renderKey(pageIndex, TranslationCacheManager.OverlayMode.ORIGINAL, baseSig(pageIndex)))
+                renderLru.get(renderKey(pageIndex, TranslationCacheManager.OverlayMode.ORIGINAL, baseSig(pageIndex),payloadOf(pageIndex)))
                     ?: if (rowHasPayload(pageIndex)) lastFullRender(pageIndex) else null
 
             else -> null
@@ -2877,18 +2945,23 @@ class ReaderTranslationController(
             return orig
         }
         val sig = baseSig(pageIndex);val gen=renderGeneration
-        val key = renderKey(pageIndex, mode, sig)
-        renderLru.get(key)?.let { return it }
         val row = rows.value[pageIndex] ?: return null
+        val payload=RenderPayload.from(row)
+        val key = renderKey(pageIndex, mode, sig,payload)
+        renderLru.get(key)?.let { return it }
         val config = cacheManager.getOverlayConfig(appPrefs)
         val bubbles = PageTranslationCodec.fromRow(row, config.fontSize, config.bgColor) ?: return null
         val orig = loadFull(pageIndex) ?: return null
+        val restoreContext=currentCoroutineContext()
+        val (attached, eraseSnapshot) = eraseSession.restoreForRender(pageIndex, row.bubbleRects, bubbles, orig) {
+            restoreContext.ensureActive()
+        }
         val out = try {
-            renderPage(pageIndex, orig, bubbles, mode, config)
+            renderPage(pageIndex, orig, attached, mode, config, complete=true, eraseSnapshot=eraseSnapshot)
         } finally {
             if (!orig.isRecycled) orig.recycle()
         }
-        if(sig!=baseSig(pageIndex) || gen!=renderGeneration) {out.recycle();return null}
+        if(sig!=baseSig(pageIndex) || gen!=renderGeneration || payload!=payloadOf(pageIndex)) {out.recycle();return null}
         renderLru.put(key, out)
         return out
     }
@@ -2907,26 +2980,26 @@ class ReaderTranslationController(
      * ⚠️ 渲染倍率固定 **1f**（导出不上屏、不吃屏幕分辨率）：按 2f 栅格化会把导出图放大 4 倍像素
      * （内存/时间白花，见 manga/CLAUDE.md 的「低分辨率漫画译文模糊」一节里"导出/查看器一律传 1f"）。
      */
-    fun renderForExport(pageIndex: Int, exportBase: Bitmap? = null): Bitmap? {
+    fun renderForExport(pageIndex: Int, exportBase: Bitmap? = null,check:()->Unit={}): Bitmap? {
+        check()
         if (!sourcePageAvailable(pageIndex)) return null
         val row = rows.value[pageIndex] ?: return null
         if (row.state != ImportedPageTranslation.STATE_SUCCESS) return null
         val config = cacheManager.getOverlayConfig(appPrefs)
         val bubbles = PageTranslationCodec.fromRow(row, config.fontSize, config.bgColor) ?: return null
-        val orig = exportBase ?: loadFull(pageIndex) ?: return null
-        val sourceWidth = if (exportBase != null) ownSource.originalWidth(pageIndex) else orig.width
-        if (sourceWidth <= 0) return null
-        val scale = orig.width.toFloat() / sourceWidth
+        val source = loadFull(pageIndex) ?: return null
+        val selected = exportBase ?: source
+        val scale = selected.width.toFloat()/source.width
+        if(kotlin.math.abs(selected.height.toFloat()/source.height-scale)>.01f) {
+            source.recycle();return null
+        }
         return try {
-            renderBubbles(
-                original = orig, bubbles = if (exportBase != null) bubbles.map { it.scaledBy(scale) } else bubbles,
-                mode = TranslationCacheManager.OverlayMode.TRANSLATED,
-                cfg = if (exportBase != null) config.copy(fontSize = config.fontSize * scale) else config, base = null,
-                det = lastDet,
-            )
+            val (attached, eraseSnapshot) = eraseSession.restoreForRender(pageIndex, row.bubbleRects, bubbles, source, check)
+            renderBubbles(original=source,bubbles=attached,mode=TranslationCacheManager.OverlayMode.TRANSLATED,
+                cfg=config,base=if(selected!==source) ReaderSuperResolution.SrBase(selected,scale,"export") else null,
+                det=lastDet,renderScale=scale,complete=true,check=check,preserveBaseSize=true,eraseSnapshot=eraseSnapshot)
         } finally {
-            // renderOverlay 开头就 copy() 出独立副本 → 源图渲染完即可回收（导出逐页进行，别攒内存）
-            if (exportBase == null) orig.recycle()
+            if (!source.isRecycled) source.recycle()
         }
     }
 
@@ -2946,6 +3019,7 @@ class ReaderTranslationController(
             (rect.bottom * s).roundToInt(),
         ),
         fontSize = fontSize * s,
+        originalGeometry = null,
         centerX = if (centerX >= 0f) centerX * s else centerX,
         centerY = if (centerY >= 0f) centerY * s else centerY,
     )
@@ -3032,37 +3106,60 @@ class ReaderTranslationController(
          * 文字本来就在最终分辨率上）都必须传 **1f**。
          */
         renderScale: Float = 1f,
-    ): Bitmap = OverlayRenderer.renderOverlay(
-        original = base?.bitmap ?: original,
-        regions = bubbles,
-        fontSize = cfg.fontSize,
-        autoFit = cfg.autoFit,
-        textColor = cfg.textColor,
-        bgColor = cfg.bgColor,
-        useOriginalText = mode == TranslationCacheManager.OverlayMode.ORIGINAL,
-        // 渲染时的竖排方向覆盖：RT-DETR + manga-ocr 用「RT-DETR 渲染方向」（不看竖排方向设置，
-        // 日文竖排恒右→左）；PP/ML Kit 用竖排方向设置
-        verticalDirection = RtTextDirection.resolve(
-            det, RtTextDirection.load(appPrefs), cfg.textDirection
-        ),
-        // 阅读器译图渲染也要用自定义结果字体（Custom_Result_Font），否则恒为系统字体
-        fontTypeface = OverlayRenderer.loadResultTypeface(context, customPrefs),
-        align = cfg.horizontalAlign,
-        trackingRatio = cfg.trackingRatio,
-        leadingRatio = cfg.leadingRatio,
-        mergeOverlap = cfg.mergeOverlap,
-        // 用户译文替换表（渲染时套用 → 改完规则返回阅读器即生效，见 refreshIfRulesChanged）
-        replacementRules = cfg.replacementRules,
-        density = context.resources.displayMetrics.density,
-        // 超采样渲染（2026-10）：上屏译图按「显示宽 / 页图宽」栅格化，让**文字**在低分辨率
-        // 页上也清晰。底图不变（该多糊还多糊，那是图源决定的）；只有文字从"插值放大的像素"
-        // 变成"按最终分辨率栅格化"。
-        // ⚠️ 只有**上屏**这一条路径传 >1：导出 / Webtoon 预热都传默认 1f（见参数说明）。
-        renderScale = renderScale,
-        // 超分底图的倍率（v2）：底图 2x 时把 overlay 坐标空间反算回去。
-        // ⚠️ `resetScale` 与底图倍率无关，输出尺寸恒为 `坐标空间宽 × renderScale`。
-        baseScale = base?.scale ?: 1f,
-    )
+        complete: Boolean = false,
+        check: () -> Unit = {},
+        preserveBaseSize: Boolean = false,
+        eraseSnapshot: com.moe.starflow.manga.render.erase.PersistedEraseSnapshot? = null,
+    ): Bitmap {
+        val useOriginal = mode == TranslationCacheManager.OverlayMode.ORIGINAL
+        // 正常查看/渲染仅使用翻译流水线阶段固化并存盘的 eraseSnapshot（不受后续设置页擦除开关变更影响）
+        val lockedMode = if (!useOriginal && complete && eraseSnapshot != null) {
+            eraseSnapshot.eraseMode
+        } else {
+            com.moe.starflow.manga.render.erase.EraserFactory.MODE_OFF
+        }
+        val precomputedPlan = if (lockedMode != com.moe.starflow.manga.render.erase.EraserFactory.MODE_OFF) {
+            eraseSnapshot?.toErasePagePlan()
+        } else null
+        val eraser = if (precomputedPlan != null) {
+            com.moe.starflow.manga.render.erase.EraserFactory.fromMode(lockedMode)
+        } else null
+        return OverlayRenderer.renderOverlay(
+            original = base?.bitmap ?: original,
+            regions = bubbles,
+            fontSize = cfg.fontSize,
+            autoFit = if (eraser != null) true else cfg.autoFit,
+            textColor = cfg.textColor,
+            bgColor = cfg.bgColor,
+            useOriginalText = useOriginal,
+            // 渲染时的竖排方向覆盖：RT-DETR + manga-ocr 用「RT-DETR 渲染方向」（不看竖排方向设置，
+            // 日文竖排恒右→左）；PP/ML Kit 用竖排方向设置
+            verticalDirection = RtTextDirection.resolve(
+                det, RtTextDirection.load(appPrefs), cfg.textDirection
+            ),
+            // 阅读器译图渲染也要用自定义结果字体（Custom_Result_Font），否则恒为系统字体
+            fontTypeface = OverlayRenderer.loadResultTypeface(context, customPrefs),
+            align = cfg.horizontalAlign,
+            trackingRatio = cfg.trackingRatio,
+            leadingRatio = cfg.leadingRatio,
+            mergeOverlap = cfg.mergeOverlap,
+            // 用户译文替换表（渲染时套用 → 改完规则返回阅读器即生效，见 refreshIfRulesChanged）
+            replacementRules = cfg.replacementRules,
+            density = context.resources.displayMetrics.density,
+            // 超采样渲染（2026-10）：上屏译图按「显示宽 / 页图宽」栅格化，让**文字**在低分辨率
+            // 页上也清晰。底图不变（该多糊还多糊，那是图源决定的）；只有文字从"插值放大的像素"
+            // 变成"按最终分辨率栅格化"。
+            // ⚠️ 只有**上屏**这一条路径传 >1：导出 / Webtoon 预热都传默认 1f（见参数说明）。
+            renderScale = renderScale,
+            // 超分底图的倍率（v2）：底图 2x 时把 overlay 坐标空间反算回去。
+            // ⚠️ `resetScale` 与底图倍率无关，输出尺寸恒为 `坐标空间宽 × renderScale`。
+            baseScale = base?.scale ?: 1f,
+            // 原文擦除：只贴回翻译时存盘的预计算补丁，不实时重跑检测或扩散算法
+            eraser = eraser,
+            eraseContext = if (complete) EraseRenderContext(original, check = check, precomputedPlan = precomputedPlan) else null,
+            preserveBaseSize = preserveBaseSize,
+        )
+    }
 
     /** 解析该页底图后再渲染（分页路径的统一入口：底图 + 渲染一起做完）。 */
     private suspend fun renderPage(
@@ -3073,6 +3170,8 @@ class ReaderTranslationController(
         cfg: TranslationCacheManager.OverlayConfig,
         /** 该页的识别引擎；缺省取"最近一次跑过的"（渲染历史行时手上没有，见 [lastDet]）。 */
         det: DetEngine = lastDet,
+        complete: Boolean = false,
+        eraseSnapshot: com.moe.starflow.manga.render.erase.PersistedEraseSnapshot? = null,
     ): Bitmap {
         val base = srBaseFor(pageIndex, original, original.width)
         val display = renderScaleFor(original.width)
@@ -3094,6 +3193,9 @@ class ReaderTranslationController(
             base = base,
             det = det,
             renderScale = scale,
+            complete = complete,
+            check = currentCoroutineContext().let { ctx -> { ctx.ensureActive() } },
+            eraseSnapshot = eraseSnapshot,
         )
     }
 
@@ -3112,9 +3214,20 @@ class ReaderTranslationController(
     ) {
         val sig = baseSig(pageIndex)
         val gen = renderGeneration
-        val out = renderPage(pageIndex, original, bubbles, mode, cfg, det)
-        if(sig != baseSig(pageIndex) || gen != renderGeneration) {out.recycle();return}
-        renderLru.put(renderKey(pageIndex, mode, sig), out)
+        val previousPayload=payloadOf(pageIndex)
+        // saveOcrRecord persists null translatedText, rather than numbered empty strings.
+        val payload=RenderPayload.from(bubbles).let {
+            if(mode==TranslationCacheManager.OverlayMode.ORIGINAL && bubbles.all { b -> b.translatedText.isEmpty() })
+                it.copy(translation=null) else it
+        }
+        val ctx=currentCoroutineContext()
+        val payloadStr = PageTranslationCodec.bubbleRects(bubbles)
+        val (attached, eraseSnapshot) = eraseSession.restoreForRender(pageIndex, payloadStr, bubbles, original) {
+            ctx.ensureActive()
+        }
+        val out = renderPage(pageIndex, original, attached, mode, cfg, det, complete=true, eraseSnapshot=eraseSnapshot)
+        if(sig != baseSig(pageIndex) || gen != renderGeneration || previousPayload!=payloadOf(pageIndex)) {out.recycle();return}
+        renderLru.put(renderKey(pageIndex, mode, sig,payload), out)
         renderLru.remove(partialKey(pageIndex, sig))
         currentVisualByPage[pageIndex] = mode
     }
@@ -3168,8 +3281,8 @@ class ReaderTranslationController(
     val webtoonTranslated: StateFlow<Boolean> get() = _webtoonTranslated
 
     /** Webtoon 译图缓存（key = [webtoonKey]，**含底图签名**）。只放当前位置附近的几页。 */
-    private val webtoonLru = object : LruCache<String, Bitmap>(WEBTOON_CACHE_KB) {
-        override fun sizeOf(key: String, value: Bitmap) =
+    private val webtoonLru = object : LruCache<RenderKey, Bitmap>(WEBTOON_CACHE_KB) {
+        override fun sizeOf(key: RenderKey, value: Bitmap) =
             value.allocationByteCount.coerceAtLeast(value.rowBytes * value.height) / 1024
     }
 
@@ -3207,7 +3320,7 @@ class ReaderTranslationController(
         if (stateOf(pageIndex) != ImportedPageTranslation.STATE_SUCCESS) return null
         val target = webtoonTargetWidth()
         if (target <= 0) return null
-        return webtoonLru.get(webtoonKey(pageIndex, baseSig(pageIndex), target))
+        return webtoonLru.get(webtoonKey(pageIndex, baseSig(pageIndex), target,payloadOf(pageIndex)))
     }
 
     /**
@@ -3230,7 +3343,7 @@ class ReaderTranslationController(
         val to = (center + radius).coerceAtMost(total - 1)
         val pending = (from..to).filter { p ->
             stateOf(p) == ImportedPageTranslation.STATE_SUCCESS &&
-                webtoonLru.get(webtoonKey(p, baseSig(p), target)) == null
+                webtoonLru.get(webtoonKey(p, baseSig(p), target,payloadOf(p))) == null
         }
         if (pending.isEmpty()) return
 
@@ -3242,6 +3355,8 @@ class ReaderTranslationController(
             for (p in pending) {
                 if (!isActive) break
                 val row = rows.value[p] ?: continue
+                val payload=RenderPayload.from(row)
+                val sig=baseSig(p)
                 val bubbles = PageTranslationCodec.fromRow(row, cfg.fontSize, cfg.bgColor) ?: continue
                 // 按列表宽精确缩放解码（防超长页 OOM），再把「原图空间」的气泡坐标等比缩到上屏图
                 val src = loader(p) ?: continue
@@ -3254,20 +3369,60 @@ class ReaderTranslationController(
                 // ⚠️ **不用超分底图**：Webtoon 页是**按列表宽精确缩放**的（超长条防 OOM），
                 //    而超分产物是"原图精确 2x"，拿它当底图要重算一套缩放倍率，
                 //    且 Webtoon 本来就禁用单页翻译、右下角也没有超分按钮（用户口径）。
-                val out = renderBubbles(
+                // Rebind against the original pixels, then map once into the sampled list base.
+                // Cold caches keep the bounded legacy display path and never load a full page for erasure.
+                var clean:Bitmap?=null
+                val out = try {
+                    clean=if(eraseSession.hasSnapshot(p)) loadFull(p) else null
+                    val source=clean
+                    val ctx=currentCoroutineContext()
+                    val restored = source?.let {
+                        eraseSession.restoreForRender(p, row.bubbleRects, bubbles, it) { ctx.ensureActive() }
+                    }
+                    val attached = restored?.first
+                    val eraseSnapshot = restored?.second
+                    if(source!=null && eraseSnapshot!=null && eraseSnapshot.eraseMode!=0) renderBubbles(
+                        original=source,bubbles=attached ?: bubbles,mode=TranslationCacheManager.OverlayMode.TRANSLATED,cfg=cfg,
+                        base=ReaderSuperResolution.SrBase(src,src.width.toFloat()/source.width,"webtoon"),
+                        det=lastDet,complete=true,check={ctx.ensureActive()},preserveBaseSize=true,eraseSnapshot=eraseSnapshot)
+                    else renderBubbles(
                     original = src, bubbles = scaled,
                     mode = TranslationCacheManager.OverlayMode.TRANSLATED, cfg = cfg, base = null,
                     det = lastDet,
-                )
+                    )
+                } finally { clean?.recycle() }
                 // 代次变了 = 渲染期间替换表被改过 → 这张是旧规则的，写进去会被预热的
                 // 「webtoonLru.get(p) == null」过滤永久跳过（规则再也生效不了）
-                if (gen != renderGeneration) {
-                    LogCollector.d(TAG, "prewarmWebtoon: 替换表已变，丢弃旧规则的译图 page=$p")
+                if (gen != renderGeneration || sig!=baseSig(p) || payload!=payloadOf(p)) {
+                    out.recycle()
+                    LogCollector.d(TAG, "prewarmWebtoon: 渲染代次、底图或载荷已变，丢弃旧译图 page=$p")
                     break
                 }
-                webtoonLru.put(webtoonKey(p, baseSig(p), target), out)
+                webtoonLru.put(webtoonKey(p, sig, target,payload), out)
                 withContext(Dispatchers.Main) { onVisual() }
             }
+        }
+    }
+
+    /** 低内存或 OOM 兜底时释放可再生内存缓存（保留磁盘快照与翻译记录）。 */
+    fun trimMemoryCaches() {
+        renderLru.evictAll()
+        webtoonLru.evictAll()
+        eraseSession.clearRamCaches()
+    }
+
+    /** 分页模式下后台预热单个已译邻页，使翻页直接命中 renderLru。 */
+    suspend fun prewarmPage(pageIndex: Int) {
+        if (!sourcePageAvailable(pageIndex)) return
+        if (stateOf(pageIndex) != ImportedPageTranslation.STATE_SUCCESS) return
+        val visual = currentVisual(pageIndex)
+        if (visual == TranslationCacheManager.OverlayMode.PLAIN) return
+        if (cachedDisplayBitmap(pageIndex) != null) return
+        try {
+            visualBitmap(pageIndex, visual)
+        } catch (oom: OutOfMemoryError) {
+            LogCollector.e(TAG, "预热邻页译图内存不足 page=$pageIndex", oom)
+            trimMemoryCaches()
         }
     }
 
@@ -3324,6 +3479,7 @@ class ReaderTranslationController(
     // ========== 私有：写记录 ==========
 
     private suspend fun upsertState(pageIndex: Int, state: Int) {
+        if (state == ImportedPageTranslation.STATE_IDLE) eraseSession.invalidate(pageIndex)
         if (!sourcePageAvailable(pageIndex)) return
         val old = rows.value[pageIndex]
         val row = ImportedPageTranslation(
@@ -3346,6 +3502,7 @@ class ReaderTranslationController(
     }
 
     private suspend fun fail(pageIndex: Int, code: String, message: String) {
+        eraseSession.invalidate(pageIndex)
         if (!sourcePageAvailable(pageIndex)) return
         // ⚠️ **每次失败都记日志**：以前 fail() 只写库不记日志 —— 页被标失败后队列会**跳过**它
         // （队列只翻 IDLE），表现就是"自动/增量都没反应、日志里什么都没有"（cbz 那个问题）。

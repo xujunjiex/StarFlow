@@ -14,5 +14,6 @@ data class TextRegion(
     val quad: QuadBox,
     val text: String? = null,
     val score: Float = 1f,
-    val recTimeMs: Long = 0
+    val recTimeMs: Long = 0,
+    val sourceMemberId: Int? = null
 )

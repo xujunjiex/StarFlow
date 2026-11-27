@@ -1,0 +1,517 @@
+package com.moe.starflow.manga.debug
+
+import android.graphics.Bitmap
+import com.moe.starflow.manga.render.erase.BoundaryFixture
+import com.moe.starflow.manga.types.OcrResult
+import kotlinx.coroutines.*
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+
+@RunWith(RobolectricTestRunner::class)
+class BubbleBoundaryDebugIntegrationTest {
+    @Test fun groupPickerStaysCompactSelectsLastGroupAndClosesWithItsOwner() {
+        val activity = org.robolectric.Robolectric.buildActivity(androidx.appcompat.app.AppCompatActivity::class.java).setup().get()
+        val fixture = BoundaryFixture().apply { bubble() }
+        val result = fixture.analyze().results.single()
+        val page = com.moe.starflow.manga.render.erase.BoundaryPage(
+            List(30) { result.copy(group=result.group.copy(id=it)) },0,0,0)
+        val selections = mutableListOf<BoundaryDebugOptions>()
+        val controls = BubbleBoundaryDebugControls(activity,page,{ _, options -> selections += options },{})
+        val root = android.widget.FrameLayout(activity).apply { addView(controls,android.widget.FrameLayout.LayoutParams(
+            android.view.ViewGroup.LayoutParams.MATCH_PARENT,android.view.ViewGroup.LayoutParams.WRAP_CONTENT)) }
+        activity.setContentView(root)
+        root.measure(android.view.View.MeasureSpec.makeMeasureSpec(400,android.view.View.MeasureSpec.EXACTLY),
+            android.view.View.MeasureSpec.makeMeasureSpec(800,android.view.View.MeasureSpec.EXACTLY))
+        root.layout(0,0,400,800)
+        try {
+            assertTrue("Debug controls must occupy one compact floating row",controls.measuredHeight <= 52*activity.resources.displayMetrics.density)
+            fun wholePage(v: android.view.View): android.view.View? {
+                if (v is android.widget.TextView && v.text.toString().contains(activity.getString(com.moe.starflow.R.string.dev_boundary_whole_page))) return v
+                if (v is android.view.ViewGroup) for (i in 0 until v.childCount) wholePage(v.getChildAt(i))?.let { return it }
+                return null
+            }
+            val selector = wholePage(controls)
+            assertNotNull("Whole-page selector must be directly reachable",selector)
+            selector!!.performClick()
+            val popup = org.robolectric.Shadows.shadowOf(org.robolectric.RuntimeEnvironment.getApplication()).latestListPopupWindow
+            assertNotNull("Group picker must open an anchored list",popup)
+            assertTrue(popup.isShowing)
+            val density = activity.resources.displayMetrics.density
+            assertTrue("Long pages need a bounded, scrolling list",popup.height <= 264*density)
+            assertTrue("Picker must leave the page visible",popup.width <= 280*density)
+            popup.listView!!.performItemClick(null,30,30)
+            assertEquals(29,selections.single().selectedGroup)
+            assertFalse(popup.isShowing)
+            selector.performClick()
+            assertTrue(popup.isShowing)
+            root.removeView(controls)
+            assertFalse("Detached debug controls must dismiss their popup",popup.isShowing)
+        } finally { activity.finish() }
+    }
+    @Test fun rejectedMergedGroupStillShowsItsIndependentBoundaryCandidates() {
+        val f = BoundaryFixture(300,190)
+        f.bubble(15,25,140,165); f.bubble(155,25,280,165)
+        val page = f.analyze(f.group(members=listOf(f.quad(55f,65f,100f,120f),f.quad(195f,65f,240f,120f))))
+        assertNull(page.results.single().interior)
+        assertEquals(2,page.regions().size)
+        val source = Bitmap.createBitmap(f.pixels,f.w,f.h,Bitmap.Config.ARGB_8888)
+        val output = BubbleBoundaryDebugOverlay.render(source,page,BoundaryDebugLayer.INTERIOR) {}
+        try {
+            assertNotEquals(source.getPixel(75,95),output.getPixel(75,95))
+            assertNotEquals(source.getPixel(215,95),output.getPixel(215,95))
+            assertEquals(source.getPixel(145,95),output.getPixel(145,95))
+        } finally { output.recycle(); source.recycle() }
+    }
+    @Test fun readerPreparedFrameExposesDetailsAndExistingPpParameterControls() = runBlocking {
+        val activity=org.robolectric.Robolectric.buildActivity(androidx.appcompat.app.AppCompatActivity::class.java).setup().get()
+        val source=Bitmap.createBitmap(20,20,Bitmap.Config.ARGB_8888)
+        val controller=com.moe.starflow.mangaimport.reader.ReaderMangaDebugController(activity,this,{ source },{0},{false},{_,_->})
+        val fixture=BoundaryFixture().apply { bubble() }
+        val frame=MangaPageDebugFrame(source,fixture.analyze(),listOf("frame detail")) { source.copy(Bitmap.Config.ARGB_8888,true) }
+        val original=java.util.concurrent.atomic.AtomicBoolean(false)
+        var renderedLayer=BoundaryDebugLayer.ALL
+        val session=BoundaryDebugSession.start(this,true,{true},{Unit},{_,layer -> renderedLayer=layer;layer},{})!!
+        controller.javaClass.getDeclaredField("session").apply { isAccessible=true }.set(controller,session)
+        try {
+            val method=controller.javaClass.getDeclaredMethod("show",Int::class.javaPrimitiveType,com.moe.starflow.manga.types.DetEngine::class.java,
+                MangaPageDebugFrame::class.java,java.util.concurrent.atomic.AtomicReference::class.java,java.util.concurrent.atomic.AtomicBoolean::class.java).apply { isAccessible=true }
+            method.invoke(controller,0,com.moe.starflow.manga.types.DetEngine.PP_OCR_V6,frame,
+                java.util.concurrent.atomic.AtomicReference(BoundaryDebugOptions()),original)
+            fun find(root: android.view.View,text: String): android.view.View? {
+                if(root is android.widget.TextView && root.text.toString()==text) return root
+                if(root is android.view.ViewGroup) for(i in 0 until root.childCount) find(root.getChildAt(i),text)?.let { return it }
+                return null
+            }
+            val dialog=controller.javaClass.getDeclaredField("dialog").apply { isAccessible=true }.get(controller) as android.app.Dialog
+            val decor=dialog.window!!.decorView
+            assertNotNull(find(decor,activity.getString(com.moe.starflow.R.string.reader_debug_details)))
+            find(decor,activity.getString(com.moe.starflow.R.string.reader_debug_parameters))!!.performClick()
+            val tools=controller.javaClass.getDeclaredField("toolsDialog").apply { isAccessible=true }.get(controller) as android.app.Dialog
+            assertTrue(tools.isShowing)
+            fun sliders(v: android.view.View): Int = (if(v is android.widget.SeekBar) 1 else 0)+
+                if(v is android.view.ViewGroup) (0 until v.childCount).sumOf { sliders(v.getChildAt(it)) } else 0
+            assertTrue(sliders(tools.window!!.decorView)>0)
+            fun unsafeDarkPanel(v: android.view.View): Boolean {
+                val bg=(v.background as? android.graphics.drawable.ColorDrawable)?.color
+                if(bg!=null && android.graphics.Color.alpha(bg)>150 && android.graphics.Color.red(bg)<60 &&
+                    android.graphics.Color.green(bg)<60 && android.graphics.Color.blue(bg)<60) return true
+                return v is android.view.ViewGroup && (0 until v.childCount).any { unsafeDarkPanel(v.getChildAt(it)) }
+            }
+            assertFalse("Light reader must not contain a fixed dark slider surface",unsafeDarkPanel(tools.window!!.decorView))
+            tools.dismiss()
+            val layerSelector = find(decor,activity.getString(com.moe.starflow.R.string.dev_boundary_all)+" ▾")!!
+            layerSelector.performClick()
+            val layerPopup=org.robolectric.Shadows.shadowOf(org.robolectric.RuntimeEnvironment.getApplication()).latestListPopupWindow
+            layerPopup.listView!!.performItemClick(null,2,2)
+            find(decor,activity.getString(com.moe.starflow.R.string.reader_debug_ocr_layer))!!.performClick()
+            assertTrue(original.get())
+            find(decor,activity.getString(com.moe.starflow.R.string.reader_debug_boundary_layer))!!.performClick()
+            assertFalse(original.get())
+            session.awaitIdle();assertEquals(BoundaryDebugLayer.INTERIOR,renderedLayer)
+            controller.close();assertFalse(dialog.isShowing);assertFalse(tools.isShowing)
+        } finally { controller.close();session.awaitClosed();source.recycle();activity.finish() }
+    }
+    @Test fun originalLayerReturnsUnmodifiedCopyAndMaskLayerUsesOnlyAcceptedPlanPixels() {
+        val f=BoundaryFixture().apply { bubble() }
+        val page=f.analyze()
+        val source=Bitmap.createBitmap(f.pixels,f.w,f.h,Bitmap.Config.ARGB_8888)
+        val roi=com.moe.starflow.manga.render.erase.BoundaryRoi(10,10,20,20)
+        val mask=ByteArray(roi.area).apply { this[22]=1 }
+        val entry=com.moe.starflow.manga.render.erase.ErasePlanEntry(0,"frame",0,roi,
+            com.moe.starflow.manga.render.erase.EraseRefusal.ACCEPTED,textMask=mask)
+        val plan=com.moe.starflow.manga.render.erase.ErasePagePlan(f.w,f.h,listOf(entry),page)
+        val original=BubbleBoundaryDebugOverlay.render(source,page,BoundaryDebugLayer.ORIGINAL) {}
+        val output=BubbleBoundaryDebugOverlay.render(source,page,BoundaryDebugLayer.TEXT_MASK,BoundaryDebugOptions(),plan) {}
+        try {
+            val raw=IntArray(f.w*f.h); original.getPixels(raw,0,f.w,0,0,f.w,f.h)
+            assertArrayEquals(f.pixels,raw)
+            var changed=0
+            for(y in 0 until f.h) for(x in 0 until f.w) if(source.getPixel(x,y)!=output.getPixel(x,y)) {
+                changed++;assertEquals(12,x);assertEquals(12,y)
+            }
+            assertEquals(1,changed)
+        } finally { original.recycle();output.recycle();source.recycle() }
+    }
+
+    @Test fun ppDiagnosticsSeparatesEmptyRecognitionAndObservedFilterLosses() {
+        val box=floatArrayOf(0f,0f,10f,0f,10f,10f,0f,10f)
+        val rec=com.moe.starflow.manga.types.DebugRecResult(listOf(box),listOf("text"),listOf(1f),
+            listOf(box,box),listOf("","low"),listOf(0f,.1f))
+        val ocr=OcrResult(listOf(box),listOf("text"),listOf(1f),listOf(.1f,0f,0f,.2f),rec)
+        val text=PpPageDiagnostics.lines("v6","actual-medium","actual-small","100×200 → 96×192",3,2,ocr,1,1,null,3).joinToString("\n")
+        assertTrue(text.contains("REC inputs=3"));assertTrue(text.contains("REC-empty=1 REC-filter=1 group-filter=1"))
+        assertTrue(text.contains("render=not-run"));assertTrue(text.contains("actual-medium"))
+    }
+
+    @Test fun everyReaderEngineUsesOnlyItsOwnDebugSwitch() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val prefs = context.getSharedPreferences("reader-debug-routing-test",0)
+        for (engine in com.moe.starflow.manga.types.DetEngine.entries) {
+            prefs.edit().clear().putBoolean(BubbleBoundaryDebugOverlay.KEY_ENABLED,true).commit()
+            assertFalse(MangaPageDebugRunner.enabled(prefs,engine))
+            prefs.edit().putBoolean(MangaPageDebugRunner.key(engine),true).commit()
+            assertTrue(MangaPageDebugRunner.enabled(prefs,engine))
+            com.moe.starflow.manga.types.DetEngine.entries.filter { it != engine }.forEach {
+                assertFalse(MangaPageDebugRunner.enabled(prefs,it))
+            }
+        }
+    }
+    @Test fun readerCloseDuringPageLoadRetainsLockUntilSourceIsReleased() = runBlocking {
+        val activity = org.robolectric.Robolectric.buildActivity(androidx.appcompat.app.AppCompatActivity::class.java).get()
+        val prefs = androidx.preference.PreferenceManager.getDefaultSharedPreferences(activity)
+        prefs.edit().putBoolean("PPOcrV6_Debug_View",true).commit()
+        val source = Bitmap.createBitmap(10,10,Bitmap.Config.ARGB_8888)
+        val started = CompletableDeferred<Unit>(); val release = CompletableDeferred<Unit>()
+        val controller = com.moe.starflow.mangaimport.reader.ReaderMangaDebugController(activity,this,
+            { withContext(NonCancellable) { started.complete(Unit); release.await() }; source },{ 0 },{ false },{ _,_ -> })
+        try {
+            controller.toggle(0,com.moe.starflow.manga.types.DetEngine.PP_OCR_V6)
+            withTimeout(3000) { started.await() }
+            controller.close()
+            assertTrue(com.moe.starflow.manga.OcrLock.isRunning)
+            assertFalse(source.isRecycled)
+            release.complete(Unit)
+            withTimeout(3000) { while (com.moe.starflow.manga.OcrLock.isRunning) delay(10) }
+            assertTrue(source.isRecycled)
+        } finally { release.complete(Unit); controller.close(); prefs.edit().remove("PPOcrV6_Debug_View").commit() }
+    }
+    /** Opt-in desktop real-page diagnostic. OCR input is generated automatically from full original pages. */
+    @Test fun desktopWholePagesWithProductionGrouping() {
+        val directory = System.getenv("BOUNDARY_DESKTOP_PAGES")
+        org.junit.Assume.assumeTrue("Local whole-page corpus is opt-in", !directory.isNullOrBlank())
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        java.io.File(directory!!).listFiles { f -> f.name.matches(Regex("page-[0-9]+\\.json")) }!!.sorted().forEach { file ->
+            val input = org.json.JSONObject(file.readText())
+            val sourceFile = java.io.File(input.getString("source"))
+            val hash = java.security.MessageDigest.getInstance("SHA-256").digest(sourceFile.readBytes()).joinToString("") { "%02x".format(it) }
+            assertEquals("Full-page source changed", input.getString("sha256"), hash)
+            val source = android.graphics.BitmapFactory.decodeFile(input.getString("source"))!!
+            if (input.has("width")) assertEquals("Desktop decoder width",input.getInt("width"),source.width)
+            if (input.has("height")) assertEquals("Desktop decoder height",input.getInt("height"),source.height)
+            val rows = input.getJSONArray("boxes")
+            val boxes = (0 until rows.length()).map { i ->
+                val q = rows.getJSONObject(i).getJSONArray("quad")
+                FloatArray(8) { q.getDouble(it).toFloat() }
+            }
+            val ocr = OcrResult(boxes, (0 until rows.length()).map { rows.getJSONObject(it).getString("text") },
+                (0 until rows.length()).map { rows.getJSONObject(it).getDouble("score").toFloat() }, emptyList())
+            val merged = com.moe.starflow.manga.merge.PPOcrPostProcessing.runTextLineMerge(context, ocr, source.width, source.height,
+                isV6 = true, textDirection = com.moe.starflow.manga.types.TextDirection.VERTICAL_RL)
+            val kept = com.moe.starflow.manga.merge.PPOcrPostProcessing.filterMergedRegions(merged).first
+            val groups = BubbleBoundaryDebugOverlay.groups(kept)
+            val page = com.moe.starflow.manga.render.erase.BubbleBoundaryAnalyzer.analyzePage(source.width, source.height, groups, { roi ->
+                IntArray(roi.area).also { source.getPixels(it, 0, roi.width, roi.left, roi.top, roi.width, roi.height) }
+            })
+            // Optional frozen source-pixel annotations, independent of OCR group numbering.
+            input.optJSONArray("boundaryProbes")?.let { probes ->
+                for (i in 0 until probes.length()) {
+                    val probe=probes.getJSONObject(i); val x=probe.getInt("x"); val y=probe.getInt("y")
+                    val found=page.regions().any { region ->
+                        val roi=region.roi!!
+                        x in roi.left until roi.right && y in roi.top until roi.bottom &&
+                            region.interior!![(y-roi.top)*roi.width+x-roi.left].toInt() != 0
+                    }
+                    assertEquals("${file.name} source point ($x,$y)",probe.getBoolean("inside"),found)
+                }
+            }
+            fun encode(result: com.moe.starflow.manga.render.erase.BoundaryResult): org.json.JSONObject {
+                val roi = result.roi
+                return org.json.JSONObject().put("id", result.group.id).put("confidence", result.confidence.name)
+                    .put("reason", result.reason.name).put("roi", roi?.let { org.json.JSONArray(listOf(it.left,it.top,it.right,it.bottom)) })
+                    .put("members", org.json.JSONArray(result.group.members.map { org.json.JSONArray(it.points.toList()) }))
+                    .put("fontSize", result.group.fontSize).put("direction", result.group.direction)
+                    .put("coverage", result.metrics.textCoverage).put("edge", result.metrics.edgeSupport)
+                    .put("spread", result.metrics.colorSpread).put("area", result.metrics.interiorArea)
+                    .put("compactness", result.metrics.compactness).put("elapsedMs",result.elapsedNanos/1e6)
+                    .put("interior", result.interior?.let { java.util.Base64.getEncoder().encodeToString(it) })
+            }
+            val results = org.json.JSONArray(page.results.map(::encode))
+            val regions = org.json.JSONArray(page.regions().map(::encode))
+            val report = org.json.JSONObject().put("source", input.getString("source")).put("sha256", input.getString("sha256"))
+                .put("raw", rows.length()).put("groups", groups.size).put("pixels", page.analyzedPixels)
+                .put("elapsedMs", page.elapsedNanos/1e6).put("results",results).put("regions",regions)
+            if (file.name == "page-4.json") {
+                val tenGroups = groups.take(10)
+                fun measure(): Double {
+                    val measured = com.moe.starflow.manga.render.erase.BubbleBoundaryAnalyzer.analyzePage(source.width,source.height,tenGroups,{ roi ->
+                        IntArray(roi.area).also { source.getPixels(it,0,roi.width,roi.left,roi.top,roi.width,roi.height) }
+                    })
+                    return measured.elapsedNanos/1e6
+                }
+                repeat(3) { measure() }
+                report.put("desktop10GroupsMs",org.json.JSONArray(List(10) { measure() }))
+            }
+            java.io.File(file.parentFile, file.nameWithoutExtension + "-result.json").writeText(report.toString())
+            println("WHOLE_PAGE ${file.name} raw=${rows.length()} groups=${groups.size} accepted=${page.results.count { it.confidence != com.moe.starflow.manga.render.erase.BoundaryConfidence.LOW }} reasons=${page.results.groupingBy { it.reason }.eachCount()}")
+            assertEquals(groups.size, page.results.size)
+            source.recycle()
+        }
+    }
+
+    @Test fun disabledDoesNotPrepareOrPublish() = runBlocking {
+        var calls = 0
+        val session = BoundaryDebugSession.start(this, false, { true }, { calls++; Unit }, { _, _ -> 1 }, { calls++ })
+        assertNull(session); assertEquals(0, calls)
+    }
+    @Test fun rejectedGroupsStayOffTheOverviewUntilRequested() {
+        val f = BoundaryFixture()
+        val source = Bitmap.createBitmap(f.w, f.h, Bitmap.Config.ARGB_8888)
+        source.eraseColor(-1)
+        val page = com.moe.starflow.manga.render.erase.BubbleBoundaryAnalyzer.analyzePage(f.w, f.h, listOf(f.group()), { roi -> IntArray(roi.area) { -1 } })
+        val rendered = BubbleBoundaryDebugOverlay.render(source, page, BoundaryDebugLayer.ALL) {}
+        val pixels = IntArray(f.w*f.h)
+        rendered.getPixels(pixels,0,f.w,0,0,f.w,f.h)
+        assertTrue(pixels.all { it == -1 })
+        source.recycle(); rendered.recycle()
+    }
+    @Test fun layersReuseAnalysisAndLateCompositionCannotPublish() = runBlocking {
+        var prepared = 0; var disposed = 0
+        val firstStarted = CompletableDeferred<Unit>(); val firstRelease = CompletableDeferred<Unit>()
+        val published = mutableListOf<Int>(); val discarded = mutableListOf<Int>()
+        val session = BoundaryDebugSession.start(this, true, { true }, { prepared++; Unit }, { _, layer ->
+            if (layer == BoundaryDebugLayer.ALL) withContext(NonCancellable) { firstStarted.complete(Unit); firstRelease.await() }
+            layer.ordinal
+        }, { published += it }, { discarded += it }, { disposed++ })!!
+        firstStarted.await()
+        session.select(BoundaryDebugLayer.BOUNDARY)
+        yield()
+        firstRelease.complete(Unit)
+        session.awaitIdle()
+        assertEquals(1, prepared)
+        assertEquals(listOf(BoundaryDebugLayer.BOUNDARY.ordinal), published)
+        assertTrue(discarded.contains(BoundaryDebugLayer.ALL.ordinal))
+        session.close(); session.awaitClosed()
+        assertEquals(1, disposed)
+    }
+    @Test fun staleGenerationAndCloseRejectResults() = runBlocking {
+        var current = true; var published = 0; var disposed = 0
+        val started = CompletableDeferred<Unit>(); val release = CompletableDeferred<Unit>()
+        val session = BoundaryDebugSession.start(this, true, { current }, { Unit }, { _, _ ->
+            withContext(NonCancellable) { started.complete(Unit); release.await() }; 1
+        }, { published++ }, {}, { disposed++ })!!
+        started.await(); current = false; session.close(); release.complete(Unit); session.awaitClosed()
+        assertEquals(0, published); assertEquals(1, disposed)
+    }
+
+    @Test fun disabledKeepsLegacyDebugPixelsAndEnabledRenderingKeepsSource() = runBlocking {
+        val f = BoundaryFixture(); f.bubble()
+        val source = Bitmap.createBitmap(f.w, f.h, Bitmap.Config.ARGB_8888)
+        source.setPixels(f.pixels, 0, f.w, 0, 0, f.w, f.h)
+        val ocr = OcrResult(emptyList(), emptyList(), emptyList(), emptyList())
+        fun pixels(bitmap: Bitmap) = IntArray(f.w * f.h).also { bitmap.getPixels(it, 0, f.w, 0, 0, f.w, f.h) }
+        for (v6 in listOf(false, true)) {
+            fun legacy() = if (v6) MangaDebugOverlays.renderPPOcrV6DebugWithMerge(source, ocr, emptyList(), null, .5f)
+                else MangaDebugOverlays.renderPPOcrV5DebugWithMerge(source, ocr, emptyList(), null, .5f)
+            val before = legacy()
+            BoundaryDebugSession.start(this, false, { true }, { error("Disabled analysis") }, { _: Unit, _ -> error("Disabled render") }, { _: Unit -> error("Disabled publish") })
+            val after = legacy()
+            assertArrayEquals(pixels(before), pixels(after))
+            before.recycle(); after.recycle()
+        }
+        val output = BubbleBoundaryDebugOverlay.render(source, f.analyze(), BoundaryDebugLayer.INTERIOR) {}
+        assertArrayEquals(f.pixels, pixels(source))
+        assertNotEquals(f.pixels[95 * f.w + 100], pixels(output)[95 * f.w + 100])
+        output.recycle(); source.recycle()
+    }
+
+    @Test fun stalePreparationIsDisposedAndCompositionFailureClosesSession() = runBlocking {
+        var current = true; var disposed = 0; var errors = 0
+        val started = CompletableDeferred<Unit>(); val release = CompletableDeferred<Unit>()
+        val preparing = async {
+            BoundaryDebugSession.start(this, true, { current }, {
+                withContext(NonCancellable) { started.complete(Unit); release.await() }; Unit
+            }, { _, _ -> 1 }, { error("Stale frame published") }, dispose = { disposed++ })
+        }
+        started.await(); current = false; release.complete(Unit)
+        assertNull(preparing.await()); assertEquals(1, disposed)
+        val session = BoundaryDebugSession.start(this, true, { true }, { Unit }, { _, _ -> throw IllegalArgumentException("Composition failed") },
+            { _: Int -> error("Failed frame published") }, dispose = { disposed++ }, onFailure = { errors++ })!!
+        session.awaitClosed()
+        assertEquals(1, errors); assertEquals(2, disposed)
+    }
+
+    @Test fun dismissBeforeFirstWindowInvalidatesGenerationAndReleasesFrame() = runBlocking {
+        val service = org.robolectric.Robolectric.buildService(com.moe.starflow.manga.MangaFloatingService::class.java).get()
+        val released = CompletableDeferred<Unit>()
+        val preparing = CompletableDeferred<Unit>(); val finish = CompletableDeferred<Unit>()
+        val session = BoundaryDebugSession.start(this, true, { true }, { Unit }, { _, _ ->
+            withContext(NonCancellable) { preparing.complete(Unit); finish.await() }; 1
+        }, {}, dispose = { released.complete(Unit) })!!
+        preparing.await()
+        val type = service.javaClass
+        type.getDeclaredField("boundaryDebugSession").apply { isAccessible = true }.set(service, session)
+        val generation = type.getDeclaredField("boundaryDebugGeneration").apply { isAccessible = true }.get(service) as java.util.concurrent.atomic.AtomicLong
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        type.getDeclaredField("debugPanel").apply { isAccessible = true }.set(service,
+            MangaDebugPanelController(context, context.getSystemService(android.content.Context.WINDOW_SERVICE) as android.view.WindowManager, {}, {}))
+        try {
+            type.getDeclaredMethod("dismissResultOverlay").apply { isAccessible = true }.invoke(service)
+            assertTrue(generation.get() > 0)
+            assertNull(type.getDeclaredField("boundaryDebugSession").apply { isAccessible = true }.get(service))
+        } finally { session.close(); finish.complete(Unit); session.awaitClosed() }
+        assertTrue(released.isCompleted)
+    }
+
+    @Test fun allocationFailureReportsAndReleasesSource() = runBlocking {
+        val failure = CompletableDeferred<Exception>(); var disposed = 0
+        val session = BoundaryDebugSession.start(this, true, { true }, { Unit }, { _, _ -> throw OutOfMemoryError("test allocation") },
+            { _: Int -> error("Failed allocation published") }, dispose = { disposed++ }, onFailure = { failure.complete(it) })!!
+        try {
+            withTimeout(3000) { failure.await() }
+            assertTrue(failure.await().cause is OutOfMemoryError)
+        } finally { session.close(); session.awaitClosed() }
+        assertEquals(1, disposed)
+    }
+
+    @Test fun lateFailureCannotCloseCurrentLayer() = runBlocking {
+        val started = CompletableDeferred<Unit>(); val release = CompletableDeferred<Unit>()
+        val currentPublished = CompletableDeferred<Unit>()
+        var errors = 0; var disposed = 0
+        val session = BoundaryDebugSession.start(this, true, { true }, { Unit }, { _, layer ->
+            if (layer == BoundaryDebugLayer.ALL) withContext(NonCancellable) {
+                started.complete(Unit); release.await()
+                throw IllegalStateException("Obsolete composition failed")
+            }
+            layer
+        }, { currentPublished.complete(Unit) }, dispose = { disposed++ }, onFailure = { errors++ })!!
+        try {
+            started.await()
+            session.select(BoundaryDebugLayer.INTERIOR)
+            withTimeout(3000) { currentPublished.await() }
+            release.complete(Unit)
+            session.awaitIdle()
+            assertEquals(0, errors)
+            assertEquals(0, disposed)
+        } finally { release.complete(Unit); session.close(); session.awaitClosed() }
+        assertEquals(1, disposed)
+    }
+
+    @Test fun debugAnalysisAndDiagnostics_explicitlyDistinguishModelVsAlgorithmWithoutSilentFallback() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val prefs = context.getSharedPreferences("debug_mask_source_test", android.content.Context.MODE_PRIVATE)
+        val f = BoundaryFixture().apply { bubble(); box(92, 75, 128, 115, -16777216) }
+        val source = Bitmap.createBitmap(f.pixels, f.w, f.h, Bitmap.Config.ARGB_8888)
+        val region = com.moe.starflow.manga.types.TranslatedBubble(
+            android.graphics.Rect(85, 65, 135, 125),
+            "src",
+            "dst",
+            android.graphics.Color.WHITE,
+            20f,
+            originalGeometry = com.moe.starflow.manga.types.OcrSourceGeometry
+                .fromBoxes(f.w, f.h, listOf(f.quad(85f, 65f, 135f, 125f).points))
+                .group(0, listOf(0))
+        )
+        val group = com.moe.starflow.manga.render.erase.BoundaryGroup(
+            0, listOf(f.quad(85f, 65f, 135f, 125f)), 20f, "HORIZONTAL", listOf(0)
+        )
+
+        try {
+            // 1. 纯算法配置：返回纯算法边界并明确标注“纯算法”
+            prefs.edit()
+                .putBoolean(com.moe.starflow.manga.render.erase.EraserFactory.KEY_ERASE_ENABLED, true)
+                .putString(com.moe.starflow.manga.render.erase.EraserFactory.KEY_ERASE_MODE, "2")
+                .putBoolean(com.moe.starflow.manga.render.erase.EraserFactory.KEY_BUBBLE_MASK_MODEL, false)
+                .commit()
+            val algoAnalysis = BubbleBoundaryDebugOverlay.analyzePageForDebug(
+                context, source, listOf(group), listOf(region), prefs
+            )
+            assertFalse(algoAnalysis.usingModel)
+            assertEquals(BubbleBoundaryDebugOverlay.METHOD_ALGO, algoAnalysis.methodLabel)
+            assertNotNull(algoAnalysis.page)
+            assertTrue(algoAnalysis.eraseConfigSummary.contains(BubbleBoundaryDebugOverlay.METHOD_ALGO))
+            assertTrue(BubbleBoundaryDebugOverlay.summary(algoAnalysis.page!!, algoAnalysis.methodLabel).contains(BubbleBoundaryDebugOverlay.METHOD_ALGO))
+
+            // 2. 开启 BubblePop 模型且未下载模型时：明确标注模型状态，绝不静默回退到纯算法
+            prefs.edit()
+                .putBoolean(com.moe.starflow.manga.render.erase.EraserFactory.KEY_BUBBLE_MASK_MODEL, true)
+                .commit()
+            val modelAnalysis = BubbleBoundaryDebugOverlay.analyzePageForDebug(
+                context, source, listOf(group), listOf(region), prefs
+            )
+            assertTrue(modelAnalysis.usingModel)
+            assertEquals(BubbleBoundaryDebugOverlay.METHOD_MODEL, modelAnalysis.methodLabel)
+            assertNull("模型不可用时调试模式不得静默回退纯算法", modelAnalysis.page)
+            assertTrue(modelAnalysis.eraseConfigSummary.contains(BubbleBoundaryDebugOverlay.METHOD_MODEL))
+            assertTrue(modelAnalysis.eraseConfigSummary.contains("未回退纯算法"))
+
+            val diag = PpPageDiagnostics.lines(
+                "PP-OCRv6", "det", "rec", "640", 1, 0,
+                OcrResult(emptyList(), emptyList(), emptyList(), emptyList()),
+                0, 1, null, 1,
+                eraseSummary = modelAnalysis.eraseConfigSummary,
+                boundaryStatus = "${modelAnalysis.methodLabel} (${modelAnalysis.statusLabel})"
+            )
+            assertTrue(diag.any { it.contains(BubbleBoundaryDebugOverlay.METHOD_MODEL) })
+            assertTrue(diag.any { it.contains("未回退纯算法") })
+        } finally {
+            prefs.edit().clear().commit()
+            source.recycle()
+        }
+    }
+
+    @Test fun detOnlyOcrResult_survivesOcrConversionAndPreservesOriginalGeometry() {
+        val box1 = floatArrayOf(40f, 30f, 220f, 30f, 220f, 60f, 40f, 60f)
+        val box2 = floatArrayOf(45f, 68f, 215f, 68f, 215f, 98f, 45f, 98f)
+        val ocr = BubbleBoundaryDebugOverlay.detOnlyOcrResult(
+            width = 400,
+            height = 300,
+            keptBoxes = listOf(box1, box2),
+            detElapsedSec = 0.05f
+        )
+        assertEquals(listOf(1.0f, 1.0f), ocr.scores)
+        assertEquals(listOf("det#1", "det#2"), ocr.texts)
+        assertEquals(2, ocr.originalGeometries.filterNotNull().size)
+
+        val v6Lines = com.moe.starflow.manga.engine.PPOcrV6Engine.ocrResultToTextLines(ocr, 400, 300)
+        val v5Lines = com.moe.starflow.manga.engine.PPOcrV5Engine.ocrResultToTextLines(ocr, 400, 300)
+        assertEquals(2, v6Lines.size)
+        assertEquals(2, v5Lines.size)
+
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val merged = com.moe.starflow.manga.merge.PPOcrPostProcessing.runTextLineMerge(
+            context = context,
+            ocrResult = ocr,
+            bitmapWidth = 400,
+            bitmapHeight = 300,
+            isV6 = true,
+            textDirection = com.moe.starflow.manga.types.TextDirection.VERTICAL_RL
+        )
+        assertEquals(1, merged.size)
+        assertEquals(listOf("det#1", "det#2"), merged[0].texts)
+    }
+
+    @Test fun renderAllAndBoundaryLayers_tintRgbWithoutModifyingOriginalAlpha() {
+        val f = BoundaryFixture().apply { bubble() }
+        val page = f.analyze()
+        val source = Bitmap.createBitmap(f.pixels, f.w, f.h, Bitmap.Config.ARGB_8888)
+        val boundaryRender = BubbleBoundaryDebugOverlay.render(source, page, BoundaryDebugLayer.BOUNDARY) {}
+        val allRender = BubbleBoundaryDebugOverlay.render(source, page, BoundaryDebugLayer.ALL) {}
+        try {
+            var boundaryChanged = 0
+            var allChanged = 0
+            for (y in 0 until f.h) {
+                for (x in 0 until f.w) {
+                    val srcPx = source.getPixel(x, y)
+                    val bPx = boundaryRender.getPixel(x, y)
+                    val aPx = allRender.getPixel(x, y)
+                    if (srcPx != bPx) {
+                        boundaryChanged++
+                        assertEquals(android.graphics.Color.alpha(srcPx), android.graphics.Color.alpha(bPx))
+                    }
+                    if (srcPx != aPx) {
+                        allChanged++
+                        assertEquals(android.graphics.Color.alpha(srcPx), android.graphics.Color.alpha(aPx))
+                    }
+                }
+            }
+            assertTrue("BOUNDARY layer should tint boundary pixels", boundaryChanged > 0)
+            assertTrue("ALL layer should tint at least interior+boundary pixels", allChanged >= boundaryChanged)
+        } finally {
+            boundaryRender.recycle()
+            allRender.recycle()
+            source.recycle()
+        }
+    }
+}

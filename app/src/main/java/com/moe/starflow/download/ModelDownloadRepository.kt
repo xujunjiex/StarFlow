@@ -290,7 +290,10 @@ class ModelDownloadRepository private constructor(private val context: Context) 
     suspend fun cancelDownload(modelKey: ModelKey) = withContext(Dispatchers.IO) {
         stateMutex.withLock {
             val info = getModelInfo(modelKey) ?: return@withContext
-            queuedKeys.remove(modelKey)  // 取消排队中的下载，避免当前完成后又被自动重启
+            queuedKeys.remove(modelKey)
+            if (modelKey == ModelKey.BUBBLE_POP) {
+                com.moe.starflow.manga.engine.BubblePopMaskDetector.release()
+            }  // 取消排队中的下载，避免当前完成后又被自动重启
             for (fileInfo in info.files) {
                 val partFile = File(targetFileFor(modelKey).parentFile, fileInfo.fileName + ".part")
                 if (partFile.exists()) {
@@ -307,6 +310,9 @@ class ModelDownloadRepository private constructor(private val context: Context) 
         stateMutex.withLock {
             val info = getModelInfo(modelKey) ?: return@withContext
             queuedKeys.remove(modelKey)
+            if (modelKey == ModelKey.BUBBLE_POP) {
+                com.moe.starflow.manga.engine.BubblePopMaskDetector.release()
+            }
             // ⚠️ 必须看 delete() 的返回值：删不掉（文件被占用 / 外部目录异常）却无条件写成 Idle，
             //    结果是「界面说没下载、磁盘上文件还在」—— 超分照样能用（`SrModelManager.isDownloaded`
             //    直接查文件），重进页面 `computeStateFromDisk` 又会把它翻回「已下载」，前后矛盾且零反馈。
@@ -464,6 +470,7 @@ class ModelDownloadRepository private constructor(private val context: Context) 
         // 简繁替换表（纯文本词典，不是模型）：目录名与 CcPack 保持同源
         ModelKey.ZH_SCRIPT_CC_GROUP -> File(context.getExternalFilesDir(null), com.moe.starflow.translate.cc.CcPack.DIR)
         ModelKey.MANGA_OCR_GROUP -> File(context.getExternalFilesDir(null), "manga_ocr_download")
+        ModelKey.BUBBLE_POP -> File(context.getExternalFilesDir(null), "bubblepop")
         ModelKey.RT_DETR_V2 -> File(context.getExternalFilesDir(null), "rt_detr")
         ModelKey.PP_OCR_V6_MEDIUM_DET, ModelKey.PP_OCR_V6_MEDIUM_REC ->
             File(context.getExternalFilesDir(null), "ppocrv6")

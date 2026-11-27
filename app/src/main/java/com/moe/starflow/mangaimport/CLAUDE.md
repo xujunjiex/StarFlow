@@ -2,7 +2,21 @@
 
 > 范围：本文记录 `mangaimport/` 的当前实现约束。跨模块规则见仓库根目录 `AGENTS.md` 和 `CLAUDE.md`。源码与测试为准；实现变化后同步更新本文。
 
+## 增强擦除会话与私有几何
+
+`ReaderEraseSession` 由进程级 `ReaderTranslationController` 持有，只存不可变几何（最多 64 页 LRU）、有界预计算擦除快照（`PersistedEraseSnapshot`，按 `20 MB` 字节预算 LRU 淘汰）、载荷绑定和源像素摘要，不持有 Bitmap/View；文件读写、Deflate 解压、`EraseSnapshotPlanner.compute` 与条带化（64 行批读取 + `IntBuffer` 大端序）SHA-256 像素摘要均在锁外执行，并通过 `restoreForRender` 在单次像素哈希内同时校验 `.bin` 与 `.erase`。完整 OCR 与最终译文按同一 epoch 调用 `commitTranslation` 提交：在翻译流水线完成时一次性计算气泡掩膜（纯算法或 BubblePop 模型）与快速/精细填充像素，并将几何写入 `<page>.bin`、将预计算擦除补丁写入同目录 `<page>.erase`（Deflate 压缩 + SHA-256 校验）；半成品不授权擦除。新 OCR、失败和取消使旧权限与 `.erase` 快照一并失效。恢复同时校验页号、完整区域载荷、源像素 SHA256 和证据正文 SHA256，禁止推测匹配或自动重新 OCR。写入原子化并检查取消；损坏文件移除并安全回退，持久化失败不丢译文。日常翻页（支持 `applyPageVisual` 单活取消与相邻 ±1 页后台预热，阅读进度 `ImportedMangaStore.patch` 改为 300ms 防抖后台落盘及 `onStop`/`onDestroy` flush，不阻塞主线程）、重开阅读器、Webtoon 预热与导出均直接从 `<page>.erase` 恢复 `PersistedEraseSnapshot` 按行流式提交填充像素，不再在查看渲染阶段重复运行边界检测、模型推理或 BFS 填充；后续修改个性化里的擦除开关/模型/填充方式不会改变已译页显示，只有点击“重新翻译”才会按新设置重算并替换快照。
+
+Activity 配置重建通过 `ReaderTranslationHub` 保留控制器；真正退出或超时仅清几何/摘要内存，保留仍获准继续的章节 epoch，新建控制器/进程可读取私有几何。控制器 shutdown 用 `revokeAll` 拒绝所有迟到提交；单页前台取消仍独立失效。新 OCR、取消/失败、清除单页/章节记录同时删除对应证据；删除作品先等待任务退出，再清理该作品私有目录。原图由既有入口按需解码，渲染借用至任务退出后释放。分页、SR、导出保留源几何；Webtoon 发现持久证据后校验完整原页，再映射到采样底图。启用快速／精细后，缺几何或事务拒绝仍显示译文，局部覆盖遵守设置的背景颜色和透明度。渲染设置只作废译图与重新合成，不触发 OCR；档位和策略均进入渲染指纹。
+
 ## 书架与阅读器
+
+### 当前页开发者调试
+
+- 阅读器结果窗口以同底色单行文字工具栏提供识别明细、PP参数滑块、同帧 OCR 图与“重新分析”，复用 `MangaDebugOverlays` 明细和 `MangaDebugSliders` 参数实现；边界面板已有关闭入口时不再重复添加底部关闭行。明细是当前帧快照，可选择复制；参数写入既有设置，显式重新分析才重跑OCR。气泡边界开关开启时仍可切回同帧OCR调试图；图层切换不重跑分析，回到气泡图层自动退出OCR图。工具子窗口由同一控制器持有，主窗口关闭、换页或切后台时一起撤下。
+
+- 当前 OCR 引擎的开发者调试开关开启时，单页翻译按钮由 `ReaderMangaDebugController` 接管；支持 PP-OCRv5/v6、ML Kit、RT-DETR。自动/增量保持手动，整章翻译入口也转为当前页调试，不写翻译记录、历史或缓存。
+- `manga/debug/MangaPageDebugRunner` 复用原引擎和 PP 合并入口；边界开关仅作用于 PP，开启 `Manga_Bubble_Boundary_Debug` 时改走 `runDetForDebug` + `detOnlyOcrResult`（强制 score=1.0f 以免 DET 框被 REC 阈值过滤）跳过逐行 REC 推理并附带各阶段耗时。阅读器使用 Activity 内可缩放原页窗口与截图共用边界控件，分析恒为源像素 1:1，不引入阅读器倍率。
+- Activity 创建并取消调试任务；原图由调试会话持有，OCR 锁登记实际后台执行 Job。关闭、换页、切后台使代次失效，像素/原生任务实际退出后释放源图和锁；显示图先解除 View 引用再回收。人工 UI 和原生引擎结果仍需用户实测。
 
 **书架（`ImportMangaFragment`）**：
 - 存储由 `library/LibrarySession` 固定到启动时的根目录；默认 File 与自定义 SAF 共用 `manga_import/` 和 `.starflow/books/<UUID>/`。约束见 [书库存储指南](../library/CLAUDE.md)。
@@ -76,7 +90,7 @@
   - 每页请求在 `starflow.log` 留两条 `ImageTranslate` 日志（`ctx=reader page=N`）：开始一条、结束一条（`✓/✗/⏹`），失败带 `stage`/服务商 `code`/`http`/耗时；不要在这里再加按页的第三行日志（300 行窗口会被冲干净）。
 - ⚠️ **在阅读器里跳「个性化设置」返回后必须 `recreate()`**：那一批参数（字号/颜色/字距行距/竖排方向/合并开关）是创建时读进缓存并被已渲染的译图固化的，就地刷新既漏项又容易只改一半。现场经 `onSaveInstanceState` 带过去（当前页 / 翻译模式 / 「这次是从设置返回」标记）。⚠️ 恢复模式的判据必须是 `restoredTranslateMode >= 0`（-1 = 不是从设置返回触发的重建）；写成 `!= MODE_MANUAL` 会把 -1 当模式塞进控制器 → **一进阅读器就自动开翻**（踩过，`ReaderMenuSheetTranslateTest` 有源码级守卫）
 - ⚠️ **阅读器面板（`ReaderMenuSheet`）新增任何控件必须做两件事**：① 接 `applyPanelTheme` —— 面板**不随全局主题**，按 `darkPanel`（跟阅读背景）翻转；「标签」进 `labelColor` 组、「值」进 `subColor` 组，**两组都要登记**（漏登记的控件在深色面板下保持布局默认深色字 → 压在同色背景上看不见）；② 字号与同面板邻居一致（说明行 12sp、正文行 14sp），**谨慎挂浅色背景 drawable**（如 `bg_preview_cell`，深色面板下就是一块白底）。文案一律双语（`values/` + `values-zh/`）。回归守卫：`ReaderMenuSheetTranslateTest`（面板底色 vs 文字色亮度差、与 OCR模型行字号相等）
-- **译文字号只有一个来源**：`utils/MangaFontSize.kt`（`PRESET_SIZES` 档位 / 自动开关都在它）。三个入口**都必须调它**：个性化设置页「字体大小」（**最初始的位置**）、悬浮窗菜单「字体大小」、阅读器翻译面板该行。直接写 `Manga_Font_Size`/`Manga_Auto_Font_Size` 的旧写法已收敛（游戏那套是独立的 `utils/CustomFontSize.kt`，两套**不要混用**——游戏是浮层 TextView 的 sp，漫画字号参与排版计算）。服务侧 `watchedKeys` 已含这两个键，改完实时生效
+- **译文字号只有一个来源**：`utils/MangaFontSize.kt`（`PRESET_SIZES` 档位 / 自动开关都在它）。三个入口**都必须调它**：个性化设置页「字体大小」（**最初始的位置**）、悬浮窗菜单「字体大小」、阅读器翻译面板该行。开启「原文擦除」（`Manga_Erase_Enabled`）时，三处入口统一禁用手动固定档位/滑块并展示锁定自动适配提示（保留用户原有偏好，关闭擦除后自动恢复），各业务渲染调用点在启用擦除（`eraser != null` 或流式擦除态）时锁定 `autoFit = true`，以免字号溢出擦除气泡范围（`OverlayRenderer` 底层单测直传参数保持不变）。直接写 `Manga_Font_Size`/`Manga_Auto_Font_Size` 的旧写法已收敛（游戏那套是独立的 `utils/CustomFontSize.kt`，两套**不要混用**——游戏是浮层 TextView 的 sp，漫画字号参与排版计算）。服务侧 `watchedKeys` 已含这两个键，改完实时生效
 - **三种翻译模式**（`ReaderTranslationController`）：`translateMode` = 0 手动 / 1 自动 / 2 增量。**每次进阅读器默认手动**，不持久化。自动与增量**共用同一个串行队列引擎**，只有窗口大小不同（自动 = 1 页；增量 = `[当前页, 当前页+N)`，N=1-10）
 - **队列引擎**：每轮 `delay(debounceMs)`（默认 500ms，面板可调 200-2000ms）→ 重读当前页 → 重算窗口 → 取窗口内第一个 `IDLE` 页 → 串行翻译。**翻页不重启队列**（窗口自动跟上）；正在翻的那页不被打断。⚠️ **跳过 `SUCCESS` 与 `FAILED`，只翻 `IDLE`** —— 不跳失败页会让内容性失败（空白页 OCR 为空）被每轮重挑 → 无限重试
 - 队列与按钮读取 `OcrLock.isRunning` 时同步检查已结束的持有者；原生调用未退出的取消任务保持互斥并显示“正在结束”。获取锁必须登记执行 `Job` 和来源，日志输出实际页号与持有者。
@@ -89,9 +103,10 @@
 - **队列耗尽**：窗口内无可翻页 → 发 `ReaderTranslatePhase.QUEUE_DRAINED` → 顶栏显示「翻译队列已耗尽，翻页后继续」后消失；翻页经 `onCurrentPageChanged` 自动重启队列
 - **状态浮层带批次与页码**：分批时用管线传来的文案「识别中（1/2）…」「翻译中（2/2）…」（与截屏翻译对齐），后面拼 `· P%2$d`。批次判定靠 `onBatchResult` 置 `batchIndex=2`（管线回调只给 resId，不带批次）。队列页的**检测/翻译阶段照常上报**，只有成功/失败静音（否则连翻 10 页会弹 10 次"翻译完成"）
 - **管线复用**：分批走 `manga/pipeline/IncrementalBatchPipeline`（与截屏翻译同一套）；非分批走 `TranslationEngineInit.ensureReady` → `DetectionBridge.runOCR → ocrToBubbleRegions` → `TranslateUtils.translateBubbles`
-- **`ReaderTranslationController`**：翻译模式、每页翻译记录和译图缓存（~100MB）；缓存 key 包含页号、显示模式和底图签名。超分职责见下方「阅读器超分职责与所有权」
+- **`ReaderTranslationController`**：翻译模式、每页翻译记录和译图缓存（~100MB）；缓存 key 包含页号、显示模式、底图签名和具体文字／区域载荷。超分职责见下方「阅读器超分职责与所有权」
 - ⚠️ **渲染期参数变化要作废译图，但不重翻**：`refreshIfRenderParamsChanged()` 用 `OverlayConfig`（字号/自动/颜色/方向/字距/行距/对齐/合并/结果字体）的稳定指纹检测变化，复用 `invalidateRenders()` 清 `renderLru`/`webtoonLru` 并取消在途渲染；`MangaReaderActivity.onStart` 与 `refreshIfRulesChanged()` 任一为 true 就重渲染当前页（Webtoon 走 prewarm）。替换表仍由 `refreshIfRulesChanged()` 单独负责，指纹不重复包含它。
-- ⚠️ **半成品必须用独立 key `page:<i>:PARTIAL`**：首批/流式结果上屏时本页状态还是 `TRANSLATING`，而 `cachedDisplayBitmap` 对 `TRANSLATING` **只查 PARTIAL**。写成 `renderKey` 会让首批结果**根本显示不出来**（分批形同虚设）；最终结果 `renderInto` 时 `remove(partialKey)`
+- 分页原文／译文与 Webtoon 最终位图缓存用 `RenderKey` 同时绑定页码、模式／目标宽度、底图签名及原文、译文、区域载荷的精确值；`RenderPayload` 不含状态与时间戳，因此重翻在途或取消仍能显示同一载荷的旧图，新载荷不能命中旧原文。`visualBitmap`／Webtoon 在提交前再次校验载荷，迟到结果释放；`renderInto` 按传入气泡建立新载荷身份，且不能覆盖期间已经改变的页。控制器拥有缓存，已交付位图淘汰只移除引用；不修改数据库 schema。`ReaderRenderPayloadTest` 验证实际控制器的状态回退、分组更新和迟到结果。
+- ⚠️ **半成品必须用独立 PARTIAL key**：首批/流式结果上屏时本页状态还是 `TRANSLATING`，`cachedDisplayBitmap` 先查 PARTIAL，再查上一版完整载荷。半成品不能冒充完整原文／译文载荷；最终结果 `renderInto` 时 `remove(partialKey)`。
 - ⚠️ **`TRANSLATING` 会永久卡死该页**：该状态在翻译**开始时**写库，只有跑完才改 `SUCCESS`。退出阅读器/崩溃会让记录永久停在「翻译中」→ 该页既不显示译文也再也翻不了。三层治理：①进阅读器 `dao.resetTranslating()` 清残留；②取消时用 `withContext(NonCancellable)` 退回 `IDLE`（普通 catch 里写库会被取消打断而写不进）；③`runTranslate` 开翻时先 `renderLru.remove(partialKey)`
 - ⚠️ **`rows` 必须用 `update{}` 原子更新，`fail()` 要 upsert 局部变量**：`rows.value = rows.value + x` 是读-改-写，与取消清理协程并发会丢更新；`dao.upsert(rows.value.getValue(i))` 还会因并发替换 map 而抛 `NoSuchElementException`
 - **进度条四色三层**（`ReaderProgressBar`，2026-10 加了超分那一层）：

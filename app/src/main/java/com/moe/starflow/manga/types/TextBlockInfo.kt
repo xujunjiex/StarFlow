@@ -15,7 +15,10 @@ data class TextBlockInfo(
     val centerX: Float = -1f,
     val centerY: Float = -1f,
     /** Estimated text-line glyph size retained from pre-merge OCR detection geometry, when available. */
-    val fontSize: Float? = null
+    val fontSize: Float? = null,
+    /** 气泡外框（RT-DETR class 0 配对结果）；其它引擎为 null。 */
+    val balloonRect: Rect? = null,
+    val originalGeometry: OriginalTextGeometry? = null
 ) {
     /**
      * 推断文字方向（true=竖排 / false=横排）。

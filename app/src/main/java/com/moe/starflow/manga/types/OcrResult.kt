@@ -26,7 +26,9 @@ data class OcrResult(
     val scores: List<Float>,
     val elapseList: List<Float>,
     /** 识别阶段被 text_score_thresh 丢弃的选区（调试用） */
-    val recDebug: DebugRecResult? = null
+    val recDebug: DebugRecResult? = null,
+    /** Runtime member identities captured from this DET invocation before any filters. */
+    val originalGeometries: List<OriginalTextGeometry?> = emptyList()
 )
 
 /** 识别阶段调试结果：保留和被丢弃的选区（分数丢弃 + 内容丢弃） */

@@ -147,6 +147,12 @@ class Developer : Fragment() {
             }
         }
 
+        binding.bubbleBoundaryDebugSwitch.isChecked =
+            prefs.getBoolean(com.moe.starflow.manga.debug.BubbleBoundaryDebugOverlay.KEY_ENABLED, false)
+        binding.bubbleBoundaryDebugSwitch.setOnCheckedChangeListener { _, checked ->
+            prefs.setBoolean(com.moe.starflow.manga.debug.BubbleBoundaryDebugOverlay.KEY_ENABLED, checked)
+        }
+
         // 游戏翻译调试开关
         binding.gameTranslateDebugSwitch.isChecked = prefs.getBoolean("Game_Translate_Debug_View", false)
         binding.gameTranslateDebugSwitch.setOnCheckedChangeListener { _, isChecked ->

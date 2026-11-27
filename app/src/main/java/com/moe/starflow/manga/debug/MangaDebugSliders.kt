@@ -126,7 +126,7 @@ object MangaDebugSliders {
     // 公开入口
     // =======================================================================
 
-    fun createPPOcrParamSlidersView(prefs: CustomPreference, context: Context): View {
+    fun createPPOcrParamSlidersView(prefs: CustomPreference, context: Context, readerDark: Boolean? = null): View {
         val dp = context.resources.displayMetrics.density
 
         // 默认值统一从 PPOcrDefault 取（单一来源）。改默认值时只动 PPOcrParams.kt，
@@ -192,7 +192,7 @@ object MangaDebugSliders {
         ))
         val ltV5 = addLimitTypeToggle(
             context, dp, rowLimitV5,
-            current = prefs.getString("ppocr_limit_type", DEF_LIMIT_TYPE_V5)
+            current = prefs.getString("ppocr_limit_type", DEF_LIMIT_TYPE_V5),readerDark = readerDark
         ) { picked ->
             prefs.setString("ppocr_limit_type", picked)
             PPOcrV5Engine.refreshParams(context)
@@ -263,13 +263,17 @@ object MangaDebugSliders {
         })
         outerPanel.addView(row3)
 
+        readerDark?.let {
+            outerPanel.setBackgroundColor(if(it) 0xff202020.toInt() else 0xfffafafa.toInt())
+            com.moe.starflow.utils.ReaderDialogs.tintCustomView(outerPanel,it)
+        }
         return outerPanel
     }
 
     /**
      * 创建 PP-OCRv6 参数滑块视图（v6 独立参数，ppocrv6_ 前缀 prefs）
      */
-    fun createPPOcrV6ParamSlidersView(prefs: CustomPreference, context: Context): View {
+    fun createPPOcrV6ParamSlidersView(prefs: CustomPreference, context: Context, readerDark: Boolean? = null): View {
         val dp = context.resources.displayMetrics.density
 
         // 默认值统一从 PPOcrDefault 取（单一来源，与 PPOcrV6Engine.refreshParams 一致）
@@ -365,7 +369,7 @@ object MangaDebugSliders {
         ))
         val lt = addLimitTypeToggle(
             context, dp, rowLimit,
-            current = prefs.getString("ppocrv6_limit_type", DEF_LIMIT_TYPE)
+            current = prefs.getString("ppocrv6_limit_type", DEF_LIMIT_TYPE),readerDark = readerDark
         ) { picked ->
             prefs.setString("ppocrv6_limit_type", picked)
             PPOcrV6Engine.refreshParams(context)
@@ -488,6 +492,10 @@ object MangaDebugSliders {
         outerPanel.addView(row5)
 
         // 包裹 ScrollView：内容过多可滚动，避免遮挡全屏（限高屏幕的 50%）
+        readerDark?.let {
+            outerPanel.setBackgroundColor(if(it) 0xff202020.toInt() else 0xfffafafa.toInt())
+            com.moe.starflow.utils.ReaderDialogs.tintCustomView(outerPanel,it)
+        }
         return android.widget.ScrollView(context).apply {
             addView(outerPanel)
             isVerticalScrollBarEnabled = true
@@ -699,11 +707,11 @@ object MangaDebugSliders {
      * limit_type 的 min / max 双按钮组（互斥高亮）。
      * 点击时写 pref 由 [onPick] 决定；高亮由本函数自己维护。
      */
-    private class LimitTypeToggle(val minBtn: TextView, val maxBtn: TextView) {
+    private class LimitTypeToggle(val minBtn: TextView, val maxBtn: TextView, val dimColor: Int) {
         /** [current] 为选中的取值（"min" / "max"） */
         fun highlight(current: String) {
-            minBtn.setTextColor(if (current == "min") COLOR_ACCENT else COLOR_DIM)
-            maxBtn.setTextColor(if (current == "max") COLOR_ACCENT else COLOR_DIM)
+            minBtn.setTextColor(if (current == "min") COLOR_ACCENT else dimColor)
+            maxBtn.setTextColor(if (current == "max") COLOR_ACCENT else dimColor)
         }
     }
 
@@ -712,6 +720,7 @@ object MangaDebugSliders {
         dp: Float,
         row: LinearLayout,
         current: String,
+        readerDark: Boolean? = null,
         onPick: (String) -> Unit
     ): LimitTypeToggle {
         val group = LinearLayout(context).apply {
@@ -740,7 +749,12 @@ object MangaDebugSliders {
         }
         val minBtn = button("min")
         val maxBtn = button("max")
-        val toggle = LimitTypeToggle(minBtn, maxBtn)
+        val dimColor=when(readerDark) {
+            true -> com.moe.starflow.utils.ReaderDialogs.SUB_DARK
+            false -> com.moe.starflow.utils.ReaderDialogs.SUB_LIGHT
+            null -> COLOR_DIM
+        }
+        val toggle = LimitTypeToggle(minBtn, maxBtn, dimColor)
 
         minBtn.setOnClickListener {
             onPick("min")

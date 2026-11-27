@@ -69,7 +69,8 @@ object TranslationCacheUtils {
                     obj.optDouble("cx", rect.exactCenterX().toDouble()).toFloat(),
                     obj.optDouble("cy", rect.exactCenterY().toDouble()).toFloat(),
                     if (obj.has("originalText")) obj.getString("originalText") else null,
-                    if (obj.has("translatedText")) obj.getString("translatedText") else null
+                    if (obj.has("translatedText")) obj.getString("translatedText") else null,
+                    balloonRect = readBalloonRect(obj)
                 ))
             }
             result
@@ -121,6 +122,13 @@ object TranslationCacheUtils {
             obj.put("cy", b.centerY.takeIf { it >= 0f }?.toDouble() ?: b.rect.exactCenterY().toDouble())
             obj.put("originalText", b.originalText)
             obj.put("translatedText", if (includeTranslations) b.translatedText else "")
+            // 气泡外框可选字段：旧版本记录没有 bl/bt/br/bb，读取时按 null 处理
+            b.balloonRect?.let {
+                obj.put("bl", it.left)
+                obj.put("bt", it.top)
+                obj.put("br", it.right)
+                obj.put("bb", it.bottom)
+            }
             jsonArray.put(obj)
         }
         return jsonArray.toString()
@@ -147,7 +155,8 @@ object TranslationCacheUtils {
                 angle = entry.angle,
                 centerX = entry.centerX,
                 centerY = entry.centerY,
-                fromCache = true
+                fromCache = true,
+                balloonRect = entry.balloonRect
             )
         }
     }
@@ -162,5 +171,17 @@ data class BubbleJsonEntry(
     val centerX: Float = rect.exactCenterX(),
     val centerY: Float = rect.exactCenterY(),
     val originalText: String? = null,
-    val translatedText: String? = null
+    val translatedText: String? = null,
+    /** 气泡外框；旧记录没有该字段时为 null（擦除器回退到文字框外扩）。 */
+    val balloonRect: Rect? = null
 )
+
+/** 读取可选的 bl/bt/br/bb 四元组；字段缺失或非法一律返回 null。 */
+private fun readBalloonRect(obj: org.json.JSONObject): Rect? {
+    if (!obj.has("bl") || !obj.has("bt") || !obj.has("br") || !obj.has("bb")) return null
+    return try {
+        Rect(obj.getInt("bl"), obj.getInt("bt"), obj.getInt("br"), obj.getInt("bb"))
+    } catch (_: Exception) {
+        null
+    }
+}

@@ -1,0 +1,260 @@
+package com.moe.starflow.manga.render.erase
+
+import android.graphics.Color
+import android.graphics.Rect
+import com.moe.starflow.manga.types.OcrSourceGeometry
+import com.moe.starflow.manga.types.TranslatedBubble
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+
+@RunWith(RobolectricTestRunner::class)
+class BubblePopBoundaryAdapterTest {
+
+    private fun testRegion(
+        w: Int = 180,
+        h: Int = 180,
+        rect: Rect = Rect(60, 60, 120, 120)
+    ): TranslatedBubble {
+        val quad = floatArrayOf(
+            rect.left.toFloat(), rect.top.toFloat(),
+            rect.right.toFloat(), rect.top.toFloat(),
+            rect.right.toFloat(), rect.bottom.toFloat(),
+            rect.left.toFloat(), rect.bottom.toFloat()
+        )
+        val geometry = OcrSourceGeometry.fromBoxes(w, h, listOf(quad)).group(0, listOf(0))
+        return TranslatedBubble(
+            rect = rect,
+            originalText = "原文",
+            translatedText = "译文",
+            backgroundColor = Color.WHITE,
+            fontSize = 20f,
+            originalGeometry = geometry
+        )
+    }
+
+    @Test
+    fun maskCoveringText_isAccepted_andBuildsInteriorAndProtection() {
+        val w = 180
+        val h = 180
+        val mask = ByteArray(w * h)
+        for (y in 40..140) {
+            for (x in 40..140) {
+                mask[y * w + x] = 1
+            }
+        }
+        val maskPage = BubbleMaskPage(w, h, mask)
+        val page = BubblePopBoundaryAdapter.build(w, h, listOf(testRegion(w, h)), maskPage)
+        val result = page.results.single()
+
+        assertEquals(BoundaryReason.ACCEPTED, result.reason)
+        assertEquals(BoundaryConfidence.HIGH, result.confidence)
+        assertEquals(1.0f, result.metrics.textCoverage, 0.001f)
+        val interior = result.interior!!
+        val boundary = result.boundary!!
+        val roi = result.roi!!
+        // 气泡边缘 1px 处于 protection 带内，而中心点在 interior 内且不在 protection 带内
+        val edgeIdx = (40 - roi.top) * roi.width + (70 - roi.left)
+        val centerIdx = (90 - roi.top) * roi.width + (90 - roi.left)
+        assertEquals(1, interior[edgeIdx].toInt())
+        assertEquals(1, boundary[edgeIdx].toInt())
+        assertEquals(1, interior[centerIdx].toInt())
+        assertEquals(0, boundary[centerIdx].toInt())
+    }
+
+    @Test
+    fun emptyMask_isRejectedWithNoBackground() {
+        val w = 180
+        val h = 180
+        val maskPage = BubbleMaskPage(w, h, ByteArray(w * h))
+        assertFalse(maskPage.hasMask)
+        val page = BubblePopBoundaryAdapter.build(w, h, listOf(testRegion(w, h)), maskPage)
+        val result = page.results.single()
+
+        assertEquals(BoundaryReason.NO_BACKGROUND, result.reason)
+        assertEquals(BoundaryConfidence.LOW, result.confidence)
+    }
+
+    @Test
+    fun shiftedMaskWithLowTextCoverage_isRejectedWithInsufficientTextCoverage() {
+        val w = 180
+        val h = 180
+        val mask = ByteArray(w * h)
+        // 文字在 60..120，mask 仅覆盖 50..75（覆盖率 < 0.80）
+        for (y in 50..75) {
+            for (x in 50..75) {
+                mask[y * w + x] = 1
+            }
+        }
+        val maskPage = BubbleMaskPage(w, h, mask)
+        val page = BubblePopBoundaryAdapter.build(w, h, listOf(testRegion(w, h)), maskPage)
+        val result = page.results.single()
+
+        assertEquals(BoundaryReason.INSUFFICIENT_TEXT_COVERAGE, result.reason)
+        assertEquals(BoundaryConfidence.LOW, result.confidence)
+        assertTrue(result.metrics.textCoverage < BubblePopBoundaryAdapter.MIN_TEXT_COVERAGE)
+    }
+
+    @Test
+    fun crop_preservesCoordinatesAndAdaptsCroppedRegion() {
+        val fullW = 300
+        val fullH = 300
+        val fullMask = ByteArray(fullW * fullH)
+        // 在全图 (140..240, 140..240) 画一个气泡掩膜
+        for (y in 140..240) {
+            for (x in 140..240) {
+                fullMask[y * fullW + x] = 1
+            }
+        }
+        val fullPage = BubbleMaskPage(fullW, fullH, fullMask)
+        // 裁剪子区域 (100, 100) - (280, 280)，宽高 180x180，气泡在子图中位于 (40..140, 40..140)
+        val cropped = fullPage.crop(100, 100, 280, 280)
+        assertEquals(180, cropped.width)
+        assertEquals(180, cropped.height)
+        assertTrue(cropped.hasMask)
+        assertEquals(1, cropped.mask[40 * 180 + 40].toInt())
+        assertEquals(0, cropped.mask[10 * 180 + 10].toInt())
+
+        val page = BubblePopBoundaryAdapter.build(180, 180, listOf(testRegion(180, 180)), cropped)
+        val result = page.results.single()
+        assertEquals(BoundaryReason.ACCEPTED, result.reason)
+        assertEquals(1.0f, result.metrics.textCoverage, 0.001f)
+    }
+
+    @Test
+    fun neighborBubbleInSameRoi_isIsolatedFromYellowCaptionBox() {
+        val w = 260
+        val h = 220
+        val pixels = IntArray(w * h) { 0xff224466.toInt() }
+        val mask = ByteArray(w * h)
+        // 目标黄色旁白框 (20..120, 40..160)
+        val yellowBg = 0xfffde97e.toInt()
+        for (y in 40..160) {
+            for (x in 20..120) {
+                pixels[y * w + x] = yellowBg
+                mask[y * w + x] = 1
+            }
+        }
+        // 同一 ROI 内的相邻纯白对白泡 (140..240, 40..160) —— 不与黄色框连通
+        for (y in 40..160) {
+            for (x in 140..240) {
+                pixels[y * w + x] = Color.WHITE
+                mask[y * w + x] = 1
+            }
+        }
+        // 在黄色框内绘制深色文字
+        for (y in 80..120) {
+            for (x in 50..90) {
+                pixels[y * w + x] = 0xff101010.toInt()
+            }
+        }
+
+        val region = testRegion(w, h, Rect(45, 75, 95, 125))
+        val boundaryPage = BubblePopBoundaryAdapter.build(w, h, listOf(region), BubbleMaskPage(w, h, mask))
+        val boundaryResult = boundaryPage.results.single()
+        assertEquals(BoundaryReason.ACCEPTED, boundaryResult.reason)
+        val roi = boundaryResult.roi!!
+        // 邻近白泡的像素 (x=180, y=100) 不得进入本组的 interior
+        assertEquals(0, boundaryResult.interior!![(100 - roi.top) * roi.width + (180 - roi.left)].toInt())
+
+        val plan = ErasePagePlanner.planFromBoundary(
+            width = w,
+            height = h,
+            regions = listOf(region),
+            page = boundaryPage,
+            read = { r ->
+                IntArray(r.area).also { out ->
+                    for (yy in 0 until r.height) {
+                        System.arraycopy(pixels, (r.top + yy) * w + r.left, out, yy * r.width, r.width)
+                    }
+                }
+            }
+        )
+        val entry = plan.entries.single()
+        assertEquals(EraseRefusal.ACCEPTED, entry.reason)
+        assertEquals(yellowBg, entry.backgroundColor)
+        assertNotNull(ErasePagePlanner.fill(entry, EraserFactory.MODE_SOLID))
+        assertNotNull(ErasePagePlanner.fill(entry, EraserFactory.MODE_MASK))
+    }
+
+    @Test
+    fun enclosedHoleInsideMaskFromThickText_isFilledIntoInterior() {
+        val w = 180
+        val h = 180
+        val mask = ByteArray(w * h)
+        for (y in 40..140) {
+            for (x in 40..140) {
+                mask[y * w + x] = 1
+            }
+        }
+        // 模拟粗黑字中心在模型输出里留下封闭空洞
+        for (y in 80..100) {
+            for (x in 80..100) {
+                mask[y * w + x] = 0
+            }
+        }
+        val page = BubblePopBoundaryAdapter.build(w, h, listOf(testRegion(w, h)), BubbleMaskPage(w, h, mask))
+        val result = page.results.single()
+        assertEquals(BoundaryReason.ACCEPTED, result.reason)
+        val roi = result.roi!!
+        assertEquals(1, result.interior!![(90 - roi.top) * roi.width + (90 - roi.left)].toInt())
+        assertEquals(0, result.boundary!![(90 - roi.top) * roi.width + (90 - roi.left)].toInt())
+    }
+
+    @Test
+    fun cropAndBoundaryChannel_preserveModelBoundaryNearEdgeWhileIgnoringInteriorNoise() {
+        val w = 220
+        val h = 220
+        val mask = ByteArray(w * h)
+        val modelBoundary = ByteArray(w * h)
+        for (y in 60..160) {
+            for (x in 60..160) {
+                mask[y * w + x] = 1
+                // 气泡内沿 2px 处有模型 boundary 信号
+                if (x in 60..61 || x in 159..160 || y in 60..61 || y in 159..160) {
+                    modelBoundary[y * w + x] = 1
+                }
+            }
+        }
+        // 气泡正中心误报的 boundary 噪点不应进入 protection
+        modelBoundary[110 * w + 110] = 1
+        val full = BubbleMaskPage(w, h, mask, boundary = modelBoundary)
+        val cropped = full.crop(20, 20, 200, 200)
+        assertNotNull(cropped.boundary)
+        val page = BubblePopBoundaryAdapter.build(180, 180, listOf(testRegion(180, 180)), cropped)
+        val result = page.results.single()
+        assertEquals(BoundaryReason.ACCEPTED, result.reason)
+        val roi = result.roi!!
+        val edgeInnerIdx = (90 - roi.top) * roi.width + (41 - roi.left)
+        val centerIdx = (90 - roi.top) * roi.width + (90 - roi.left)
+        val boundary = result.boundary!!
+        assertEquals(1, boundary[edgeInnerIdx].toInt())
+        assertEquals(0, boundary[centerIdx].toInt())
+    }
+
+    @Test
+    fun concaveBayOverBoldTextAtBubbleEdge_isClosedAndFilledIntoInterior() {
+        val w = 220
+        val h = 200
+        val mask = ByteArray(w * h)
+        // 气泡在 (20..180, 30..160)，但在顶部中央文字区 (75..110, 30..62) 被模型啃出 35x32 非封闭凹陷缺口
+        for (y in 30..160) {
+            for (x in 20..180) {
+                if (x in 75..110 && y in 30..62) continue
+                mask[y * w + x] = 1
+            }
+        }
+        val textRect = Rect(65, 36, 120, 76) // fontSize = 40 -> closeR = 28 -> 足以闭合 35px 宽凹陷
+        val region = testRegion(w, h, textRect).copy(fontSize = 40f)
+        val page = BubblePopBoundaryAdapter.build(w, h, listOf(region), BubbleMaskPage(w, h, mask))
+        val result = page.results.single()
+        assertEquals(BoundaryReason.ACCEPTED, result.reason)
+        val roi = result.roi!!
+        // 原本顶部凹陷缺口中心 (92, 46) 必须被闭运算填实成 interior = 1
+        assertEquals(1, result.interior!![(46 - roi.top) * roi.width + (92 - roi.left)].toInt())
+    }
+}

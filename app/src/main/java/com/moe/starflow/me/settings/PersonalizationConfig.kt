@@ -43,8 +43,12 @@ import com.jaredrummler.android.colorpicker.ColorPreferenceCompat
 import com.google.android.material.tabs.TabLayout
 import com.moe.starflow.R
 import com.moe.starflow.data.TranslationCacheManager
+import com.moe.starflow.download.ModelDownloadRepository
+import com.moe.starflow.download.ModelKey
 import com.moe.starflow.manga.config.TranslationTextRules
 import com.moe.starflow.manga.config.MangaTextSpacing
+import com.moe.starflow.manga.render.erase.EraseEdgeConfig
+import com.moe.starflow.manga.render.erase.EraserFactory
 import com.moe.starflow.translate.screenshot.AccessibilityServiceManager
 import com.moe.starflow.translate.CustomLocale
 import com.moe.starflow.translate.TextTransformScripts
@@ -94,7 +98,9 @@ class PersonalizationConfig : PreferenceFragmentCompat() {
             "personalization_notifications", "personalization_other"
         )),
         MANGA(R.string.personalization_manga_tab, listOf(
-            "personalization_manga_result"
+            "personalization_manga_result",
+            "personalization_manga_erase",
+            "personalization_manga_ocr"
         ))
     }
 
@@ -192,6 +198,7 @@ class PersonalizationConfig : PreferenceFragmentCompat() {
 
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
         prefs = CustomPreference.getInstance(requireContext())
+        EraserFactory.migrateIfNeeded(prefs.getSharedPreferences())
         setPreferencesFromResource(R.xml.personalization, rootKey)
 
         ballIconGame = findPreference<PreferenceWithPreview>("Icon_Game")!!
@@ -262,6 +269,31 @@ class PersonalizationConfig : PreferenceFragmentCompat() {
         // 译文替换表（二级面板，见 TranslationReplacementFragment）：摘要显示规则条数
         findPreference<Preference>("manga_translation_replacements")?.let { updateReplacementSummary(it) }
         PpRegionSizeFilterPreferences.bind(preferenceScreen)
+
+        // 漫画原文擦除与 BubblePop 模型开关联动
+        findPreference<SwitchPreference>(EraserFactory.KEY_ERASE_ENABLED)?.setOnPreferenceChangeListener { _, _ ->
+            view?.post { syncMangaEraseState() }
+            true
+        }
+        findPreference<SwitchPreference>(EraserFactory.KEY_BUBBLE_MASK_MODEL)?.setOnPreferenceChangeListener { _, _ ->
+            view?.post { syncMangaEraseState() }
+            true
+        }
+        findPreference<Preference>(EraserFactory.KEY_BUBBLE_MASK_MODEL_DOWNLOAD)?.setOnPreferenceClickListener {
+            startActivity(
+                Intent(requireContext(), SettingPageActivity::class.java)
+                    .putExtra(SettingPageActivity.EXTRA_FRAGMENT_TYPE, SettingPageActivity.TYPE_FRAGMENT_MODEL_MANAGEMENT)
+            )
+            true
+        }
+        findPreference<Preference>(EraserFactory.KEY_ERASE_EDGE)?.let { p ->
+            updateEraseEdgeSummary(p)
+            p.setOnPreferenceClickListener {
+                showEraseEdgeDialog(p)
+                true
+            }
+        }
+        syncMangaEraseState()
 
         // UI 同步字体：切换后需重启应用生效，弹窗提示
         findPreference<SwitchPreference>("ui_apply_custom_font")?.setOnPreferenceChangeListener { _, _ ->
@@ -827,7 +859,16 @@ class PersonalizationConfig : PreferenceFragmentCompat() {
     }
 
     private fun updateMangaFontSizeSummary() {
-        findPreference<Preference>("manga_font_size")?.summary = MangaFontSize.summary(requireContext())
+        val ctx = context ?: return
+        val eraseEnabled = EraserFactory.isEraseEnabled(prefs.getSharedPreferences())
+        findPreference<Preference>("manga_font_size")?.let { pref ->
+            pref.isEnabled = !eraseEnabled
+            pref.summary = if (eraseEnabled) {
+                getString(R.string.manga_font_size_erase_locked_hint)
+            } else {
+                MangaFontSize.summary(ctx)
+            }
+        }
     }
 
     /**
@@ -850,6 +891,180 @@ class PersonalizationConfig : PreferenceFragmentCompat() {
         findPreference<Preference>("manga_translation_replacements")?.let { updateReplacementSummary(it) }
         // 「多条显示」「隐藏结果浮窗」可能在别处被改（例如恢复默认），回来时按现值再同步一次
         syncResultSettingsAvailability()
+        syncMangaEraseState()
+    }
+
+    /**
+     * 漫画「原文擦除与气泡识别」分组的可用性、勾选展示态、摘要与下载提示行统一在此同步。
+     *
+     * - 未下载时：模型开关置灰（`isEnabled = false`）、UI 展示未勾选（`isChecked = false`），
+     *   但临时关闭 `isPersistent` 以保留 `SharedPreferences` 中用户原有选择（避免模型被删后静默改回纯算法）。
+     * - 总开关关闭时：模型开关、填充方式禁用，下载提示行隐藏并禁用。
+     */
+    internal fun syncMangaEraseState() {
+        val ctx = context ?: return
+        val sp = prefs.getSharedPreferences()
+        val eraseEnabled = EraserFactory.isEraseEnabled(sp)
+        val downloaded = ModelDownloadRepository.getInstance(ctx).isFullyDownloaded(ModelKey.BUBBLE_POP)
+        val storedModelPref = EraserFactory.rawBubbleMaskModelPref(sp)
+
+        findPreference<SwitchPreference>(EraserFactory.KEY_ERASE_ENABLED)?.let { pref ->
+            if (pref.isChecked != eraseEnabled) {
+                pref.isPersistent = false
+                pref.isChecked = eraseEnabled
+                pref.isPersistent = true
+            }
+        }
+
+        findPreference<ListPreference>(EraserFactory.KEY_ERASE_MODE)?.let { pref ->
+            val fillValue = EraserFactory.fillModeFromPrefs(sp).toString()
+            if (pref.value != fillValue) {
+                pref.value = fillValue
+            }
+            if (pref.isEnabled != eraseEnabled) {
+                pref.isEnabled = eraseEnabled
+            }
+        }
+
+        findPreference<SwitchPreference>(EraserFactory.KEY_BUBBLE_MASK_MODEL)?.let { pref ->
+            val wantEnabled = eraseEnabled && downloaded
+            if (pref.isEnabled != wantEnabled) {
+                pref.isEnabled = wantEnabled
+            }
+            val wantChecked = downloaded && storedModelPref
+            if (pref.isChecked != wantChecked) {
+                pref.isPersistent = false
+                pref.isChecked = wantChecked
+                pref.isPersistent = true
+            }
+            val summaryRes = when {
+                !downloaded -> R.string.manga_bubble_mask_model_summary_undownloaded
+                wantChecked -> R.string.manga_bubble_mask_model_summary_on
+                else -> R.string.manga_bubble_mask_model_summary_off
+            }
+            val summaryText = getString(summaryRes)
+            if (pref.summary?.toString() != summaryText) {
+                pref.summary = summaryText
+            }
+        }
+
+        findPreference<Preference>(EraserFactory.KEY_BUBBLE_MASK_MODEL_DOWNLOAD)?.let { pref ->
+            val showDownloadHint = eraseEnabled && !downloaded
+            if (pref.isVisible != showDownloadHint) {
+                pref.isVisible = showDownloadHint
+            }
+            if (pref.isEnabled != showDownloadHint) {
+                pref.isEnabled = showDownloadHint
+            }
+        }
+
+        findPreference<Preference>(EraserFactory.KEY_ERASE_EDGE)?.let { pref ->
+            if (pref.isEnabled != eraseEnabled) {
+                pref.isEnabled = eraseEnabled
+            }
+            updateEraseEdgeSummary(pref)
+        }
+
+        updateMangaFontSizeSummary()
+    }
+
+    private fun formatExpandPx(expandPx: Int): String = when {
+        expandPx > 0 -> "+$expandPx px"
+        else -> "$expandPx px"
+    }
+
+    private fun updateEraseEdgeSummary(pref: Preference) {
+        val edge = EraserFactory.edgeConfigFromPrefs(prefs.getSharedPreferences())
+        pref.summary = getString(
+            R.string.manga_erase_edge_summary,
+            formatExpandPx(edge.expandPx),
+            edge.featherPx
+        )
+    }
+
+    private fun showEraseEdgeDialog(pref: Preference) {
+        val ctx = requireContext()
+        val density = ctx.resources.displayMetrics.density
+        val pad = (20 * density).toInt()
+        val edge = EraserFactory.edgeConfigFromPrefs(prefs.getSharedPreferences())
+        val container = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, (8 * density).toInt(), pad, pad)
+        }
+
+        val expandWrap = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, (8 * density).toInt(), 0, (12 * density).toInt())
+        }
+        val expandLabel = TextView(ctx).apply {
+            text = getString(R.string.manga_erase_expand_label, formatExpandPx(edge.expandPx))
+            textSize = 15f
+        }
+        val expandSeek = android.widget.SeekBar(ctx).apply {
+            max = EraseEdgeConfig.MAX_EXPAND_PX - EraseEdgeConfig.MIN_EXPAND_PX
+            progress = (edge.expandPx - EraseEdgeConfig.MIN_EXPAND_PX).coerceIn(0, max)
+            setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: android.widget.SeekBar?, p: Int, fromUser: Boolean) {
+                    val v = p + EraseEdgeConfig.MIN_EXPAND_PX
+                    expandLabel.text = getString(R.string.manga_erase_expand_label, formatExpandPx(v))
+                }
+                override fun onStartTrackingTouch(sb: android.widget.SeekBar?) = Unit
+                override fun onStopTrackingTouch(sb: android.widget.SeekBar?) = Unit
+            })
+        }
+        expandWrap.addView(expandLabel)
+        expandWrap.addView(expandSeek)
+
+        val featherWrap = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, (4 * density).toInt(), 0, (12 * density).toInt())
+        }
+        val featherLabel = TextView(ctx).apply {
+            text = getString(R.string.manga_erase_feather_label, "${edge.featherPx} px")
+            textSize = 15f
+        }
+        val featherSeek = android.widget.SeekBar(ctx).apply {
+            max = EraseEdgeConfig.MAX_FEATHER_PX - EraseEdgeConfig.MIN_FEATHER_PX
+            progress = (edge.featherPx - EraseEdgeConfig.MIN_FEATHER_PX).coerceIn(0, max)
+            setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: android.widget.SeekBar?, p: Int, fromUser: Boolean) {
+                    val v = p + EraseEdgeConfig.MIN_FEATHER_PX
+                    featherLabel.text = getString(R.string.manga_erase_feather_label, "$v px")
+                }
+                override fun onStartTrackingTouch(sb: android.widget.SeekBar?) = Unit
+                override fun onStopTrackingTouch(sb: android.widget.SeekBar?) = Unit
+            })
+        }
+        featherWrap.addView(featherLabel)
+        featherWrap.addView(featherSeek)
+
+        val hintView = TextView(ctx).apply {
+            text = getString(R.string.manga_erase_edge_dialog_hint)
+            textSize = 12f
+            alpha = 0.72f
+        }
+
+        container.addView(expandWrap)
+        container.addView(featherWrap)
+        container.addView(hintView)
+
+        val dialog = AlertDialog.Builder(ctx)
+            .setTitle(R.string.manga_erase_edge_title)
+            .setView(container)
+            .setPositiveButton(R.string.save) { _, _ ->
+                prefs.setInt(EraserFactory.KEY_ERASE_EXPAND_PX, expandSeek.progress + EraseEdgeConfig.MIN_EXPAND_PX)
+                prefs.setInt(EraserFactory.KEY_ERASE_FEATHER_PX, featherSeek.progress + EraseEdgeConfig.MIN_FEATHER_PX)
+                updateEraseEdgeSummary(pref)
+            }
+            .setNeutralButton(R.string.manga_erase_edge_reset) { _, _ ->
+                prefs.setInt(EraserFactory.KEY_ERASE_EXPAND_PX, EraseEdgeConfig.DEFAULT_EXPAND_PX)
+                prefs.setInt(EraserFactory.KEY_ERASE_FEATHER_PX, EraseEdgeConfig.DEFAULT_FEATHER_PX)
+                updateEraseEdgeSummary(pref)
+            }
+            .setNegativeButton(R.string.user_cancel, null)
+            .create()
+        dialog.show()
+        dialog.window?.setBackgroundDrawableResource(R.drawable.dialog_background)
     }
 
     /** 「同时显示最近多条翻译」是否开启。 */

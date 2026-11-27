@@ -17,8 +17,9 @@
 | **PP-OCRv6 rec small** | 多语言混合识别 | ~21MB | RapidAI/RapidOCR | **assets/ 内置** |
 | **PP-OCRv6 det medium** | 文字区域检测（高精度） | ~60MB | ModelScope | getExternalFilesDir/ppocrv6/ 需下载 |
 | **PP-OCRv6 rec medium** | 多语言混合识别（高精度） | ~74MB | ModelScope | getExternalFilesDir/ppocrv6/ 需下载 |
-| **RT-DETR-V2** | 文字/气泡检测 | ~11MB | HuggingFace | getExternalFilesDir/ 下载 |
-| **manga-ocr** | 竖排日文识别 | ~135MB | HuggingFace | getExternalFilesDir/ 下载 |
+| **RT-DETR-V2** | 文字/气泡检测 | ~11MB | HuggingFace | getExternalFilesDir/rt_detr/ 下载 |
+| **manga-ocr** | 竖排日文识别 | ~135MB | HuggingFace | getExternalFilesDir/manga_ocr_download/ 下载 |
+| **BubblePop** | 漫画气泡掩膜分割（可选，用于原文擦除） | ~1.9MB | GitHub `letmutex/bubble-pop` | getExternalFilesDir/bubblepop/ 下载 |
 | **Hy-MT2 1.8B 1.25-bit**（LlamaCpp 预制模型） | 本地翻译 | ~440MB | ModelScope（腾讯官方） | **getExternalFilesDir/models/** 需下载 + 设备端重打标 |
 | **Hy-MT2 1.8B Q4_K_M**（LlamaCpp 预制模型） | 本地翻译 | ~1.08GB | HuggingFace `tencent/Hy-MT2-1.8B-GGUF` | **getExternalFilesDir/models/** 需下载（标准量化，无需重打标） |
 | **导入的任意 GGUF**（LlamaCpp） | 本地翻译 | 用户自定 | 用户本地文件（SAF） | **getExternalFilesDir/llamacpp/** |

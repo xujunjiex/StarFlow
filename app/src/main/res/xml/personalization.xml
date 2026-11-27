@@ -246,7 +246,7 @@
         <com.jaredrummler.android.colorpicker.ColorPreferenceCompat
             android:key="manga_bg_color"
             app:iconSpaceReserved="false"
-            android:defaultValue="-1"
+            android:defaultValue="-922746881"
             app:cpv_dialogTitle="@string/manga_bg_color"
             android:title="@string/manga_bg_color"
             android:summary="@string/manga_bg_color_summary"
@@ -258,6 +258,58 @@
             android:summary="@string/incremental_render_summary"
             android:defaultValue="true"
             app:iconSpaceReserved="false" />
+
+    </PreferenceCategory>
+
+    <PreferenceCategory
+        android:key="personalization_manga_erase"
+        android:title="@string/manga_erase_category_title"
+        app:iconSpaceReserved="false">
+
+        <SwitchPreference
+            android:key="Manga_Erase_Enabled"
+            app:iconSpaceReserved="false"
+            android:defaultValue="false"
+            android:title="@string/manga_erase_enabled_title"
+            android:summary="@string/manga_erase_enabled_summary" />
+
+        <SwitchPreference
+            android:key="Manga_Bubble_Mask_Model"
+            app:iconSpaceReserved="false"
+            android:defaultValue="false"
+            android:title="@string/manga_bubble_mask_model_title"
+            android:summary="@string/manga_bubble_mask_model_summary_off" />
+
+        <Preference
+            android:key="Manga_Bubble_Mask_Model_Download"
+            app:iconSpaceReserved="false"
+            android:title="@string/manga_bubble_mask_model_download_title"
+            android:summary="@string/manga_bubble_mask_model_download_summary" />
+
+        <!-- 两档共享文字 Mask：快速填入验证底色，精细用邻近背景修补。
+             两档不自动切换；拒绝擦除时仍按用户设置的背景颜色与透明度显示译文。 -->
+        <ListPreference
+            android:key="Manga_Erase_Mode"
+            app:iconSpaceReserved="false"
+            android:defaultValue="2"
+            android:dependency="Manga_Erase_Enabled"
+            android:title="@string/manga_fill_mode_title"
+            android:summary="@string/manga_erase_mode_summary"
+            android:entries="@array/manga_erase_mode_entries"
+            android:entryValues="@array/manga_erase_mode_values" />
+
+        <Preference
+            android:key="manga_erase_edge"
+            app:iconSpaceReserved="false"
+            android:dependency="Manga_Erase_Enabled"
+            android:title="@string/manga_erase_edge_title" />
+
+    </PreferenceCategory>
+
+    <PreferenceCategory
+        android:key="personalization_manga_ocr"
+        android:title="@string/manga_ocr_category_title"
+        app:iconSpaceReserved="false">
 
         <SwitchPreference
             android:key="Manga_Keep_Text_Free"

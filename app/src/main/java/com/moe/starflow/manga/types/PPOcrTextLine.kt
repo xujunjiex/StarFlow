@@ -26,7 +26,8 @@ data class PPOcrTextLine(
     val score: Float = 1f,
     val angle: Float = 0f,
     val quadPoints: Array<android.graphics.PointF> = emptyArray(),
-    val center: android.graphics.PointF = android.graphics.PointF(0f, 0f)
+    val center: android.graphics.PointF = android.graphics.PointF(0f, 0f),
+    val originalGeometry: OriginalTextGeometry? = null
 ) {
     /** 真实长边（顶边长），用 quad 顶点计算；无 quad 时回退 AABB 宽。 */
     val realTopLen: Float

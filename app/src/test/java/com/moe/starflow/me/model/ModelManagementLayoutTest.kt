@@ -37,10 +37,11 @@ class ModelManagementLayoutTest {
         return LayoutInflater.from(themed).inflate(R.layout.fragment_model_management, null, false)
     }
 
-    /** 9 个模型行的行根 View（顺序同 ModelManagementFragment.modelRows） */
+    /** 10 个模型行的行根 View（顺序同 ModelManagementFragment.modelRows） */
     private val rowRootIds = listOf(
         R.id.rtdetr_row,
         R.id.manga_ocr_row,
+        R.id.bubblepop_row,
         R.id.v5_det_row,
         R.id.v5_rec_zh_row,
         R.id.v5_rec_en_row,
@@ -100,9 +101,9 @@ class ModelManagementLayoutTest {
     fun browserButtonsMatchTheirTemplate() {
         val root = inflate()
 
-        // 模板 A（单浏览器）：rtdetr / v5_det / v6 medium det+rec
+        // 模板 A（单浏览器）：rtdetr / bubblepop / v5_det / v6 medium det+rec
         for (id in listOf(
-            R.id.rtdetr_row, R.id.v5_det_row,
+            R.id.rtdetr_row, R.id.bubblepop_row, R.id.v5_det_row,
             R.id.ppocrv6_medium_det_row, R.id.ppocrv6_medium_rec_row
         )) {
             val row = root.findViewById<View>(id)
@@ -138,6 +139,7 @@ class ModelManagementLayoutTest {
             R.id.ppocrv6_group_title, R.id.ppocrv6_group_selected,
             R.id.ppocrv5_group_title, R.id.ppocrv5_group_selected,
             R.id.rt_manga_group_title, R.id.rt_manga_group_selected,
+            R.id.bubble_mask_group_title,
             R.id.model_storage_path
         )) {
             assertNotNull("布局缺少控件 $id", root.findViewById<View>(id))

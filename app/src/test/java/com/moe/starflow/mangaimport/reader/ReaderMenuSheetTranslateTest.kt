@@ -350,4 +350,68 @@ class ReaderMenuSheetTranslateTest {
             !text.contains("restoredTranslateMode != ReaderTranslationController.MODE_MANUAL")
         )
     }
+
+    @Test
+    fun fontSizeRowAndDialog_lockToAutoWithHintWhenEraseEnabledWithoutMutatingSavedSize() {
+        val sp = com.moe.starflow.utils.CustomPreference.getInstance(ctx).getSharedPreferences()
+        sp.edit().clear().commit()
+        com.moe.starflow.utils.MangaFontSize.setSize(ctx, 20f)
+        try {
+            sp.edit().putBoolean(com.moe.starflow.manga.render.erase.EraserFactory.KEY_ERASE_ENABLED, true).commit()
+            val s = sheet(dark = false)
+            val controller = Robolectric.buildActivity(androidx.fragment.app.FragmentActivity::class.java).create().start().resume()
+            controller.get().supportFragmentManager.beginTransaction().add(s, "font-lock-test").commitNow()
+            val view = s.requireView()
+
+            val sb = view.findViewById<android.widget.SeekBar>(R.id.sb_font_size)
+            val autoBtn = view.findViewById<TextView>(R.id.btn_font_auto)
+            val valueTv = view.findViewById<TextView>(R.id.tv_font_size_value)
+            val hintTv = view.findViewById<TextView>(R.id.tv_font_size_hint)
+
+            assertFalse("开启擦除时滑块应禁用", sb.isEnabled)
+            assertFalse("开启擦除时自动胶囊应禁用", autoBtn.isEnabled)
+            assertEquals(ctx.getString(R.string.manga_font_size_erase_locked_summary), valueTv.text.toString())
+            assertEquals(ctx.getString(R.string.manga_font_size_erase_locked_hint), hintTv.text.toString())
+
+            autoBtn.performClick()
+            assertFalse("锁定时点击不得改写已保存固定偏好", com.moe.starflow.utils.MangaFontSize.isAuto(ctx))
+            assertEquals(20f, com.moe.starflow.utils.MangaFontSize.size(ctx), 0.01f)
+
+            val themedCtx = android.view.ContextThemeWrapper(controller.get(), com.google.android.material.R.style.Theme_MaterialComponents_DayNight)
+            val dialog = com.moe.starflow.utils.MangaFontSizeDialog.create(themedCtx, dark = false)
+            dialog.show()
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            try {
+                fun findListView(root: View): android.widget.ListView? {
+                    if (root is android.widget.ListView) return root
+                    if (root is ViewGroup) {
+                        for (i in 0 until root.childCount) {
+                            findListView(root.getChildAt(i))?.let { return it }
+                        }
+                    }
+                    return null
+                }
+                fun hasText(root: View, expected: String): Boolean {
+                    if (root is TextView && root.text.toString() == expected) return true
+                    if (root is ViewGroup) {
+                        for (i in 0 until root.childCount) {
+                            if (hasText(root.getChildAt(i), expected)) return true
+                        }
+                    }
+                    return false
+                }
+                val decor = dialog.window!!.decorView
+                assertTrue(hasText(decor, ctx.getString(R.string.manga_font_size_erase_locked_hint)))
+                val list = findListView(decor)!!
+                assertTrue(list.adapter.isEnabled(0))
+                assertFalse("锁定状态下固定字号行应禁用", list.adapter.isEnabled(1))
+                list.performItemClick(null, 1, 1)
+                assertEquals(20f, com.moe.starflow.utils.MangaFontSize.size(ctx), 0.01f)
+            } finally {
+                dialog.dismiss()
+            }
+        } finally {
+            sp.edit().clear().commit()
+        }
+    }
 }

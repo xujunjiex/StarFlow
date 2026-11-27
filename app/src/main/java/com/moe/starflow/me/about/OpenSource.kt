@@ -70,6 +70,7 @@ class OpenSource : Fragment() {
             CustomCard(getText(R.string.proj_rapidocr_title), getText(R.string.proj_rapidocr_content)),
             CustomCard(getText(R.string.proj_rtdetr_title), getText(R.string.proj_rtdetr_content)),
             CustomCard(getText(R.string.proj_mangaocr_title), getText(R.string.proj_mangaocr_content)),
+            CustomCard(getText(R.string.proj_bubblepop_title), getText(R.string.proj_bubblepop_content)),
             CustomCard(getText(R.string.proj_mangaimagetran_title), getText(R.string.proj_mangaimagetran_content))
         )
 

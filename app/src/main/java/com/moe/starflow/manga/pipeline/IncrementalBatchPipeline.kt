@@ -20,6 +20,8 @@ import com.moe.starflow.manga.types.DetEngine
 import com.moe.starflow.manga.types.OcrEngine
 import com.moe.starflow.manga.types.TextBlockInfo
 import com.moe.starflow.manga.types.TextDirection
+import com.moe.starflow.manga.types.originalGeometryFrom
+import com.moe.starflow.manga.types.OcrSourceGeometry
 import com.moe.starflow.manga.types.TextRegionGroup
 import com.moe.starflow.manga.types.TranslatedBubble
 import com.moe.starflow.translate.widget.BallStateManager
@@ -67,7 +69,7 @@ class IncrementalBatchPipeline(
      * 尝试走分批路径。
      *
      * 返回 [BatchOutcome.NotApplicable] 时调用方应回退到普通单批流程
-     * （包含"气泡太少"与"中途出错"两种情况，与旧 `return false` 语义一致）。
+     * （PP 已检测的页面直接完成或抛出错误，绝不回退重复 DET）。
      */
     suspend fun run(bitmap: Bitmap): BatchOutcome = withContext(com.moe.starflow.manga.engine.OcrExecution.context { host.isCancelled() }) {
         runCancellable(bitmap)
@@ -307,9 +309,8 @@ class IncrementalBatchPipeline(
         }
 
         if (textLines.size <= INCREMENTAL_THRESHOLD) {
-            LogCollector.d(TAG, "ppOcrV5: ${textLines.size} <= $INCREMENTAL_THRESHOLD，不触发")
-            textLines.forEach { it.croppedBitmap.recycle() }
-            return BatchOutcome.NotApplicable
+            LogCollector.d(TAG, "ppOcrV5: ${textLines.size} 行复用本次 DET，单批识别")
+            return translateDetectedPp(recognizePpBatchV5(textLines, ppRecLang, bitmap))
         }
 
         val groups = MangaSpatialGrouping.groupByProximity(textLines, { it.rect }, "PP-OCRv5")
@@ -319,7 +320,7 @@ class IncrementalBatchPipeline(
         var ocrJob: Deferred<List<TextBlockInfo>>? = null
         try {
             host.onProgress(R.string.recognizing_half)
-            val firstTextBlocks = recognizePpBatchV5(firstBatch, ppRecLang)
+            val firstTextBlocks = recognizePpBatchV5(firstBatch, ppRecLang, bitmap)
             LogCollector.d(TAG, "ppOcrV5: 第一批 OCR ${firstTextBlocks.size} 个文字块")
 
             val firstBubbleRegions = if (firstTextBlocks.isEmpty()) {
@@ -327,7 +328,7 @@ class IncrementalBatchPipeline(
             } else {
                 MangaSpatialGrouping.textBlocksToBubbleRegions(firstTextBlocks, config.textDirection)
             }
-            val ocr = scope.async(Dispatchers.IO + com.moe.starflow.manga.engine.OcrExecution.context()) { recognizePpBatchV5(secondBatch, ppRecLang) }
+            val ocr = scope.async(Dispatchers.IO + com.moe.starflow.manga.engine.OcrExecution.context()) { recognizePpBatchV5(secondBatch, ppRecLang, bitmap) }
             ocrJob = ocr
             val batch = translateFirstThenSecondBatch(firstBubbleRegions, ocr)
 
@@ -364,7 +365,7 @@ class IncrementalBatchPipeline(
             cancelAndJoinQuietly(ocrJob)
             // 回收未处理的裁剪图片（firstBatch 已在 recognizePpBatchV5 内部回收，跳过）
             secondBatch.forEach { if (!it.croppedBitmap.isRecycled) it.croppedBitmap.recycle() }
-            return BatchOutcome.NotApplicable
+            throw e
         }
     }
 
@@ -385,9 +386,8 @@ class IncrementalBatchPipeline(
         }
 
         if (textLines.size <= INCREMENTAL_THRESHOLD) {
-            LogCollector.d(TAG, "ppOcrV6: ${textLines.size} <= $INCREMENTAL_THRESHOLD，不触发")
-            textLines.forEach { it.croppedBitmap.recycle() }
-            return BatchOutcome.NotApplicable
+            LogCollector.d(TAG, "ppOcrV6: ${textLines.size} 行复用本次 DET，单批识别")
+            return translateDetectedPp(recognizePpBatchV6(textLines, bitmap))
         }
 
         val groups = MangaSpatialGrouping.groupByProximity(textLines, { it.rect }, "PP-OCRv6")
@@ -397,7 +397,7 @@ class IncrementalBatchPipeline(
         var ocrJob: Deferred<List<TextBlockInfo>>? = null
         try {
             host.onProgress(R.string.recognizing_half)
-            val firstTextBlocks = recognizePpBatchV6(firstBatch)
+            val firstTextBlocks = recognizePpBatchV6(firstBatch, bitmap)
             LogCollector.d(TAG, "ppOcrV6: 第一批 OCR ${firstTextBlocks.size} 个文字块")
 
             val firstBubbleRegions = if (firstTextBlocks.isEmpty()) {
@@ -405,7 +405,7 @@ class IncrementalBatchPipeline(
             } else {
                 MangaSpatialGrouping.textBlocksToBubbleRegions(firstTextBlocks, config.textDirection)
             }
-            val ocr = scope.async(Dispatchers.IO + com.moe.starflow.manga.engine.OcrExecution.context()) { recognizePpBatchV6(secondBatch) }
+            val ocr = scope.async(Dispatchers.IO + com.moe.starflow.manga.engine.OcrExecution.context()) { recognizePpBatchV6(secondBatch, bitmap) }
             ocrJob = ocr
             val batch = translateFirstThenSecondBatch(firstBubbleRegions, ocr)
 
@@ -440,8 +440,24 @@ class IncrementalBatchPipeline(
             // 必须先 join 等第二批 OCR 真正退出，再回收它的裁剪图（见 cancelAndJoinQuietly）
             cancelAndJoinQuietly(ocrJob)
             secondBatch.forEach { if (!it.croppedBitmap.isRecycled) it.croppedBitmap.recycle() }
-            return BatchOutcome.NotApplicable
+            throw e
         }
+    }
+
+    /** DET has already run. Complete small pages without asking the host for ordinary OCR. */
+    private suspend fun translateDetectedPp(blocks: List<TextBlockInfo>): BatchOutcome {
+        if (blocks.isEmpty()) {
+            if (!config.isAutoTranslating) withContext(Dispatchers.Main) {
+                host.onToast(host.context.getString(R.string.no_text_found), true)
+            }
+            return BatchOutcome.HandledEmpty
+        }
+        val regions = MangaSpatialGrouping.textBlocksToBubbleRegions(blocks, config.textDirection)
+        withContext(Dispatchers.Main) {
+            host.onProgress(R.string.translating_do_not_tap)
+            host.onBallState(BallStateManager.State.Translating)
+        }
+        return BatchOutcome.Handled(translateWithCache(regions))
     }
 
     // ========== 单批识别（PP-OCRv5 / v6）==========
@@ -450,6 +466,7 @@ class IncrementalBatchPipeline(
     private suspend fun recognizePpBatchV5(
         batch: List<CroppedTextLine>,
         lang: PPOcrV5Engine.RecLang,
+        source: Bitmap,
     ): List<TextBlockInfo> {
         val crops = batch.map { it.croppedBitmap }
         val rects = batch.map { it.rect }
@@ -478,22 +495,28 @@ class IncrementalBatchPipeline(
             crops.forEach { if (!it.isRecycled) it.recycle() }
         }
         // TextRegionMerger 识别后合并
-        val mergedInput = PPOcrV5Engine.recResultsToTextLines(recResults, rects, angles, centers)
-        TextRegionMerger.refreshParams(host.context)
-        val allMerged = TextRegionMerger.merge(
-            mergedInput.map { it.toTextRegion() }, verticalDirection = config.textDirection
-        )
+        val mergedInput = PPOcrV5Engine.recResultsToTextLines(recResults, rects, angles, centers, batch.map { it.originalGeometry })
+        val allMerged = withContext(Dispatchers.Default) {
+            TextRegionMerger.refreshParams(host.context)
+            val bubbleMask = PPOcrPostProcessing.resolveBubbleMaskForMerge(host.context, source)
+            TextRegionMerger.merge(
+                mergedInput.map { it.toTextRegion() },
+                verticalDirection = config.textDirection,
+                source = source,
+                bubbleMask = bubbleMask
+            )
+        }
         // 合并后内容过滤
         val (mergedRegions, contentDiscarded) = PPOcrPostProcessing.filterMergedRegions(allMerged)
         LogCollector.d(
             TAG,
             "recognizePpBatchV5: ${mergedInput.size} 行 → ${allMerged.size} 合并 → 内容丢弃${contentDiscarded.size} → ${mergedRegions.size} 输出"
         )
-        return mergedRegions.map { it.toTextBlockInfo() }.filter { it.text.isNotBlank() }
+        return mergedRegions.map { it.toTextBlockInfo(batch.firstOrNull()?.originalGeometry?.source) }.filter { it.text.isNotBlank() }
     }
 
     /** 识别单批：OCR → TextRegionMerger 合并 → TextBlockInfo（原 `incrementalPPOcrV6.recognizeBatch`）。 */
-    private suspend fun recognizePpBatchV6(batch: List<CroppedTextLine>): List<TextBlockInfo> {
+    private suspend fun recognizePpBatchV6(batch: List<CroppedTextLine>,source: Bitmap): List<TextBlockInfo> {
         val crops = batch.map { it.croppedBitmap }
         val rects = batch.map { it.rect }
         val angles = batch.map { it.angle }
@@ -519,17 +542,23 @@ class IncrementalBatchPipeline(
         } finally {
             crops.forEach { if (!it.isRecycled) it.recycle() }
         }
-        val mergedInput = PPOcrV6Engine.recResultsToTextLines(recResults, rects, angles, centers)
-        TextRegionMerger.refreshParams(host.context)
-        val allMerged = TextRegionMerger.merge(
-            mergedInput.map { it.toTextRegion() }, verticalDirection = config.textDirection
-        )
+        val mergedInput = PPOcrV6Engine.recResultsToTextLines(recResults, rects, angles, centers, batch.map { it.originalGeometry })
+        val allMerged = withContext(Dispatchers.Default) {
+            TextRegionMerger.refreshParams(host.context)
+            val bubbleMask = PPOcrPostProcessing.resolveBubbleMaskForMerge(host.context, source)
+            TextRegionMerger.merge(
+                mergedInput.map { it.toTextRegion() },
+                verticalDirection = config.textDirection,
+                source = source,
+                bubbleMask = bubbleMask
+            )
+        }
         val (mergedRegions, contentDiscarded) = PPOcrPostProcessing.filterMergedRegions(allMerged)
         LogCollector.d(
             TAG,
             "recognizePpBatchV6: ${mergedInput.size} 行 → ${allMerged.size} 合并 → 内容丢弃${contentDiscarded.size} → ${mergedRegions.size} 输出"
         )
-        return mergedRegions.map { it.toTextBlockInfo() }.filter { it.text.isNotBlank() }
+        return mergedRegions.map { it.toTextBlockInfo(batch.firstOrNull()?.originalGeometry?.source) }.filter { it.text.isNotBlank() }
     }
 
     /** 本次 [run] 的文本缓存累计统计（两条路线各自持有实例，由面板相加）。 */
@@ -689,10 +718,12 @@ class IncrementalBatchPipeline(
         centerY = centerY,
         fromCache = fromCache,
         isInMemoryCache = isInMemoryCache,
+        balloonRect = balloonRect,
+        originalGeometry = originalGeometry,
     )
 
     /** TextRegionGroup → TextBlockInfo（原两条 PP 路线 `recognizeBatch` 末尾的映射，逐字保留）。 */
-    private fun TextRegionGroup.toTextBlockInfo(): TextBlockInfo = TextBlockInfo(
+    private fun TextRegionGroup.toTextBlockInfo(source: OcrSourceGeometry?): TextBlockInfo = TextBlockInfo(
         text = texts.joinToString("\n"),
         boundingBox = rect,
         cornerPoints = null,
@@ -700,6 +731,7 @@ class IncrementalBatchPipeline(
         angle = angle,
         centerX = center.x,
         centerY = center.y,
-        fontSize = fontSize
+        fontSize = fontSize,
+        originalGeometry = source?.let { originalGeometryFrom(it) }
     )
 }

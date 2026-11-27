@@ -4,6 +4,12 @@
 
 ## 结构与核心实现
 
+### 原始 OCR 几何（运行期）
+
+`types/OriginalTextGeometry.kt` 保存独立的源页四边形、全页成员 ID 和每次 OCR 的唯一帧身份。PP 完整与分批 REC 路线都从 DET 输出捕获：`DebugDetResult.sourceMembers` 只包含通过概率与 unclip 检查的检测成员，后续尺寸过滤、空识别和内容过滤成员仍保留；未达到检测门槛的调试候选只供展示，不能加入待翻译成员名册。分批合并继续使用原有几何，增强擦除单独读取真实四边形。`TextBlockInfo → BubbleRegion → TranslatedBubble` 透传运行期引用，不写入 Room/JSON；两个调试入口也复用该名册与成员 ID。缺失或退化几何不能授权增强擦除。
+
+正式渲染在启用擦除时输出 `MangaErase` 统计：跳过原因、几何数、计划通过数、实际提交数和事务拒绝原因。不记录原文、译文或文件路径；关闭擦除时不新增分析或该统计。验证擦除必须使用透明背景检查原字像素，不能把普通背景覆盖块当成成功。
+
 **核心文件：** `MangaFloatingService.kt`（主服务）、`DetectionBridge.kt`（检测桥接，engine/）、`ComicBubbleDetector.kt`（RT-DETR-V2 检测，engine/）、`PPOcrV5Engine.kt`（PP-OCRv5 det+rec，engine/）、`MangaOcrRecognizer.kt`（manga-ocr 识别，engine/）、`TextRegionMerger.kt`（识别后合并，merge/）、`OverlayRenderer.kt`（渲染，render/）
 **工具类：** `engine/GeometryUtils.kt`（凸包、点在多边形等几何算法）、`engine/OnnxUtils.kt`（ONNX 张量提取、资源拷贝）
 **调试渲染子包 `manga/debug/`：** `MangaDebugOverlays.kt`（object：4 个 render*DebugOverlay 纯渲染函数 + applyCropDimming/createInfoPanelView/createToggleButton/MaxHeightScrollView 辅助）、`MangaDebugPanelController.kt`（全屏 debug overlay 窗口骨架 + 折叠状态机，4 个引擎共用的窗口管理）、`MangaDebugSliders.kt`（object：PP-OCRv5/v6 参数滑块面板构建器，注入 `CustomPreference` + `context`，无服务引用）。
@@ -63,15 +69,27 @@
 
 **合并开关 `Manga_Text_Merge`**（个性化页，默认 true）：关闭时 `TextRegionMerger.merge` 每个 region 独立成组（表格/多栏场景），单测 `TextRegionMergerTest.mergeDisabled` 覆盖。调试合并问题时先确认此开关未关。
 
+PP 全量、REC 分批和调试合并借用当前干净源图。`SourceMergeBarrier` 仅否决几何连边：在原始 OCR 框外的横向、纵向或对角走廊采样，至少三条探针遇到强分隔线才拒绝；其他 OCR 成员遮挡的探针不参与。连通分量拆分也保留该否决，第三个成员不能跨线串组。它不推断气泡、不授权擦除、不增加推理；无源图的旧调用保留几何判定。对象与缓存只存活于本次合并，源图由请求持有，任务退出后由原所有者回收。
+
 **PP 整页尺寸过滤**：个性化的漫画翻译结果设置底部为 `Manga_PP_Size_Filter` 开关（默认关）及阈值面板，小／大容差分别存为十分位整数，默认 35（3.5）。`engine/PpRegionSizeFilter` 根据真实四边形短边的对数计算整页中位数及 MAD，尺度为 `max(1.4826×MAD, ln(2)/3.5)`，上下容差分别乘该尺度；不足 5 个有效框时跳过相对尺寸过滤。普通 `runOCR`、分批 `runDetForBoxes`、调试 `runDetForDebug` 共用同一算法，在裁剪及批次切分前应用。`DetectionBridge` 与悬浮窗 PP 调试显式传入本页配置快照；引擎参数默认 null，游戏模式、其他引擎不受影响。保留原始下标维持检测分数与读序，调试结果追加被过滤框及实际范围；不能按 OCR 批次重算阈值，也不能用合并后的大框补做此过滤。已保存的 OCR／译文不会因开关变更被删除，需要重新识别才能应用新阈值。
 
-**识别后合并（`TextRegionMerger`，V5/V6 独立路径 OCR 后调用，两阶段）：**
-- **阶段一 `canMergeRegion`（局部成对判定）**：字号比/方向/宽高比校验 → 三种对齐任一满足才连边 → 连通分量。判定参数可在调试面板滑块调（`merge_discard_gap` 粗筛 1.5×字号 / `merge_char_gap2`）
-- **对齐判定（三阈值分工，勿再改回投影重叠）**：间隔 gapTol 宽松 2×字号（管相邻，容纳行距 68-75px）、中心对齐 centerTol 宽松 2×字号（管同一句/列）、边缘对齐 edgeTol 严格 1×字号（管起始位置对齐，错位即分）。优先级：中心对齐(2D) > 边缘对齐 > Tilted，**错位绝不兜底合并**
-- **对齐轴**：横排（宽>高）多行上下堆叠 → 垂直行距小 &&（左对齐||右对齐||水平中心对齐）；竖排（高>宽）多段左右排列 → 水平列距小 &&（上边缘对齐||垂直中心对齐）。竖排无底部对齐
-- **阶段二 `splitTextRegion`（排序 + 相邻间隙跳变断点）**：按阅读顺序排序后，在**相邻行/列间隙显著跳变**处切分（间隙 > 邻居中位数×1.6 且 > 1.2×字号），并检查连续段的字号范围。**不用全对全 MST**（曾在不相邻行间连边导致交叉合并）；**不用全局 mean+std 阈值**（大间隙会被均值吞掉，日志 gaps=[67,64,129,70,71] threshold=129.3 放过 129）。**2 元素组件直接信任 canMerge**
-- 连续段同时约束整组最大／最小估计字号比不超过 2；成对连接的字号兼容性不具传递性，不能通过中间字号绕过该限制。横排行宽、竖排列高随文本长度变化，不作为字号差异直接比较。
-- **调试日志**：PP-OCRv5/v6 调试模式自动 `TextRegionMerger.enableDebugLogging(true)` → 逐对 `canMerge [i]"文本" + [j]"文本" → REJECT/ACCEPT 原因`（tag `TextRegionMerger`，`[i]` 对得上调试面板「原始识别」编号）。`enableDebugLogging` 默认关闭，只该在调试路径开启
+**PP 单次整页检测**：正常、增量、截图调试及导入阅读器均不分块补检。调试在 `runOCR` 中用请求局部 `onDetection` 回调取得同次推理的候选明细，后处理仅执行一次，再统一排序；回调数据由本帧持有，不缓存全局结果、不触发第二次检测。运行期成员名册在过滤前捕获，同一次 DET 的回调不增加推理。输入边长滑块范围为64–2048，默认1200；`max` 仅缩小超限原页，提高上限不放大低分辨率原图。阈值、原页坐标及后续识别合并规则沿用现有实现。`PpWholePageDetectionTest` 覆盖正常/调试后处理等价，桌面比较可选读取整页模型概率，不能代替设备推理性能验收。
+
+**识别后合并（`TextRegionMerger`，PP 全量、分批和调试共用）：**
+- 成对检查原始字号、方向、距离与真实四边形在共同文字轴上的对齐。横排允许左／中／右对齐，竖排允许顶／中对齐；误差不超过 `max(merge_char_gap2, 0.55×最小字号)`，列／行间隙小于最小字号的 0.6 倍。对于紧邻（行列间隙不超过 `0.35×最小字号`）且主轴高度嵌套或强双向重叠（`containment >= 0.88`，或 `IoU >= 0.65` 且 `containment >= 0.78`）的横/竖排手写气泡行，在相邻连贯与居中范围约束内放宽对齐容差；步骤一通过 `hasInterveningBox` 禁止跳过中间兼容或错位文本行直接跨行连接。倾斜仍检查角度和字号差，不能只因距离近直接合并。
+- 当开启 `BubblePop` 模型分支且存在干净源图时，合并入口（`PPOcrPostProcessing`、`IncrementalBatchPipeline`、`DetectionBridge`）通过 `resolveBubbleMaskForMerge` 获取/复用 `BubblePopMaskDetector` 缓存的整页掩膜并传入 `TextRegionMerger.merge(..., bubbleMask = ...)`：`bubbleAssisted` 采用平衡模式，要求非同向阶梯错位（允许单瓣内居中短行 `overlap >= 0.80` 或适度对齐偏移 `<= 0.90×字号` 且整段漂移不超限）；`BubbleMaskComponents.isLobeSplit` 进一步通过截面凹腰缩颈（`< 72%` 参考跨度）或对角端点落出气泡掩膜来识别连体双瓣，防止跨瓣错误合并，并继续受 `SourceMergeBarrier` 墨线否决约束。
+- 连通分量按阅读顺序检查相邻成员；整段必须始终共享一致的对齐/紧邻手写/同气泡约束，最大／最小字号比不超过 2，禁止中间成员把错位段落串联。贴近并覆盖正文列的小注音可依附该列，不参与正文起点／中心投票，仍保留原始成员、字号比与描边分隔约束。
+- 无墨线分隔的连通气泡也可以包含多段文本；未开启气泡模型或气泡连通不等于跨线跳过/跨边框拼接。源图分隔线只用于否决，不授权合并或擦除。合并关闭时继续逐成员输出。
+- `BubblePopMaskDetector` 默认使用 `OptLevel.ALL_OPT` + Arena + MemoryPattern + 4 线程建立 ORT 会话（异常时回退 `NO_OPT`），并记录分阶段耗时；开启 `Manga_Bubble_Boundary_Debug` 时，`MangaPageDebugRunner` 与 `MangaFloatingService` 改走 `runDetForDebug` + `detOnlyOcrResult` 跳过逐行 REC 推理，`BubbleBoundaryDebugOverlay.render` 采用零分配位运算混合覆盖色。
+- `TextRegionMerger.enableDebugLogging` 默认关闭；开启时用原始成员编号记录成对接受／拒绝、整组成员和输出。旧缓存保留原分组，修正分组需要用户主动重新识别，不自动追加 OCR。
+
+**擦除与段落布局：**
+- `erase-v11-enclosed-text` 复用边界分析已经验证的内部字迹孔洞，与真实四边形内字迹合并为文字 Mask，快速／精细共用；已认证同泡中的过滤小字、漏检句子和独立段落也清除，不再裁回本组保留的 REC 框。边界已接受后不再以双中置信、逐像素四向背景、粗体占比、连通块 95% 覆盖、未译框重叠、排版碰撞或对比度重复否决；这些停用规则及辅助实现保留在原位置的注释中，便于检查和按具体故障恢复。
+- 已围合字迹与一像素抗锯齿扩展受认证内部和保护带限制。粘连字迹只在原边界全部通过后恢复：真实 DET 范围内、两端均有原始内部支撑、长度不超过字号的高对比短缺口可局部恢复，水平与竖直扫描均只读原始内部，不能链式扩张。优先去净原字，接受该局部区域少量描边或线条损伤；不要求逐像素墙线同色/连续性，停用方案保留注释。恢复字迹及两像素采样邻域释放几何保护带，不扩大到这些短缺口和抗锯齿邻域之外的画面。无关退化成员不影响本段，重叠无效几何仍拒绝；排版扩框不能授权擦除。
+- `EraseEdgeConfig`（快速/精细模式共用，`Manga_Erase_Expand_Px` 范围 `-10..+16 px` 默认 `0`，`Manga_Erase_Feather_Px` 范围 `0..12 px` 默认 `4`）支持 PS 式「选区扩缩 + 仅向外羽化」：`coreMask` 先按扩缩参数膨胀（受 `protection` 与内/低对比约束）或腐蚀（极细笔画腐蚀为空时自动回退保留 `baseMask`），核心像素保持 100% 不透明填充以免原黑字边缘渗回；`featherPx > 0` 时仅从 `coreMask` 边界向外跑 BFS（受 `protection` 与颜色容差保护），按平滑衰减向原图底色渐变，并在 `PersistedEraseSnapshot` 中对带羽化的快速/精细模式统一持久化紧凑前景填充色。
+- 连通内部的布局候选先按原段落位置分配搜索范围，包含所有正文成员中心后再保留最多 8 个，防止大瓣占满小瓣候选。避让其他文字时先切分认证矩形、重新测量，再选字号；不在测量后裁切。候选自动字号至少 8px 且不少于原框字号的 85%；手动字号保持原逻辑。
+- 具有独立原始成员的同帧 OCR 段落在原文、关闭擦除及两档擦除中都不因外接框相交或物理内部连通而重新拼接。已拒绝组的过大绘制框不阻断安全组，候选生成与分配共用该规则，原文占用区域仍保留；增强路径所有自动布局以原段落框为基准，手动字号保持所需尺寸，禁止另找页面空位搬移译文。所有译文继续显示，颜色与透明度设置生效。每组事务拒绝编号写入 `MangaErase`；布局／对比度回滚和 `MangaEraseLayout` 旧分支仅保留注释，不再执行。
+- `TextRegionMergerTest`、`BubbleCompositionTest`、`EnhancedEraseRenderTest` 覆盖错位、传递漂移、注音、独立布局与安全拒绝；`TextGroupingWholePageTest` 通过可选本地整页 OCR 语料验证实际合并、两档 Mask 外不改动、认证保护带不改动、局部线损统计、原图不变与提交原因。桌面回放不替代 Android 视觉与性能验收。
 
 **翻译流程：** 截图 → 检测 → OCR → 气泡合并（按需）→ 翻译（每气泡并行）→ 覆盖渲染
 
@@ -163,7 +181,7 @@
 - **保底**：极小气泡塞不下时，**放弃用户间距再排一次**（而不是缩到看不见或溢出）
 - **CJK 避头尾（2026-11）**：`CjkLineBreak` 按 UAX #14 的 `CL/CP/OP` 子集，闭标点不落行首、开括号不落行尾。横排接入 `wrapByChar`（点串回退之后），竖排接入 `wrapVertical`；只按完整码点或整串省略号前移切点，单个单元占满预算时允许标点例外，不能拆开代理对或已受保护的点串。点串自身超出容量时仍按原规则硬切。回归：`LayoutEngineTest.horizontalCjk_*`、`verticalCjk_*`、`cjkBreakGuard_*`、`cjkPunctuationRetreat_*`。
 - **拉丁末行平衡（2026-11）**：`wrapByWord` 在末行只有一个词、上一行至少两个词时，搬一个整词到末行；重新量宽装不下就回滚，不拆音节、不引连字符。回归：`latinLastLine_movesOneWordToAvoidOrphan`。
-- **长译自动扩框（2026-11）**：自动模式、单气泡、`mergeOverlap` 关闭、译文非原文时，若译文非空白字符数 > 原文 × 1.15，**或按参考字号量出的自然宽度超过「框宽 × 可容纳行数」×1.05**，`OverlayRenderer.expandedAutoRect` 把绘制区最多放大 1.10×（以原中心为中心，夹在坐标空间内）再交给 `LayoutEngine`。短译/装得下的译文原样；`mergeOverlap` 开时跳过，**合并块仍严格等于成员矩形并集**。常量在 `OverlayRenderer.kt`，回归 `OverlayRendererTest.autoExpand_*`。
+- **长译自动扩框（2026-11）**：自动模式、单气泡、`mergeOverlap` 关闭、译文非原文时，若译文非空白字符数 > 原文 × 1.15，**或按参考字号量出的自然宽度超过「框宽 × 可容纳行数」×1.05**，`OverlayRenderer.expandedAutoRect` 把绘制区最多放大 1.10×（以原中心为中心，夹在坐标空间内）再交给 `LayoutEngine`。短译/装得下的译文原样；`mergeOverlap` 开时跳过，**合并块仍严格等于成员矩形并集**。该扩框仅属于普通覆盖路径，增强擦除自动布局统一从原段落框分配。常量在 `OverlayRenderer.kt`，回归 `OverlayRendererTest.autoExpand_*`。
 - **横排对齐（`manga_horizontal_align`，`0/1/2` = 左/中/右）—— 语义是「段落内行对齐」，不是文本块在选区里的锚点**：
   - `LayoutEngine` 先按最宽行把**文本块**在区域内水平居中，再按 `align` 摆**块内**各行：
     左 = 块左缘 / 中 = 块内居中 / 右 = 块右缘。绘制端 `VerticalTextRenderer.draw` 只按 `line.x` 落笔。
@@ -220,14 +238,51 @@
 - **白块不透明度默认 240/255（2026-11）**：原 200 会让黑色原文透出，和译文叠成「标点夹在字间」的假象
   （实机反馈：斗大的译文后面还能看到原文的「」、）。240 只透 6% 底图纹理，既盖住原文又不完全抹平网点；
   测试显式传 `Color.WHITE` 不受影响。改回 200 前先确认真机上黑底原文不会与译文叠字。
-- **重叠合并**：非自动大字号扩展后 `neededRect` 重叠的相邻气泡合并成一个白块（union-find），组间用记号分隔（竖排 `◇` / 横排 `──`），顺序按阅读流（RL 右列先、LR 左列先）；异方向/倾斜/字号不一致 fallback 独立绘制 —— ⚠️ **「字号不一致」这一条只对非自动字号模式成立**（自动模式下字号本来就要被重算，`sameFontOk = autoFit || 组内字号差 < 2f`），别按它去改合并判据。开关 `Manga_Overlap_Merge`（个性化页，**默认关**）关掉即各自绘制、允许白块相叠
+- **重叠合并**：原组框与 `neededRect` 必须同时相交（`OverlayRenderer` Phase 2，union-find，组间用竖排 `◇` / 横排 `──` 分隔），单纯字号扩框不能把两个源组并为一段。增强擦除时还须两组均通过且认证内部相交；增强路径会独立检查布局冲突，不能依赖合并开关消除叠字。顺序按阅读流（RL 右列先、LR 左列先）；异方向或倾斜仍独立绘制 —— ⚠️ **「字号不一致」这一条只对非自动字号模式成立**（自动模式下字号本来就要被重算，`sameFontOk = autoFit || 组内字号差 < 2f`），别按它去改合并判据。合并框恒为原组矩形并集，开关 `Manga_Overlap_Merge` 默认关闭。
 - ⚠️ **合并块的绘制区恒等于「成员气泡矩形（`region.rect`）的并集」，与合并后文字有多长无关** —— 硬约束。曾按**文本长度**反推块尺寸（`balancedVerticalSize(合并文本长度…)` 定宽 + `maxOf(高度, 文字块高)` 定高），而块内字号又由 `LayoutEngine.plan` 按**块尺寸**二分选号（区域越大字号上限越高）→「文本越长→块越大→字号越大」正反馈 → 真机上并出**盖住大半页、字同样巨大**的白块。断言「并块 = 成员气泡并集」是唯一可靠判据，**不要**给它加字号封顶/相交占比等启发式（试过，全无效且会误伤正常合并）
+
+### 原文擦除与边界排版
+
+- 设置拆分为三项：`Manga_Erase_Enabled`（总开关，默认 `false`）、`Manga_Erase_Mode`（填充方式：`1`=快速、`2`=精细，默认 `2`，已移除“无”选项）、`Manga_Bubble_Mask_Model`（气泡掩膜来源：`false`=纯算法、`true`=BubblePop 模型）。旧版 `Manga_Erase_Mode` 在设置页首次打开时迁移：`0` → 总开关关 + 填充 `2`；`1`/`2` → 总开关开 + 保留原填充方式。未迁移时 `EraserFactory.isEraseEnabled` 仍兼容旧 `1`/`2` 数据。
+- 正式擦除由总开关与填充方式控制，开发者开关只控制调试。`useOriginalText` 和总开关关闭均不创建擦除 Mask、不调用边界分析、不加载或推理 BubblePop 模型；OCR 合并的原图分隔检查与擦除设置无关，只在本次 OCR 合并中运行。
+- **擦除与译文显示解耦、禁止静默跨方法回退**：
+  - 擦除只影响背景/原文像素，不得决定译文是否绘制；OCR 成功且译文非空时，无论擦除成功、拒绝、模型失败或填充失败，都必须绘制译文。
+  - 模型与纯算法、快速与精细填充均为用户显式选择，禁止静默自动互换（模型失败不切纯算法、纯算法失败不切模型、快速与精细不互切）。
+  - 需要回退时只回退到默认原始 overlay（`eraser = null`，不擦除、显示译文），并写入 `LogCollector` 及每页最多一次 Toast 提示（`manga_bubble_model_unavailable` / `manga_bubble_model_failed` / `manga_bubble_model_empty`），不自动关闭模型开关。
+  - 单个气泡 mask 覆盖不足（`textCoverage < 0.30`）仅拒绝该气泡擦除，译文照常显示，不换方法。
+- **BubblePop 模型分支与翻译期预计算持久化（`PersistedEraseSnapshot`）**：
+  - `BubblePopMaskDetector`（`externalFilesDir/bubblepop/model.onnx`，`1×1024×768×1` FP16 letterbox 推理 + 按 `Bitmap` 弱引用缓存）按通道 0 阈值 `0.30` 输出气泡掩膜、通道 1 阈值 `0.50` 输出边界掩膜（`BubbleMaskPage.boundary`），经 `BubblePopBoundaryAdapter.build(...)` 连通后以字号自适应闭运算（半径 `0.75×fontSize` 夹在 `8..28`）并集补平边缘凹陷，再填实内部封闭空洞生成 `BoundaryPage`（`interior`、边缘/模型边界 `protection`、`textCoverage >= 0.30` 判据）进入 `ErasePagePlanner.planFromBoundary(...)`；写入掩膜与快速/精细填充由 `ErasePagePlanner` / `EraseTargetMapping` 执行。
+  - **识别与擦除填充均在首次翻译流水线完成时一次性计算并落盘**（`EraseSnapshotPlanner.compute(...)` → `EraseSnapshotCodec.write(...)`）：阅读器持久化为作品私有目录下的 `<pageIndex>.erase`，悬浮窗/历史缓存持久化为 `filesDir/history/erase_<historyId>.bin`。快照以 Deflate 压缩 + SHA-256 完整性校验保存当时锁定的 `eraseMode`、`bubbleModel`、每个通过气泡的 ROI、`interior`、当前档位生效掩膜（写入 `textMask`）、`layoutCandidates` 以及预计算好的填充像素 `filledTextColors`。
+  - **日常查看与渲染不再实时跑边界检测、模型推理或扩散填充，且不受后续擦除开关/填充方式变更影响**：`OverlayRenderer` 通过 `EraseRenderContext.precomputedPlan` 将预计算条目的紧凑前景切片与背景色交给 `EraseTargetMapping.commitPrecomputed` 按源/目标行流式写回（不按每个 ROI 膨胀分配整块 `IntArray`），同时消费旧版本快照并遵守去 overlay 叠加规则；`EraseSnapshotCodec.read` 复用单 `Inflater` 与 16 KB 缓冲流式解压；只有用户点击“重新翻译”时才按当前擦除配置重新运行检测与填充并覆盖快照。`TranslationCacheManager.overlayRenderFingerprint` 仅包含排版样式（字号、颜色、字距、对齐等），不再因擦除开关切换而作废已译缓存。
+
+- `ErasePagePlanner` 在干净源图上规划内部、描边保护和精细/快速写入 Mask，使用真实原始 OCR 成员及完整 DET 名册；空识别、低分、尺寸过滤成员仍用于边界字迹证明，已认证同泡孔洞不再因 REC 过滤而漏擦。仅同次调用的原生框对象绑定成员身份，不按文本或矩形猜测。冷缓存缺几何或半成品结果不授权增强擦除，但已有译文仍通过显示覆盖回退呈现，不重新 OCR、不用旧形状假造增强擦除许可。关闭擦除仍使用普通覆盖显示。
+- `boundary-v3.5-enclosed-text` 保持源分辨率分析与 600k ROI / 6m 页面预算，硬拒绝不被评分抵消。`erase-v13-aggressive-clear` 放宽闭合/模型气泡的渐变与纹理准入（`TEXTURE_OR_GRADIENT` 不再拒绝非 `unframed` 渐变泡），对实际写入保护带仅保留真实高对比气泡边框线（`STRONG_EDGE`），并在 BubblePop 分支中将贴近已知气泡内区的 OCR 选区直接补入 `effectiveInterior` 兜底（`own` 外邻域避开强边缘框线且不越过 `writeProtection`），保证已识别文字不因模型局部凹陷而残笔；排版候选仍使用原始 `interior` 与 `protection`。低等级父组的调试候选不能授权生产。M3 四边背景证明已实现，但正式 `allowUnframed` 默认关闭，等待整页 M2 安全验收。
+- **Quick/Fine 分工与零残笔清除**：`MODE_SOLID`（快速）直接将整个气泡安全内区 `solidMask`（避开同页显式未译段落）整块平涂为气泡主色；`MODE_MASK`（精细）将字号自适应激进外扩（`0.28×fontSize`，夹在 `6..18px`）后的文字选区 `fineMask`（含孔洞、越界连通墨迹、BubblePop 泡内 `5×fontSize` 范围内的遗漏粗体字/词）在安全内区无条件清空，安全背景种子 `safeBackground` 显式剔除 `isInk` 像素后由多源 BFS 初始化，再做多轮 Gauss-Seidel 调和插值与背景过渡像素 1px 羽化，在保证选区零残笔的同时保留气泡渐变与底纹。`ErasePagePlanner.writeMask` 统一按档位返回写入掩膜。`GlyphMasker.extrema` 线性滑动窗口同时用于渐变气泡的局部墨迹判定。旧 `BubbleEraser` 实现保留兼容类型，正式增强路径不调用旧形状回退。
+- `EraseTransactions` 只连接共享同帧 OCR 成员、实际精细文字写入 Mask 相交或渲染已合并的成员；物理内部、保护带或排版框相交不再绑定独立段落。事务内任一缺失、未译、失败则该事务不擦；独立段落单独提交。`OverlayRenderer` 在私有底图上先计划排版与准备补丁，再完成擦除、背景、译文三阶段；异常或取消释放未交付结果，不重铺原图覆盖已擦区。
+- **擦除与 Overlay 严格二选一（不叠加）**：擦除成功并提交的气泡一律为 `ERASED_NO_BG` 强制透明显示译文，不再按像素对比度触发 `ERASED_NEEDS_BG` 叠画半透明 `bgColor` 矩形（不做描边或反色干预）；仅擦除失败/拒绝的 `NOT_ERASED` 气泡由 `TranslationCover` 提供原始成员框并与旋转后的 `plannedRects` 组成同向 WINDING Path，按 `Manga_BG_Color` 的完整 ARGB 一次填充覆盖。全部背景先画，全部译文最后画。显示覆盖不能计为擦除成功；`MangaErase.covered` 与 `committed` 分别统计。
+- 自动排版对单个、不倾斜、未合并的认证内部选择最多八个安全内接矩形，复用 `LayoutEngine`。按原段落框测量基准字号，只有不少于基准的 85% 且至少 8px 的候选可参与分配；候选不能侵入其他源组。`BubbleLayoutAllocation` 同时分配全部绘制项，候选冲突时回退完整原段落框，禁止事后取交集把文字挤成窄条。同气泡多个组不能都占最大内部；原文框和无译文成员另作占位。布局碰撞和对比度仅影响排版／背景，不再否决已验证字迹的擦除。`TranslationCover` 仅提取原文字的显示覆盖范围，不移动译文。极端手动大字或 OCR 本身重叠时仍提交译文并报告 `coverCollisions`。分配数据只由本次渲染持有，不保存 Bitmap 或会话状态。`ConnectedBubbleReaderTest` 可选回放完整页、原始载荷与几何，在 density=1/3.25 和 1x/2x 下检查两档实际提交，不能代替真机 Canvas 验收。
+- `EraseTargetMapping` 从源坐标按实际目标尺寸映射像素中心，供 1x/2x、SR、导出和 Webtoon 采样底图共用；导出不预缩放 `TranslatedBubble`。目标补丁超过 6m 像素时安全拒绝。`ErasePlanCache` 有界且不持有 Bitmap，键含 OCR 帧、组、成员与策略；渲染指纹包含擦除档位和策略。
+- 阅读器 `ReaderEraseSession` 按精确区域载荷和源像素 SHA256 绑定几何，`ReaderEraseGeometryStore` 单独保存完整原始名册与同代次组关系，使重开/重启后的已保存页仍可擦除，不修改 Room/JSON schema。epoch 阻止取消/重识别后的迟到提交；关闭仅清内存，新 OCR、失败、取消及删除记录使相关持久证据失效。没有私有几何的旧缓存继续显示译文但不授权增强擦除，也不重新 OCR。完整最终结果才擦除，半成品只显示进度。
+- 聚焦行为验证见 `ErasePagePlannerTest`、`GlyphMaskerTest`、`EnhancedEraseRenderTest`、`ReaderEraseSessionTest`。可选 `EraseWholePageCorpusTest` 消费本地单次整页模型输出，检查生产 Mask/保护不变式；数量不代表召回，Robolectric 不代表 Android 视觉和性能通过。
+
+### 气泡边界调试（M1）
+
+- 开发者页 `Manga_Bubble_Boundary_Debug` 默认关闭；必须同时开启当前 PP-OCRv5/v6 调试。截图与导入阅读器共用调试分析；正式擦除独立由擦除档位控制。
+- `render/erase/BubbleBoundaryAnalyzer` 只读源截图 ROI，使用 `TextRegionGroup.members` 四边形；`BubbleBoundaryGeometry` 记录源页整数 ROI 和局部像素 Mask，比例恒为 1:1，不使用排版扩框、不二次旋转。
+- 内部与保护带独立；低置信只有原因和指标，不返回可用 Mask。泄漏、缺边缘支撑、多候选、成员覆盖不足、复杂底和超限为硬拒绝，不做形状回退。阈值集中在 `BoundaryPolicy`，日志带策略版本。
+- 单 ROI 上限 60 万、单页累计 600 万像素。读取像素前统一规划：以 8 倍字号外扩为上界，先取单块预算内的最大整数外扩；整页仍超限时统一压低各组 ROI 面积上限，小窗口保持不变。最小外扩为 16；最小窗口仍超限时按原组顺序硬拒绝，页预算耗尽后后续块均拒绝，不跳块或扩大 ROI 重试。
+- `debug/BoundaryDebugSession` 由服务持有，复用同帧分析切换原图、OCR 框、气泡内部、描边保护、文字 Mask 与叠加图层；后台复制、分析、合成及裁剪遮罩，主线程上屏。帧代次/图层版本拒绝迟到结果，取消后等待工作实际退出才释放私有源图；显示图由调试控制器先解除 View 引用再释放。
+- 回归仅 `BubbleBoundaryAnalyzerTest`、`BubbleBoundaryGeometryTest`、`BubbleBoundaryDebugIntegrationTest`。真实页、Canvas 效果和 Android 性能需用户实测；M1 视觉已获用户暂时确认，增强擦除和性能仍待用户实测。
+- `boundary-v3.5-enclosed-text` 优先验证现代黑白闭合区域。局部栅格化原始成员，按文字周围背景选种，排除字腔；候选优先比较文字核心中的背景支持，仅核心没有有效背景时使用外围种子，避免小气泡外侧白底造成歧义。核心按原始四边形短边的 1/8 内缩；覆盖不满 95% 时允许独立字迹证明：成员中心在内部且存在已围合真实强字迹，原始四边形外部非底色必须与实际描边前景连通并位于原保护半径内，孤立外字仍拒绝。覆盖指标记录实际值，不把空白四角改算字迹或裁剪 Mask。只派生分析栅格，不修改 OCR 坐标、`unclip`、合并输入或内部 Mask。保留白色像素通道，1px 断口只在文字支持之外修补；ROI 按上述单块及整页预算一次规划，分析比例保持 1:1，不能用搜索窗口边缘冒充气泡闭合边界。触真实源页一侧或两侧的裁边气泡可继续按真实轮廓证据判定，触三侧及以上的开放背景仍拒绝；人工 ROI 边缘仍判泄漏，不扩大 ROI 或重试。
+- 区分整组安全结果 `results` 与独立调试候选 `regions()`：跨气泡、夹入拟声词或个别成员越界时整组继续拒绝，但可显示逐成员通过的闭合区域。候选不代表擦除许可；生产计划仅使用通过整组安全验证的父结果。同一边界在整页图层只着色一次。
+- 填洞要求 OCR 支持，或位于文字附近、大小符合字号的稀疏遗漏字形；不支持大幅插图、网点或渐变。背景稳定性只采样生长出的背景，排除填入的字形及与外部洪泛相邻的描边抗锯齿；内部网点灰边仍参与稳定性校验。紧致度过低或区域相对文字过大直接拒绝，防止把人物与分镜围住的背景当气泡。无 OCR 成员的气泡仍不能由本入口发现。
+- `BubbleBoundaryDebugControls` 是截图与导入阅读器共用的单行浮动图层/单块选择器；导入阅读器让页图铺满，控制器覆盖显示而不保留底部整块面板。文字 Mask 来自同帧 `ErasePagePlanner.planFromBoundary`，只显示正式计划接受的像素，拒绝组不补造 Mask。模型明细记录实际加载的规格与来源、输入尺寸、DET/REC 次数和阶段丢弃；未标注漏检与正式渲染失败不冒充已测指标。选区使用限宽、限高的锚定滚动列表，控件移除时关闭列表，不触发重新分析。默认不画未通过项，选中后才显示分析 ROI；青框定位有独立边界的原始 OCR 成员，红框定位其余成员，部分通过组编号为橙色，不能把 OCR 框或 ROI 当气泡边界。尚未计算的指标显示横线；明细编号与图上编号均从 1 起。
 
 ### 竖排符号与 PP 识别内存
 
 - `render/VerticalGlyphRules` 只决定竖排显示字形、旋转与位置；`VerticalTextRenderer` 在字符格内绘制。原文、译文共用，横排保持原字符；已有竖排字符不重复旋转，不改 OCR 输出或持久化文本。
 - 竖排符号优先使用当前字体的竖排字形；缺字时尝试 Android 默认字体的对应竖排字形，只有没有竖排形式时才旋转原字符。逗号、顿号和句点在格内定位；字符格步距、气泡坐标及持久化文本不变。
-- OCR 返回检测几何，不是真实字号。PP-OCRv5/v6 根据单行检测框估算原文字号并随合并结果传递；RT-DETR + MangaOCR 不调用 ML Kit 补框。自动模式由 `LayoutEngine` 按最终绘制区域、显示文本及用户间距寻找能容纳全文的最大字号，不把 OCR 字号或手动字号作为上限；合并区域的最小成员字号不能限制整段排版。固定模式仍使用用户选择的字号，自动模式不扩展绘制区域（**唯一例外**是长译/面积超容量的 1.10× 扩框）。`mergeOverlap` 开或显示原文时不扩框。
+- OCR 返回检测几何，不是真实字号。PP-OCRv5/v6 根据单行检测框估算原文字号并随合并结果传递；RT-DETR + MangaOCR 不调用 ML Kit 补框。自动模式由 `LayoutEngine` 按最终绘制区域、显示文本及用户间距寻找能容纳全文的最大字号，不把 OCR 字号或手动字号作为上限；合并区域的最小成员字号不能限制整段排版。固定模式仍使用用户选择的字号，自动模式不扩展绘制区域（**唯一例外**是长译/面积超容量的 1.10× 扩框）。`mergeOverlap` 开或显示原文时不扩框；增强擦除自动布局统一以原段落框为基准。
 - PPv5/v6 识别共用 `engine/PpRecRecognizer` 与 `PpRecBatching`：按补齐后的宽度分组，按配置批量识别，结果按原索引恢复。内存保护不得增加应用自定的内存预算、文字行尺寸阈值或主动拒绝门槛；只有真实分配失败才缩小当前批量重试。用户主动启用的整页尺寸过滤属于独立识别设置，在裁剪前执行，不参与内存保护或失败重试。
 - ORT 1.19 的 `getFloatBuffer()` 会复制完整张量。识别使用预分配输出让 ORT 直接写入可复用的 direct 缓冲区，`PpRecCtcDecoder` 按偏移读取，不复制整个输出或逐张预测数组。每个 session/宽度首次用单行探测输出形状，释放探测结果后再分配输出；缓存不持有已释放的 session。
 - Java `OutOfMemoryError` 与 ORT 实际分配失败转换为 `OcrMemoryException`，记录阶段、输入/输出形状、分配字节数、堆状态及原始异常；重试成功也保留失败日志。单行仍发生真实分配失败时结束本次翻译，不让异常逃出任务；增量管线重抛，不能返回 `NotApplicable` 后回退重跑。先结束并行 OCR，再回收裁剪图；普通 `runOCR` 同样在识别的 `finally` 回收自有裁剪图。
@@ -281,7 +336,7 @@ PP-OCRv5 检测框可能倾斜（QuadBox 4 顶点非正交），全链路处理�
 - **角度检测**：`atan2(topDy, topDx)` 计算顶部边与水平线夹角，±3° 内视为正交（angle=0）
 - **方向判断**：用 QuadBox 真实边长（左高 vs 顶宽×1.5），不用 AABB（倾斜时 AABB 会误判）
 - **fontSize**：用真实边长（横排=leftLen，竖排=topLen），不用 AABB 短边（倾斜时 AABB 会放大）
-- **合并**：`TextRegionMerger.canMergeRegion` 两分支——**AA 分支**（正交框）中心对齐(2D) + 边缘对齐（三阈值分工）；**Tilted 分支**（倾斜框）角度差 < 15°、字号差 < 0.25、AABB 距离 < 1.5×字号（曾 3× 太宽误合远距倾斜气泡）
+- **合并**：正交与倾斜成员都在共同文字轴上检查行列对齐、相邻间隙和整段一致性；倾斜成员另外限制角度差不超过 15°、字号差比不超过 0.25，不能仅凭距离合并错位段落。
 - **渲染**：`canvas.rotate(angle, centerX, centerY)` 旋转背景+文字，正常 overlay 和调试 overlay 均支持
 - **增量路径**：`recResultsToTextLines` 只有 AABB（裁剪后），无角度信息，沿用 AABB 启发式
 

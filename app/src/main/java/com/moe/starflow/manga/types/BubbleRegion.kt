@@ -17,7 +17,10 @@ data class BubbleRegion(
     val direction: TextDirection = TextDirection.VERTICAL_RL,
     val angle: Float = 0f,
     val centerX: Float = -1f,
-    val centerY: Float = -1f
+    val centerY: Float = -1f,
+    /** 检测器给出的气泡外框（class 0）；没有时为 null，擦除器回退到文字框外扩。 */
+    val balloonRect: Rect? = null,
+    val originalGeometry: OriginalTextGeometry? = null
 )
 
 /**
@@ -26,6 +29,6 @@ data class BubbleRegion(
  */
 data class DetectedBubble(
     val rect: Rect,
-    val classId: Int,    // 1=text_bubble, 2=text_free (0 已过滤)
+    val classId: Int,    // 0=bubble(气泡框), 1=text_bubble, 2=text_free
     val confidence: Float
 )

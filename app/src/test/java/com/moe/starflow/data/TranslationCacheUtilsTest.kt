@@ -83,6 +83,27 @@ class TranslationCacheUtilsTest {
     }
 
     @Test
+    fun balloonRect_roundTrips_andLegacyRecordsReadAsNull() {
+        val bubble = TranslatedBubble(
+            rect = Rect(10, 20, 110, 220),
+            originalText = "原文",
+            translatedText = "译文",
+            backgroundColor = 0,
+            balloonRect = Rect(4, 8, 116, 232)
+        )
+        val json = TranslationCacheUtils.serializeBubbleRects(listOf(bubble))
+        val restored = TranslationCacheUtils.rebuildBubblesFromCache(emptyList(), emptyList(), json, 16f, 0)
+        assertEquals(Rect(4, 8, 116, 232), restored.single().balloonRect)
+
+        // 旧记录没有 bl/bt/br/bb：按 null 读，不抛错
+        val legacy = """[{"l":10,"t":20,"r":110,"b":220,"fs":16.0,"dir":"VERTICAL_RL",""" +
+            """"angle":0.0,"cx":60.0,"cy":120.0,"originalText":"a","translatedText":"b"}]"""
+        val old = TranslationCacheUtils.rebuildBubblesFromCache(emptyList(), emptyList(), legacy, 16f, 0)
+        assertEquals(1, old.size)
+        assertEquals(null, old.single().balloonRect)
+    }
+
+    @Test
     fun cacheRoundTrip_keepsAllParagraphsAndBodyNumbersInOneRegion() {
         val source = "original first\noriginal second"
         val translation = "[1] 第一段\n\n[1] 第二段\n第三段含引用 [2] 和 emoji 😀"

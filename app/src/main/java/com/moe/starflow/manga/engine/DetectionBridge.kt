@@ -349,20 +349,6 @@ object DetectionBridge {
     }
 
     /**
-     * 计算 containment：inner 有多少比例被 outer 包含。
-     * 返回值 1.0 表示 inner 完全在 outer 内部。
-     */
-    private fun calcContainment(outer: Rect, inner: Rect): Float {
-        val interLeft = maxOf(outer.left, inner.left)
-        val interTop = maxOf(outer.top, inner.top)
-        val interRight = minOf(outer.right, inner.right)
-        val interBottom = minOf(outer.bottom, inner.bottom)
-        val interArea = maxOf(0, interRight - interLeft) * maxOf(0, interBottom - interTop).toFloat()
-        val innerArea = (inner.right - inner.left) * (inner.bottom - inner.top).toFloat()
-        return if (innerArea > 0) interArea / innerArea else 0f
-    }
-
-    /**
      * 判断是否是纯符号模式（如 ". . . " 或 "· · ·"）
      */
     private fun isDotOnlyPattern(text: String): Boolean {
@@ -429,6 +415,8 @@ object DetectionBridge {
             // - text_free(蓝色, classId=2): keepTextFree 时保留，否则丢弃
             // - bubble(红色, classId=0): 压缩15%后保留（减轻OCR压力）
             val greenBubbles = allBubbles.filter { it.classId == 1 || (keepTextFree && it.classId == 2) }
+            // 气泡外框（未压缩）：擦除要用完整轮廓，压缩版只用于 OCR 裁剪
+            val balloonRects = allBubbles.filter { it.classId == 0 }.map { it.rect }
             val redBubbles = allBubbles.filter { it.classId == 0 }.map { bubble ->
                 // 压缩15%，去除气泡外框多余的边距
                 val cx = (bubble.rect.left + bubble.rect.right) / 2
@@ -447,7 +435,7 @@ object DetectionBridge {
             val dedupedBubbles = greenBubbles.toMutableList()
             for (red in redBubbles) {
                 // 红色完全包裹绿色时丢弃红色（绿色面积90%以上在红色内部）
-                val fullyContained = greenBubbles.any { green -> calcContainment(red.rect, green.rect) > 0.9f }
+                val fullyContained = greenBubbles.any { green -> BalloonMatcher.containment(red.rect, green.rect) > 0.9f }
                 if (!fullyContained) {
                     dedupedBubbles.add(red)
                 }
@@ -483,7 +471,8 @@ object DetectionBridge {
                         text = text,
                         boundingBox = rect,
                         cornerPoints = null,
-                        isVertical = isVertical
+                        isVertical = isVertical,
+                        balloonRect = BalloonMatcher.match(rect, balloonRects)
                     ))
                     LogCollector.d(TAG, "RT-DETR-V2(MangaOcr) [$i]: rect=$rect, class=${sortedBubbles[i].classId}, text='$text', isVertical=$isVertical(设置=$resolvedRt)")
                 }
@@ -532,6 +521,8 @@ object DetectionBridge {
         // - text_free(classId=2): keepTextFree 时保留，否则丢弃
         // - bubble(classId=0): 压缩 15% 后保留
         val greenBubbles = allBubbles.filter { it.classId == 1 || (keepTextFree && it.classId == 2) }
+        // 气泡外框（未压缩）：擦除要用完整轮廓，压缩版只用于 OCR 裁剪
+        val balloonRects = allBubbles.filter { it.classId == 0 }.map { it.rect }
         val redBubbles = allBubbles.filter { it.classId == 0 }.map { bubble ->
             val cx = (bubble.rect.left + bubble.rect.right) / 2
             val cy = (bubble.rect.top + bubble.rect.bottom) / 2
@@ -548,7 +539,7 @@ object DetectionBridge {
         // Step 3: 去重
         val dedupedBubbles = greenBubbles.toMutableList()
         for (red in redBubbles) {
-            val fullyContained = greenBubbles.any { green -> calcContainment(red.rect, green.rect) > 0.9f }
+            val fullyContained = greenBubbles.any { green -> BalloonMatcher.containment(red.rect, green.rect) > 0.9f }
             if (!fullyContained) {
                 dedupedBubbles.add(red)
             }
@@ -578,7 +569,8 @@ object DetectionBridge {
                         croppedBitmap = crop,
                         rect = bubble.rect,
                         classId = bubble.classId,
-                        confidence = bubble.confidence
+                        confidence = bubble.confidence,
+                        balloonRect = BalloonMatcher.match(bubble.rect, balloonRects)
                     ))
                 } catch (e: Throwable) {
                     if (!crop.isRecycled) crop.recycle()
@@ -627,7 +619,8 @@ object DetectionBridge {
                         text = text,
                         boundingBox = bubble.rect,
                         cornerPoints = null,
-                        isVertical = isVertical
+                        isVertical = isVertical,
+                        balloonRect = bubble.balloonRect
                     ))
                     LogCollector.d(TAG, "recognizeCroppedBubbles(MangaOcr) [$i]: rect=${bubble.rect}, text='$text', isVertical=$isVertical(设置=$rtDirection)")
                 }
@@ -674,7 +667,8 @@ object DetectionBridge {
                         text = trimmed,
                         boundingBox = bubble.rect,
                         cornerPoints = null,
-                        isVertical = isVertical
+                        isVertical = isVertical,
+                        balloonRect = bubble.balloonRect
                     )))
                     LogCollector.d(TAG, "recognizeCroppedBubblesStreaming(MangaOcr) [$i]: rect=${bubble.rect}, text='$trimmed', isVertical=$isVertical(设置=$rtDirection)")
                 }
@@ -724,7 +718,7 @@ object DetectionBridge {
         }
         val finalRegions = greenBubbles.map { it.rect }.toMutableList()
         for (red in redBubbles) {
-            val fullyContained = greenBubbles.any { green -> calcContainment(red.rect, green.rect) > 0.9f }
+            val fullyContained = greenBubbles.any { green -> BalloonMatcher.containment(red.rect, green.rect) > 0.9f }
             if (!fullyContained) {
                 finalRegions.add(red.rect)
             }
@@ -841,7 +835,9 @@ object DetectionBridge {
                 direction = direction,
                 angle = block.angle,
                 centerX = block.centerX,
-                centerY = block.centerY
+                centerY = block.centerY,
+                balloonRect = block.balloonRect,
+                originalGeometry = block.originalGeometry
             )
         }
     }
@@ -864,7 +860,8 @@ object DetectionBridge {
             LogCollector.d(TAG, "detectAndCropPPOcrV5Lines: 开始检测")
 
             // det 检测全部文字行框
-            val boxes = PPOcrV5Engine.runDetForBoxes(context, bitmap, PpRegionSizeFilter.read(context))
+            var roster=emptyList<FloatArray>()
+            val boxes = PPOcrV5Engine.runDetForBoxes(context, bitmap, PpRegionSizeFilter.read(context)) { roster=it }
             if (boxes.isEmpty()) {
                 LogCollector.d(TAG, "detectAndCropPPOcrV5Lines: 未检测到文字区域")
                 return@withContext emptyList()
@@ -872,9 +869,10 @@ object DetectionBridge {
             LogCollector.d(TAG, "detectAndCropPPOcrV5Lines: 检测到 ${boxes.size} 个文字行")
 
             // 逐行裁剪（透视校正）
+            val captured = captureOriginalGeometry(bitmap.width,bitmap.height,roster,boxes)
             val result = mutableListOf<CroppedTextLine>()
             try {
-                for (box in boxes) {
+                for ((sourceId, box) in boxes.withIndex()) {
                     var xMin = Float.MAX_VALUE; var yMin = Float.MAX_VALUE
                     var xMax = Float.MIN_VALUE; var yMax = Float.MIN_VALUE
                     for (k in box.indices step 2) {
@@ -901,7 +899,8 @@ object DetectionBridge {
 
                     val pts = PPOcrV5Engine.boxToQuadPointsPublic(box)
                     val crop = PPOcrDetGeometry.getRotateCropImage(bitmap, pts)
-                    result.add(CroppedTextLine(crop, rect, angle, rect.exactCenterX(), rect.exactCenterY()))
+                    result.add(CroppedTextLine(crop, rect, angle, rect.exactCenterX(), rect.exactCenterY(),
+                        captured[sourceId]))
                 }
 
                 // 按漫画阅读顺序排序（横排上→下恒左→右；竖排列序随设置）
@@ -939,7 +938,8 @@ object DetectionBridge {
             LogCollector.d(TAG, "detectAndCropPPOcrV6Lines: 开始检测")
 
             // det 检测全部文字行框
-            val boxes = PPOcrV6Engine.runDetForBoxes(context, bitmap, PpRegionSizeFilter.read(context))
+            var roster=emptyList<FloatArray>()
+            val boxes = PPOcrV6Engine.runDetForBoxes(context, bitmap, PpRegionSizeFilter.read(context)) { roster=it }
             if (boxes.isEmpty()) {
                 LogCollector.d(TAG, "detectAndCropPPOcrV6Lines: 未检测到文字区域")
                 return@withContext emptyList()
@@ -947,9 +947,10 @@ object DetectionBridge {
             LogCollector.d(TAG, "detectAndCropPPOcrV6Lines: 检测到 ${boxes.size} 个文字行")
 
             // 逐行裁剪（透视校正）
+            val captured = captureOriginalGeometry(bitmap.width,bitmap.height,roster,boxes)
             val result = mutableListOf<CroppedTextLine>()
             try {
-                for (box in boxes) {
+                for ((sourceId, box) in boxes.withIndex()) {
                     var xMin = Float.MAX_VALUE; var yMin = Float.MAX_VALUE
                     var xMax = Float.MIN_VALUE; var yMax = Float.MIN_VALUE
                     for (k in box.indices step 2) {
@@ -976,7 +977,8 @@ object DetectionBridge {
 
                     val pts = PPOcrV6Engine.boxToQuadPointsPublic(box)
                     val crop = PPOcrDetGeometry.getRotateCropImage(bitmap, pts)
-                    result.add(CroppedTextLine(crop, rect, angle, rect.exactCenterX(), rect.exactCenterY()))
+                    result.add(CroppedTextLine(crop, rect, angle, rect.exactCenterX(), rect.exactCenterY(),
+                        captured[sourceId]))
                 }
 
                 // 按漫画阅读顺序排序（横排上→下恒左→右；竖排列序随设置）
@@ -1019,6 +1021,7 @@ object DetectionBridge {
             }
 
             // 转换为 TextLine（识别后的文字行）
+            val sourceGeometry = result.originalGeometries.firstOrNull { it!=null }?.source
             val textLines = result.texts.indices.mapNotNull { i ->
                 val text = result.texts[i]
                 if (text.isBlank() || result.scores[i] < 0.5f) return@mapNotNull null
@@ -1069,17 +1072,33 @@ object DetectionBridge {
                 PPOcrTextLine(
                     rect = rect, text = text, fontSize = fontSize,
                     isVertical = isVertical, score = result.scores[i],
-                    angle = angle, quadPoints = quadPoints, center = center
+                    angle = angle, quadPoints = quadPoints, center = center,
+                    originalGeometry = result.originalGeometries.getOrNull(i)
                 )
             }
 
             // 识别后合并（对齐参考项目 merge_bboxes_text_region）
-            TextRegionMerger.refreshParams(context)
             // 竖排书写流向遵循用户配置（Manga_Text_Direction）；解析统一走 VerticalFlow
             val textDirection = VerticalFlow
                 .fromPref(com.moe.starflow.utils.CustomPreference.getInstance(context).getString("Manga_Text_Direction", "0"))
                 .toTextDirection()
-            val allMerged = TextRegionMerger.merge(textLines.map { TextRegion(quad = QuadBox(it.quadPoints), text = it.text, score = it.score) }, verticalDirection = textDirection)
+            val allMerged = withContext(Dispatchers.Default) {
+                TextRegionMerger.refreshParams(context)
+                val bubbleMask = PPOcrPostProcessing.resolveBubbleMaskForMerge(context, bitmap)
+                TextRegionMerger.merge(
+                    textLines.map {
+                        TextRegion(
+                            quad = QuadBox(it.quadPoints),
+                            text = it.text,
+                            score = it.score,
+                            sourceMemberId = it.originalGeometry?.memberIds?.singleOrNull()
+                        )
+                    },
+                    verticalDirection = textDirection,
+                    source = bitmap,
+                    bubbleMask = bubbleMask
+                )
+            }
             // 合并后内容过滤：丢弃空白、单字符、纯符号、短数字
             val mergedRegions = allMerged.filter { region ->
                 val text = region.texts.joinToString("").trim()
@@ -1101,7 +1120,8 @@ object DetectionBridge {
                     angle = region.angle,
                     centerX = region.center.x,
                     centerY = region.center.y,
-                    fontSize = region.fontSize
+                    fontSize = region.fontSize,
+                    originalGeometry = sourceGeometry?.let { region.originalGeometryFrom(it) }
                 )
             }
 
@@ -1142,6 +1162,7 @@ object DetectionBridge {
             }
 
             // 转换为 TextLine（识别后的文字行）
+            val sourceGeometry = result.originalGeometries.firstOrNull { it!=null }?.source
             val textLines = result.texts.indices.mapNotNull { i ->
                 val text = result.texts[i]
                 if (text.isBlank() || result.scores[i] < 0.5f) return@mapNotNull null
@@ -1192,17 +1213,33 @@ object DetectionBridge {
                 PPOcrTextLine(
                     rect = rect, text = text, fontSize = fontSize,
                     isVertical = isVertical, score = result.scores[i],
-                    angle = angle, quadPoints = quadPoints, center = center
+                    angle = angle, quadPoints = quadPoints, center = center,
+                    originalGeometry = result.originalGeometries.getOrNull(i)
                 )
             }
 
             // 识别后合并（对齐参考项目 merge_bboxes_text_region）
-            TextRegionMerger.refreshParams(context)
             // 竖排书写流向遵循用户配置（Manga_Text_Direction）；解析统一走 VerticalFlow
             val textDirection = VerticalFlow
                 .fromPref(com.moe.starflow.utils.CustomPreference.getInstance(context).getString("Manga_Text_Direction", "0"))
                 .toTextDirection()
-            val allMerged = TextRegionMerger.merge(textLines.map { TextRegion(quad = QuadBox(it.quadPoints), text = it.text, score = it.score) }, verticalDirection = textDirection)
+            val allMerged = withContext(Dispatchers.Default) {
+                TextRegionMerger.refreshParams(context)
+                val bubbleMask = PPOcrPostProcessing.resolveBubbleMaskForMerge(context, bitmap)
+                TextRegionMerger.merge(
+                    textLines.map {
+                        TextRegion(
+                            quad = QuadBox(it.quadPoints),
+                            text = it.text,
+                            score = it.score,
+                            sourceMemberId = it.originalGeometry?.memberIds?.singleOrNull()
+                        )
+                    },
+                    verticalDirection = textDirection,
+                    source = bitmap,
+                    bubbleMask = bubbleMask
+                )
+            }
             // 合并后内容过滤：丢弃空白、单字符、纯符号、短数字
             val mergedRegions = allMerged.filter { region ->
                 val text = region.texts.joinToString("").trim()
@@ -1224,7 +1261,8 @@ object DetectionBridge {
                     angle = region.angle,
                     centerX = region.center.x,
                     centerY = region.center.y,
-                    fontSize = region.fontSize
+                    fontSize = region.fontSize,
+                    originalGeometry = sourceGeometry?.let { region.originalGeometryFrom(it) }
                 )
             }
 

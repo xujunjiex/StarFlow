@@ -17,6 +17,21 @@ import android.content.Context
 object PPOcrPostProcessing {
 
     /**
+     * 开启 BubblePop 模型且存在源图时，获取/复用整页气泡掩膜用于合并辅助。
+     */
+    fun resolveBubbleMaskForMerge(
+        context: Context,
+        source: android.graphics.Bitmap?
+    ): com.moe.starflow.manga.render.erase.BubbleMaskPage? {
+        if (source == null || source.isRecycled) return null
+        val prefs = androidx.preference.PreferenceManager.getDefaultSharedPreferences(context)
+        if (!com.moe.starflow.manga.render.erase.EraserFactory.isBubbleMaskModelEnabled(prefs)) {
+            return null
+        }
+        return (BubblePopMaskDetector.detect(context, source) as? BubblePopDetectResult.Success)?.page
+    }
+
+    /**
      * 运行 TextRegionMerger 合并 PP-OCR 识别结果。
      * @param isV6 true=PP-OCRv6 结果转换，false=PP-OCRv5
      * @param textDirection 竖排方向（渲染实时覆盖）
@@ -27,12 +42,19 @@ object PPOcrPostProcessing {
         bitmapWidth: Int,
         bitmapHeight: Int,
         isV6: Boolean = false,
-        textDirection: TextDirection
+        textDirection: TextDirection,
+        source: android.graphics.Bitmap? = null
     ): List<TextRegionGroup> {
         val textLines = if (isV6) PPOcrV6Engine.ocrResultToTextLines(ocrResult, bitmapWidth, bitmapHeight)
         else PPOcrV5Engine.ocrResultToTextLines(ocrResult, bitmapWidth, bitmapHeight)
         TextRegionMerger.refreshParams(context)
-        return TextRegionMerger.merge(textLines.map { it.toTextRegion() }, verticalDirection = textDirection)
+        val bubbleMask = resolveBubbleMaskForMerge(context, source)
+        return TextRegionMerger.merge(
+            textLines.map { it.toTextRegion() },
+            verticalDirection = textDirection,
+            source = source,
+            bubbleMask = bubbleMask
+        )
     }
 
     /**
@@ -69,6 +91,7 @@ fun PPOcrTextLine.toTextRegion(): TextRegion {
     return TextRegion(
         quad = QuadBox(quadPoints),
         text = text,
-        score = score
+        score = score,
+        sourceMemberId = originalGeometry?.memberIds?.singleOrNull()
     )
 }
