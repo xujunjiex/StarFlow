@@ -154,13 +154,7 @@
 
         <Preference
             app:key="manage_zh_script_table"
-            app:title="@string/cc_pack_name"
-            app:iconSpaceReserved="false" />
-
-        <Preference
-            app:key="ui_zh_script_table_info"
-            app:title="@string/cc_group_summary"
-            android:selectable="false"
+            app:title="@string/cc_manage_table"
             app:iconSpaceReserved="false" />
 
     </PreferenceCategory>

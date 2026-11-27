@@ -2150,6 +2150,11 @@
     <!-- 简繁转换表（离线替换表，下载后启用；见 translate/cc/） -->
     <string name="cc_pack_name">Simplified–Traditional table</string>
     <string name="cc_group_title">Simplified ⇄ Traditional table (offline)</string>
+    <string name="cc_manage_table">Manage Simplified–Traditional table</string>
+    <string name="cc_meta_info">OpenCC dictionaries · 8 files · about %1$s</string>
+    <string name="cc_badge_ready">Ready</string>
+    <string name="cc_source_link">Source</string>
+    <string name="cc_info_title">About</string>
     <string name="cc_group_summary">OpenCC dictionaries · 8 files · about 1.2 MB. Converting between Simplified and Traditional Chinese does not call any translation model. Hong Kong gets character forms only (no official wording pack).</string>
     <string name="cc_switch_title">Use the table for Simplified ⇄ Traditional</string>
     <string name="cc_switch_summary">On: these pairs never touch a translation model (no network, no model memory). Off: the selected translation engine is used.</string>

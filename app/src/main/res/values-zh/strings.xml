@@ -2147,6 +2147,11 @@
     <!-- 简繁转换表（离线替换表，下载后启用；见 translate/cc/） -->
     <string name="cc_pack_name">简繁转换表</string>
     <string name="cc_group_title">简繁转换表（离线）</string>
+    <string name="cc_manage_table">管理简繁转换表</string>
+    <string name="cc_meta_info">OpenCC 词典 · 8 个文件 · 约 %1$s</string>
+    <string name="cc_badge_ready">已就绪</string>
+    <string name="cc_source_link">词典来源</string>
+    <string name="cc_info_title">使用说明</string>
     <string name="cc_group_summary">OpenCC 词典 · 8 个文件 · 约 1.2 MB。简体⇄繁体互转时不调用翻译模型。香港只有字形转换（无官方用词包）。</string>
     <string name="cc_switch_title">简繁互转使用替换表</string>
     <string name="cc_switch_summary">开启后：这一对语言不再调用任何翻译模型（不联网、不占模型内存）。关闭后：使用当前选择的翻译引擎。</string>

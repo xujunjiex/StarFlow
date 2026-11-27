@@ -34,7 +34,6 @@ import androidx.preference.SwitchPreferenceCompat
 import com.moe.starflow.R
 import com.moe.starflow.download.DownloadState
 import com.moe.starflow.download.ModelDownloadRepository
-import com.moe.starflow.download.ModelDownloadService
 import com.moe.starflow.download.ModelKey
 import com.moe.starflow.translate.cc.CcPack
 import com.moe.starflow.translate.cc.ChineseScriptConverter
@@ -247,38 +246,33 @@ class APIConfig : PreferenceFragmentCompat() {
         }
         twWording?.isChecked = shared.getBoolean(CcPack.KEY_TW_WORDING, true)
 
+        val origTitle = manage.title?.toString()
+        if (!origTitle.isNullOrEmpty()) {
+            manage.title = android.text.SpannableString(origTitle).apply {
+                setSpan(
+                    android.text.style.ForegroundColorSpan(
+                        androidx.core.content.ContextCompat.getColor(requireContext(), R.color.text_tertiary)
+                    ),
+                    0,
+                    origTitle.length,
+                    android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+                )
+                setSpan(
+                    android.text.style.RelativeSizeSpan(0.85f),
+                    0,
+                    origTitle.length,
+                    android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+                )
+            }
+        }
         manage.summary = ccStateText(repo.getState(CC_KEY))
         manage.setOnPreferenceClickListener {
-            onChineseScriptTableAction(repo)
+            val intent = Intent(requireContext(), ManageActivity::class.java).apply {
+                putExtra(ManageActivity.EXTRA_FRAGMENT_TYPE, ManageActivity.TYPE_FRAGMENT_MANAGE_CC_TABLE)
+            }
+            startActivity(intent)
             true
         }
-    }
-
-    private fun onChineseScriptTableAction(repo: ModelDownloadRepository) {
-        val ctx = requireContext()
-        when (repo.getState(CC_KEY)) {
-            is DownloadState.Done -> confirmDeleteChineseScriptTable(repo)
-            is DownloadState.Running -> ModelDownloadService.pauseDownload(ctx, CC_KEY)
-            is DownloadState.Paused, is DownloadState.Partial ->
-                ModelDownloadService.startDownload(ctx, CC_KEY, isResume = true)
-            else -> ModelDownloadService.startDownload(ctx, CC_KEY, isResume = false)
-        }
-    }
-
-    private fun confirmDeleteChineseScriptTable(repo: ModelDownloadRepository) {
-        AlertDialog.Builder(requireContext())
-            .setTitle(R.string.cc_pack_name)
-            .setMessage(R.string.cc_delete_confirm_message)
-            .setPositiveButton(R.string.delete) { _, _ ->
-                viewLifecycleOwner.lifecycleScope.launch {
-                    repo.deleteDownload(CC_KEY)
-                    repo.refreshFromDisk(CC_KEY)
-                }
-            }
-            .setNegativeButton(R.string.user_cancel, null)
-            .create()
-            .also { it.window?.setBackgroundDrawableResource(R.drawable.dialog_background) }
-            .show()
     }
 
     private fun ccStateText(state: DownloadState): String {
@@ -730,6 +724,16 @@ class APIConfig : PreferenceFragmentCompat() {
         if (::prefs.isInitialized) {
             setupOpenAIProviderList(prefs)
             setupDynamicCustomApiList(prefs, false)
+            if (!TranslationExecutionMode.isImage(requireContext())) {
+                val shared = prefs.getSharedPreferences()
+                findPreference<SwitchPreferenceCompat>(CcPack.KEY_ENABLED)?.isChecked =
+                    CcPack.isAvailable(requireContext()) && CcPack.enabled(shared)
+                val repo = ModelDownloadRepository.getInstance(requireContext())
+                findPreference<Preference>(CC_MANAGE_KEY)?.summary = ccStateText(repo.getState(CC_KEY))
+                viewLifecycleOwner.lifecycleScope.launch {
+                    repo.refreshFromDisk(CC_KEY)
+                }
+            }
         }
     }
 

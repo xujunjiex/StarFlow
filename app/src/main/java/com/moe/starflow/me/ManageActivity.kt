@@ -29,6 +29,7 @@ import com.moe.starflow.BaseActivity
 import com.moe.starflow.databinding.ActivityManageBinding
 import com.moe.starflow.download.ModelKey
 import com.moe.starflow.me.about.OpenSource
+import com.moe.starflow.me.model.CcTableModelFragment
 import com.moe.starflow.me.model.NllbModelFragment
 import com.moe.starflow.me.model.LlamaCppModelFragment
 import com.moe.starflow.me.apiconfig.OnlineAPI
@@ -47,6 +48,8 @@ class ManageActivity : BaseActivity() {
         const val TYPE_FRAGMENT_MANAGE_HYMT2 = 12
         /** LlamaCpp 模型管理页（内置 Hy-MT2 + 导入的 GGUF） */
         const val TYPE_FRAGMENT_MANAGE_LLAMACPP = 13
+        /** 简繁转换表（离线词典）管理页 */
+        const val TYPE_FRAGMENT_MANAGE_CC_TABLE = 14
         // 1 已废弃：原 ML Kit 离线翻译（已移除）
         const val TYPE_FRAGMENT_MANAGE_NIU_API = 3
         const val TYPE_FRAGMENT_MANAGE_VOLC_API = 4
@@ -85,6 +88,11 @@ class ManageActivity : BaseActivity() {
                 val fragment = LlamaCppModelFragment()
                 supportFragmentManager.beginTransaction()
                     .replace(binding.manageFragmentContainer.id, fragment)
+                    .commit()
+            }
+            TYPE_FRAGMENT_MANAGE_CC_TABLE -> {
+                supportFragmentManager.beginTransaction()
+                    .replace(binding.manageFragmentContainer.id, CcTableModelFragment())
                     .commit()
             }
             TYPE_FRAGMENT_MANAGE_NIU_API->{
