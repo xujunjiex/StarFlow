@@ -85,7 +85,7 @@ class PanelThemeGuardTest {
     @Test
     fun `面板里的文字控件必须登记进配色清单`() {
         // 容器 / 分段选中圈 / Tab 图标等由别的机制处理，显式豁免（新增豁免要在这里写清楚理由）
-        val exemptPrefixes = listOf("panel_", "row_", "seg_", "sel_", "sb_", "sw_", "rv_", "btn_", "iv_", "batch_group_content", "tv_webtoon_translated_badge")
+        val exemptPrefixes = listOf("panel_", "row_", "seg_", "sel_", "sb_", "sw_", "rv_", "btn_", "iv_", "batch_group_content")
         val problems = mutableListOf<String>()
         panels.forEach { (sheetRel, layoutRel, name) ->
             val src = File(srcRoot, sheetRel).readText()

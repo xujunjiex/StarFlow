@@ -77,7 +77,6 @@ class WebtoonTranslationRenderTest {
                 isScrollBusy = { false },
             )
             controller.onPageVisual = { notifiedPages += it }
-            controller.setWebtoonTranslated(true)
         }
     }
 
@@ -134,7 +133,7 @@ class WebtoonTranslationRenderTest {
     }
 
     @Test
-    fun renderWebtoonInto_populatesCacheImmediatelyAndRespectsGlobalToggle() = runBlocking {
+    fun renderWebtoonInto_populatesCacheAndSupportsPerPageTriState() = runBlocking {
         val f = Fixture()
         val full = Bitmap.createBitmap(200, 160, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
         try {
@@ -148,14 +147,31 @@ class WebtoonTranslationRenderTest {
             val payload = payloadMethod.invoke(f.controller, 1)
 
             invokeRenderWebtoonInto(f.controller, 1, bubbles, OverlayMode.TRANSLATED, full, payload)
-            val rendered = f.controller.webtoonCachedBitmap(1)
-            assertNotNull("刚完成翻译的 Webtoon 可见页必须直接命中 webtoonLru", rendered)
+            val translatedBmp = f.controller.webtoonCachedBitmap(1)
+            assertNotNull("刚完成翻译的 Webtoon 可见页必须直接命中 webtoonLru", translatedBmp)
 
-            f.controller.setWebtoonTranslated(false)
-            assertNull("切回原图态后 webtoonCachedBitmap 返回 null", f.controller.webtoonCachedBitmap(1))
+            // 三态 1：TRANSLATED → PLAIN（纯原图，返回 null，不驱逐缓存）
+            f.controller.cycleVisual(1)
+            assertEquals(OverlayMode.PLAIN, f.controller.currentVisual(1))
+            assertNull("切回纯原图态后 webtoonCachedBitmap 返回 null", f.controller.webtoonCachedBitmap(1))
 
-            f.controller.setWebtoonTranslated(true)
-            assertSame("切回译文态秒回原缓存位图，无需重渲", rendered, f.controller.webtoonCachedBitmap(1))
+            // 三态 2：PLAIN → ORIGINAL（自动预热渲染原文气泡覆盖层，独立缓存不与译文冲突）
+            f.controller.cycleVisual(1)
+            assertEquals(OverlayMode.ORIGINAL, f.controller.currentVisual(1))
+            var waited = 0
+            while (f.controller.webtoonCachedBitmap(1) == null && waited < 3000) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                delay(20)
+                waited += 20
+            }
+            val originalBmp = f.controller.webtoonCachedBitmap(1)
+            assertNotNull("切到原文态后必须异步渲染并命中 webtoonLru", originalBmp)
+            assertTrue("原文态与译文态缓存应为独立位图", originalBmp !== translatedBmp)
+
+            // 三态 3：ORIGINAL → TRANSLATED（秒回先前缓存的译文位图）
+            f.controller.cycleVisual(1)
+            assertEquals(OverlayMode.TRANSLATED, f.controller.currentVisual(1))
+            assertSame("切回译文态秒回原缓存位图，无需重渲", translatedBmp, f.controller.webtoonCachedBitmap(1))
         } finally {
             full.recycle()
             f.scope.cancel()
@@ -183,9 +199,13 @@ class WebtoonTranslationRenderTest {
             assertNotNull("仅 OCR 模式下 Webtoon 预热必须覆盖可见页并命中缓存", f.controller.webtoonCachedBitmap(5))
             assertTrue("预热完成后应按单页触发 onPageVisual", 5 in f.notifiedPages)
 
-            // 切回普通翻译模式：仅 OCR 记录不应误用 ORIGINAL 缓存冒充译文
+            // 切回普通翻译模式且尚未翻译时，与分页模式一致继续展示 OCR 原文态；
+            // 一旦该页完成翻译升级为 STATE_SUCCESS（默认 TRANSLATED），不得复用旧 ORIGINAL 缓存冒充译文
             TranslationExecutionMode.set(f.context, TranslationExecutionMode.TRANSLATE)
-            assertNull(f.controller.webtoonCachedBitmap(5))
+            assertEquals(OverlayMode.ORIGINAL, f.controller.currentVisual(5))
+            f.rows.value = mapOf(5 to translatedRow(5))
+            assertEquals(OverlayMode.TRANSLATED, f.controller.currentVisual(5))
+            assertNull("升级为已翻译行后不得误用 ORIGINAL 缓存", f.controller.webtoonCachedBitmap(5))
         } finally {
             TranslationExecutionMode.set(f.context, TranslationExecutionMode.TRANSLATE)
             f.scope.cancel()

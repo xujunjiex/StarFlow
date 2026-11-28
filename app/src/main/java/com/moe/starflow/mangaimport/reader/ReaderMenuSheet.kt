@@ -75,8 +75,6 @@ class ReaderMenuState(
      * 绝不能在这里或主线程跑推理。
      */
     val anime4kPreviewBitmap: Bitmap? = null,
-    /** Webtoon（连续滑动）的显示态：false=原图，true=译文（默认）。决定模式图标上是否带「译」角标。 */
-    val webtoonTranslated: Boolean = true,
     /** OCR-only execution mode: labels and completion filters switch from translation to recognition. */
     val ocrOnly: Boolean = false,
     val translateMode: Int = 0,                 // 0 手动 1 自动 2 增量
@@ -117,8 +115,6 @@ class ReaderMenuCallbacks(
     /** 点击执行模式标记，跳转到全局翻译设置。 */
     val onOpenExecutionModeSettings: () -> Unit = {},
     val onTranslateMode: (Int) -> Unit = {},
-    /** 「连续滑动」按钮再次点击：在 原图 ↔ 译文 之间切换（不进模式，只换显示态）。 */
-    val onWebtoonTranslated: (Boolean) -> Unit = {},
     val onDebounceMs: (Int) -> Unit = {},
     val onAheadPages: (Int) -> Unit = {},
     val onTranslatePageJump: (Int) -> Unit = {},
@@ -313,16 +309,6 @@ class ReaderMenuSheet(
 
     /** 超分记录列表的筛选键（与翻译那条**各自独立**，互不影响）。 */
     private var srFilterKey = 0
-
-    /** Webtoon 当前全局显示态（false=原图 true=译文）；宿主触发翻译自动切译文时经 [setWebtoonTranslated] 同步。 */
-    private var webtoonTranslated = true
-
-    /** 宿主同步 Webtoon 译文角标（例如打开面板后在翻译页签切到自动/增量时自动点亮）。 */
-    fun setWebtoonTranslated(value: Boolean) {
-        webtoonTranslated = value
-        view?.findViewById<View>(R.id.tv_webtoon_translated_badge)?.visibility =
-            if (value) View.VISIBLE else View.GONE
-    }
 
     /** 面板内的章节快照（宿主推送 / 刚打开时回读）。 */
     private var chapters: List<MangaChapter> = emptyList()
@@ -529,35 +515,21 @@ class ReaderMenuSheet(
         tabMore.setOnClickListener { show(tabMore, panelMore) }
         show(tabPaging, panelPaging)
 
-        // 阅读模式。
-        // ⚠️ Webtoon 这一格是**两态开关**：未选中时点它 = 进入连续滑动（沿用当前显示态）；
-        // 已选中时再点 = 同一模式内切换 原图 ↔ 译文（图标右上角出现「译」角标），
-        // 不重走 onMode（模式没变，重走会重建适配器、丢失滚动位置）。
+        // 阅读模式（重复点已选中项时不重建适配器、不丢滚动位置）。
         var curMode = state.mode
-        webtoonTranslated = state.webtoonTranslated
-        fun applyWebtoonBadge() {
-            view.findViewById<View>(R.id.tv_webtoon_translated_badge).visibility =
-                if (webtoonTranslated) View.VISIBLE else View.GONE
-        }
-        applyWebtoonBadge()
         setupSeg(view, R.id.seg_mode, listOf(
             R.id.seg_mode_ltr to (state.mode == 0),
             R.id.seg_mode_rtl to (state.mode == 1),
             R.id.seg_mode_vertical to (state.mode == 2),
             R.id.seg_mode_webtoon to (state.mode == 3)
         )) { id ->
-            if (id == R.id.seg_mode_webtoon && curMode == 3) {
-                webtoonTranslated = !webtoonTranslated
-                applyWebtoonBadge()
-                cb.onWebtoonTranslated(webtoonTranslated)
-                return@setupSeg
-            }
             val m = when (id) {
                 R.id.seg_mode_rtl -> 1
                 R.id.seg_mode_vertical -> 2
                 R.id.seg_mode_webtoon -> 3
                 else -> 0
             }
+            if (m == curMode) return@setupSeg
             curMode = m
             applyModeDependence(view, m)   // 切 Webtoon 即时置灰翻页动画/自动翻页（无需关面板）
             cb.onMode(m)
