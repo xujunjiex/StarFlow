@@ -684,7 +684,8 @@
     <string name="manga_translate_failed">Translation failed: %s</string>
     <string name="manga_font_size_auto">Auto</string>
     <string name="manga_font_size_erase_locked_summary">Auto (erasure on)</string>
-    <string name="manga_font_size_erase_locked_hint">Original text erasure is on; font size auto-fits inside bubbles</string>
+    <string name="manga_font_size_erase_locked_hint">Erasure on: applies to un-erased bubbles only (erased bubbles auto-fit)</string>
+    <string name="manga_font_size_erase_summary_fmt">%1$s · un-erased bubbles only (erased auto-fit)</string>
     <string name="stop_service_first">Please stop the translation service before changing settings</string>
     <string name="not_applies_to_manga">(Not applicable to manga translation)</string>
     <string name="manga_result_setting_title">Translation Result &amp; Layout</string>
@@ -693,7 +694,9 @@
     <string name="manga_text_color">Manga Text Color</string>
     <string name="manga_bg_color">Manga Background Color</string>
     <string name="manga_text_color_summary">Text color for manga translation results</string>
+    <string name="manga_text_color_summary_erase">Applies to un-erased bubbles only; erased bubbles auto-pick black/white text by background</string>
     <string name="manga_bg_color_summary">Translation background color and opacity, also used when erasure is refused</string>
+    <string name="manga_bg_color_summary_erase">Applies to un-erased bubbles only; erased bubbles render transparently</string>
     <string name="game_text_direction_title">Vertical read direction</string>
     <string name="game_text_direction_summary">Which column vertical subtitles are read first; PP-OCRv5/v6 only</string>
     <string name="manga_text_direction_title">Vertical Text Direction</string>
@@ -2170,7 +2173,7 @@
     <string name="cc_engine_missing">No translation engine is available. Download the Simplified–Traditional table, or configure a translation engine first.</string>
     <string name="cc_convert_failed">Simplified–Traditional conversion failed. Try re-downloading the table.</string>
     <string name="manga_erase_enabled_title">Erase original text</string>
-    <string name="manga_erase_enabled_summary">Erased bubbles render translations directly with transparent background; failed or unsupported bubbles fall back to your configured overlay background</string>
+    <string name="manga_erase_enabled_summary">Erased bubbles auto-fit font size and pick black/white text by background transparently; un-erased bubbles use your configured font size, text color, and background</string>
     <string name="manga_fill_mode_title">Fill method</string>
     <string name="manga_erase_mode_title">Erase original text</string>
     <string name="manga_erase_mode_summary">Fast (solid) fills the safe bubble interior uniformly; Fine (mask) clears expanded text zones and smoothly interpolates and feathers from surrounding background, preserving gradients and textures. Un-erased regions use your configured overlay background.</string>

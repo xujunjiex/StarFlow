@@ -132,4 +132,13 @@ internal object EraseReadability {
         }
         return if(needsBackground) EraseDisplayState.ERASED_NEEDS_BG else EraseDisplayState.ERASED_NO_BG
     }
+
+    /** 根据已擦除区域的背景色列表，选取 WCAG 对比度更高的文字色（黑或白）。 */
+    fun autoTextColor(backgrounds: List<Int>): Int {
+        val opaque = backgrounds.filter { (it ushr 24) != 0 }
+        if (opaque.isEmpty()) return android.graphics.Color.BLACK
+        val blackMin = opaque.minOf { contrast(android.graphics.Color.BLACK, it) }
+        val whiteMin = opaque.minOf { contrast(android.graphics.Color.WHITE, it) }
+        return if (whiteMin > blackMin) android.graphics.Color.WHITE else android.graphics.Color.BLACK
+    }
 }

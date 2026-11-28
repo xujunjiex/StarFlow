@@ -621,7 +621,8 @@
     <string name="manga_translate_failed">翻译失败：%s</string>
     <string name="manga_font_size_auto">自动</string>
     <string name="manga_font_size_erase_locked_summary">自动（擦除已锁定）</string>
-    <string name="manga_font_size_erase_locked_hint">已开启原文擦除，字号自动适配气泡范围</string>
+    <string name="manga_font_size_erase_locked_hint">已开启原文擦除：仅对未擦除气泡生效（已擦除自动适配字号）</string>
+    <string name="manga_font_size_erase_summary_fmt">%1$s · 仅对未擦除气泡生效（已擦除自动适配）</string>
     <string name="stop_service_first">请先关闭翻译服务再修改设置</string>
     <string name="not_applies_to_manga">（不适用于漫画翻译）</string>
     <string name="manga_result_setting_title">翻译结果与排版</string>
@@ -630,7 +631,9 @@
     <string name="manga_text_color">漫画翻译文字颜色</string>
     <string name="manga_bg_color">漫画翻译背景颜色</string>
     <string name="manga_text_color_summary">当前漫画翻译结果的文字颜色</string>
+    <string name="manga_text_color_summary_erase">仅对未擦除气泡生效；已擦除气泡按填充底色自动选黑/白字</string>
     <string name="manga_bg_color_summary">译文背景颜色与透明度，擦除失败时也按此设置显示</string>
+    <string name="manga_bg_color_summary_erase">仅对未擦除气泡生效；已擦除气泡透明显示译文</string>
     <string name="game_text_direction_title">竖排读取方向</string>
     <string name="game_text_direction_summary">竖排字幕先读右列还是左列；仅 PP-OCRv5/v6 适用</string>
     <string name="manga_text_direction_title">竖排方向</string>
@@ -2167,7 +2170,7 @@
     <string name="cc_engine_missing">没有可用的翻译引擎。请下载简繁转换表，或先配置一个翻译引擎。</string>
     <string name="cc_convert_failed">简繁转换失败，请尝试重新下载替换表。</string>
     <string name="manga_erase_enabled_title">原文擦除</string>
-    <string name="manga_erase_enabled_summary">擦除成功的气泡直接透明显示译文，不叠加背景块；未成功时使用设定的译文背景覆盖</string>
+    <string name="manga_erase_enabled_summary">擦除成功的气泡自动适配字号并按底色选黑/白字，透明显示译文；未成功时仍按设定的字号、文字颜色与背景覆盖</string>
     <string name="manga_fill_mode_title">填充方式</string>
     <string name="manga_erase_mode_title">原文擦除</string>
     <string name="manga_erase_mode_summary">快速（纯色）整块涂平气泡安全内区；精细（掩膜）清空外扩文字区并用周围背景平滑插值与羽化，保留渐变与底纹。未擦除区域使用设定的译文背景覆盖。</string>

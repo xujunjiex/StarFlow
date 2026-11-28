@@ -44,24 +44,20 @@ object MangaFontSizeDialog {
         val textColor = if (dark) 0xFFE2E2E4.toInt() else 0xFF333333.toInt()
         val accent = 0xFF55AEEA.toInt()
 
-        val eraseLocked = EraserFactory.isEraseEnabled(
+        val eraseEnabled = EraserFactory.isEraseEnabled(
             CustomPreference.getInstance(context).getSharedPreferences()
         )
         val labels = arrayOf(context.getString(R.string.manga_font_size_auto)) +
             MangaFontSize.PRESET_SIZES.map { "$it sp" }
-        val checked = if (eraseLocked || MangaFontSize.isAuto(context)) 0 else MangaFontSize.presetIndexOf(context) + 1
+        val checked = if (MangaFontSize.isAuto(context)) 0 else MangaFontSize.presetIndexOf(context) + 1
 
         val list = ListView(context).apply {
             adapter = object : ArrayAdapter<String>(
                 context, android.R.layout.simple_list_item_1, labels
             ) {
-                override fun areAllItemsEnabled(): Boolean = !eraseLocked
-                override fun isEnabled(position: Int): Boolean = !eraseLocked || position == 0
                 override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                     val v = convertView ?: LayoutInflater.from(context)
                         .inflate(android.R.layout.simple_list_item_1, parent, false)
-                    val itemDisabled = eraseLocked && position > 0
-                    v.alpha = if (itemDisabled) 0.4f else 1f
                     v.findViewById<TextView>(android.R.id.text1).apply {
                         text = labels[position]
                         setTextColor(if (position == checked) accent else textColor)
@@ -83,7 +79,7 @@ object MangaFontSizeDialog {
                 minOf(dp(ITEM_HEIGHT_DP) * labels.size, maxListHeight)
             ))
         }
-        val container: View = if (eraseLocked) {
+        val container: View = if (eraseEnabled) {
             LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 addView(TextView(context).apply {
@@ -115,10 +111,6 @@ object MangaFontSizeDialog {
             .create()
 
         list.setOnItemClickListener { _, _, position, _ ->
-            if (eraseLocked) {
-                dialog.dismiss()
-                return@setOnItemClickListener
-            }
             if (position == 0) MangaFontSize.setAuto(context, true)
             else MangaFontSize.setSize(context, MangaFontSize.PRESET_SIZES[position - 1].toFloat())
             onPicked()

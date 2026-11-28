@@ -307,63 +307,7 @@ object OverlayRenderer {
         // Phase 3 的绘制度量器；字体/字号由 LayoutEngine 每次设置。
         val textMeasurer = PaintTextMeasurer(Paint().apply { isAntiAlias = true; typeface = fontTypeface })
 
-        // Phase 1: 每气泡的绘制参数（文字、字号、所需矩形）
-        val params = effectiveRegions.mapIndexed { sourceIndex, region ->
-            // 实际显示的文字：原文模式用 originalText，否则用译文
-            // 注意：⚡ 标志只用于翻译进程中的内存缓存命中（isInMemoryCache），数据库反序列化的 bubbles 永远不显示 ⚡
-            // ⚠️ 这里跑译文文本规则：① 点串归一化（修复前存进库的 `.\n.\n.` 也要正常显示）
-            // ② 用户「译文替换表」。两步都幂等；放在渲染层 = 改完规则**重新渲染即生效，不用重翻**。
-            val rawText = if (useOriginalText) {
-                region.originalText
-            } else if (region.isInMemoryCache && showCacheMarker) {
-                "⚡${region.translatedText}"
-            } else {
-                region.translatedText
-            }
-            // ⚠️ 替换表只作用于**译文**：三态切到「原文」时不能把用户规则套在识别原文上
-            // （否则用户看到的"原文"是被改过的）。点串归一化两边都做 —— 它只是显示层修复。
-            val displayText = if (useOriginalText) {
-                TranslationTextRules.normalizeEllipsis(rawText)
-            } else {
-                TranslationTextRules.process(rawText, replacementRules)
-            }
-            // 自动模式的字号由 LayoutEngine 在绘制时按最终 drawRect 二分选定，此处不预估。
-            // ⚠️ 估计值只服务非自动路径的 calculateCompactRect：它决定 drawRect（收缩贴合 / 扩展），
-            // 而自动模式的 drawRect 恒为原气泡。
-            val fitFontSize = if (autoFit) {
-                region.fontSize
-            } else {
-                fontSize
-            }
-            // 自动模式：drawRect 用原始气泡；内核按最终区域选最大可容纳字号，不受 OCR 字号限制。
-            // 长译或面积超容量时给单气泡多 10% 空间；短译/装得下的译文不动。
-            // mergeOverlap 开时跳过 —— 合并块必须严格等于成员矩形并集。
-            // 非自动模式：drawRect 贴合文字（收缩居中/平衡扩展）
-            val drawRect = if (autoFit) {
-                if (!mergeOverlap && !useOriginalText && displayText.isNotEmpty()) {
-                    expandedAutoRect(
-                        region.rect,
-                        region.originalText,
-                        displayText,
-                        region.fontSize,
-                        trackingRatio,
-                        textMeasurer,
-                        g.spaceW,
-                        g.spaceH
-                    )
-                } else {
-                    region.rect
-                }
-            } else {
-                // 非自动模式：字号由用户定，矩形随文字实际尺寸扩展/收缩（见 calculateCompactRect）
-                calculateCompactRect(
-                    region.rect, displayText, region.direction, fitFontSize,
-                    trackingRatio, leadingRatio, LayoutEngine.MIN_PADDING_DP * density
-                )
-            }
-            Param(region, displayText, fitFontSize, drawRect,sourceIndex)
-        }
-
+        // 先行规划擦除计划：每个气泡是否获准擦除决定它走「自动适配气泡」还是「用户固定字号与紧凑块」。
         val precomputedPlan = eraseContext?.precomputedPlan
         val hasPrecomputedPlan = !useOriginalText && eraser != null &&
             precomputedPlan != null &&
@@ -392,6 +336,65 @@ object OverlayRenderer {
                 ErasePagePlanner.plan(g.spaceW,g.spaceH,effectiveRegions,read,check=context.check)
             }).also { ErasePlanCache.put(frameKey,it) }
         } else null
+
+        // Phase 1: 每气泡的绘制参数（文字、字号、所需矩形）
+        val params = effectiveRegions.mapIndexed { sourceIndex, region ->
+            // 实际显示的文字：原文模式用 originalText，否则用译文
+            // 注意：⚡ 标志只用于翻译进程中的内存缓存命中（isInMemoryCache），数据库反序列化的 bubbles 永远不显示 ⚡
+            // ⚠️ 这里跑译文文本规则：① 点串归一化（修复前存进库的 `.\n.\n.` 也要正常显示）
+            // ② 用户「译文替换表」。两步都幂等；放在渲染层 = 改完规则**重新渲染即生效，不用重翻**。
+            val rawText = if (useOriginalText) {
+                region.originalText
+            } else if (region.isInMemoryCache && showCacheMarker) {
+                "⚡${region.translatedText}"
+            } else {
+                region.translatedText
+            }
+            // ⚠️ 替换表只作用于**译文**：三态切到「原文」时不能把用户规则套在识别原文上
+            // （否则用户看到的"原文"是被改过的）。点串归一化两边都做 —— 它只是显示层修复。
+            val displayText = if (useOriginalText) {
+                TranslationTextRules.normalizeEllipsis(rawText)
+            } else {
+                TranslationTextRules.process(rawText, replacementRules)
+            }
+            val regionWillErase = erasePlan?.entries?.getOrNull(sourceIndex)?.accepted == true
+            val regionAutoFit = autoFit || regionWillErase
+            // 自动模式的字号由 LayoutEngine 在绘制时按最终 drawRect 二分选定，此处不预估。
+            // ⚠️ 估计值只服务非自动路径的 calculateCompactRect：它决定 drawRect（收缩贴合 / 扩展），
+            // 而自动模式或预计擦除成功的气泡 drawRect 走气泡范围。
+            val fitFontSize = if (regionAutoFit) {
+                region.fontSize
+            } else {
+                fontSize
+            }
+            // 自动模式 / 已擦除气泡：drawRect 用原始气泡；内核按最终区域选最大可容纳字号，不受 OCR 字号限制。
+            // 长译或面积超容量时给单气泡多 10% 空间；短译/装得下的译文不动。
+            // mergeOverlap 开时跳过 —— 合并块必须严格等于成员矩形并集。
+            // 非自动模式（且未擦除）：drawRect 贴合文字（收缩居中/平衡扩展）
+            val drawRect = if (regionAutoFit) {
+                if (!mergeOverlap && !useOriginalText && displayText.isNotEmpty()) {
+                    expandedAutoRect(
+                        region.rect,
+                        region.originalText,
+                        displayText,
+                        region.fontSize,
+                        trackingRatio,
+                        textMeasurer,
+                        g.spaceW,
+                        g.spaceH
+                    )
+                } else {
+                    region.rect
+                }
+            } else {
+                // 非自动模式：字号由用户定，矩形随文字实际尺寸扩展/收缩（见 calculateCompactRect）
+                calculateCompactRect(
+                    region.rect, displayText, region.direction, fitFontSize,
+                    trackingRatio, leadingRatio, LayoutEngine.MIN_PADDING_DP * density
+                )
+            }
+            Param(region, displayText, fitFontSize, drawRect,sourceIndex)
+        }
         // Expansion is layout only. It cannot authorize merging independent source groups.
         val groupOf = if (mergeOverlap) mergeOverlapping(params,erasePlan) else IntArray(params.size) { it }
 
@@ -401,9 +404,9 @@ object OverlayRenderer {
             val members = ids.map { params[it] }.filter { it.displayText.isNotEmpty() }
             if (members.isEmpty()) return@forEach
             // ⚠️ 「字号一致」这条只对**非自动**模式成立：那里字号由用户定，差异大时合并会比例失调。
-            // 自动模式下合并块由 LayoutEngine 的一次排版统一决定字号，「成员字号要一致」不再必要 ——
-            // 保留它反而会让原本能合并的组退回独立绘制，丢失 ◇ 分隔白块。
+            // 自动模式下（含合并组全体获准擦除）合并块由 LayoutEngine 的一次排版统一决定字号。
             val sameFontOk = autoFit ||
+                members.all { erasePlan?.entries?.getOrNull(it.sourceIndex)?.accepted == true } ||
                 members.all { kotlin.math.abs(it.fitFontSize - members[0].fitFontSize) < 2f }
             if (members.size == 1) {
                 val m = members[0]
@@ -524,52 +527,11 @@ object OverlayRenderer {
             val sorted=drawItems.sortedByDescending { it.drawRect.width().toLong()*it.drawRect.height() }
             fun text(item:DrawItem):String=if(item.merged) item.displayTexts.joinToString(
                 if(item.direction==TextDirection.HORIZONTAL) HORIZONTAL_SEPARATOR else VERTICAL_SEPARATOR) else item.displayTexts[0]
-            fun layout(item:DrawItem,rect:Rect)=LayoutEngine.plan(textMeasurer,text(item),Box.from(rect),item.direction,
-                item.fitFontSize,autoFit,align,trackingRatio,leadingRatio,LayoutEngine.MIN_PADDING_DP*density)
+            fun layout(item:DrawItem,rect:Rect,itemAutoFit:Boolean)=LayoutEngine.plan(
+                textMeasurer,text(item),Box.from(rect),item.direction,
+                if(itemAutoFit) item.fitFontSize else fontSize,
+                itemAutoFit,align,trackingRatio,leadingRatio,LayoutEngine.MIN_PADDING_DP*density)
             val visible=sorted.flatMap { it.sourceIndices }.toSet()
-            val reservations=sorted.map { item ->
-                val rects=item.sourceIndices.map { effectiveRegions[it].rect }
-                Rect(rects.minOf { it.left },rects.minOf { it.top },rects.maxOf { it.right },rects.maxOf { it.bottom })
-            }
-            // All automatic paragraphs start at the source frame. Layout expansion must
-            // not create a collision between otherwise separate connected bubble lobes.
-            val anchors=sorted.mapIndexed { i,item ->
-                Rect(if(autoFit) reservations[i] else item.drawRect)
-            }
-            val unowned=effectiveRegions.indices.filter { it !in visible }.map { effectiveRegions[it].rect }
-            val deferred=sorted.indices.filter { i -> sorted[i].sourceIndices.any { plan?.entries?.get(it)?.accepted!=true } }.toSet()
-            val occupiedAnchors=anchors.mapIndexed { i,rect -> sorted[i].let {
-                BubbleLayoutAllocation.rotatedBounds(rect,it.angle,it.centerX,it.centerY)
-            } }
-            val ranked=sorted.mapIndexed { i,item ->
-                if(!autoFit || item.merged || kotlin.math.abs(item.angle)>.5f || item.sourceIndices.size!=1) emptyList()
-                else {
-                    val entry=plan?.entries?.get(item.sourceIndices.single())
-                    val candidates=if(entry?.accepted==true && !entry.unframed) entry.layoutCandidates else emptyList()
-                    val baseline=layout(item,anchors[i])
-                    val members=effectiveRegions[item.sourceIndices.single()].originalGeometry?.takeIf { it.isReliable }?.members.orEmpty()
-                    val centers=if(members.isNotEmpty()) {
-                        members.map { member -> member.points.let { p ->
-                            android.graphics.PointF((p[0]+p[2]+p[4]+p[6])/4f,(p[1]+p[3]+p[5]+p[7])/4f)
-                        } }
-                    } else {
-                        listOf(android.graphics.PointF(anchors[i].exactCenterX(),anchors[i].exactCenterY()))
-                    }
-                    BubbleLayoutAllocation.localCandidates(candidates.map { Rect(it.left,it.top,it.right,it.bottom) },
-                        BubbleLayoutAllocation.obstaclesFor(i,occupiedAnchors,reservations,unowned,deferred),centers)
-                        .map { it to layout(item,it) }
-                        .filter { !it.second.isEmpty && it.second.fontSize>=maxOf(8f,baseline.fontSize*.85f) }
-                        .sortedWith(compareByDescending<Pair<Rect,TextLayout>> { it.second.fontSize }.thenByDescending { it.first.width()*it.first.height() })
-                        .map { it.first }
-                }
-            }
-            val allocated=BubbleLayoutAllocation.choose(anchors,ranked,reservations,
-                unowned,deferred=deferred) { i,rect ->
-                val item=sorted[i]
-                BubbleLayoutAllocation.rotatedBounds(rect,item.angle,item.centerX,item.centerY)
-            }
-            val plannedRects=allocated.mapIndexed { i,rect -> rect ?: anchors[i] }
-            val layouts=sorted.mapIndexed { i,item -> layout(item,plannedRects[i]) }
             val states=Array(effectiveRegions.size) { EraseDisplayState.NOT_ERASED }
             val transactions=plan?.let { EraseTransactions.groups(it,effectiveRegions,sorted.map { item -> item.sourceIndices },check) } ?: emptyList()
             val staged=mutableListOf<Pair<List<Int>,List<EraseTargetPatch>>>()
@@ -619,6 +581,53 @@ object OverlayRenderer {
             }
             staged.forEach { (_,patches) -> patches.forEach { EraseTargetMapping.commit(result,it,check) } }
             val fallback=sorted.map { item -> item.sourceIndices.any { states[it]==EraseDisplayState.NOT_ERASED } }
+            val reservations=sorted.map { item ->
+                val rects=item.sourceIndices.map { effectiveRegions[it].rect }
+                Rect(rects.minOf { it.left },rects.minOf { it.top },rects.maxOf { it.right },rects.maxOf { it.bottom })
+            }
+            // 已擦除组从源框开始自动适配气泡；未擦除组若用户关闭自动字号则按设定字号与紧凑矩形排版。
+            val anchors=sorted.mapIndexed { i,item ->
+                if(!fallback[i] || autoFit) Rect(reservations[i])
+                else calculateCompactRect(
+                    reservations[i],text(item),item.direction,fontSize,
+                    trackingRatio,leadingRatio,LayoutEngine.MIN_PADDING_DP*density
+                )
+            }
+            val unowned=effectiveRegions.indices.filter { it !in visible }.map { effectiveRegions[it].rect }
+            val deferred=sorted.indices.filter { fallback[it] }.toSet()
+            val occupiedAnchors=anchors.mapIndexed { i,rect -> sorted[i].let {
+                BubbleLayoutAllocation.rotatedBounds(rect,it.angle,it.centerX,it.centerY)
+            } }
+            val ranked=sorted.mapIndexed { i,item ->
+                val itemAutoFit=!fallback[i] || autoFit
+                if(fallback[i] || !itemAutoFit || item.merged || kotlin.math.abs(item.angle)>.5f || item.sourceIndices.size!=1) emptyList()
+                else {
+                    val entry=plan?.entries?.get(item.sourceIndices.single())
+                    val candidates=if(entry?.accepted==true && !entry.unframed) entry.layoutCandidates else emptyList()
+                    val baseline=layout(item,anchors[i],true)
+                    val members=effectiveRegions[item.sourceIndices.single()].originalGeometry?.takeIf { it.isReliable }?.members.orEmpty()
+                    val centers=if(members.isNotEmpty()) {
+                        members.map { member -> member.points.let { p ->
+                            android.graphics.PointF((p[0]+p[2]+p[4]+p[6])/4f,(p[1]+p[3]+p[5]+p[7])/4f)
+                        } }
+                    } else {
+                        listOf(android.graphics.PointF(anchors[i].exactCenterX(),anchors[i].exactCenterY()))
+                    }
+                    BubbleLayoutAllocation.localCandidates(candidates.map { Rect(it.left,it.top,it.right,it.bottom) },
+                        BubbleLayoutAllocation.obstaclesFor(i,occupiedAnchors,reservations,unowned,deferred),centers)
+                        .map { it to layout(item,it,true) }
+                        .filter { !it.second.isEmpty && it.second.fontSize>=maxOf(8f,baseline.fontSize*.85f) }
+                        .sortedWith(compareByDescending<Pair<Rect,TextLayout>> { it.second.fontSize }.thenByDescending { it.first.width()*it.first.height() })
+                        .map { it.first }
+                }
+            }
+            val allocated=BubbleLayoutAllocation.choose(anchors,ranked,reservations,
+                unowned,deferred=deferred) { i,rect ->
+                val item=sorted[i]
+                BubbleLayoutAllocation.rotatedBounds(rect,item.angle,item.centerX,item.centerY)
+            }
+            val plannedRects=allocated.mapIndexed { i,rect -> rect ?: anchors[i] }
+            val layouts=sorted.mapIndexed { i,item -> layout(item,plannedRects[i],!fallback[i] || autoFit) }
             val desired=sorted.mapIndexed { i,item -> BubbleLayoutAllocation.rotatedBounds(plannedRects[i],item.angle,item.centerX,item.centerY) }
             LogCollector.d("MangaErase","mode=$mode regions=${effectiveRegions.size} " +
                 "geometry=${effectiveRegions.count { it.originalGeometry!=null }} accepted=${plan?.entries?.count { it.accepted } ?: 0} " +
@@ -627,7 +636,7 @@ object OverlayRenderer {
                 "coverCollisions=${desired.indices.sumOf { i -> (i+1 until desired.size).count { j -> Rect.intersects(desired[i],desired[j]) } }} " +
                 "plan=${plan?.entries?.groupingBy { it.reason.name }?.eachCount() ?: emptyMap<String,Int>()} refused=$transactionRefusals refusedGroups=$refusedGroups " +
                 "pixels=${plan?.boundaryPage?.analyzedPixels ?: 0}")
-            // 擦除成功的气泡保持强制透明；仅擦除失败/被拒绝的气泡按原始 overlay 颜色覆盖「原 OCR 成员框 ∪ 译文排版框」并集
+            // 擦除成功的气泡保持透明并按填充底色自动选高对比黑/白字；仅未擦除气泡使用用户设置的文字色与背景块。
             val bgPaint=Paint().apply { color=bgColor;style=Paint.Style.FILL }
             // One winding fill for the union: intersecting source members and translated layouts
             // must not compound the configured alpha. This path belongs only to this render.
@@ -653,7 +662,17 @@ object OverlayRenderer {
                 check();canvas.save()
                 if(kotlin.math.abs(item.angle)>.5f)canvas.rotate(item.angle,item.centerX,item.centerY)
                 canvas.clipRect(plannedRects[i])
-                VerticalTextRenderer.draw(canvas,layouts[i],textColor,fontTypeface)
+                val drawTextColor = if (fallback[i]) {
+                    textColor
+                } else {
+                    val bgs = item.sourceIndices.mapNotNull { idx ->
+                        plan?.entries?.getOrNull(idx)?.backgroundColor?.takeIf { (it ushr 24) != 0 }
+                    }.ifEmpty {
+                        sampleResultColors(result, plannedRects[i], item.angle, item.centerX, item.centerY, g.spaceW, g.spaceH)
+                    }
+                    EraseReadability.autoTextColor(bgs)
+                }
+                VerticalTextRenderer.draw(canvas,layouts[i],drawTextColor,fontTypeface)
                 canvas.restore()
             }
         }
@@ -821,5 +840,39 @@ object OverlayRenderer {
         val left = rect.centerX() - w / 2
         val top = rect.centerY() - h / 2
         return Rect(left, top, left + w, top + h)
+    }
+
+    /** 兜底从已提交擦除像素的结果位图中采样 3×3 背景色（仅在未记录 backgroundColor 时使用）。 */
+    private fun sampleResultColors(
+        result: Bitmap,
+        rect: Rect,
+        angle: Float,
+        centerX: Float,
+        centerY: Float,
+        spaceW: Int,
+        spaceH: Int,
+    ): List<Int> {
+        if (result.width <= 0 || result.height <= 0 || spaceW <= 0 || spaceH <= 0 || rect.isEmpty) {
+            return emptyList()
+        }
+        val rotated = kotlin.math.abs(angle) > 0.5f
+        val rad = Math.toRadians(angle.toDouble())
+        val cos = kotlin.math.cos(rad)
+        val sin = kotlin.math.sin(rad)
+        val sx = result.width.toFloat() / spaceW
+        val sy = result.height.toFloat() / spaceH
+        val samples = ArrayList<Int>(9)
+        for (ry in 0..2) {
+            val fy = rect.top + rect.height() * (ry + 1) / 4f
+            for (rx in 0..2) {
+                val fx = rect.left + rect.width() * (rx + 1) / 4f
+                val gx = if (rotated) (centerX + (fx - centerX) * cos - (fy - centerY) * sin).toFloat() else fx
+                val gy = if (rotated) (centerY + (fx - centerX) * sin + (fy - centerY) * cos).toFloat() else fy
+                val px = (gx * sx).toInt().coerceIn(0, result.width - 1)
+                val py = (gy * sy).toInt().coerceIn(0, result.height - 1)
+                samples.add(result.getPixel(px, py))
+            }
+        }
+        return samples
     }
 }

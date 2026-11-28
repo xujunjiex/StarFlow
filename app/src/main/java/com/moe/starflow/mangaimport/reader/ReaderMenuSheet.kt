@@ -655,24 +655,20 @@ class ReaderMenuSheet(
         val updateFontSizeRow = {
             val ctx = context
             if (ctx != null) {
-                val eraseLocked = EraserFactory.isEraseEnabled(
+                val eraseEnabled = EraserFactory.isEraseEnabled(
                     CustomPreference.getInstance(ctx).getSharedPreferences()
                 )
-                val auto = eraseLocked || MangaFontSize.isAuto(ctx)
-                tvFontSizeValue.text = if (eraseLocked) {
-                    getString(R.string.manga_font_size_erase_locked_summary)
-                } else {
-                    MangaFontSize.summary(ctx)
-                }
+                val auto = MangaFontSize.isAuto(ctx)
+                tvFontSizeValue.text = MangaFontSize.summary(ctx)
                 tvFontSizeHint.text = getString(
-                    if (eraseLocked) R.string.manga_font_size_erase_locked_hint
+                    if (eraseEnabled) R.string.manga_font_size_erase_locked_hint
                     else R.string.reader_translate_font_size_hint
                 )
                 sbFontSize.progress = MangaFontSize.presetIndexOf(ctx).coerceIn(0, sbFontSize.max)
-                sbFontSize.isEnabled = !eraseLocked
-                sbFontSize.alpha = if (eraseLocked) 0.4f else 1f
-                btnFontAuto.isEnabled = !eraseLocked
-                btnFontAuto.alpha = if (eraseLocked) 0.65f else 1f
+                sbFontSize.isEnabled = true
+                sbFontSize.alpha = 1f
+                btnFontAuto.isEnabled = true
+                btnFontAuto.alpha = 1f
                 // 自动态：胶囊高亮；固定态：只留描边
                 btnFontAuto.setTextColor(if (auto) 0xFF55AEEA.toInt() else if (darkPanel) 0xFF9A9A9F.toInt() else 0xFF888888.toInt())
                 btnFontAuto.background = GradientDrawable().apply {
@@ -686,9 +682,6 @@ class ReaderMenuSheet(
         updateFontSizeRow()
         btnFontAuto.setOnClickListener {
             val ctx = requireContext()
-            if (EraserFactory.isEraseEnabled(CustomPreference.getInstance(ctx).getSharedPreferences())) {
-                return@setOnClickListener
-            }
             // 切自动：按气泡自适应（滑块位置保留上一次的固定值，切回来还在）
             MangaFontSize.setAuto(ctx, !MangaFontSize.isAuto(ctx))
             updateFontSizeRow()
@@ -697,10 +690,6 @@ class ReaderMenuSheet(
         }
         sbFontSize.setOnSeekBarChangeListener(slider {
             val ctx = requireContext()
-            if (EraserFactory.isEraseEnabled(CustomPreference.getInstance(ctx).getSharedPreferences())) {
-                updateFontSizeRow()
-                return@slider
-            }
             val index = sbFontSize.progress.coerceIn(0, sbFontSize.max)
             MangaFontSize.setSize(ctx, MangaFontSize.PRESET_SIZES[index].toFloat())
             updateFontSizeRow()

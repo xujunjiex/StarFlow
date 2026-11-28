@@ -3009,7 +3009,7 @@ class MangaFloatingService : LifecycleService() {
                 original = original,
                 regions = newBubbles,
                 fontSize = config.fontSize,
-                autoFit = if (com.moe.starflow.manga.render.erase.EraserFactory.isEraseEnabled(prefs.getSharedPreferences())) true else config.autoFontSize,
+                autoFit = config.autoFontSize,
                 textColor = config.textColor,
                 bgColor = config.bgColor,
                 verticalDirection = config.renderTextDirection,   // RT-DETR 用 RT 渲染方向；PP 用竖排方向
@@ -3095,7 +3095,7 @@ class MangaFloatingService : LifecycleService() {
                 original = original,
                 regions = newBubbles,
                 fontSize = config.fontSize,
-                autoFit = if (eraser != null) true else config.autoFontSize,
+                autoFit = config.autoFontSize,
                 textColor = config.textColor,
                 bgColor = config.bgColor,
                 verticalDirection = config.renderTextDirection,   // RT-DETR 用 RT 渲染方向；PP 用竖排方向
@@ -3720,7 +3720,7 @@ class MangaFloatingService : LifecycleService() {
                         original = original,
                         regions = bubbles,
                         fontSize = config.fontSize,
-                        autoFit = if (eraser != null) true else config.autoFontSize,
+                        autoFit = config.autoFontSize,
                         textColor = config.textColor,
                         bgColor = config.bgColor,
                         useOriginalText = renderOriginal,

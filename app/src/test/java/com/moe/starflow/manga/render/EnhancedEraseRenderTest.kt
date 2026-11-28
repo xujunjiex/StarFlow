@@ -318,7 +318,8 @@ class EnhancedEraseRenderTest {
             assertTrue(log,log.contains("committed=1") && log.contains("covered=0"))
             assertTrue("Successful erasure must never draw overlay background on top of erased pixels",
                 RecordingCanvasFixture.backgrounds.isEmpty())
-            assertTrue(RecordingCanvasFixture.textPaints.all { it.color==Color.WHITE })
+            assertTrue("Erased white bubble must auto-select black text instead of configured WHITE",
+                RecordingCanvasFixture.textPaints.all { it.color==Color.BLACK })
             result.recycle()
         }
         source.recycle()
@@ -536,7 +537,8 @@ class EnhancedEraseRenderTest {
             assertTrue("Display styling cannot undo pixel-proven erasure: $log",log.contains("committed=1") && log.contains("covered=0"))
             assertEquals(Color.WHITE,result.getPixel(80,90))
             assertEquals("OK",RecordingCanvasFixture.texts.joinToString(""))
-            assertTrue(RecordingCanvasFixture.textPaints.all { it.color==Color.WHITE })
+            assertTrue("Erased white bubble must auto-select black text",
+                RecordingCanvasFixture.textPaints.all { it.color==Color.BLACK })
             assertTrue("Erased bubbles stay transparent without drawing bg overlay",
                 RecordingCanvasFixture.backgrounds.isEmpty())
             result.recycle()
@@ -906,6 +908,135 @@ class EnhancedEraseRenderTest {
 
         noEdgeOut.recycle()
         featherOut.recycle()
+        source.recycle()
+    }
+
+    private fun darkImage(): Bitmap = Bitmap.createBitmap(180, 180, Bitmap.Config.ARGB_8888).apply {
+        eraseColor(Color.WHITE)
+        for (y in 20..159) for (x in 20..159) {
+            setPixel(x, y, if (x < 23 || x > 156 || y < 23 || y > 156) Color.WHITE else Color.BLACK)
+        }
+        for (y in 70..105) for (x in 75..83) setPixel(x, y, Color.WHITE)
+    }
+
+    @Test
+    fun darkBubbleErasedAutoSelectsWhiteTextInSolidAndMaskModes() {
+        val source = darkImage()
+        val geo = OcrSourceGeometry.fromBoxes(180, 180, listOf(floatArrayOf(67f, 63f, 110f, 63f, 110f, 115f, 67f, 115f)))
+            .group(0, listOf(0))
+        val regions = listOf(bubble().copy(translatedText = "OK", direction = TextDirection.HORIZONTAL, originalGeometry = geo))
+
+        for (eraser in listOf(SolidFillEraser(), OtsuMaskEraser())) {
+            resetCanvasRecording()
+            val out = OverlayRenderer.renderOverlay(
+                original = source,
+                regions = regions,
+                textColor = Color.BLACK,
+                bgColor = Color.argb(240, 255, 255, 255),
+                fontSize = 8f,
+                autoFit = false,
+                eraser = eraser,
+                eraseContext = EraseRenderContext(source),
+            )
+            assertEquals("Dark bubble ink must be erased to black", Color.BLACK, out.getPixel(77, 75))
+            assertTrue("No overlay background should cover erased dark bubble", RecordingCanvasFixture.backgrounds.isEmpty())
+            assertTrue("Erased dark bubble must auto-select WHITE text even if textColor=BLACK",
+                RecordingCanvasFixture.textPaints.all { it.color == Color.WHITE })
+            assertTrue("Erased bubble must auto-fit instead of locking to tiny fixed 8f",
+                RecordingCanvasFixture.textPaints.all { it.textSize > 10f })
+            out.recycle()
+        }
+
+        // Precomputed snapshot path on dark bubble
+        val plan = ErasePagePlanner.plan(180, 180, regions, { roi ->
+            IntArray(roi.area).also { source.getPixels(it, 0, roi.width, roi.left, roi.top, roi.width, roi.height) }
+        })
+        assertTrue(plan.entries[0].accepted)
+        val snapshot = PersistedEraseSnapshot(
+            payloadHash = "p",
+            pixelHash = "px",
+            sourceWidth = 180,
+            sourceHeight = 180,
+            eraseMode = EraserFactory.MODE_MASK,
+            bubbleModel = false,
+            entries = listOf(
+                PersistedEraseEntry(
+                    regionIndex = 0,
+                    reason = EraseRefusal.ACCEPTED,
+                    roi = plan.entries[0].roi,
+                    backgroundColor = Color.BLACK,
+                    interior = plan.entries[0].interior,
+                    textMask = plan.entries[0].textMask,
+                    filledTextColors = IntArray(plan.entries[0].textMask!!.count { it.toInt() != 0 }) { Color.BLACK },
+                )
+            ),
+        )
+        resetCanvasRecording()
+        val snapOut = OverlayRenderer.renderOverlay(
+            original = source,
+            regions = regions,
+            textColor = Color.BLACK,
+            bgColor = Color.argb(240, 255, 255, 255),
+            fontSize = 8f,
+            autoFit = false,
+            eraser = OtsuMaskEraser(),
+            eraseContext = EraseRenderContext(source, precomputedPlan = snapshot.toErasePagePlan()),
+        )
+        assertTrue("Precomputed dark bubble must also auto-select WHITE text",
+            RecordingCanvasFixture.textPaints.all { it.color == Color.WHITE })
+        snapOut.recycle()
+        source.recycle()
+    }
+
+    @Test
+    fun mixedErasedAndFallbackGroupsApplyAutoStyleToErasedAndUserStyleToFallback() {
+        val tile = darkImage()
+        val source = Bitmap.createBitmap(360, 180, Bitmap.Config.ARGB_8888)
+        for (y in 0 until 180) for (x in 0 until 360) source.setPixel(x, y, tile.getPixel(x % 180, y))
+        for (y in 45..55) for (x in 295..302) source.setPixel(x, y, Color.WHITE)
+        for (y in 0 until 180) for (x in 336 until 360) source.setPixel(x, y, Color.BLACK)
+        tile.recycle()
+
+        val geo = OcrSourceGeometry.fromBoxes(
+            360, 180,
+            listOf(
+                floatArrayOf(67f, 63f, 110f, 63f, 110f, 115f, 67f, 115f),
+                floatArrayOf(247f, 63f, 290f, 63f, 290f, 115f, 247f, 115f),
+            ),
+        )
+        val regions = listOf(
+            bubble().copy(translatedText = "ER", direction = TextDirection.HORIZONTAL, originalGeometry = geo.group(0, listOf(0))),
+            bubble().copy(rect = Rect(247, 63, 290, 115), translatedText = "FB", direction = TextDirection.HORIZONTAL, originalGeometry = geo.group(1, listOf(1))),
+        )
+        val plan = ErasePagePlanner.plan(360, 180, regions, { roi ->
+            IntArray(roi.area).also { source.getPixels(it, 0, roi.width, roi.left, roi.top, roi.width, roi.height) }
+        })
+        assertTrue(plan.entries[0].accepted)
+        assertFalse(plan.entries[1].accepted)
+
+        resetCanvasRecording()
+        val userBg = Color.argb(240, 255, 255, 255)
+        val out = OverlayRenderer.renderOverlay(
+            original = source,
+            regions = regions,
+            mergeOverlap = false,
+            textColor = Color.RED,
+            bgColor = userBg,
+            fontSize = 30f,
+            autoFit = false,
+            eraser = SolidFillEraser(),
+            eraseContext = EraseRenderContext(source),
+        )
+
+        val erIdx = RecordingCanvasFixture.texts.indexOf("ER")
+        val fbIdx = RecordingCanvasFixture.texts.indexOf("FB")
+        assertTrue(erIdx >= 0 && fbIdx >= 0)
+        assertEquals("Erased dark bubble must auto-pick WHITE", Color.WHITE, RecordingCanvasFixture.textPaints[erIdx].color)
+        assertEquals("Fallback bubble must keep user RED text color", Color.RED, RecordingCanvasFixture.textPaints[fbIdx].color)
+        assertEquals("Fallback bubble must keep fixed user fontSize", 30f, RecordingCanvasFixture.textPaints[fbIdx].textSize, 0.01f)
+        assertTrue("Erased bubble should stay without overlay bg", RecordingCanvasFixture.backgrounds.none { it.covers(80, 89) })
+        assertCoverAt(257, 70, userBg)
+        out.recycle()
         source.recycle()
     }
 }

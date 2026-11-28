@@ -368,14 +368,13 @@ class ReaderMenuSheetTranslateTest {
             val valueTv = view.findViewById<TextView>(R.id.tv_font_size_value)
             val hintTv = view.findViewById<TextView>(R.id.tv_font_size_hint)
 
-            assertFalse("开启擦除时滑块应禁用", sb.isEnabled)
-            assertFalse("开启擦除时自动胶囊应禁用", autoBtn.isEnabled)
-            assertEquals(ctx.getString(R.string.manga_font_size_erase_locked_summary), valueTv.text.toString())
+            assertTrue("开启擦除时滑块应保持可用（对未擦除气泡生效）", sb.isEnabled)
+            assertTrue("开启擦除时自动胶囊应保持可用（对未擦除气泡生效）", autoBtn.isEnabled)
+            assertEquals("20 sp", valueTv.text.toString())
             assertEquals(ctx.getString(R.string.manga_font_size_erase_locked_hint), hintTv.text.toString())
 
             autoBtn.performClick()
-            assertFalse("锁定时点击不得改写已保存固定偏好", com.moe.starflow.utils.MangaFontSize.isAuto(ctx))
-            assertEquals(20f, com.moe.starflow.utils.MangaFontSize.size(ctx), 0.01f)
+            assertTrue("开启擦除时点击自动胶囊应切换偏好", com.moe.starflow.utils.MangaFontSize.isAuto(ctx))
 
             val themedCtx = android.view.ContextThemeWrapper(controller.get(), com.google.android.material.R.style.Theme_MaterialComponents_DayNight)
             val dialog = com.moe.starflow.utils.MangaFontSizeDialog.create(themedCtx, dark = false)
@@ -404,9 +403,13 @@ class ReaderMenuSheetTranslateTest {
                 assertTrue(hasText(decor, ctx.getString(R.string.manga_font_size_erase_locked_hint)))
                 val list = findListView(decor)!!
                 assertTrue(list.adapter.isEnabled(0))
-                assertFalse("锁定状态下固定字号行应禁用", list.adapter.isEnabled(1))
+                assertTrue("开启擦除时固定字号行应可用（对未擦除气泡生效）", list.adapter.isEnabled(1))
                 list.performItemClick(null, 1, 1)
-                assertEquals(20f, com.moe.starflow.utils.MangaFontSize.size(ctx), 0.01f)
+                assertEquals(
+                    com.moe.starflow.utils.MangaFontSize.PRESET_SIZES[0].toFloat(),
+                    com.moe.starflow.utils.MangaFontSize.size(ctx),
+                    0.01f,
+                )
             } finally {
                 dialog.dismiss()
             }

@@ -140,15 +140,24 @@ class PersonalizationSectionsTest {
             val activity = launch().get()
             val fragment = screen(activity)
             val fontPref = fragment.findPreference<Preference>("manga_font_size")!!
-            assertFalse("开启原文擦除后字体大小应置灰禁用", fontPref.isEnabled)
-            assertEquals(app.getString(R.string.manga_font_size_erase_locked_hint), fontPref.summary.toString())
+            val textColorPref = fragment.findPreference<Preference>("manga_text_color")!!
+            val bgColorPref = fragment.findPreference<Preference>("manga_bg_color")!!
+            assertTrue("开启原文擦除后字体大小仍保持可调（作用于未擦除气泡）", fontPref.isEnabled)
+            assertEquals(
+                app.getString(R.string.manga_font_size_erase_summary_fmt, "20 sp"),
+                fontPref.summary.toString(),
+            )
+            assertEquals(app.getString(R.string.manga_text_color_summary_erase), textColorPref.summary.toString())
+            assertEquals(app.getString(R.string.manga_bg_color_summary_erase), bgColorPref.summary.toString())
             assertFalse("不得覆盖用户原本保存的自动/固定偏好", MangaFontSize.isAuto(app))
             assertEquals(20f, MangaFontSize.size(app), 0.01f)
 
             sp.edit().putBoolean(EraserFactory.KEY_ERASE_ENABLED, false).commit()
             fragment.syncMangaEraseState()
-            assertTrue("关闭原文擦除后字体大小应恢复可用", fontPref.isEnabled)
+            assertTrue("关闭原文擦除后字体大小应保持可用", fontPref.isEnabled)
             assertEquals("20 sp", fontPref.summary.toString())
+            assertEquals(app.getString(R.string.manga_text_color_summary), textColorPref.summary.toString())
+            assertEquals(app.getString(R.string.manga_bg_color_summary), bgColorPref.summary.toString())
         } finally {
             sp.edit().clear().commit()
         }

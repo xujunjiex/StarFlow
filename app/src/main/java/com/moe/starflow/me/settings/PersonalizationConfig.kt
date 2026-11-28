@@ -861,12 +861,13 @@ class PersonalizationConfig : PreferenceFragmentCompat() {
     private fun updateMangaFontSizeSummary() {
         val ctx = context ?: return
         val eraseEnabled = EraserFactory.isEraseEnabled(prefs.getSharedPreferences())
+        val base = MangaFontSize.summary(ctx)
         findPreference<Preference>("manga_font_size")?.let { pref ->
-            pref.isEnabled = !eraseEnabled
+            pref.isEnabled = true
             pref.summary = if (eraseEnabled) {
-                getString(R.string.manga_font_size_erase_locked_hint)
+                getString(R.string.manga_font_size_erase_summary_fmt, base)
             } else {
-                MangaFontSize.summary(ctx)
+                base
             }
         }
     }
@@ -964,6 +965,13 @@ class PersonalizationConfig : PreferenceFragmentCompat() {
             }
             updateEraseEdgeSummary(pref)
         }
+
+        findPreference<Preference>("manga_text_color")?.summary = getString(
+            if (eraseEnabled) R.string.manga_text_color_summary_erase else R.string.manga_text_color_summary
+        )
+        findPreference<Preference>("manga_bg_color")?.summary = getString(
+            if (eraseEnabled) R.string.manga_bg_color_summary_erase else R.string.manga_bg_color_summary
+        )
 
         updateMangaFontSizeSummary()
     }
