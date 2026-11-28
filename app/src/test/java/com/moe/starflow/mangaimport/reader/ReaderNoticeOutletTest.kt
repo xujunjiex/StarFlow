@@ -181,7 +181,6 @@ class ReaderNoticeOutletTest {
         val text = readerSource()
         val keys = listOf(
             "reader_file_lost",                  // 本地文件丢失（说完就关闭页面 → BRIEF_ERROR）
-            "reader_translate_disabled_mode",    // Webtoon 不支持翻译
             "reader_translate_busy",             // 队列忙
             "reader_translate_chapter_nothing",  // 本章没有可翻的页 / 没有译文可清
             "reader_translate_chapter_cleared",  // 已清除本章

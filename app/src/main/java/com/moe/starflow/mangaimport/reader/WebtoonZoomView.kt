@@ -54,6 +54,9 @@ class WebtoonZoomView @JvmOverloads constructor(
     var zoom: Float = MIN_ZOOM
         private set
 
+    /** 是否正在双指捏合缩放（供阅读器翻译队列在缩放期间暂缓触发防抖）。 */
+    val isScaling: Boolean get() = scaling
+
     /** 取 `focusY` 手指点下方的阅读锚点（一屏可能有两页，必须按手指选页），由宿实现。 */
     var anchorProvider: ((focusY: Float) -> Anchor?)? = null
 

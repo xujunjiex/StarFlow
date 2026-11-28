@@ -205,6 +205,12 @@ class MangaReaderActivity : AppCompatActivity() {
 
     /** Webtoon 显示态：false=原图 true=译文（见 KEY_WEBTOON_TRANSLATED）。 */
     private var webtoonTranslated = false
+    /** Webtoon 当前屏幕内的可见页号（升序），供自动/增量队列与图片纯文本弹窗判定。 */
+    private var webtoonVisiblePages: List<Int> = emptyList()
+    /** Webtoon 列表滚动状态；非 IDLE 时队列暂缓取页，停稳后再防抖。 */
+    private var webtoonScrollState: Int = RecyclerView.SCROLL_STATE_IDLE
+    /** 显式跳页（`goToPage`）后的临时锚定页；防止短页落位后的 `dy==0` 布局回调把焦点拽到下一页。 */
+    private var pinnedWebtoonPage: Int = -1
     private var animationMode = 1
     private var bgMode = 0
 
@@ -370,12 +376,27 @@ class MangaReaderActivity : AppCompatActivity() {
                     originalWidth = { p -> source.originalWidth(p) },
                     // 上屏宽度也是译图缓存 key 的一环：旋转/分屏/整列缩放后按新宽度重渲
                     targetWidth = { webtoonTargetWidth() },
+                    isWebtoonMode = { mode == 3 },
+                    visiblePages = { webtoonVisiblePages },
+                    isScrollBusy = {
+                        mode == 3 && (
+                            webtoonScrollState != RecyclerView.SCROLL_STATE_IDLE ||
+                                binding.webtoonZoom.isScaling
+                            )
+                    },
                 )
                 c.onVisual = { runOnUiThread { applyPageVisual(currentPage) } }
+                c.onPageVisual = { page ->
+                    runOnUiThread {
+                        if (mode == 3) applyWebtoonPageVisual(page)
+                        else applyPageVisual(currentPage)
+                    }
+                }
                 c.onPhase = ::onTranslatePhase
                 c.onImageText = { page, text ->
                     runOnUiThread {
-                        if (!isFinishing && page == currentPage &&
+                        val visible = page == currentPage || (mode == 3 && page in webtoonVisiblePages)
+                        if (!isFinishing && visible &&
                             lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
                         ) {
                             showImageTextDialog(text)
@@ -577,6 +598,9 @@ class MangaReaderActivity : AppCompatActivity() {
         // 首次布局就命中「有 old 尺寸」的分支 → 把阅读位置拽回旋转时那一页，还会写回 lastReadPage
         pendingRealignPage = -1
         if (mode == 3) {
+            webtoonScrollState = RecyclerView.SCROLL_STATE_IDLE
+            webtoonVisiblePages = emptyList()
+            pinnedWebtoonPage = currentPage
             // Webtoon：连续竖滚列表（无翻页动画/自动翻页，滚动即翻页）
             binding.webtoonList.adapter = WebtoonAdapter(source) { colorFilter }.also { a ->
                 // 已翻译页显示渲染好的译图（未翻译页回落原图）。
@@ -596,6 +620,9 @@ class MangaReaderActivity : AppCompatActivity() {
             return
         }
         // 离开 Webtoon：作废 Webtoon 渲染缓存（换回翻页模式后不再需要），缩放复位
+        webtoonScrollState = RecyclerView.SCROLL_STATE_IDLE
+        webtoonVisiblePages = emptyList()
+        pinnedWebtoonPage = -1
         translationController?.clearWebtoonCache()
         binding.webtoonList.adapter = null
         binding.webtoonZoom.resetZoom()
@@ -971,11 +998,17 @@ class MangaReaderActivity : AppCompatActivity() {
         // 显式跳页后，尺寸变化前记下的「待对齐页」已过期（见 realignPagerAfterResize）
         pendingRealignPage = -1
         if (mode == 3) {
-            // Webtoon：定位到顶部（scrollToPosition 不保证贴顶）
+            // Webtoon：定位到顶部（scrollToPosition 不保证贴顶）；锚定目标页防止短页布局回调把焦点拽走
+            pinnedWebtoonPage = p
             (binding.webtoonList.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(p, 0)
             currentPage = p
+            cancelPendingManualTranslateClick()
+            lastTranslateClickMs = 0L
             scheduleSaveReadProgress(p)
             refreshOverlay()
+            refreshTranslationChrome()
+            translationController?.prewarmWebtoon(p)
+            translationController?.onCurrentPageChanged()
             return
         }
         binding.viewPager.setCurrentItem(p, false)
@@ -1025,6 +1058,7 @@ class MangaReaderActivity : AppCompatActivity() {
             if (r - l != or_ - ol && mode == 3) {
                 val a = binding.webtoonList.adapter ?: return@addOnLayoutChangeListener
                 if (a.itemCount > 0) a.notifyItemRangeChanged(0, a.itemCount)
+                translationController?.prewarmWebtoon(currentPage)
             }
         }
         // 整列缩放。⚠️ 捏合期间**逐帧真换列宽**（不做 transform 预览，否则缩小会在上下露出背景 =
@@ -1041,8 +1075,9 @@ class MangaReaderActivity : AppCompatActivity() {
         binding.webtoonZoom.onZoomCommitted = { _ ->
             val a = binding.webtoonList.adapter
             if (a != null && a.itemCount > 0) a.notifyItemRangeChanged(0, a.itemCount)
+            updateFromWebtoonScroll(userScrolled = false)
             translationController?.prewarmWebtoon(currentPage)
-            updateFromWebtoonScroll()
+            translationController?.onCurrentPageChanged()
         }
         // 手势：仿真记录折线触点（返回 false 不打断手势）
         binding.viewPager.setOnTouchListener { _, e ->
@@ -1065,10 +1100,23 @@ class MangaReaderActivity : AppCompatActivity() {
                 }
             }
         )
-        // Webtoon 滚动进度：滚动时更新当前页/进度条/lastReadPage
+        // Webtoon 滚动进度与翻译停稳调度：滚动时更新焦点页/可见页/进度条/lastReadPage，停稳后通知队列
         binding.webtoonList.addOnScrollListener(object : androidx.recyclerview.widget.RecyclerView.OnScrollListener() {
+            override fun onScrollStateChanged(rv: androidx.recyclerview.widget.RecyclerView, newState: Int) {
+                webtoonScrollState = newState
+                if (newState == androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_DRAGGING) {
+                    pinnedWebtoonPage = -1
+                } else if (newState == androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_IDLE) {
+                    updateFromWebtoonScroll(userScrolled = false)
+                    translationController?.onCurrentPageChanged()
+                }
+            }
+
             override fun onScrolled(rv: androidx.recyclerview.widget.RecyclerView, dx: Int, dy: Int) {
-                updateFromWebtoonScroll()
+                if (dy != 0 && webtoonScrollState == androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_DRAGGING) {
+                    pinnedWebtoonPage = -1
+                }
+                updateFromWebtoonScroll(userScrolled = dy != 0)
             }
         })
         // Webtoon 点击 = 平滑定位到每页开始位置；长按 = 预览（与分页模式一致）
@@ -1098,19 +1146,46 @@ class MangaReaderActivity : AppCompatActivity() {
         }
     }
 
-    /** 滚动后：把当前可见页同步到 currentPage / 进度条 / 断点续读，并预热附近几页的译图。 */
-    private fun updateFromWebtoonScroll() {
+    /** 滚动后：按视口中心/最大可见面积同步焦点页与可见页列表，刷新 UI/进度/译图预热并唤醒翻译队列。 */
+    private fun updateFromWebtoonScroll(userScrolled: Boolean = false) {
         if (mode != 3) return
-        val lm = binding.webtoonList.layoutManager as? androidx.recyclerview.widget.LinearLayoutManager ?: return
+        val rv = binding.webtoonList
+        val lm = rv.layoutManager as? androidx.recyclerview.widget.LinearLayoutManager ?: return
         val first = lm.findFirstVisibleItemPosition()
         if (first == androidx.recyclerview.widget.RecyclerView.NO_POSITION) return
-        val page = first.coerceIn(0, (source.size - 1).coerceAtLeast(0))
-        if (page == currentPage) return
-        currentPage = page
-        scheduleSaveReadProgress(currentPage)
-        refreshOverlay()
-        // 只预热当前位置上下几页：Webtoon 可能上百页，一次渲染全部会爆内存
-        translationController?.prewarmWebtoon(currentPage)
+        val spans = ArrayList<WebtoonViewportPolicy.VisibleItemSpan>(rv.childCount)
+        for (i in 0 until rv.childCount) {
+            val child = rv.getChildAt(i) ?: continue
+            val pos = rv.getChildAdapterPosition(child)
+            if (pos == androidx.recyclerview.widget.RecyclerView.NO_POSITION) continue
+            spans.add(WebtoonViewportPolicy.VisibleItemSpan(pos, child.top, child.bottom))
+        }
+        val snapshot = WebtoonViewportPolicy.resolveViewport(
+            items = spans,
+            viewportHeight = rv.height,
+            pageCount = source.size,
+            fallbackPage = first,
+            pinnedPage = if (userScrolled) -1 else pinnedWebtoonPage,
+        )
+        if (pinnedWebtoonPage >= 0 && pinnedWebtoonPage !in snapshot.visiblePages) {
+            pinnedWebtoonPage = -1
+        }
+        val pageChanged = snapshot.focusPage != currentPage
+        val visibleChanged = snapshot.visiblePages != webtoonVisiblePages
+        webtoonVisiblePages = snapshot.visiblePages
+        if (pageChanged) {
+            currentPage = snapshot.focusPage
+            cancelPendingManualTranslateClick()
+            lastTranslateClickMs = 0L
+            scheduleSaveReadProgress(currentPage)
+            refreshOverlay()
+            refreshTranslationChrome()
+        }
+        if (pageChanged || visibleChanged) {
+            // 只预热当前位置上下几页 + 当前屏幕可见页：Webtoon 可能上百页，一次渲染全部会爆内存
+            translationController?.prewarmWebtoon(currentPage)
+            translationController?.onCurrentPageChanged()
+        }
     }
 
     /** Webtoon：把当前位置附近几页重绑（译图渲染完成后刷上去）。
@@ -1149,6 +1224,7 @@ class MangaReaderActivity : AppCompatActivity() {
         val cur = lm.findFirstVisibleItemPosition()
         if (cur == androidx.recyclerview.widget.RecyclerView.NO_POSITION) return
         val delta = if (y >= h / 2f) 1 else -1
+        pinnedWebtoonPage = -1
         webtoonSmoothScrollToTop((cur + delta).coerceIn(0, (source.size - 1).coerceAtLeast(0)))
         lastInteractionMs = SystemClock.elapsedRealtime()
     }
@@ -1337,14 +1413,8 @@ class MangaReaderActivity : AppCompatActivity() {
         val controller = translationController ?: return
         LogCollector.d(
             "ReaderTranslate",
-            "翻译按钮点击：page=$currentPage mode=$mode disableByMode=${isTranslateDisabledByMode()}"
+            "翻译按钮点击：page=$currentPage mode=$mode"
         )
-        if (isTranslateDisabledByMode()) {
-            cancelPendingManualTranslateClick()
-            lastTranslateClickMs = 0L
-            notifyUser(getString(R.string.reader_translate_disabled_mode))
-            return
-        }
 
         val now = SystemClock.elapsedRealtime()
         val pending = pendingManualTranslateClick
@@ -1370,11 +1440,7 @@ class MangaReaderActivity : AppCompatActivity() {
                     pendingManualTranslateClickMs = 0L
                     if (isFinishing || isDestroyed) return
                     val currentController = translationController ?: return
-                    if (isTranslateDisabledByMode()) {
-                        notifyUser(getString(R.string.reader_translate_disabled_mode))
-                    } else {
-                        performTranslateButtonClick(currentController, isDouble = false)
-                    }
+                    performTranslateButtonClick(currentController, isDouble = false)
                 }
             }
             pendingManualTranslateClick = action
@@ -1399,7 +1465,6 @@ class MangaReaderActivity : AppCompatActivity() {
     private fun showTranslateModePopup() {
         if (activeDebugEngine() != null) { tryDebugCurrentPage(); return }
         val controller = translationController ?: return
-        if (isTranslateDisabledByMode()) return
         cancelPendingManualTranslateClick()
         lastTranslateClickMs = 0L
         dismissTranslateModePopup()
@@ -1433,6 +1498,7 @@ class MangaReaderActivity : AppCompatActivity() {
                 ))
             }
         } else {
+            ensureWebtoonTranslatedVisible()
             controller.setMode(mode)
         }
         refreshTranslationChrome()
@@ -1478,11 +1544,29 @@ class MangaReaderActivity : AppCompatActivity() {
             }
             TranslateClick.StartedAuto -> {
                 lastTranslateClickMs = 0L
+                ensureWebtoonTranslatedVisible()
                 notifyUser(getString(R.string.reader_auto_mode_started))
                 refreshTranslationChrome()
             }
-            TranslateClick.StartedManual, TranslateClick.Ignored -> Unit
+            TranslateClick.StartedManual -> {
+                ensureWebtoonTranslatedVisible()
+            }
+            TranslateClick.Ignored -> Unit
         }
+    }
+
+    /** 连续滚动下触发翻译时自动切到「译文」显示态，并同步持久化和已打开的菜单角标。 */
+    private fun ensureWebtoonTranslatedVisible() {
+        if (mode != 3 || webtoonTranslated) return
+        webtoonTranslated = true
+        prefs.edit().putBoolean(KEY_WEBTOON_TRANSLATED, true).apply()
+        translationController?.setWebtoonTranslated(true)
+        val wl = binding.webtoonList
+        val n = wl.adapter?.itemCount ?: 0
+        if (n > 0) wl.adapter?.notifyItemRangeChanged(0, n)
+        translationController?.prewarmWebtoon(currentPage)
+        (supportFragmentManager.findFragmentByTag(ReaderMenuSheet.TAG) as? ReaderMenuSheet)
+            ?.setWebtoonTranslated(true)
     }
 
     /**
@@ -1534,9 +1618,6 @@ class MangaReaderActivity : AppCompatActivity() {
             v.animate().scaleX(1f).scaleY(1f).setDuration(140).start()
         }
     }
-
-    /** Webtoon（连续滚动）暂不支持单页翻译（"当前页"语义不唯一）。横竖屏都是单页，翻译不受朝向影响。 */
-    private fun isTranslateDisabledByMode(): Boolean = mode == 3
 
     // ===== 章节：导航 / 目录 / 本章批量翻译 =====
 
@@ -1999,6 +2080,7 @@ class MangaReaderActivity : AppCompatActivity() {
             return
         }
         // 章标题一起带过去：后台任务要靠它显示通知栏文案（阅读器关掉后拿不到 chapters）
+        ensureWebtoonTranslatedVisible()
         controller.startChapterJob(
             chapterIndex = chapterIndex,
             pages = pages,
@@ -2320,21 +2402,17 @@ class MangaReaderActivity : AppCompatActivity() {
     }
 
     private fun refreshTranslationChrome() {
-        // Webtoon（连续滚动）不支持单页翻译，也没有单页三态 → 整个浮层组（翻译/重翻 +
-        // 三态 + 失败感叹号）隐藏，只留底部模式分段器上「连续滑动」按钮的两态角标。
-        // 用户在中间点过一下的「隐藏上下 UI」同理：整组收起，直到再点一次中间。
+        // 用户在中间点过一下的「隐藏上下 UI」：整组收起，直到再点一次中间。
         // ⚠️ 必须在 controller 判空之前：否则控制器未就绪时整组会留在屏幕上没人收。
-        if (chromeHidden || mode == 3) {
+        if (chromeHidden) {
             dismissTranslateModePopup()
             binding.translateGroup.visibility = View.GONE
-            // ⚠️ 超分组必须**一起**收起：`refreshSrButtons` 里那句 `mode == 3 → srGroup GONE`
-            //    在这个早退分支下永远执行不到（它在本函数末尾才被调）→ 从分页模式切到
-            //    连续滑动后，左下角的「超分/切换/删除」三件套会一直压在 Webtoon 上，
-            //    而且点它作用的是 currentPage（Webtoon 没有单页语义）→ 用户看到"点了没反应"。
             binding.srGroup.visibility = View.GONE
             return
         }
         binding.translateGroup.visibility = View.VISIBLE
+        // Webtoon 不使用超分底图，超分组保持隐藏（即使 controller 尚未就绪也不闪出）
+        if (mode == 3) binding.srGroup.visibility = View.GONE
 
         val controller = translationController ?: return
         val state = controller.stateOf(currentPage)
@@ -2342,8 +2420,15 @@ class MangaReaderActivity : AppCompatActivity() {
         val translated = !ocrOnly && state == ImportedPageTranslation.STATE_SUCCESS
         val ocrComplete = ocrOnly && controller.hasOcr(currentPage)
         val failed = state == ImportedPageTranslation.STATE_FAILED
+        val hasImageText = controller.imageTextOf(currentPage) != null
 
-        binding.btnToggleTranslate.visibility = if (translated || ocrComplete) View.VISIBLE else View.GONE
+        // Webtoon 下原图/译文由菜单全局两态控制，平时隐藏单页三态按钮；
+        // 但图片接口无坐标纯文本页（hasImageText）必须保留入口以便重新打开文本译文弹窗。
+        binding.btnToggleTranslate.visibility = if (mode == 3) {
+            if (hasImageText) View.VISIBLE else View.GONE
+        } else {
+            if (translated || ocrComplete) View.VISIBLE else View.GONE
+        }
         binding.btnFailTranslate.visibility = if (failed) View.VISIBLE else View.GONE
         // 清除本页译文（**最右边**，用户口径）：只在当前页**有译文**时出现
         binding.btnClearTranslate.visibility = if (translated) View.VISIBLE else View.GONE
@@ -2355,14 +2440,13 @@ class MangaReaderActivity : AppCompatActivity() {
         if (translated || ocrComplete) {
             binding.ivToggleTranslate.setImageResource(overlayModeIcon(controller.currentVisual(currentPage)))
         }
-        val toggleDescription = if (controller.imageTextOf(currentPage) != null) {
+        val toggleDescription = if (hasImageText) {
             getString(R.string.image_translate_text_title)
         } else {
             getString(if (ocrOnly) R.string.reader_ocr_toggle_desc else R.string.reader_toggle_desc)
         }
         binding.btnToggleTranslate.contentDescription = toggleDescription
         binding.ivToggleTranslate.contentDescription = toggleDescription
-        // 走到这里说明是分页模式（Webtoon 在上面已整组隐藏）→ 按钮恒可用，无需置灰
     }
 
     /** 三态图标（与截屏翻译一致：相机=译文 / 图库=原文 / 眼睛=纯原图）。 */
@@ -2607,6 +2691,17 @@ class MangaReaderActivity : AppCompatActivity() {
         }
     }
 
+    /** Webtoon 单页视觉更新：只重绑刚完成/删除/预热的那一页，避免无谓重绑邻页。 */
+    private fun applyWebtoonPageVisual(pageIndex: Int) {
+        if (translationController == null) return
+        refreshTranslationChrome()
+        refreshProgressTranslation()
+        val adapter = binding.webtoonList.adapter ?: return
+        if (pageIndex in 0 until adapter.itemCount) {
+            adapter.notifyItemChanged(pageIndex)
+        }
+    }
+
     /** 把指定页显示切到 controller 的当前态（译文/原文/原图）。
      *  不直接写 visibleImage（它可能是邻页，写错视图 = 错图）；而是把该页当前态渲染图预热进缓存后
      *  `notifyItemChanged` 重绑，由适配器经「页图提供者」按【槽位】取回正确的图。 */
@@ -2778,16 +2873,7 @@ class MangaReaderActivity : AppCompatActivity() {
                     translationController?.setWebtoonTranslated(webtoonTranslated)
                     applyPager()
                     goToPage(currentPage)
-                    // Webtoon 不支持翻译：切过去时把队列停掉并退回手动。
-                    // 否则队列会在用户看不到的地方继续往后翻，而按钮已被禁用、用户停不掉。
-                    if (isTranslateDisabledByMode()) {
-                        translationController?.setMode(ReaderTranslationController.MODE_MANUAL)
-                        TranslationStatusOverlay.getInstance(this@MangaReaderActivity).dismiss()
-                        // Webtoon 下整个翻译浮层组都隐藏，但面板可能正开着 —— 模式选项也要回到手动
-                        (supportFragmentManager.findFragmentByTag(ReaderMenuSheet.TAG) as? ReaderMenuSheet)
-                            ?.setTranslateMode(ReaderTranslationController.MODE_MANUAL)
-                    }
-                    // 切模式后按钮的置灰态要重刷
+                    // 切模式后按钮组显隐（含超分组、三态按钮）重刷
                     refreshTranslationChrome()
                     // Webtoon ↔ 分页切换后重算自动翻页（webtoon 禁用、分页按开关恢复）
                     updateAutoTurn()
@@ -2845,10 +2931,14 @@ class MangaReaderActivity : AppCompatActivity() {
                 onTranslateMode = { m ->
                     cancelPendingManualTranslateClick()
                     lastTranslateClickMs = 0L
-                    translationController?.setMode(if (activeDebugEngine() != null) ReaderTranslationController.MODE_MANUAL else m)
+                    val effective = if (activeDebugEngine() != null) ReaderTranslationController.MODE_MANUAL else m
+                    if (effective != ReaderTranslationController.MODE_MANUAL) {
+                        ensureWebtoonTranslatedVisible()
+                    }
+                    translationController?.setMode(effective)
                     if (activeDebugEngine() != null) notifyUser(getString(R.string.reader_debug_single_page))
                     // 切回手动时队列已停，「翻译中…」常驻芯片必须清掉，否则会一直挂在屏幕上
-                    if (m == ReaderTranslationController.MODE_MANUAL) {
+                    if (effective == ReaderTranslationController.MODE_MANUAL) {
                         TranslationStatusOverlay.getInstance(this@MangaReaderActivity).dismiss()
                     }
                     refreshTranslationChrome()

@@ -33,6 +33,21 @@ object PageTranslationCodec {
         )
     }
 
+    /** 从仅含 OCR 原文载荷的记录重建气泡（OCR-only 模式渲染原文覆盖层用）。 */
+    fun fromOcrRow(
+        row: ImportedPageTranslation,
+        defaultFontSize: Float,
+        bgColor: Int,
+    ): List<TranslatedBubble>? {
+        if (row.sourceText.isNullOrBlank() || row.bubbleRects.isNullOrBlank()) return null
+        val (originals, translations) = TranslationCacheUtils.readBubbleTexts(
+            row.sourceText, row.translatedText, row.bubbleRects
+        )
+        return TranslationCacheUtils.rebuildBubblesFromCache(
+            originals, translations, row.bubbleRects, defaultFontSize, bgColor,
+        ).takeIf { it.isNotEmpty() }
+    }
+
     private inline fun numbered(
         bubbles: List<TranslatedBubble>,
         text: (TranslatedBubble) -> String,

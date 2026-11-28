@@ -37,6 +37,7 @@ import com.moe.starflow.manga.types.TextDirection
 import com.moe.starflow.manga.types.TranslatedBubble
 import com.moe.starflow.mangaimport.data.ImportedManga
 import com.moe.starflow.mangaimport.reader.ReaderPageSource
+import com.moe.starflow.mangaimport.reader.WebtoonViewportPolicy
 import com.moe.starflow.translate.ImageTextBlock
 import com.moe.starflow.translate.ImageTranslationLog
 import com.moe.starflow.translate.ImageTranslationPayload
@@ -218,13 +219,18 @@ class ReaderTranslationController(
         private fun partialKey(pageIndex: Int, baseSig: String) = RenderKey(pageIndex,"PARTIAL",baseSig)
 
         /**
-         * Webtoon 译图 key：底图签名 + **上屏目标宽**。
+         * Webtoon 译图 key：显示模式（译文/仅OCR原文）+ 底图签名 + **上屏目标宽**。
          *
          * ⚠️ 宽度必须进 key：同一页在旋转/分屏/连续滚动缩放后列表宽度会变，
          * 旧宽度渲染出来的译图被新行宽拉伸就是"整页糊"。换宽度后由预热按新宽度重渲。
          */
-        private fun webtoonKey(pageIndex: Int, baseSig: String, targetWidth: Int, payload: RenderPayload?) =
-            RenderKey(pageIndex,"WEBTOON:w$targetWidth",baseSig,payload)
+        private fun webtoonKey(
+            pageIndex: Int,
+            mode: TranslationCacheManager.OverlayMode,
+            baseSig: String,
+            targetWidth: Int,
+            payload: RenderPayload?,
+        ) = RenderKey(pageIndex, "WEBTOON:${mode.name}:w$targetWidth", baseSig, payload)
     }
 
     val version = MutableStateFlow(0L)
@@ -481,6 +487,12 @@ class ReaderTranslationController(
     @Volatile private var originalWidthOf: ((Int) -> Int)? = null
     /** 连续滚动列表当前宽度（px）；0 = 未知（未绑定/未布局）。译图缓存 key 的一环。 */
     @Volatile private var webtoonTargetWidth: () -> Int = { 0 }
+    /** 宿主当前是否处于连续滚动（Webtoon）阅读模式。 */
+    @Volatile private var webtoonModeProvider: () -> Boolean = { false }
+    /** 连续滚动当前屏幕内的可见页号列表（升序）；分页模式可留空。 */
+    @Volatile private var visiblePagesProvider: () -> List<Int> = { emptyList() }
+    /** 连续滚动是否正在拖动/惯性滑行/双指缩放（期间队列暂缓取页，停稳后再防抖）。 */
+    @Volatile private var scrollBusyProvider: () -> Boolean = { false }
     @Volatile private var currentPageProvider: () -> Int = { -1 }
     @Volatile private var pageCount: () -> Int = { 0 }
 
@@ -603,10 +615,14 @@ class ReaderTranslationController(
         loadWebtoon = null
         originalWidthOf = null
         webtoonTargetWidth = { 0 }
+        webtoonModeProvider = { false }
+        visiblePagesProvider = { emptyList() }
+        scrollBusyProvider = { false }
         displayWidthProvider = { 0 }
         currentPageProvider = { -1 }
         pageCount = { ownSource.size }
         onVisual = {}
+        onPageVisual = { onVisual() }
         onPhase = { _, _ -> }
         onSrNotice = { _, _ -> }
         onSrProgress = { _, _ -> }
@@ -614,7 +630,7 @@ class ReaderTranslationController(
     }
 
     /**
-     * Webtoon 页图来源：上屏解码器 + 原图宽查询 + 当前列表宽度。
+     * Webtoon 页图来源：上屏解码器 + 原图宽查询 + 当前列表宽度 + 视口状态提供者。
      *
      * ⚠️ 不能用 [loadFull]：Webtoon 页可能是 1080×12000 的超长条，全解析一页就 50MB+，
      * 而 Webtoon 显示宽度只有屏宽 —— 必须按屏宽精确缩放，再把气泡坐标等比缩回去。
@@ -625,10 +641,42 @@ class ReaderTranslationController(
         loadWebtoon: (Int) -> Bitmap?,
         originalWidth: (Int) -> Int,
         targetWidth: () -> Int = { 0 },
+        isWebtoonMode: () -> Boolean = { false },
+        visiblePages: () -> List<Int> = { emptyList() },
+        isScrollBusy: () -> Boolean = { false },
     ) {
         this.loadWebtoon = loadWebtoon
         this.originalWidthOf = originalWidth
         this.webtoonTargetWidth = targetWidth
+        this.webtoonModeProvider = isWebtoonMode
+        this.visiblePagesProvider = visiblePages
+        this.scrollBusyProvider = isScrollBusy
+    }
+
+    private fun isWebtoonActive(): Boolean = uiAttached && webtoonModeProvider()
+
+    /** 该页当前是否在用户屏幕上可见（分页模式为当前页，Webtoon 为屏幕内任一可见页）。 */
+    private fun isPageVisibleOnScreen(page: Int): Boolean {
+        if (!uiAttached) return false
+        if (webtoonModeProvider()) {
+            val visible = visiblePagesProvider()
+            return if (visible.isNotEmpty()) page in visible else page == currentPageProvider()
+        }
+        return page == currentPageProvider()
+    }
+
+    /** Webtoon 模式下刚落库的页是否应立即渲染进 `webtoonLru`（屏幕可见页或邻近预热半径内）。 */
+    private fun shouldPrewarmWebtoonPage(page: Int): Boolean {
+        if (!isWebtoonActive() || !_webtoonTranslated.value) return false
+        if (isPageVisibleOnScreen(page)) return true
+        val cur = currentPageProvider()
+        return cur >= 0 && kotlin.math.abs(page - cur) <= WEBTOON_PREWARM_RADIUS
+    }
+
+    private fun webtoonOverlayModeFor(pageIndex: Int): TranslationCacheManager.OverlayMode? = when {
+        isOcrOnlyMode() -> if (hasOcr(pageIndex)) TranslationCacheManager.OverlayMode.ORIGINAL else null
+        stateOf(pageIndex) == ImportedPageTranslation.STATE_SUCCESS -> TranslationCacheManager.OverlayMode.TRANSLATED
+        else -> null
     }
 
     // ========== 队列引擎 ==========
@@ -822,8 +870,13 @@ class ReaderTranslationController(
             var waitingNotified = false
             try {
                 while (isActive) {
-                    // 防抖：翻页期间反复重算也没关系，停留够久才开始翻
-                    delay(debounceMs.value.toLong().coerceAtLeast(QUEUE_IDLE_TICK_MS))
+                    // 防抖：翻页/连续滚动停稳并停留够久才开始翻；若期间仍在拖拽/甩屏/缩放则等停稳后再重新防抖
+                    do {
+                        while (isActive && scrollBusyProvider()) {
+                            delay(QUEUE_IDLE_TICK_MS)
+                        }
+                        delay(debounceMs.value.toLong().coerceAtLeast(QUEUE_IDLE_TICK_MS))
+                    } while (isActive && scrollBusyProvider())
                     if (translateMode.value == MODE_MANUAL) break
 
                     // ⚠️ 必须先查锁：OCR 拿不到锁这一页就白跑，而循环下一轮又会重选到同一个仍是
@@ -848,14 +901,21 @@ class ReaderTranslationController(
                     val total = pageCount()
                     if (total <= 0) break
                     val cur = currentPageProvider().coerceIn(0, total - 1)
+                    val isWebtoon = webtoonModeProvider()
+                    val visible = if (isWebtoon) visiblePagesProvider() else emptyList()
 
                     if (translateMode.value == MODE_AUTO) {
-                        // **自动**：窗口恒 1 页，仍走单页路径 —— 它要保留**页内分批 + 流式**
-                        // （边翻边出：用户正看着这一页，先出一部分才有意义）。
-                        // 并发数在这里没有意义（同时只有 1 页）。
-                        val target = cur.takeIf { isTranslatable(it) }
+                        // **自动**：分页模式窗口恒 1 页（保留页内分批 + 流式）；
+                        // Webtoon 模式按视口停稳后的焦点页优先、覆盖同屏其余可见页，确保整屏译全。
+                        val target = WebtoonViewportPolicy.planAutoTarget(
+                            focusPage = cur,
+                            visiblePages = visible,
+                            pageCount = total,
+                            isWebtoon = isWebtoon,
+                            isTranslatable = ::isTranslatable,
+                        )
                         if (target == null) {
-                            LogCollector.d(TAG, "queue drained: 当前页 P${cur + 1} 无需翻译")
+                            LogCollector.d(TAG, "queue drained: 当前视图 P${cur + 1}（visible=$visible）无需翻译")
                             drained = true
                             break
                         }
@@ -869,18 +929,24 @@ class ReaderTranslationController(
                     }
 
                     // **增量**：一个窗口一次 —— OCR 逐页串行 + 翻译请求并发 `同时请求数`。
-                    // 用户口径（2026-09-28）：「最大请求数对增量翻译也应该生效」。
-                    val end = (cur + aheadPages.value).coerceAtMost(total)
-                    val targets = (cur until end).filter { p -> isTranslatable(p) }
+                    // Webtoon 模式下把当前屏幕可见页也并入窗口前部，防止多短页同屏时漏翻屏幕上方页。
+                    val targets = WebtoonViewportPolicy.planAheadTargets(
+                        focusPage = cur,
+                        visiblePages = visible,
+                        aheadPages = aheadPages.value,
+                        pageCount = total,
+                        isWebtoon = isWebtoon,
+                        isTranslatable = ::isTranslatable,
+                    )
                     if (targets.isEmpty()) {
-                        LogCollector.d(TAG, "queue drained: 窗口 [$cur, $end) 无待翻页")
+                        LogCollector.d(TAG, "queue drained: 窗口 [cur=$cur, ahead=${aheadPages.value}, visible=$visible] 无待翻页")
                         drained = true
                         break
                     }
                     val dispatched = runWindow(targets)
                     if (dispatched == 0) {
                         // 整窗口都在 OCR 阶段失败（失败已各自落库）→ 别原地空转
-                        LogCollector.d(TAG, "queue drained: 窗口 [$cur, $end) 全部未产出")
+                        LogCollector.d(TAG, "queue drained: 窗口 [$targets] 全部未产出")
                         drained = true
                         break
                     }
@@ -1008,7 +1074,7 @@ class ReaderTranslationController(
      */
     private fun reportQueuePhase(page: Int, phase: ReaderTranslatePhase, message: String?) {
         if (phase == ReaderTranslatePhase.SUCCESS || phase == ReaderTranslatePhase.FAILED) {
-            if (page == currentPageProvider()) onPhase(phase, message)
+            if (isPageVisibleOnScreen(page)) onPhase(phase, message)
         } else {
             onPhase(phase, message)
         }
@@ -1408,7 +1474,19 @@ class ReaderTranslationController(
             )
         }
         try {
-            if (page == currentPageProvider()) {
+            if (isWebtoonActive()) {
+                val cfg = cacheManager.getOverlayConfig(appPrefs)
+                renderWebtoonInto(
+                    pageIndex = page,
+                    bubbles = originals,
+                    mode = TranslationCacheManager.OverlayMode.ORIGINAL,
+                    fullSource = prep.bitmap,
+                    cfg = cfg,
+                    det = prep.det,
+                    payload = payloadOf(page),
+                )
+                withContext(Dispatchers.Main) { onPageVisual(page) }
+            } else if (page == currentPageProvider()) {
                 val cfg = cacheManager.getOverlayConfig(appPrefs)
                 renderInto(page, originals, TranslationCacheManager.OverlayMode.ORIGINAL, prep.bitmap, cfg, prep.det)
                 withContext(Dispatchers.Main) { onVisual() }
@@ -1662,7 +1740,7 @@ class ReaderTranslationController(
             sourceText = PageTranslationCodec.sourceText(bubbles)
             translatedText = PageTranslationCodec.translatedText(bubbles)
             bubbleRects = PageTranslationCodec.bubbleRects(bubbles)
-            if (page == currentPageProvider()) {
+            if (!isWebtoonActive() && page == currentPageProvider()) {
                 val overlayConfig = cacheManager.getOverlayConfig(appPrefs)
                 renderInto(
                     page,
@@ -1684,7 +1762,7 @@ class ReaderTranslationController(
             sourceText = null
             translatedText = plain
             bubbleRects = null
-            if (page == currentPageProvider()) {
+            if (isPageVisibleOnScreen(page)) {
                 withContext(Dispatchers.Main) { onImageText(page, plain) }
             }
         }
@@ -1709,7 +1787,19 @@ class ReaderTranslationController(
         rows.update { it + (page to row) }
         dao.upsert(row)
         version.value += 1
-        withContext(Dispatchers.Main) { onVisual() }
+        if (bubbles.isNotEmpty() && isWebtoonActive()) {
+            val overlayConfig = cacheManager.getOverlayConfig(appPrefs)
+            renderWebtoonInto(
+                pageIndex = page,
+                bubbles = bubbles,
+                mode = TranslationCacheManager.OverlayMode.TRANSLATED,
+                fullSource = prep.bitmap,
+                cfg = overlayConfig,
+                det = prep.det,
+                payload = RenderPayload.from(row),
+            )
+        }
+        withContext(Dispatchers.Main) { onPageVisual(page) }
         // 只额外记「无坐标」这一跳：有坐标的成功由 ImageTranslate 的 ✓ 行覆盖，别每页刷三行
         if (bubbles.isEmpty()) {
             LogCollector.d(TAG, "图片翻译落库 page=$page textOnly=true chars=${translatedText.length}")
@@ -1849,8 +1939,8 @@ class ReaderTranslationController(
                     check = currentCoroutineContext().let { ctx -> { ctx.ensureActive() } }
                 )
             }
-            // 只有"用户正在看的那一页"才渲染上屏（后台页只写库）
-            if (uiAttached && page == currentPageProvider()) {
+            // 只有"用户正在看的那一页"才渲染上屏（后台页只写库）；Webtoon 走下方 webtoonLru 渲染
+            if (uiAttached && !isWebtoonActive() && page == currentPageProvider()) {
                 renderInto(
                     page, translated, TranslationCacheManager.OverlayMode.TRANSLATED,
                     prep.bitmap, overlayConfig, prep.det,
@@ -1874,7 +1964,18 @@ class ReaderTranslationController(
             rows.update { it + (page to row) }
             dao.upsert(row)
             version.value += 1
-            onVisual()
+            if (isWebtoonActive()) {
+                renderWebtoonInto(
+                    pageIndex = page,
+                    bubbles = translated,
+                    mode = TranslationCacheManager.OverlayMode.TRANSLATED,
+                    fullSource = prep.bitmap,
+                    cfg = overlayConfig,
+                    det = prep.det,
+                    payload = RenderPayload.from(row),
+                )
+            }
+            onPageVisual(page)
             LogCollector.d(TAG, "批量翻译完成 page=$page bubbles=${translated.size}")
             result = "成功(译文 ${translated.size} 条)"
             return true
@@ -1954,7 +2055,7 @@ class ReaderTranslationController(
         eraseSession.invalidate(pageIndex)
         evictPageCaches(pageIndex)
         version.value += 1
-        withContext(Dispatchers.Main) { onVisual() }
+        withContext(Dispatchers.Main) { onPageVisual(pageIndex) }
         true
     }
 
@@ -2239,7 +2340,7 @@ class ReaderTranslationController(
      */
     /** 图片模式的手动/自动单页路径：图片接口完成后落库/上屏，不进入 OCR 锁。 */
     private suspend fun runImageTranslate(page: Int, fromQueue: Boolean) {
-        val shouldRender = { page == currentPageProvider() }
+        val shouldRender = { isPageVisibleOnScreen(page) }
         val phase: (ReaderTranslatePhase, String?) -> Unit = { p, msg ->
             if (fromQueue && (p == ReaderTranslatePhase.SUCCESS || p == ReaderTranslatePhase.FAILED)) {
                 if (shouldRender()) onPhase(p, msg)
@@ -2269,7 +2370,7 @@ class ReaderTranslationController(
 
     private suspend fun runTranslate(page: Int, fromQueue: Boolean) {
         if (!sourcePageAvailable(page)) {
-            if (!fromQueue || page == currentPageProvider())
+            if (!fromQueue || isPageVisibleOnScreen(page))
                 onPhase(ReaderTranslatePhase.FAILED, context.getString(R.string.manga_source_page_placeholder, page + 1, ""))
             return
         }
@@ -2298,7 +2399,7 @@ class ReaderTranslationController(
             return
         }
         // 放在缓存复用分支之前：该分支同样需要状态提示，而且不需要先拿 OCR 锁。
-        val shouldRender = { page == currentPageProvider() }
+        val shouldRender = { isPageVisibleOnScreen(page) }
         val phase: (ReaderTranslatePhase, String?) -> Unit = { p, msg ->
             if (fromQueue && (p == ReaderTranslatePhase.SUCCESS || p == ReaderTranslatePhase.FAILED)) {
                 if (shouldRender()) onPhase(p, msg)
@@ -2403,8 +2504,8 @@ class ReaderTranslationController(
             val tgtLang = customPrefs.getString("Target_Language", "zh")
             val overlayConfig = cacheManager.getOverlayConfig(appPrefs)
 
-            // 增量模式禁用分批与流式：翻的是用户没在看的页面，"先出一部分"没有观众
-            val batchingOn = translateMode.value != MODE_AHEAD
+            // 增量模式与 Webtoon 禁用分批与流式：增量翻后台页无观众；Webtoon 长图半成品会挤占 64MB 缓存并拖慢整页落盘
+            val batchingOn = translateMode.value != MODE_AHEAD && !isWebtoonActive()
             // 逐气泡日志（位置 / 原文 / 译文 / 来源）——阅读器排查时唯一能看清"这一页到底翻了什么"
             // 的地方，与截屏翻译的 `RT-DETR-V2(MangaOcr) [i]: rect=..., text=...` 对齐
             LogCollector.d(
@@ -2471,8 +2572,8 @@ class ReaderTranslationController(
                     check = currentCoroutineContext().let { ctx -> { ctx.ensureActive() } }
                 )
             }
-            // 渲染：仅"正在看的那页"才预热译文图
-            if (shouldRender()) {
+            // 渲染：分页模式仅"正在看的那页"预热 renderLru；Webtoon 落库后走 webtoonLru
+            if (!isWebtoonActive() && shouldRender()) {
                 renderInto(page, translated, TranslationCacheManager.OverlayMode.TRANSLATED, bitmap, overlayConfig, det)
             }
             // 逐气泡明细（rect / 原文 / 译文 / 来源）：阅读器排查时唯一能看清"这页到底翻了什么"的地方
@@ -2498,7 +2599,18 @@ class ReaderTranslationController(
             rows.update { it + (page to row) }
             dao.upsert(row)
             version.value += 1
-            onVisual()
+            if (isWebtoonActive()) {
+                renderWebtoonInto(
+                    pageIndex = page,
+                    bubbles = translated,
+                    mode = TranslationCacheManager.OverlayMode.TRANSLATED,
+                    fullSource = bitmap,
+                    cfg = overlayConfig,
+                    det = det,
+                    payload = RenderPayload.from(row),
+                )
+            }
+            onPageVisual(page)
             phase(ReaderTranslatePhase.SUCCESS, cacheNotice(page, translated.size, outcome.cache))
             LogCollector.d(TAG, "translated page=$page bubbles=${translated.size} fromQueue=$fromQueue")
         } catch (e: TranslationCancelledException) {
@@ -2722,6 +2834,7 @@ class ReaderTranslationController(
 
         phase(ReaderTranslatePhase.TRANSLATING, null)
         val streamingOn = translateMode.value != MODE_AHEAD &&
+            !isWebtoonActive() &&
             appPrefs.getBoolean("Incremental_Render", true)
         return TranslateUtils.translateBubbles(
             translator, bubbleRegions, srcLang, tgtLang, customPrefs,
@@ -2781,9 +2894,9 @@ class ReaderTranslationController(
         override fun onBallState(state: BallStateManager.State) = Unit  // 阅读器没有悬浮球
 
         override fun onPartialRender(bubbles: List<TranslatedBubble>) {
-            // 阅读器已关（后台任务）或这不是用户正在看的那一页 → 不渲染半成品：
+            // 阅读器已关（后台任务）、Webtoon 模式或这不是用户正在看的那一页 → 不渲染半成品：
             // 渲染一张全页图要几十 MB 渲染缓存，后台任务没人看，纯烧内存
-            if (!uiAttached || page != currentPageProvider()) return
+            if (!uiAttached || isWebtoonActive() || page != currentPageProvider()) return
             showPartial(page, bubbles, pageBitmap, det)
         }
 
@@ -2792,14 +2905,14 @@ class ReaderTranslationController(
             // 此刻本页状态还是 TRANSLATING，而 cachedDisplayBitmap 对 TRANSLATING 只查 PARTIAL ——
             // 写错 key 会让首批结果**根本显示不出来**，分批形同虚设（这就是"分批没生效"的根因）。
             if (bubbles.isEmpty()) return
-            if (page != currentPageProvider()) return   // 后台队列页不渲染
+            // 首批已出 → 后续进度就是第二批（管线回调不带批次，只能这样推）
+            batchIndex = 2
+            if (isWebtoonActive() || page != currentPageProvider()) return   // 后台队列页或 Webtoon 不渲染半成品
             val cfg = cacheManager.getOverlayConfig(appPrefs)
             val sig=baseSig(page);val gen=renderGeneration
             val out = renderPage(page, pageBitmap, bubbles, TranslationCacheManager.OverlayMode.TRANSLATED, cfg, det)
             if(sig!=baseSig(page) || gen!=renderGeneration) {out.recycle();return}
             renderLru.put(partialKey(page, sig), out)
-            // 首批已出 → 后续进度就是第二批（管线回调不带批次，只能这样推）
-            batchIndex = 2
             withContext(Dispatchers.Main) { onVisual() }
         }
 
@@ -2904,7 +3017,7 @@ class ReaderTranslationController(
      */
     private fun showPartial(page: Int, bubbles: List<TranslatedBubble>, bitmap: Bitmap, det: DetEngine) {
         if (bubbles.isEmpty()) return
-        if (page != currentPageProvider()) return
+        if (isWebtoonActive() || page != currentPageProvider()) return
         if (partialJob?.isActive == true) return
         partialJob = scope.launch(Dispatchers.IO) {
             val gen = renderGeneration
@@ -2950,7 +3063,11 @@ class ReaderTranslationController(
         val key = renderKey(pageIndex, mode, sig,payload)
         renderLru.get(key)?.let { return it }
         val config = cacheManager.getOverlayConfig(appPrefs)
-        val bubbles = PageTranslationCodec.fromRow(row, config.fontSize, config.bgColor) ?: return null
+        val bubbles = PageTranslationCodec.fromRow(row, config.fontSize, config.bgColor)
+            ?: (if (mode == TranslationCacheManager.OverlayMode.ORIGINAL) {
+                PageTranslationCodec.fromOcrRow(row, config.fontSize, config.bgColor)
+            } else null)
+            ?: return null
         val orig = loadFull(pageIndex) ?: return null
         val restoreContext=currentCoroutineContext()
         val (attached, eraseSnapshot) = eraseSession.restoreForRender(pageIndex, row.bubbleRects, bubbles, orig) {
@@ -3309,25 +3426,109 @@ class ReaderTranslationController(
     }
 
     /**
-     * Webtoon 适配器同步取图（IO 线程安全）：该页**已渲染好**的译图，无则 null → 适配器回落原图。
-     * 只读缓存，不做渲染（渲染由 [prewarmWebtoon] 在后台限范围预热）。
+     * Webtoon 适配器同步取图（IO 线程安全）：该页**已渲染好**的译图/仅OCR图，无则 null → 适配器回落原图。
+     * 只读缓存，不做渲染（渲染由 [renderWebtoonInto] / [prewarmWebtoon] 在后台完成）。
      *
-     * ⚠️ 查询宽度必须与 [prewarmWebtoon] 渲染时用的列表宽度一致（见 [webtoonKey]）：
+     * ⚠️ 查询宽度必须与渲染时用的列表宽度一致（见 [webtoonKey]）：
      *    旋转/分屏/连续滚动缩放后宽度变了就查不到旧图，于是回落到原图、由预热按新宽度重渲。
      */
     fun webtoonCachedBitmap(pageIndex: Int): Bitmap? {
         if (!_webtoonTranslated.value) return null
-        if (stateOf(pageIndex) != ImportedPageTranslation.STATE_SUCCESS) return null
+        val overlayMode = webtoonOverlayModeFor(pageIndex) ?: return null
         val target = webtoonTargetWidth()
         if (target <= 0) return null
-        return webtoonLru.get(webtoonKey(pageIndex, baseSig(pageIndex), target,payloadOf(pageIndex)))
+        return webtoonLru.get(webtoonKey(pageIndex, overlayMode, baseSig(pageIndex), target, payloadOf(pageIndex)))
     }
 
     /**
-     * 预热 Webtoon 当前位置**上下各 [radius] 页**的译图。
+     * Webtoon 模式下刚落库的一页立即渲染写入 [webtoonLru]（复用已在内存中的全尺寸原图，避免二次重解码）。
+     * 仅在当前处于 Webtoon、显示译文态且该页位于可见区或邻近预热半径内时执行。
+     */
+    private suspend fun renderWebtoonInto(
+        pageIndex: Int,
+        bubbles: List<TranslatedBubble>,
+        mode: TranslationCacheManager.OverlayMode,
+        fullSource: Bitmap?,
+        cfg: TranslationCacheManager.OverlayConfig,
+        det: DetEngine = lastDet,
+        payload: RenderPayload? = payloadOf(pageIndex),
+    ) {
+        if (!shouldPrewarmWebtoonPage(pageIndex)) return
+        if (bubbles.isEmpty()) return
+        val target = webtoonTargetWidth()
+        if (target <= 0) return
+        val loader = loadWebtoon ?: return
+        val widthOf = originalWidthOf ?: { 0 }
+        val gen = renderGeneration
+        val sig = baseSig(pageIndex)
+        val key = webtoonKey(pageIndex, mode, sig, target, payload)
+        if (webtoonLru.get(key) != null) return
+        val src = loader(pageIndex) ?: return
+        val fullW = fullSource?.width?.takeIf { it > 0 } ?: widthOf(pageIndex)
+        val scale = if (fullW > 0) src.width.toFloat() / fullW else 1f
+        val scaled = if (scale != 1f && scale > 0f) bubbles.map { it.scaledBy(scale) } else bubbles
+        val ctx = currentCoroutineContext()
+        var ownClean: Bitmap? = null
+        val out = try {
+            val source = if (mode == TranslationCacheManager.OverlayMode.ORIGINAL) {
+                null
+            } else if (fullSource != null && !fullSource.isRecycled) {
+                fullSource
+            } else if (eraseSession.hasSnapshot(pageIndex)) {
+                ownClean = loadFull(pageIndex)
+                ownClean
+            } else {
+                null
+            }
+            val payloadStr = rows.value[pageIndex]?.bubbleRects ?: PageTranslationCodec.bubbleRects(bubbles)
+            val restored = source?.let {
+                eraseSession.restoreForRender(pageIndex, payloadStr, bubbles, it) { ctx.ensureActive() }
+            }
+            val attached = restored?.first
+            val eraseSnapshot = restored?.second
+            if (source != null && eraseSnapshot != null && eraseSnapshot.eraseMode != 0) {
+                renderBubbles(
+                    original = source,
+                    bubbles = attached ?: bubbles,
+                    mode = mode,
+                    cfg = cfg,
+                    base = ReaderSuperResolution.SrBase(src, src.width.toFloat() / source.width, "webtoon"),
+                    det = det,
+                    complete = true,
+                    check = { ctx.ensureActive() },
+                    preserveBaseSize = true,
+                    eraseSnapshot = eraseSnapshot,
+                )
+            } else {
+                renderBubbles(
+                    original = src,
+                    bubbles = scaled,
+                    mode = mode,
+                    cfg = cfg,
+                    base = null,
+                    det = det,
+                )
+            }
+        } catch (oom: OutOfMemoryError) {
+            LogCollector.e(TAG, "renderWebtoonInto 内存不足 page=$pageIndex", oom)
+            trimMemoryCaches()
+            return
+        } finally {
+            ownClean?.recycle()
+        }
+        if (gen != renderGeneration || sig != baseSig(pageIndex) || payload != payloadOf(pageIndex) || target != webtoonTargetWidth()) {
+            out.recycle()
+            LogCollector.d(TAG, "renderWebtoonInto: 渲染代次、底图、宽度或载荷已变，丢弃旧译图 page=$pageIndex")
+            return
+        }
+        webtoonLru.put(key, out)
+    }
+
+    /**
+     * 预热 Webtoon 当前位置**上下各 [radius] 页**（以及当前屏幕内全部可见短页）的译图。
      *
      * ⚠️ 不能一次渲染全部：一本 Webtoon 可能上百页，每页译图 ~7-30MB。
-     * 只渲染已翻译(SUCCESS)且在半径内的页；未翻译页不需要任何渲染（直接显示原图）。
+     * 只渲染已翻译(SUCCESS)或仅OCR模式已有OCR的页；未翻译页不需要任何渲染（直接显示原图）。
      * 每次调用会取消上一次预热，避免快速滚动时堆积。
      */
     fun prewarmWebtoon(center: Int, radius: Int = WEBTOON_PREWARM_RADIUS) {
@@ -3341,9 +3542,15 @@ class ReaderTranslationController(
 
         val from = (center - radius).coerceAtLeast(0)
         val to = (center + radius).coerceAtMost(total - 1)
-        val pending = (from..to).filter { p ->
-            stateOf(p) == ImportedPageTranslation.STATE_SUCCESS &&
-                webtoonLru.get(webtoonKey(p, baseSig(p), target,payloadOf(p))) == null
+        val candidates = LinkedHashSet<Int>()
+        for (p in visiblePagesProvider()) {
+            if (p in 0 until total) candidates.add(p)
+        }
+        for (p in from..to) candidates.add(p)
+        val pending = candidates.mapNotNull { p ->
+            val overlayMode = webtoonOverlayModeFor(p) ?: return@mapNotNull null
+            if (webtoonLru.get(webtoonKey(p, overlayMode, baseSig(p), target, payloadOf(p))) != null) return@mapNotNull null
+            p to overlayMode
         }
         if (pending.isEmpty()) return
 
@@ -3352,54 +3559,62 @@ class ReaderTranslationController(
             val cfg = cacheManager.getOverlayConfig(appPrefs)
             val loader = loadWebtoon ?: return@launch
             val widthOf = originalWidthOf ?: { 0 }
-            for (p in pending) {
+            for ((p, overlayMode) in pending) {
                 if (!isActive) break
                 val row = rows.value[p] ?: continue
-                val payload=RenderPayload.from(row)
-                val sig=baseSig(p)
-                val bubbles = PageTranslationCodec.fromRow(row, cfg.fontSize, cfg.bgColor) ?: continue
+                val payload = RenderPayload.from(row)
+                val sig = baseSig(p)
+                val bubbles = if (overlayMode == TranslationCacheManager.OverlayMode.ORIGINAL) {
+                    PageTranslationCodec.fromOcrRow(row, cfg.fontSize, cfg.bgColor)
+                } else {
+                    PageTranslationCodec.fromRow(row, cfg.fontSize, cfg.bgColor)
+                } ?: continue
                 // 按列表宽精确缩放解码（防超长页 OOM），再把「原图空间」的气泡坐标等比缩到上屏图
                 val src = loader(p) ?: continue
                 val fullW = widthOf(p)
                 val scale = if (fullW > 0) src.width.toFloat() / fullW else 1f
                 val scaled = if (scale != 1f && scale > 0f) bubbles.map { it.scaledBy(scale) } else bubbles
-                // Webtoon 只有「原图」与「译文」两态：原图不经渲染（适配器直出缩放图），
-                // 所以这里恒按译文渲染。
-                //
                 // ⚠️ **不用超分底图**：Webtoon 页是**按列表宽精确缩放**的（超长条防 OOM），
                 //    而超分产物是"原图精确 2x"，拿它当底图要重算一套缩放倍率，
-                //    且 Webtoon 本来就禁用单页翻译、右下角也没有超分按钮（用户口径）。
+                //    且 Webtoon 右下角不开放超分按钮（用户口径）。
                 // Rebind against the original pixels, then map once into the sampled list base.
                 // Cold caches keep the bounded legacy display path and never load a full page for erasure.
-                var clean:Bitmap?=null
+                var clean: Bitmap? = null
                 val out = try {
-                    clean=if(eraseSession.hasSnapshot(p)) loadFull(p) else null
-                    val source=clean
-                    val ctx=currentCoroutineContext()
+                    clean = if (overlayMode != TranslationCacheManager.OverlayMode.ORIGINAL && eraseSession.hasSnapshot(p)) {
+                        loadFull(p)
+                    } else null
+                    val source = clean
+                    val ctx = currentCoroutineContext()
                     val restored = source?.let {
                         eraseSession.restoreForRender(p, row.bubbleRects, bubbles, it) { ctx.ensureActive() }
                     }
                     val attached = restored?.first
                     val eraseSnapshot = restored?.second
-                    if(source!=null && eraseSnapshot!=null && eraseSnapshot.eraseMode!=0) renderBubbles(
-                        original=source,bubbles=attached ?: bubbles,mode=TranslationCacheManager.OverlayMode.TRANSLATED,cfg=cfg,
-                        base=ReaderSuperResolution.SrBase(src,src.width.toFloat()/source.width,"webtoon"),
-                        det=lastDet,complete=true,check={ctx.ensureActive()},preserveBaseSize=true,eraseSnapshot=eraseSnapshot)
-                    else renderBubbles(
-                    original = src, bubbles = scaled,
-                    mode = TranslationCacheManager.OverlayMode.TRANSLATED, cfg = cfg, base = null,
-                    det = lastDet,
+                    if (source != null && eraseSnapshot != null && eraseSnapshot.eraseMode != 0) renderBubbles(
+                        original = source, bubbles = attached ?: bubbles, mode = overlayMode, cfg = cfg,
+                        base = ReaderSuperResolution.SrBase(src, src.width.toFloat() / source.width, "webtoon"),
+                        det = lastDet, complete = true, check = { ctx.ensureActive() }, preserveBaseSize = true, eraseSnapshot = eraseSnapshot
                     )
+                    else renderBubbles(
+                        original = src, bubbles = scaled,
+                        mode = overlayMode, cfg = cfg, base = null,
+                        det = lastDet,
+                    )
+                } catch (oom: OutOfMemoryError) {
+                    LogCollector.e(TAG, "prewarmWebtoon 内存不足 page=$p", oom)
+                    trimMemoryCaches()
+                    break
                 } finally { clean?.recycle() }
                 // 代次变了 = 渲染期间替换表被改过 → 这张是旧规则的，写进去会被预热的
                 // 「webtoonLru.get(p) == null」过滤永久跳过（规则再也生效不了）
-                if (gen != renderGeneration || sig!=baseSig(p) || payload!=payloadOf(p)) {
+                if (gen != renderGeneration || sig != baseSig(p) || payload != payloadOf(p) || target != webtoonTargetWidth()) {
                     out.recycle()
-                    LogCollector.d(TAG, "prewarmWebtoon: 渲染代次、底图或载荷已变，丢弃旧译图 page=$p")
+                    LogCollector.d(TAG, "prewarmWebtoon: 渲染代次、底图、宽度或载荷已变，丢弃旧译图 page=$p")
                     break
                 }
-                webtoonLru.put(webtoonKey(p, sig, target,payload), out)
-                withContext(Dispatchers.Main) { onVisual() }
+                webtoonLru.put(webtoonKey(p, overlayMode, sig, target, payload), out)
+                withContext(Dispatchers.Main) { onPageVisual(p) }
             }
         }
     }
@@ -3435,8 +3650,11 @@ class ReaderTranslationController(
 
     // ========== UI 回调（由 Activity 注入） ==========
 
-    /** 页面显示需要刷新（三态切换 / 翻译完成）。主线程写、应用级任务读 → @Volatile。 */
+    /** 页面显示需要刷新（三态切换 / 批量变化）。主线程写、应用级任务读 → @Volatile。 */
     @Volatile var onVisual: () -> Unit = {}
+
+    /** 指定页显示需要刷新（单页翻译完成 / 删除 / Webtoon 预热命中）。默认回落 [onVisual]。 */
+    @Volatile var onPageVisual: (Int) -> Unit = { onVisual() }
 
     /** 翻译阶段变化（检测中/翻译中/完成/失败/队列耗尽）。同上。 */
     @Volatile var onPhase: (ReaderTranslatePhase, String?) -> Unit = { _, _ -> }

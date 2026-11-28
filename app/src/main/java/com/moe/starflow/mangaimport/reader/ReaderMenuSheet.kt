@@ -314,6 +314,16 @@ class ReaderMenuSheet(
     /** 超分记录列表的筛选键（与翻译那条**各自独立**，互不影响）。 */
     private var srFilterKey = 0
 
+    /** Webtoon 当前全局显示态（false=原图 true=译文）；宿主触发翻译自动切译文时经 [setWebtoonTranslated] 同步。 */
+    private var webtoonTranslated = true
+
+    /** 宿主同步 Webtoon 译文角标（例如打开面板后在翻译页签切到自动/增量时自动点亮）。 */
+    fun setWebtoonTranslated(value: Boolean) {
+        webtoonTranslated = value
+        view?.findViewById<View>(R.id.tv_webtoon_translated_badge)?.visibility =
+            if (value) View.VISIBLE else View.GONE
+    }
+
     /** 面板内的章节快照（宿主推送 / 刚打开时回读）。 */
     private var chapters: List<MangaChapter> = emptyList()
     private var selectedChapter = 0
@@ -520,11 +530,11 @@ class ReaderMenuSheet(
         show(tabPaging, panelPaging)
 
         // 阅读模式。
-        // ⚠️ Webtoon 这一格是**两态开关**：未选中时点它 = 进入连续滑动（看原图）；
+        // ⚠️ Webtoon 这一格是**两态开关**：未选中时点它 = 进入连续滑动（沿用当前显示态）；
         // 已选中时再点 = 同一模式内切换 原图 ↔ 译文（图标右上角出现「译」角标），
         // 不重走 onMode（模式没变，重走会重建适配器、丢失滚动位置）。
         var curMode = state.mode
-        var webtoonTranslated = state.webtoonTranslated
+        webtoonTranslated = state.webtoonTranslated
         fun applyWebtoonBadge() {
             view.findViewById<View>(R.id.tv_webtoon_translated_badge).visibility =
                 if (webtoonTranslated) View.VISIBLE else View.GONE
