@@ -593,6 +593,10 @@
                 <TextView android:ellipsize="end" android:maxLines="1" android:autoSizeTextType="uniform" android:autoSizeMinTextSize="10sp" android:autoSizeMaxTextSize="14sp" android:autoSizeStepGranularity="1sp"  android:id="@+id/tv_settings_label" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="@string/reader_settings" android:textSize="14sp" android:textColor="#333333"/>
                 <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="›" android:textSize="16sp" android:textColor="#BBBBBB"/>
             </LinearLayout>
+            <LinearLayout android:id="@+id/btn_developer" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:padding="12dp" android:gravity="center_vertical" android:clickable="true">
+                <TextView android:ellipsize="end" android:maxLines="1" android:autoSizeTextType="uniform" android:autoSizeMinTextSize="10sp" android:autoSizeMaxTextSize="14sp" android:autoSizeStepGranularity="1sp"  android:id="@+id/tv_developer_label" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="@string/reader_developer_options" android:textSize="14sp" android:textColor="#333333"/>
+                <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="›" android:textSize="16sp" android:textColor="#BBBBBB"/>
+            </LinearLayout>
         </LinearLayout>
     </FrameLayout>
 

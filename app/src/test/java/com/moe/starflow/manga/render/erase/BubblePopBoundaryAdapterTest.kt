@@ -318,4 +318,84 @@ class BubblePopBoundaryAdapterTest {
         }
         assertTrue("Expected bubble to cross ROI edges", croppedEdgeBubblePixels > 0)
     }
+
+    @Test
+    fun externalGroupSlightlyClippingBubbleEdge_isRejectedWithInsufficientTextCoverage() {
+        val w = 320
+        val h = 320
+        val mask = ByteArray(w * h)
+        // 左侧气泡掩膜在 x=40..170, y=40..200
+        for (y in 40..200) {
+            for (x in 40..170) {
+                mask[y * w + x] = 1
+            }
+        }
+        // 模拟泡外文本分组（如截图中第 3 组）：第 1 行约 40% 擦进气泡右下角，第 2 行约 15% 擦进气泡边缘
+        val line1 = floatArrayOf(140f, 172f, 215f, 172f, 215f, 192f, 140f, 192f) // x in 140..215 (width 75, in mask 140..170 -> ~41%)
+        val line2 = floatArrayOf(158f, 194f, 238f, 194f, 238f, 214f, 158f, 214f) // x in 158..238, y in 194..214 -> tiny top-left corner in mask
+        val geometry = OcrSourceGeometry.fromBoxes(w, h, listOf(line1, line2)).group(0, listOf(0, 1))
+        val region = TranslatedBubble(
+            rect = Rect(140, 172, 238, 214),
+            originalText = "We're getting fewer customers too.",
+            translatedText = "我们的客人也越来越少了。",
+            backgroundColor = Color.WHITE,
+            fontSize = 20f,
+            originalGeometry = geometry,
+        )
+
+        val result = BubblePopBoundaryAdapter.build(w, h, listOf(region), BubbleMaskPage(w, h, mask)).results.single()
+        assertEquals(BoundaryReason.INSUFFICIENT_TEXT_COVERAGE, result.reason)
+        assertEquals(BoundaryConfidence.LOW, result.confidence)
+    }
+
+    @Test
+    fun multiLineGroupWithOneLineOutsideBubble_isRejectedByPerMemberCoverage() {
+        val w = 260
+        val h = 260
+        val mask = ByteArray(w * h)
+        // 气泡在 x=40..180, y=40..180
+        for (y in 40..180) {
+            for (x in 40..180) {
+                mask[y * w + x] = 1
+            }
+        }
+        // 3 行完全在气泡内，第 4 行只有 ~15% 擦进底部气泡边缘 → 整组平均 > 60%，但单行 < 40%
+        val boxes = listOf(
+            floatArrayOf(60f, 70f, 150f, 70f, 150f, 90f, 60f, 90f),
+            floatArrayOf(60f, 95f, 150f, 95f, 150f, 115f, 60f, 115f),
+            floatArrayOf(60f, 120f, 150f, 120f, 150f, 140f, 60f, 140f),
+            floatArrayOf(165f, 175f, 245f, 175f, 245f, 195f, 165f, 195f),
+        )
+        val geometry = OcrSourceGeometry.fromBoxes(w, h, boxes).group(0, listOf(0, 1, 2, 3))
+        val region = TranslatedBubble(
+            rect = Rect(60, 70, 245, 195),
+            originalText = "line1 line2 line3 outside",
+            translatedText = "译文",
+            backgroundColor = Color.WHITE,
+            fontSize = 20f,
+            originalGeometry = geometry,
+        )
+
+        val result = BubblePopBoundaryAdapter.build(w, h, listOf(region), BubbleMaskPage(w, h, mask)).results.single()
+        assertEquals(BoundaryReason.INSUFFICIENT_TEXT_COVERAGE, result.reason)
+        assertEquals(BoundaryConfidence.LOW, result.confidence)
+        assertTrue(result.metrics.textCoverage >= BubblePopBoundaryAdapter.MIN_TEXT_COVERAGE)
+    }
+
+    @Test
+    fun tightBubbleWithCornersSlightlyOutside_stillAcceptedAboveBalancedThreshold() {
+        val w = 220
+        val h = 220
+        val mask = ByteArray(w * h)
+        for (y in 40..160) {
+            for (x in 40..160) {
+                mask[y * w + x] = 1
+            }
+        }
+        // 文本区 x=40..176, y=80..104（约 88% 在气泡内，边角略探出）
+        val region = testRegion(w, h, Rect(40, 80, 176, 104))
+        val result = BubblePopBoundaryAdapter.build(w, h, listOf(region), BubbleMaskPage(w, h, mask)).results.single()
+        assertEquals(BoundaryReason.ACCEPTED, result.reason)
+        assertEquals(BoundaryConfidence.HIGH, result.confidence)
+    }
 }

@@ -417,4 +417,23 @@ class ReaderMenuSheetTranslateTest {
             sp.edit().clear().commit()
         }
     }
+
+    @Test
+    fun morePanel_developerRowInvokesDeveloperSettingsCallback() {
+        var opened = false
+        val s = ReaderMenuSheet(
+            ReaderMenuState(pageTranslations = emptyList(), isDarkPanel = false),
+            ReaderMenuCallbacks(
+                onMode = {}, onAnimation = {}, onBackground = {}, onAutoTurn = { _, _ -> },
+                onColorFilterChanged = {}, onResetColor = {}, onRotate = {}, onDownload = {},
+                onSettings = {},
+                onDeveloperSettings = { opened = true },
+                currentTranslateMode = { 0 },
+            ),
+        ).apply { languagesList = { _, _ -> emptyList() } }
+
+        val view = buildPanel(s)
+        view.findViewById<View>(R.id.btn_developer).performClick()
+        assertTrue("点击「调试与开发者选项」应触发 onDeveloperSettings 回调", opened)
+    }
 }

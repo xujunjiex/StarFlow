@@ -2872,6 +2872,10 @@ class MangaReaderActivity : AppCompatActivity() {
                     startActivity(Intent(this@MangaReaderActivity, SettingPageActivity::class.java)
                         .putExtra(SettingPageActivity.EXTRA_FRAGMENT_TYPE, SettingPageActivity.TYPE_FRAGMENT_PERSONALIZATION))
                 },
+                onDeveloperSettings = {
+                    startActivity(Intent(this@MangaReaderActivity, SettingPageActivity::class.java)
+                        .putExtra(SettingPageActivity.EXTRA_FRAGMENT_TYPE, SettingPageActivity.TYPE_FRAGMENT_DEVELOPER))
+                },
                 // ⚠️ 面板必须能回读宿主**真实**模式：onPanelOpened 里 setPanelOpen(true) 会把模式
                 // 回退到手动（ReaderTranslationController.pauseToManual）。面板若只认打开时的旧快照，
                 // 就会显示「自动」而实际是手动 —— 用户想切回自动时点的正是那个已勾选的条目，

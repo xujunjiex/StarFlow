@@ -14,15 +14,16 @@ import kotlin.math.roundToInt
  * - 每个 group 使用 [BoundaryGeometry.pageRois] 规划 ROI；
  * - 从 [BubbleMaskPage] 裁剪 ROI 并提取与文字连通的 `interior`，经形态学闭运算与内部填洞修复文字处的凹陷缺口；
  * - `interior` 边缘及附近模型边界信号作为 `protection`（`boundary`）；
- * - 对 group 成员四边形采样计算 `textCoverage`：
- *   - `textCoverage >= 0.30f` → `MEDIUM`/`HIGH` + `ACCEPTED`
- *   - `0 < interiorArea` 且 `textCoverage < 0.30f` → `LOW` + `INSUFFICIENT_TEXT_COVERAGE`
+ * - 对 group 成员四边形采样计算 `textCoverage` 与单行最低覆盖率 `minMemberCoverage`：
+ *   - `textCoverage >= 0.60f` 且每个非空成员 `>= 0.40f` → `MEDIUM`/`HIGH` + `ACCEPTED`
+ *   - `0 < interiorArea` 但覆盖率不足（跨边/泡外文本）→ `LOW` + `INSUFFICIENT_TEXT_COVERAGE`
  *   - 空掩膜（`interiorArea == 0`）→ `LOW` + `NO_BACKGROUND`
  */
 internal object BubblePopBoundaryAdapter {
 
-    const val MIN_TEXT_COVERAGE = 0.30f
-    const val HIGH_TEXT_COVERAGE = 0.75f
+    const val MIN_TEXT_COVERAGE = 0.60f
+    const val MIN_MEMBER_TEXT_COVERAGE = 0.40f
+    const val HIGH_TEXT_COVERAGE = 0.85f
 
     fun build(
         width: Int,
@@ -371,6 +372,20 @@ internal object BubblePopBoundaryAdapter {
         }
 
         val textCoverage = if (textTotal > 0) textCovered.toFloat() / textTotal else 0f
+        var minMemberCoverage = if (textTotal > 0) 1f else 0f
+        for (quad in group.members) {
+            var memberTotal = 0
+            var memberCovered = 0
+            rasterQuad(quad, roi, check) { idx ->
+                memberTotal++
+                if (interior[idx].toInt() != 0) {
+                    memberCovered++
+                }
+            }
+            if (memberTotal > 0) {
+                minMemberCoverage = min(minMemberCoverage, memberCovered.toFloat() / memberTotal)
+            }
+        }
         val sourceBounds = if (left < right && top < bottom) {
             BoundaryRoi(roi.left + left, roi.top + top, roi.left + right, roi.top + bottom)
         } else null
@@ -380,7 +395,7 @@ internal object BubblePopBoundaryAdapter {
             sourceBounds = sourceBounds
         )
 
-        if (textCoverage < MIN_TEXT_COVERAGE) {
+        if (textCoverage < MIN_TEXT_COVERAGE || minMemberCoverage < MIN_MEMBER_TEXT_COVERAGE) {
             return BoundaryResult(
                 group = group,
                 roi = roi,

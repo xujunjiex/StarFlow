@@ -1068,6 +1068,7 @@
     <string name="reader_tab_debug">调试</string>
     <string name="reader_tab_more">⋯更多</string>
     <string name="reader_settings">设置</string>
+    <string name="reader_developer_options">调试与开发者选项</string>
     <string name="reader_animation">翻页动画</string>
     <string name="reader_anim_none">无</string>
     <string name="reader_anim_default">默认</string>

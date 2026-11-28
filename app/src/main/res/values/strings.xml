@@ -1132,6 +1132,7 @@
     <string name="reader_tab_debug">Debug</string>
     <string name="reader_tab_more">More</string>
     <string name="reader_settings">Settings</string>
+    <string name="reader_developer_options">Debug &amp; Developer Options</string>
     <string name="reader_animation">Page animation</string>
     <string name="reader_anim_none">None</string>
     <string name="reader_anim_default">Default</string>
