@@ -514,4 +514,85 @@ class BubbleBoundaryDebugIntegrationTest {
             source.recycle()
         }
     }
+
+    @Test fun overlappingAcceptedGroupsRenderUniformInteriorWithoutDoubleTintBox() {
+        val w = 560
+        val h = 360
+        val mask = ByteArray(w * h)
+        for (y in 40..320) {
+            for (x in 40..520) {
+                mask[y * w + x] = 1
+            }
+        }
+        val quad1 = floatArrayOf(90f, 130f, 106f, 130f, 106f, 210f, 90f, 210f)
+        val quad2 = floatArrayOf(290f, 130f, 306f, 130f, 306f, 210f, 290f, 210f)
+        val geo = com.moe.starflow.manga.types.OcrSourceGeometry.fromBoxes(w, h, listOf(quad1, quad2))
+        val regions = listOf(
+            com.moe.starflow.manga.types.TranslatedBubble(
+                rect = android.graphics.Rect(90, 130, 106, 210),
+                originalText = "A",
+                translatedText = "甲",
+                backgroundColor = android.graphics.Color.WHITE,
+                fontSize = 16f,
+                originalGeometry = geo.group(0, listOf(0)),
+            ),
+            com.moe.starflow.manga.types.TranslatedBubble(
+                rect = android.graphics.Rect(290, 130, 306, 210),
+                originalText = "B",
+                translatedText = "乙",
+                backgroundColor = android.graphics.Color.WHITE,
+                fontSize = 16f,
+                originalGeometry = geo.group(1, listOf(1)),
+            ),
+        )
+        val page = com.moe.starflow.manga.render.erase.BubblePopBoundaryAdapter.build(
+            w, h, regions, com.moe.starflow.manga.render.erase.BubbleMaskPage(w, h, mask)
+        )
+        assertEquals(2, page.regions().size)
+
+        // 找到一个同时被组 0 与组 1 覆盖的像素，以及一个仅被组 0 覆盖的内部像素（均非文字/边界）
+        val r0 = page.results[0]; val r1 = page.results[1]
+        val roi0 = r0.roi!!
+        fun hasInterior(r: com.moe.starflow.manga.render.erase.BoundaryResult, x: Int, y: Int): Boolean {
+            val roi = r.roi!!
+            return x in roi.left until roi.right && y in roi.top until roi.bottom &&
+                r.interior!![(y - roi.top) * roi.width + (x - roi.left)].toInt() != 0 &&
+                r.boundary!![(y - roi.top) * roi.width + (x - roi.left)].toInt() == 0
+        }
+        var overlapPt: Pair<Int, Int>? = null
+        var singlePt: Pair<Int, Int>? = null
+        for (y in 80..280) {
+            for (x in 60..500) {
+                val in0 = hasInterior(r0, x, y)
+                val in1 = hasInterior(r1, x, y)
+                if (in0 && in1 && overlapPt == null) overlapPt = x to y
+                if (in0 && !in1 && singlePt == null) singlePt = x to y
+            }
+        }
+        assertNotNull("Expected overlapping ROI interior pixels", overlapPt)
+        assertNotNull("Expected single-ROI interior pixels", singlePt)
+
+        val source = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(android.graphics.Color.WHITE)
+        }
+        val rendered = BubbleBoundaryDebugOverlay.render(
+            source, page, BoundaryDebugLayer.ALL, BoundaryDebugOptions(selectedGroup = null)
+        ) {}
+        try {
+            assertEquals(
+                "Overlapping group ROIs must tint interior once without creating a brighter box",
+                rendered.getPixel(singlePt!!.first, singlePt.second),
+                rendered.getPixel(overlapPt!!.first, overlapPt.second),
+            )
+            // 同时验证跨越双文字组的公共泡内不出现 ROI 裁切假蓝边（x = roi0.right - 1 处仍在同一气泡内）
+            assertEquals(
+                "ROI seam inside bubble must not show blue boundary tint",
+                rendered.getPixel(singlePt.first, singlePt.second),
+                rendered.getPixel(roi0.right - 1, 150),
+            )
+        } finally {
+            rendered.recycle()
+            source.recycle()
+        }
+    }
 }

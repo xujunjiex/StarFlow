@@ -257,4 +257,65 @@ class BubblePopBoundaryAdapterTest {
         // 原本顶部凹陷缺口中心 (92, 46) 必须被闭运算填实成 interior = 1
         assertEquals(1, result.interior!![(46 - roi.top) * roi.width + (92 - roi.left)].toInt())
     }
+
+    @Test
+    fun circularBubbleTouchingRoiEdges_closingNeverGrowsSquareEarsAndSkipsFakeRoiBorders() {
+        val w = 600
+        val h = 600
+        val cx = 300
+        val cy = 300
+        val r = 200
+        val mask = ByteArray(w * h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val dx = x - cx
+                val dy = y - cy
+                if (dx * dx + dy * dy <= r * r) {
+                    mask[y * w + x] = 1
+                }
+            }
+        }
+        // OcrSourceGeometry 从检测框短边推导 fontSize（16×80 竖排字行 → fontSize=16, pad=128 → roi=164..436）
+        val region = testRegion(w, h, Rect(292, 260, 308, 340))
+        val page = BubblePopBoundaryAdapter.build(w, h, listOf(region), BubbleMaskPage(w, h, mask))
+        val result = page.results.single()
+        assertEquals(BoundaryReason.ACCEPTED, result.reason)
+        val roi = result.roi!!
+        assertTrue(roi.top > cy - r && roi.bottom < cy + r)
+        assertTrue(roi.left > cx - r && roi.right < cx + r)
+
+        val interior = result.interior!!
+        val protection = result.boundary!!
+        var croppedEdgeBubblePixels = 0
+        for (ly in 0 until roi.height) {
+            val py = roi.top + ly
+            for (lx in 0 until roi.width) {
+                val px = roi.left + lx
+                val idx = ly * roi.width + lx
+                if (mask[py * w + px].toInt() == 0) {
+                    assertEquals(
+                        "Circle exterior pixel ($px,$py) must never turn into a square closing ear",
+                        0,
+                        interior[idx].toInt(),
+                    )
+                }
+                val onRoiEdge = lx == 0 || lx == roi.width - 1 || ly == 0 || ly == roi.height - 1
+                if (onRoiEdge && interior[idx].toInt() != 0) {
+                    val continuesOutside = (lx == 0 && mask[py * w + (px - 1)].toInt() != 0) ||
+                        (lx == roi.width - 1 && mask[py * w + (px + 1)].toInt() != 0) ||
+                        (ly == 0 && mask[(py - 1) * w + px].toInt() != 0) ||
+                        (ly == roi.height - 1 && mask[(py + 1) * w + px].toInt() != 0)
+                    if (continuesOutside) {
+                        croppedEdgeBubblePixels++
+                        assertEquals(
+                            "ROI cut across continuous bubble at ($px,$py) must not produce fake border protection",
+                            0,
+                            protection[idx].toInt(),
+                        )
+                    }
+                }
+            }
+        }
+        assertTrue("Expected bubble to cross ROI edges", croppedEdgeBubblePixels > 0)
+    }
 }

@@ -48,38 +48,107 @@ internal object BubbleBoundaryDebugOverlay {
         val output = source.copy(Bitmap.Config.ARGB_8888, true)
         try {
             check()
-            if(layer == BoundaryDebugLayer.ORIGINAL) return output
-            if(layer == BoundaryDebugLayer.TEXT_MASK) {
-                for(entry in plan?.entries.orEmpty()) {
+            if (layer == BoundaryDebugLayer.ORIGINAL) return output
+            if (layer == BoundaryDebugLayer.TEXT_MASK) {
+                val outW = output.width
+                val outH = output.height
+                val seen = ByteArray(outW * outH)
+                var minX = outW; var minY = outH; var maxX = 0; var maxY = 0
+                for (entry in plan?.entries.orEmpty()) {
                     check()
-                    if(!entry.accepted || (options.selectedGroup != null && entry.regionIndex != options.selectedGroup)) continue
-                    val roi=entry.roi ?: continue
-                    val mask=entry.textMask ?: continue
-                    val pixels=IntArray(roi.area)
-                    output.getPixels(pixels,0,roi.width,roi.left,roi.top,roi.width,roi.height)
-                    for(i in pixels.indices) {
-                        if(i%4096==0) check()
-                        if(mask[i].toInt()!=0) pixels[i]=tint(pixels[i],0xff20b0,190)
+                    if (!entry.accepted || (options.selectedGroup != null && entry.regionIndex != options.selectedGroup)) continue
+                    val roi = entry.roi ?: continue
+                    val mask = entry.textMask ?: continue
+                    val x0 = maxOf(0, roi.left); val y0 = maxOf(0, roi.top)
+                    val x1 = minOf(outW, roi.right); val y1 = minOf(outH, roi.bottom)
+                    if (x0 >= x1 || y0 >= y1) continue
+                    for (py in y0 until y1) {
+                        if ((py - y0) and 63 == 0) check()
+                        val maskRow = (py - roi.top) * roi.width - roi.left
+                        val outRow = py * outW
+                        for (px in x0 until x1) {
+                            if (mask[maskRow + px].toInt() != 0) {
+                                seen[outRow + px] = 1
+                                if (px < minX) minX = px
+                                if (px + 1 > maxX) maxX = px + 1
+                                if (py < minY) minY = py
+                                if (py + 1 > maxY) maxY = py + 1
+                            }
+                        }
                     }
-                    output.setPixels(pixels,0,roi.width,roi.left,roi.top,roi.width,roi.height)
+                }
+                if (minX < maxX && minY < maxY) {
+                    val spanW = maxX - minX
+                    val rowPixels = IntArray(spanW)
+                    for (py in minY until maxY) {
+                        if ((py - minY) and 63 == 0) check()
+                        output.getPixels(rowPixels, 0, spanW, minX, py, spanW, 1)
+                        val outRow = py * outW + minX
+                        for (dx in 0 until spanW) {
+                            if (seen[outRow + dx].toInt() != 0) {
+                                rowPixels[dx] = tint(rowPixels[dx], 0xff20b0, 190)
+                            }
+                        }
+                        output.setPixels(rowPixels, 0, spanW, minX, py, spanW, 1)
+                    }
                 }
                 check(); return output
             }
-            for (result in page.regions(options.selectedGroup)) {
-                check()
-                if (options.selectedGroup != null && result.group.id != options.selectedGroup) continue
-                val roi = result.roi ?: continue
-                if (result.confidence == BoundaryConfidence.LOW || layer == BoundaryDebugLayer.GEOMETRY) continue
-                val pixels = IntArray(roi.area)
-                output.getPixels(pixels, 0, roi.width, roi.left, roi.top, roi.width, roi.height)
-                for (i in pixels.indices) {
-                    if (i % 4096 == 0) check()
-                    if ((layer == BoundaryDebugLayer.ALL || layer == BoundaryDebugLayer.INTERIOR) && result.interior!![i].toInt() != 0)
-                        pixels[i] = tint(pixels[i], 0x00ff00, 64)
-                    if ((layer == BoundaryDebugLayer.ALL || layer == BoundaryDebugLayer.BOUNDARY) && result.boundary!![i].toInt() != 0)
-                        pixels[i] = tint(pixels[i], 0x2080ff, 144)
+            if (layer != BoundaryDebugLayer.GEOMETRY) {
+                val outW = output.width
+                val outH = output.height
+                val flags = ByteArray(outW * outH)
+                var minX = outW; var minY = outH; var maxX = 0; var maxY = 0
+                val tintInterior = layer == BoundaryDebugLayer.ALL || layer == BoundaryDebugLayer.INTERIOR
+                val tintBoundary = layer == BoundaryDebugLayer.ALL || layer == BoundaryDebugLayer.BOUNDARY
+                for (result in page.regions(options.selectedGroup)) {
+                    check()
+                    if (options.selectedGroup != null && result.group.id != options.selectedGroup) continue
+                    val roi = result.roi ?: continue
+                    if (result.confidence == BoundaryConfidence.LOW) continue
+                    val x0 = maxOf(0, roi.left); val y0 = maxOf(0, roi.top)
+                    val x1 = minOf(outW, roi.right); val y1 = minOf(outH, roi.bottom)
+                    if (x0 >= x1 || y0 >= y1) continue
+                    val interior = result.interior
+                    val boundary = result.boundary
+                    for (py in y0 until y1) {
+                        if ((py - y0) and 63 == 0) check()
+                        val maskRow = (py - roi.top) * roi.width - roi.left
+                        val outRow = py * outW
+                        for (px in x0 until x1) {
+                            val mIdx = maskRow + px
+                            var bit = 0
+                            if (tintInterior && interior != null && interior[mIdx].toInt() != 0) bit = bit or 1
+                            if (tintBoundary && boundary != null && boundary[mIdx].toInt() != 0) bit = bit or 2
+                            if (bit != 0) {
+                                val fIdx = outRow + px
+                                flags[fIdx] = (flags[fIdx].toInt() or bit).toByte()
+                                if (px < minX) minX = px
+                                if (px + 1 > maxX) maxX = px + 1
+                                if (py < minY) minY = py
+                                if (py + 1 > maxY) maxY = py + 1
+                            }
+                        }
+                    }
                 }
-                output.setPixels(pixels, 0, roi.width, roi.left, roi.top, roi.width, roi.height)
+                if (minX < maxX && minY < maxY) {
+                    val spanW = maxX - minX
+                    val rowPixels = IntArray(spanW)
+                    for (py in minY until maxY) {
+                        if ((py - minY) and 63 == 0) check()
+                        output.getPixels(rowPixels, 0, spanW, minX, py, spanW, 1)
+                        val outRow = py * outW + minX
+                        for (dx in 0 until spanW) {
+                            val f = flags[outRow + dx].toInt()
+                            if (f == 0) continue
+                            var p = rowPixels[dx]
+                            if ((f and 1) != 0) p = tint(p, 0x00ff00, 64)
+                            if ((f and 2) != 0) p = tint(p, 0x2080ff, 144)
+                            rowPixels[dx] = p
+                        }
+                        output.setPixels(rowPixels, 0, spanW, minX, py, spanW, 1)
+                    }
+                }
             }
             val canvas = Canvas(output)
             val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 2f }

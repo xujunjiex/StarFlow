@@ -164,30 +164,94 @@ internal object BubblePopBoundaryAdapter {
             if (y + 1 < h) push(i + w)
         }
 
-        // 形态学闭运算：填平彩漫/低清页气泡边缘因文字贴边导致的 20-40px 非封闭凹陷缺口，并保持与原始掩膜的并集
+        // 形态学闭运算：在向外扩展 closeR 的真实掩膜缓冲区内运行，避免 ROI 切边触发整边假前景（"方形小角"）；
+        // 并且只把文字邻域内填平的凹陷并回 interior，不改写远离文字的气泡外轮廓。
         val closeR = (group.fontSize * 0.75f).roundToInt().coerceIn(8, 28)
-        val topTouch = (0 until w).any { interior[it].toInt() != 0 }
-        val bottomTouch = (0 until w).any { interior[(h - 1) * w + it].toInt() != 0 }
-        val leftTouch = (0 until h).any { interior[it * w].toInt() != 0 }
-        val rightTouch = (0 until h).any { interior[it * w + w - 1].toInt() != 0 }
-        val closed = erodeBox(
-            dilateBox(interior, w, h, closeR, check),
-            w, h, closeR,
-            topOobOne = topTouch, bottomOobOne = bottomTouch,
-            leftOobOne = leftTouch, rightOobOne = rightTouch,
+        val extL = roi.left - closeR
+        val extT = roi.top - closeR
+        val extW = w + 2 * closeR
+        val extH = h + 2 * closeR
+        val extMask = ByteArray(extW * extH)
+        val extQueue = IntArray(extW * extH)
+        var extHead = 0
+        var extTail = 0
+        for (y in 0 until h) {
+            if (y % 64 == 0) check()
+            val srcRow = y * w
+            val dstRow = (y + closeR) * extW + closeR
+            for (x in 0 until w) {
+                if (interior[srcRow + x].toInt() != 0) {
+                    extMask[dstRow + x] = 1
+                }
+            }
+        }
+        fun pushExtRing(nx: Int, ny: Int) {
+            if (nx !in 0 until extW || ny !in 0 until extH) return
+            if (nx in closeR until (closeR + w) && ny in closeR until (closeR + h)) return
+            val idx = ny * extW + nx
+            if (extMask[idx].toInt() != 0) return
+            val pageX = extL + nx
+            val pageY = extT + ny
+            if (pageX !in 0 until maskPage.width || pageY !in 0 until maskPage.height) return
+            if (maskPage.mask[pageY * maskPage.width + pageX].toInt() != 0) {
+                extMask[idx] = 1
+                extQueue[extTail++] = idx
+            }
+        }
+        for (y in 0 until h) {
+            if (interior[y * w].toInt() != 0) pushExtRing(closeR - 1, y + closeR)
+            if (interior[y * w + w - 1].toInt() != 0) pushExtRing(closeR + w, y + closeR)
+        }
+        for (x in 0 until w) {
+            if (interior[x].toInt() != 0) pushExtRing(x + closeR, closeR - 1)
+            if (interior[(h - 1) * w + x].toInt() != 0) pushExtRing(x + closeR, closeR + h)
+        }
+        while (extHead < extTail) {
+            if (extHead % 4096 == 0) check()
+            val idx = extQueue[extHead++]
+            val ex = idx % extW
+            val ey = idx / extW
+            pushExtRing(ex - 1, ey)
+            pushExtRing(ex + 1, ey)
+            pushExtRing(ex, ey - 1)
+            pushExtRing(ex, ey + 1)
+        }
+        // 若气泡真正贴到整张图片的边缘，只把落在图外的缓冲区像素按最近图内坐标外延（绝不整边置 1）
+        for (ey in 0 until extH) {
+            if (ey % 64 == 0) check()
+            val pageY = extT + ey
+            val clampedEy = pageY.coerceIn(0, maskPage.height - 1) - extT
+            val rowOff = ey * extW
+            val clampedRowOff = clampedEy * extW
+            for (ex in 0 until extW) {
+                val pageX = extL + ex
+                if (pageX in 0 until maskPage.width && pageY in 0 until maskPage.height) continue
+                val clampedEx = pageX.coerceIn(0, maskPage.width - 1) - extL
+                if (clampedEx in 0 until extW && clampedEy in 0 until extH) {
+                    extMask[rowOff + ex] = extMask[clampedRowOff + clampedEx]
+                }
+            }
+        }
+        val closedExt = erodeBox(
+            dilateBox(extMask, extW, extH, closeR, check),
+            extW, extH, closeR,
             check = check
         )
-        for (i in 0 until area) {
-            if (i % 4096 == 0) check()
-            if (closed[i].toInt() != 0 && interior[i].toInt() == 0) {
-                interior[i] = 1
-                interiorArea++
-                val x = i % w
-                val y = i / w
-                left = min(left, x)
-                right = max(right, x + 1)
-                top = min(top, y)
-                bottom = max(bottom, y + 1)
+        val textNear = dilateBox(textMask, w, h, closeR, check)
+        for (y in 0 until h) {
+            if (y % 64 == 0) check()
+            val dstRow = y * w
+            val extRow = (y + closeR) * extW + closeR
+            for (x in 0 until w) {
+                val i = dstRow + x
+                if (textNear[i].toInt() != 0 && closedExt[extRow + x].toInt() != 0 && interior[i].toInt() == 0) {
+                    interior[i] = 1
+                    interiorArea++
+                    left = min(left, x)
+                    right = max(right, x + 1)
+                    top = min(top, y)
+                    bottom = max(bottom, y + 1)
+                }
             }
         }
 
@@ -252,6 +316,18 @@ internal object BubblePopBoundaryAdapter {
             }
         }
 
+        fun isRealOutside(x: Int, y: Int): Boolean {
+            if (x in 0 until w && y in 0 until h) {
+                return interior[y * w + x].toInt() == 0
+            }
+            val pageX = roi.left + x
+            val pageY = roi.top + y
+            if (pageX !in 0 until maskPage.width || pageY !in 0 until maskPage.height) {
+                return true
+            }
+            return maskPage.mask[pageY * maskPage.width + pageX].toInt() == 0
+        }
+
         val protection = ByteArray(area)
         for (y in 0 until h) {
             if (y % 64 == 0) check()
@@ -259,18 +335,15 @@ internal object BubblePopBoundaryAdapter {
             for (x in 0 until w) {
                 val i = row + x
                 if (interior[i].toInt() == 0) continue
-                val isEdge = x == 0 || x == w - 1 || y == 0 || y == h - 1 ||
-                    interior[i - 1].toInt() == 0 ||
-                    interior[i + 1].toInt() == 0 ||
-                    interior[i - w].toInt() == 0 ||
-                    interior[i + w].toInt() == 0
+                val isEdge = isRealOutside(x - 1, y) ||
+                    isRealOutside(x + 1, y) ||
+                    isRealOutside(x, y - 1) ||
+                    isRealOutside(x, y + 1)
                 val nearEdgeWithModelBoundary = if (rawBoundary != null && rawBoundary[i].toInt() != 0 && !isEdge) {
                     var near = false
-                    for (yy in max(0, y - 2)..min(h - 1, y + 2)) {
-                        for (xx in max(0, x - 2)..min(w - 1, x + 2)) {
-                            if (xx == 0 || xx == w - 1 || yy == 0 || yy == h - 1 ||
-                                interior[yy * w + xx].toInt() == 0
-                            ) {
+                    for (yy in (y - 2)..(y + 2)) {
+                        for (xx in (x - 2)..(x + 2)) {
+                            if (isRealOutside(xx, yy)) {
                                 near = true
                                 break
                             }
@@ -396,10 +469,6 @@ internal object BubblePopBoundaryAdapter {
         w: Int,
         h: Int,
         radius: Int,
-        topOobOne: Boolean,
-        bottomOobOne: Boolean,
-        leftOobOne: Boolean,
-        rightOobOne: Boolean,
         check: () -> Unit
     ): ByteArray {
         if (w <= 0 || h <= 0 || radius <= 0) return mask.copyOf()
@@ -409,52 +478,30 @@ internal object BubblePopBoundaryAdapter {
         for (y in 0 until h) {
             if (y % 64 == 0) check()
             val row = y * w
-            var count = if (leftOobOne) radius else 0
+            var count = 0
             for (x in 0..radius) {
-                val sample = if (x < w) mask[row + x].toInt() != 0 else rightOobOne
-                if (sample) count++
+                if (x < w && mask[row + x].toInt() != 0) count++
             }
             for (x in 0 until w) {
                 if (count == win) tmp[row + x] = 1
                 val removeX = x - radius
-                val removeSample = when {
-                    removeX < 0 -> leftOobOne
-                    removeX >= w -> rightOobOne
-                    else -> mask[row + removeX].toInt() != 0
-                }
-                if (removeSample) count--
+                if (removeX in 0 until w && mask[row + removeX].toInt() != 0) count--
                 val addX = x + radius + 1
-                val addSample = when {
-                    addX < 0 -> leftOobOne
-                    addX >= w -> rightOobOne
-                    else -> mask[row + addX].toInt() != 0
-                }
-                if (addSample) count++
+                if (addX in 0 until w && mask[row + addX].toInt() != 0) count++
             }
         }
         for (x in 0 until w) {
             if (x % 64 == 0) check()
-            var count = if (topOobOne) radius else 0
+            var count = 0
             for (y in 0..radius) {
-                val sample = if (y < h) tmp[y * w + x].toInt() != 0 else bottomOobOne
-                if (sample) count++
+                if (y < h && tmp[y * w + x].toInt() != 0) count++
             }
             for (y in 0 until h) {
                 if (count == win) out[y * w + x] = 1
                 val removeY = y - radius
-                val removeSample = when {
-                    removeY < 0 -> topOobOne
-                    removeY >= h -> bottomOobOne
-                    else -> tmp[removeY * w + x].toInt() != 0
-                }
-                if (removeSample) count--
+                if (removeY in 0 until h && tmp[removeY * w + x].toInt() != 0) count--
                 val addY = y + radius + 1
-                val addSample = when {
-                    addY < 0 -> topOobOne
-                    addY >= h -> bottomOobOne
-                    else -> tmp[addY * w + x].toInt() != 0
-                }
-                if (addSample) count++
+                if (addY in 0 until h && tmp[addY * w + x].toInt() != 0) count++
             }
         }
         return out
