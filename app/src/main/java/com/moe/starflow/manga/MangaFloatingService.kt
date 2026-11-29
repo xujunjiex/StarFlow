@@ -4332,7 +4332,17 @@ class MangaFloatingService : LifecycleService() {
                     if (!current()) throw CancellationException("Boundary debug frame expired")
                 }
                 val started = System.nanoTime()
-                val overlay = BubbleBoundaryDebugOverlay.render(data.source, data.page, layer, options.get(), data.erasePlan,check)
+                val livePrefs = prefs.getSharedPreferences()
+                val overlay = BubbleBoundaryDebugOverlay.render(
+                    data.source,
+                    data.page,
+                    layer,
+                    options.get(),
+                    data.erasePlan,
+                    com.moe.starflow.manga.render.erase.EraserFactory.fillModeFromPrefs(livePrefs),
+                    com.moe.starflow.manga.render.erase.EraserFactory.edgeConfigFromPrefs(livePrefs),
+                    check
+                )
                 var display: Bitmap? = null
                 var completed = false
                 try {

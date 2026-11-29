@@ -135,6 +135,67 @@ class BubbleBoundaryDebugIntegrationTest {
         } finally { original.recycle();output.recycle();source.recycle() }
     }
 
+    @Test fun erasePreviewLayerDrawsRealErasedPixelsReflectingEdgeConfig() {
+        val f = BoundaryFixture().apply {
+            bubble()
+            box(96, 80, 124, 110, ink)
+        }
+        val quad = f.quad().points
+        val regions = listOf(
+            com.moe.starflow.manga.types.TranslatedBubble(
+                android.graphics.Rect(85, 65, 135, 125),
+                "src",
+                "译",
+                android.graphics.Color.WHITE,
+                20f,
+                originalGeometry = com.moe.starflow.manga.types.OcrSourceGeometry.fromBoxes(f.w, f.h, listOf(quad)).group(0, listOf(0))
+            )
+        )
+        val page = f.analyze()
+        val plan = com.moe.starflow.manga.render.erase.ErasePagePlanner.planFromBoundary(
+            f.w, f.h, regions, page, f::read
+        )
+        assertTrue(plan.entries.single().reason.toString(), plan.entries.single().accepted)
+        val source = Bitmap.createBitmap(f.pixels, f.w, f.h, Bitmap.Config.ARGB_8888)
+        val tight = BubbleBoundaryDebugOverlay.render(
+            source, page, BoundaryDebugLayer.ERASE_PREVIEW, BoundaryDebugOptions(), plan,
+            com.moe.starflow.manga.render.erase.EraserFactory.MODE_MASK,
+            com.moe.starflow.manga.render.erase.EraseEdgeConfig(expandPx = 0, featherPx = 0)
+        ) {}
+        val expanded = BubbleBoundaryDebugOverlay.render(
+            source, page, BoundaryDebugLayer.ERASE_PREVIEW, BoundaryDebugOptions(), plan,
+            com.moe.starflow.manga.render.erase.EraserFactory.MODE_MASK,
+            com.moe.starflow.manga.render.erase.EraseEdgeConfig(expandPx = 4, featherPx = 2)
+        ) {}
+        try {
+            assertEquals("中心墨迹必须被真实底色擦除", f.background, tight.getPixel(110, 95))
+            assertEquals("气泡外背景保持原样", f.pixels[5 * f.w + 5], tight.getPixel(5, 5))
+            val tightMask = BubbleBoundaryDebugOverlay.render(
+                source, page, BoundaryDebugLayer.TEXT_MASK, BoundaryDebugOptions(), plan,
+                com.moe.starflow.manga.render.erase.EraserFactory.MODE_MASK,
+                com.moe.starflow.manga.render.erase.EraseEdgeConfig(expandPx = 0, featherPx = 0)
+            ) {}
+            val expandedMask = BubbleBoundaryDebugOverlay.render(
+                source, page, BoundaryDebugLayer.TEXT_MASK, BoundaryDebugOptions(), plan,
+                com.moe.starflow.manga.render.erase.EraserFactory.MODE_MASK,
+                com.moe.starflow.manga.render.erase.EraseEdgeConfig(expandPx = 4, featherPx = 2)
+            ) {}
+            try {
+                var tightCount = 0
+                var expandedCount = 0
+                for (y in 0 until f.h) for (x in 0 until f.w) {
+                    if (tightMask.getPixel(x, y) != source.getPixel(x, y)) tightCount++
+                    if (expandedMask.getPixel(x, y) != source.getPixel(x, y)) expandedCount++
+                }
+                assertTrue("文字 Mask 应随扩展/羽化参数放大 ($expandedCount > $tightCount)", expandedCount > tightCount)
+            } finally {
+                tightMask.recycle(); expandedMask.recycle()
+            }
+        } finally {
+            tight.recycle(); expanded.recycle(); source.recycle()
+        }
+    }
+
     @Test fun ppDiagnosticsSeparatesEmptyRecognitionAndObservedFilterLosses() {
         val box=floatArrayOf(0f,0f,10f,0f,10f,10f,0f,10f)
         val rec=com.moe.starflow.manga.types.DebugRecResult(listOf(box),listOf("text"),listOf(1f),

@@ -129,7 +129,7 @@ class EraserFactoryTest {
 
     @Test
     fun edgeConfigFromPrefs_defaultsAndClampsOutOfRangeValues() {
-        assertEquals(EraseEdgeConfig(expandPx = 0, featherPx = 4), EraserFactory.edgeConfigFromPrefs(prefs()))
+        assertEquals(EraseEdgeConfig(expandPx = 0, featherPx = 2), EraserFactory.edgeConfigFromPrefs(prefs()))
 
         prefs().edit()
             .putInt(EraserFactory.KEY_ERASE_EXPAND_PX, 3)
@@ -154,5 +154,19 @@ class EraserFactoryTest {
             EraseEdgeConfig(expandPx = EraseEdgeConfig.MAX_EXPAND_PX, featherPx = EraseEdgeConfig.MAX_FEATHER_PX),
             EraserFactory.edgeConfigFromPrefs(prefs())
         )
+    }
+
+    @Test
+    fun bubbleMaskThresholdFromPrefs_defaultsAndClamps() {
+        assertEquals(EraserFactory.DEFAULT_BUBBLE_MASK_THRESHOLD, EraserFactory.bubbleMaskThresholdFromPrefs(prefs()), 1e-5f)
+
+        prefs().edit().putFloat(EraserFactory.KEY_BUBBLE_MASK_THRESHOLD, 0.65f).commit()
+        assertEquals(0.65f, EraserFactory.bubbleMaskThresholdFromPrefs(prefs()), 1e-5f)
+
+        prefs().edit().putFloat(EraserFactory.KEY_BUBBLE_MASK_THRESHOLD, 0.01f).commit()
+        assertEquals(EraserFactory.MIN_BUBBLE_MASK_THRESHOLD, EraserFactory.bubbleMaskThresholdFromPrefs(prefs()), 1e-5f)
+
+        prefs().edit().putFloat(EraserFactory.KEY_BUBBLE_MASK_THRESHOLD, 0.99f).commit()
+        assertEquals(EraserFactory.MAX_BUBBLE_MASK_THRESHOLD, EraserFactory.bubbleMaskThresholdFromPrefs(prefs()), 1e-5f)
     }
 }

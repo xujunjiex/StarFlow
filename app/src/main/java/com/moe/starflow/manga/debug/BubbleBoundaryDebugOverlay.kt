@@ -41,24 +41,63 @@ internal object BubbleBoundaryDebugOverlay {
     /** Changes a private copy only. Geometry already belongs to the source page, including tilted quads. */
     fun render(source: Bitmap, page: BoundaryPage, layer: BoundaryDebugLayer,
                options: BoundaryDebugOptions = BoundaryDebugOptions(), check: () -> Unit): Bitmap =
-        render(source,page,layer,options,null,check)
+        render(source, page, layer, options, null, EraserFactory.MODE_MASK, EraseEdgeConfig.NONE, check)
 
     fun render(source: Bitmap, page: BoundaryPage, layer: BoundaryDebugLayer,
-               options: BoundaryDebugOptions, plan: ErasePagePlan?, check: () -> Unit): Bitmap {
+               options: BoundaryDebugOptions, plan: ErasePagePlan?, check: () -> Unit): Bitmap =
+        render(source, page, layer, options, plan, EraserFactory.MODE_MASK, EraseEdgeConfig.NONE, check)
+
+    fun render(source: Bitmap, page: BoundaryPage, layer: BoundaryDebugLayer,
+               options: BoundaryDebugOptions, plan: ErasePagePlan?,
+               fillMode: Int, edgeConfig: EraseEdgeConfig, check: () -> Unit): Bitmap {
         val output = source.copy(Bitmap.Config.ARGB_8888, true)
         try {
             check()
             if (layer == BoundaryDebugLayer.ORIGINAL) return output
+            if (layer == BoundaryDebugLayer.ERASE_PREVIEW) {
+                val outW = output.width
+                val outH = output.height
+                val outPixels = IntArray(outW * outH)
+                output.getPixels(outPixels, 0, outW, 0, 0, outW, outH)
+                val effectiveMode = if (fillMode == EraserFactory.MODE_SOLID) EraserFactory.MODE_SOLID else EraserFactory.MODE_MASK
+                val cfg = edgeConfig.coerced
+                for (entry in plan?.entries.orEmpty()) {
+                    check()
+                    if (!entry.accepted || (options.selectedGroup != null && entry.regionIndex != options.selectedGroup)) continue
+                    val roi = entry.roi ?: continue
+                    val filled = ErasePagePlanner.fillWithMask(entry, effectiveMode, cfg, check) ?: continue
+                    val x0 = maxOf(0, roi.left); val y0 = maxOf(0, roi.top)
+                    val x1 = minOf(outW, roi.right); val y1 = minOf(outH, roi.bottom)
+                    if (x0 >= x1 || y0 >= y1) continue
+                    for (py in y0 until y1) {
+                        if ((py - y0) and 63 == 0) check()
+                        val maskRow = (py - roi.top) * roi.width - roi.left
+                        val outRow = py * outW
+                        for (px in x0 until x1) {
+                            val mIdx = maskRow + px
+                            if (filled.writeMask[mIdx].toInt() != 0) {
+                                outPixels[outRow + px] = filled.pixels[mIdx]
+                            }
+                        }
+                    }
+                }
+                output.setPixels(outPixels, 0, outW, 0, 0, outW, outH)
+                check(); return output
+            }
             if (layer == BoundaryDebugLayer.TEXT_MASK) {
                 val outW = output.width
                 val outH = output.height
                 val seen = ByteArray(outW * outH)
                 var minX = outW; var minY = outH; var maxX = 0; var maxY = 0
+                val effectiveMode = if (fillMode == EraserFactory.MODE_SOLID) EraserFactory.MODE_SOLID else EraserFactory.MODE_MASK
+                val cfg = edgeConfig.coerced
                 for (entry in plan?.entries.orEmpty()) {
                     check()
                     if (!entry.accepted || (options.selectedGroup != null && entry.regionIndex != options.selectedGroup)) continue
                     val roi = entry.roi ?: continue
-                    val mask = entry.textMask ?: continue
+                    val mask = ErasePagePlanner.fillWithMask(entry, effectiveMode, cfg, check)?.writeMask
+                        ?: entry.textMask
+                        ?: continue
                     val x0 = maxOf(0, roi.left); val y0 = maxOf(0, roi.top)
                     val x1 = minOf(outW, roi.right); val y1 = minOf(outH, roi.bottom)
                     if (x0 >= x1 || y0 >= y1) continue
@@ -202,12 +241,13 @@ internal object BubbleBoundaryDebugOverlay {
         val fillLabel = if (fillMode == EraserFactory.MODE_SOLID) "快速填充" else "精细填充"
         val edge = EraserFactory.edgeConfigFromPrefs(prefs)
         val edgeLabel = "扩展${if (edge.expandPx > 0) "+${edge.expandPx}" else "${edge.expandPx}"}px/羽化${edge.featherPx}px"
+        val thresholdLabel = String.format(Locale.ROOT, "阈值%.2f", EraserFactory.bubbleMaskThresholdFromPrefs(prefs))
         val useModel = EraserFactory.isBubbleMaskModelEnabled(prefs)
         val rawModel = EraserFactory.rawBubbleMaskModelPref(prefs)
         return when {
             !eraseEnabled && rawModel -> "原文擦除=关($fillLabel) | 气泡识别=纯算法(调试默认，BubblePop开关已保存但总开关关闭)"
             !eraseEnabled -> "原文擦除=关($fillLabel) | 气泡识别=纯算法(仅调试)"
-            useModel -> "原文擦除=开($fillLabel, $edgeLabel) | 气泡识别=$METHOD_MODEL"
+            useModel -> "原文擦除=开($fillLabel, $edgeLabel) | 气泡识别=$METHOD_MODEL($thresholdLabel)"
             else -> "原文擦除=开($fillLabel, $edgeLabel) | 气泡识别=$METHOD_ALGO"
         }
     }

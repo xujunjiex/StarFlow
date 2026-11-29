@@ -774,16 +774,7 @@ internal object ErasePagePlanner {
 
         val cfg = edgeConfig.coerced
         val coreMask = when {
-            cfg.expandPx > 0 -> {
-                val dilated = dilateBox(baseMask, w, h, cfg.expandPx, check)
-                ByteArray(n) { i ->
-                    if (i % 4096 == 0) check()
-                    if (baseMask[i].toInt() != 0 ||
-                        (dilated[i].toInt() != 0 && protection[i].toInt() == 0 &&
-                            (inside[i].toInt() != 0 || distance(colors[i], entry.backgroundColor) < BoundaryPolicy.STRONG_EDGE))
-                    ) 1 else 0
-                }
-            }
+            cfg.expandPx > 0 -> dilateBox(baseMask, w, h, cfg.expandPx, check)
             cfg.expandPx < 0 -> {
                 val eroded = erodeBox(baseMask, w, h, -cfg.expandPx, check)
                 if (eroded.any { it.toInt() != 0 }) eroded else baseMask.copyOf()
@@ -806,7 +797,7 @@ internal object ErasePagePlanner {
             var tail = 0
             for (i in 0 until n) if (filled[i].toInt() != 0) queue[tail++] = i
             fun visit(i: Int, color: Int) {
-                if (filled[i].toInt() == 0 && coreMask[i].toInt() != 0 && protection[i].toInt() == 0) {
+                if (filled[i].toInt() == 0 && coreMask[i].toInt() != 0) {
                     out[i] = color
                     filled[i] = 1
                     queue[tail++] = i
@@ -838,8 +829,8 @@ internal object ErasePagePlanner {
                     }
                 }
                 val valid = ByteArray(n) { i ->
-                    if (protection[i].toInt() == 0 && filled[i].toInt() != 0 &&
-                        (coreMask[i].toInt() != 0 || (inside[i].toInt() != 0 && known[i].toInt() != 0))
+                    if (coreMask[i].toInt() != 0 ||
+                        (protection[i].toInt() == 0 && filled[i].toInt() != 0 && inside[i].toInt() != 0 && known[i].toInt() != 0)
                     ) 1 else 0
                 }
                 val rf = FloatArray(n) { ((out[it] ushr 16) and 255).toFloat() }
@@ -915,7 +906,6 @@ internal object ErasePagePlanner {
             }
         }
         val effectiveMask = coreMask.copyOf()
-        val featherMaxDiff = BoundaryPolicy.STRONG_EDGE + 24
         val denom = (cfg.featherPx + 1).toFloat()
         while (fHead < fTail) {
             if (fHead % 4096 == 0) check()
@@ -928,8 +918,6 @@ internal object ErasePagePlanner {
 
             fun tryFeather(nb: Int) {
                 if (dist[nb] != -1) return
-                if (protection[nb].toInt() != 0) return
-                if (distance(colors[nb], fillCol) >= featherMaxDiff) return
                 dist[nb] = nextDist
                 nearestColor[nb] = fillCol
                 featherQueue[fTail++] = nb

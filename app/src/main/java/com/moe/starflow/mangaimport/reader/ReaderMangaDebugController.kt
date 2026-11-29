@@ -94,7 +94,10 @@ internal class ReaderMangaDebugController(
                         val composeJob = currentCoroutineContext()[Job]
                         fun check() { composeJob?.ensureActive(); if (!current()) throw CancellationException("Reader debug frame expired") }
                         val start = System.nanoTime()
-                        val bitmap = if (data.boundary != null && !original.get()) BubbleBoundaryDebugOverlay.render(data.source,data.boundary,layer,options.get(),data.erasePlan,::check)
+                        val livePrefs = PreferenceManager.getDefaultSharedPreferences(activity)
+                        val fillMode = com.moe.starflow.manga.render.erase.EraserFactory.fillModeFromPrefs(livePrefs)
+                        val edgeConfig = com.moe.starflow.manga.render.erase.EraserFactory.edgeConfigFromPrefs(livePrefs)
+                        val bitmap = if (data.boundary != null && !original.get()) BubbleBoundaryDebugOverlay.render(data.source,data.boundary,layer,options.get(),data.erasePlan,fillMode,edgeConfig,::check)
                             else data.legacy!!.invoke()
                         try { check() } catch(e: Throwable) { bitmap.recycle(); throw e }
                         LogCollector.d("ReaderDebug","compose ms=${(System.nanoTime()-start)/1e6}")
@@ -170,8 +173,11 @@ internal class ReaderMangaDebugController(
             val params=LinearLayout(context).apply { orientation=LinearLayout.VERTICAL }
             params.addView(TextView(context).apply { text=activity.getString(R.string.reader_debug_parameters_hint) })
             val prefs=com.moe.starflow.utils.CustomPreference.getInstance(activity)
-            params.addView(if(engine==DetEngine.PP_OCR_V6) MangaDebugSliders.createPPOcrV6ParamSlidersView(prefs,context,dark())
-                else MangaDebugSliders.createPPOcrParamSlidersView(prefs,context,dark()))
+            val refreshEdgePreview: () -> Unit = {
+                if (data.boundary != null && !original.get()) session?.select(boundaryLayer)
+            }
+            params.addView(if(engine==DetEngine.PP_OCR_V6) MangaDebugSliders.createPPOcrV6ParamSlidersView(prefs,context,dark(),refreshEdgePreview)
+                else MangaDebugSliders.createPPOcrParamSlidersView(prefs,context,dark(),refreshEdgePreview))
             showTools(activity.getString(R.string.reader_debug_parameters),params)
         }
         if(data.boundary!=null && data.legacy!=null) rawToggle=action(tools,R.string.reader_debug_ocr_layer) {

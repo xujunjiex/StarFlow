@@ -33,9 +33,9 @@ internal class BubbleBoundaryDebugControls(
         try { a.getColor(0, 0xfffafafa.toInt()) } finally { a.recycle() }
     }
     private val layers = listOf(BoundaryDebugLayer.ORIGINAL, BoundaryDebugLayer.GEOMETRY,
-        BoundaryDebugLayer.INTERIOR, BoundaryDebugLayer.BOUNDARY, BoundaryDebugLayer.TEXT_MASK, BoundaryDebugLayer.ALL)
+        BoundaryDebugLayer.INTERIOR, BoundaryDebugLayer.BOUNDARY, BoundaryDebugLayer.TEXT_MASK, BoundaryDebugLayer.ERASE_PREVIEW, BoundaryDebugLayer.ALL)
     private val labels = listOf(R.string.dev_boundary_original, R.string.dev_boundary_geometry,
-        R.string.dev_boundary_interior, R.string.dev_boundary_protection, R.string.dev_boundary_text_mask, R.string.dev_boundary_all)
+        R.string.dev_boundary_interior, R.string.dev_boundary_protection, R.string.dev_boundary_text_mask, R.string.dev_boundary_erase_preview, R.string.dev_boundary_all)
     private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
     init {
         orientation = HORIZONTAL

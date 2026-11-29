@@ -19,6 +19,8 @@ import android.widget.TextView
 import com.moe.starflow.manga.types.MergeParams
 import com.moe.starflow.manga.config.PPOcrDefault
 import com.moe.starflow.manga.merge.TextRegionMerger
+import com.moe.starflow.manga.render.erase.EraseEdgeConfig
+import com.moe.starflow.manga.render.erase.EraserFactory
 import com.moe.starflow.utils.CustomPreference
 import kotlin.math.roundToInt
 
@@ -81,6 +83,10 @@ object MangaDebugSliders {
     private val SCALE_BATCH = LinearScale(1f, 1f, 11)                 // 1~12，默认 6 → 5
     private val SCALE_MIN_HEIGHT = LinearScale(10f, 1f, 190)          // 10~200，默认 30 → 20
     private val SCALE_MAX_CANDIDATES = LinearScale(50f, 1f, 1950)     // 50~2000，默认 500 → 450
+    // 擦除上游/下游共 3 项
+    private val SCALE_BUBBLE_THRESHOLD = LinearScale(0.10f, 0.05f, 15) // 0.10~0.85，默认 0.50 → 8
+    private val SCALE_ERASE_EXPAND = LinearScale(-10f, 1f, 26)         // -10~+16，默认 0 → 10
+    private val SCALE_ERASE_FEATHER = LinearScale(0f, 1f, 12)          // 0~12，默认 2 → 2
 
     /**
      * 刻度登记表 —— **测试缝**。
@@ -107,7 +113,10 @@ object MangaDebugSliders {
         ScaleEntry("ppocrv6_det_box_thresh", SCALE_BOX_V6, PPOcrDefault.DET_BOX_THRESH_V6),
         ScaleEntry("ppocrv6_rec_batch_num", SCALE_BATCH, PPOcrDefault.V6_REC_BATCH_NUM.toFloat()),
         ScaleEntry("ppocrv6_min_height", SCALE_MIN_HEIGHT, PPOcrDefault.V6_MIN_HEIGHT.toFloat()),
-        ScaleEntry("ppocrv6_max_candidates", SCALE_MAX_CANDIDATES, PPOcrDefault.V6_MAX_CANDIDATES.toFloat())
+        ScaleEntry("ppocrv6_max_candidates", SCALE_MAX_CANDIDATES, PPOcrDefault.V6_MAX_CANDIDATES.toFloat()),
+        ScaleEntry(EraserFactory.KEY_BUBBLE_MASK_THRESHOLD, SCALE_BUBBLE_THRESHOLD, EraserFactory.DEFAULT_BUBBLE_MASK_THRESHOLD),
+        ScaleEntry(EraserFactory.KEY_ERASE_EXPAND_PX, SCALE_ERASE_EXPAND, EraseEdgeConfig.DEFAULT_EXPAND_PX.toFloat()),
+        ScaleEntry(EraserFactory.KEY_ERASE_FEATHER_PX, SCALE_ERASE_FEATHER, EraseEdgeConfig.DEFAULT_FEATHER_PX.toFloat())
     )
 
     // ── 共用配色 ──
@@ -126,7 +135,12 @@ object MangaDebugSliders {
     // 公开入口
     // =======================================================================
 
-    fun createPPOcrParamSlidersView(prefs: CustomPreference, context: Context, readerDark: Boolean? = null): View {
+    fun createPPOcrParamSlidersView(
+        prefs: CustomPreference,
+        context: Context,
+        readerDark: Boolean? = null,
+        onEraseEdgeChanged: (() -> Unit)? = null
+    ): View {
         val dp = context.resources.displayMetrics.density
 
         // 默认值统一从 PPOcrDefault 取（单一来源）。改默认值时只动 PPOcrParams.kt，
@@ -235,6 +249,8 @@ object MangaDebugSliders {
         )
         outerPanel.addView(row2)
 
+        val resetErase = addEraseSlidersSection(context, dp, prefs, outerPanel, onEraseEdgeChanged)
+
         // ── 第四行：恢复默认按钮 ──
         val row3 = sliderRow(context, dp, gravity = Gravity.CENTER)
         row3.addView(addResetButton(context, dp) {
@@ -260,6 +276,7 @@ object MangaDebugSliders {
             // 重置合并参数（仅距离门控 1 个滑块）
             TextRegionMerger.resetParams(context)
             gapRef.resetToDefault()
+            resetErase()
         })
         outerPanel.addView(row3)
 
@@ -273,7 +290,12 @@ object MangaDebugSliders {
     /**
      * 创建 PP-OCRv6 参数滑块视图（v6 独立参数，ppocrv6_ 前缀 prefs）
      */
-    fun createPPOcrV6ParamSlidersView(prefs: CustomPreference, context: Context, readerDark: Boolean? = null): View {
+    fun createPPOcrV6ParamSlidersView(
+        prefs: CustomPreference,
+        context: Context,
+        readerDark: Boolean? = null,
+        onEraseEdgeChanged: (() -> Unit)? = null
+    ): View {
         val dp = context.resources.displayMetrics.density
 
         // 默认值统一从 PPOcrDefault 取（单一来源，与 PPOcrV6Engine.refreshParams 一致）
@@ -455,6 +477,8 @@ object MangaDebugSliders {
         )
         outerPanel.addView(row4)
 
+        val resetErase = addEraseSlidersSection(context, dp, prefs, outerPanel, onEraseEdgeChanged)
+
         // 恢复默认按钮
         val row5 = sliderRow(context, dp, gravity = Gravity.CENTER)
         row5.addView(addResetButton(context, dp) {
@@ -488,6 +512,7 @@ object MangaDebugSliders {
 
             TextRegionMerger.resetParams(context)
             gapRef.resetToDefault()
+            resetErase()
         })
         outerPanel.addView(row5)
 
@@ -509,6 +534,64 @@ object MangaDebugSliders {
     // =======================================================================
     // 控件构造（两个面板共用）
     // =======================================================================
+
+    private fun addEraseSlidersSection(
+        context: Context,
+        dp: Float,
+        prefs: CustomPreference,
+        outerPanel: LinearLayout,
+        onEraseEdgeChanged: (() -> Unit)?
+    ): () -> Unit {
+        val sp = prefs.getSharedPreferences()
+        val noop: (Context) -> Unit = {}
+        val notifyEdge: (Context) -> Unit = { onEraseEdgeChanged?.invoke() }
+
+        outerPanel.addView(sectionTitle(context, dp, "── 气泡掩膜（上游 · 重新分析生效）──"))
+        val rowThreshold = sliderRow(context, dp, topMarginDp = 0)
+        val thresholdRef = addSlider(context, dp, rowThreshold, noop, SliderSpec(
+            name = "掩膜阈值",
+            max = SCALE_BUBBLE_THRESHOLD.max,
+            seekInit = SCALE_BUBBLE_THRESHOLD.toSeek(EraserFactory.bubbleMaskThresholdFromPrefs(sp)),
+            defaultSeek = SCALE_BUBBLE_THRESHOLD.toSeek(EraserFactory.DEFAULT_BUBBLE_MASK_THRESHOLD),
+            formatValue = { k -> String.format("%.2f", SCALE_BUBBLE_THRESHOLD.toValue(k)) },
+            save = { k -> prefs.setFloat(EraserFactory.KEY_BUBBLE_MASK_THRESHOLD, SCALE_BUBBLE_THRESHOLD.toValue(k)) }
+        ))
+        outerPanel.addView(rowThreshold)
+
+        outerPanel.addView(sectionTitle(context, dp, "── 擦除边缘（下游 · 擦除预览实时生效）──"))
+        val edge = EraserFactory.edgeConfigFromPrefs(sp)
+        val rowEdge = sliderRow(context, dp, topMarginDp = 0)
+        val expandRef = addSlider(context, dp, rowEdge, notifyEdge, SliderSpec(
+            name = "边缘扩展",
+            max = SCALE_ERASE_EXPAND.max,
+            seekInit = SCALE_ERASE_EXPAND.toSeek(edge.expandPx.toFloat()),
+            defaultSeek = SCALE_ERASE_EXPAND.toSeek(EraseEdgeConfig.DEFAULT_EXPAND_PX.toFloat()),
+            formatValue = { k ->
+                val v = SCALE_ERASE_EXPAND.toIntValue(k)
+                if (v > 0) "+${v}px" else "${v}px"
+            },
+            save = { k -> prefs.setInt(EraserFactory.KEY_ERASE_EXPAND_PX, SCALE_ERASE_EXPAND.toIntValue(k)) }
+        ))
+        val featherRef = addSlider(context, dp, rowEdge, notifyEdge, SliderSpec(
+            name = "边缘羽化",
+            max = SCALE_ERASE_FEATHER.max,
+            seekInit = SCALE_ERASE_FEATHER.toSeek(edge.featherPx.toFloat()),
+            defaultSeek = SCALE_ERASE_FEATHER.toSeek(EraseEdgeConfig.DEFAULT_FEATHER_PX.toFloat()),
+            formatValue = { k -> "${SCALE_ERASE_FEATHER.toIntValue(k)}px" },
+            save = { k -> prefs.setInt(EraserFactory.KEY_ERASE_FEATHER_PX, SCALE_ERASE_FEATHER.toIntValue(k)) }
+        ))
+        outerPanel.addView(rowEdge)
+
+        return {
+            prefs.setFloat(EraserFactory.KEY_BUBBLE_MASK_THRESHOLD, EraserFactory.DEFAULT_BUBBLE_MASK_THRESHOLD)
+            prefs.setInt(EraserFactory.KEY_ERASE_EXPAND_PX, EraseEdgeConfig.DEFAULT_EXPAND_PX)
+            prefs.setInt(EraserFactory.KEY_ERASE_FEATHER_PX, EraseEdgeConfig.DEFAULT_FEATHER_PX)
+            thresholdRef.resetToDefault()
+            expandRef.resetToDefault()
+            featherRef.resetToDefault()
+            onEraseEdgeChanged?.invoke()
+        }
+    }
 
     /** 一个调试滑块的完整描述：刻度 + prefs key + 标签格式 */
     private class SliderSpec(

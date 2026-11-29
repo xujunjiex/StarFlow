@@ -2234,4 +2234,5 @@
     <string name="dev_boundary_legend">黄：ROI · 青：OCR · 绿：内部 · 蓝：保护带 · 红：拒绝。点击图像关闭。</string>
     <string name="dev_boundary_original">原图</string>
     <string name="dev_boundary_text_mask">文字 Mask</string>
+    <string name="dev_boundary_erase_preview">擦除预览</string>
 </resources>

@@ -126,14 +126,14 @@ class MangaDebugSlidersTest {
     @Test
     fun v5PanelStructure() {
         val panel = v5Panel()
-        assertEquals("v5 SeekBar 数量", 6, seekBars(panel).size)
+        assertEquals("v5 SeekBar 数量", 9, seekBars(panel).size)
         assertEquals("v5 Switch 数量", 1, switches(panel).size)
     }
 
     @Test
     fun v6PanelStructure() {
         val panel = v6Panel()
-        assertEquals("v6 SeekBar 数量", 10, seekBars(panel).size)
+        assertEquals("v6 SeekBar 数量", 13, seekBars(panel).size)
         assertEquals("v6 Switch 数量", 2, switches(panel).size)
     }
 
@@ -144,7 +144,8 @@ class MangaDebugSlidersTest {
         // 刻度 = lo + k*step，每个默认值都必须精确落在格点上（见 LinearScale 注释）
         // box(0.01+58*0.005=0.3) · unclip(1+30*0.02=1.6) · text(0.1+50*0.008=0.5)
         // limit_side(64+142*8=1200) · gap(0.5+20*0.05=1.5) · ratio(0.3+60*0.005=0.6)
-        assertEquals(listOf(58, 30, 50, 142, 20, 60), progresses(v5Panel()))
+        // threshold(0.10+8*0.05=0.50) · expand(-10+10*1=0) · feather(0+2*1=2)
+        assertEquals(listOf(58, 30, 50, 142, 20, 60, 8, 10, 2), progresses(v5Panel()))
     }
 
     @Test
@@ -152,7 +153,8 @@ class MangaDebugSlidersTest {
         // thresh(0.1+50*0.004=0.3) · box(0+50*0.01=0.5) · unclip=1.6 · text=0.5
         // batch(1+5*1=6) · limit_side(64+142*8=1200) · min_height(10+20*1=30)
         // max_candidates(50+450*1=500) · gap=1.5 · ratio=0.6
-        assertEquals(listOf(50, 50, 30, 50, 5, 142, 20, 450, 20, 60), progresses(v6Panel()))
+        // threshold=0.50(8) · expand=0(10) · feather=2(2)
+        assertEquals(listOf(50, 50, 30, 50, 5, 142, 20, 450, 20, 60, 8, 10, 2), progresses(v6Panel()))
     }
 
     // ── 2b. 标签序列（锁住布局形态与刻度换算）──
@@ -173,6 +175,11 @@ class MangaDebugSlidersTest {
                 "merge_gap\n1.5",
                 "large_box",
                 "ratio 60%",
+                "── 气泡掩膜（上游 · 重新分析生效）──",
+                "掩膜阈值\n0.50",
+                "── 擦除边缘（下游 · 擦除预览实时生效）──",
+                "边缘扩展\n0px",
+                "边缘羽化\n2px",
                 "恢复默认"
             ),
             labels(v5Panel())
@@ -196,6 +203,11 @@ class MangaDebugSlidersTest {
                 "merge_gap",
                 "large_box",
                 "ratio 60%",
+                "── 气泡掩膜（上游 · 重新分析生效）──",
+                "掩膜阈值\n0.50",
+                "── 擦除边缘（下游 · 擦除预览实时生效）──",
+                "边缘扩展\n0px",
+                "边缘羽化\n2px",
                 "恢复默认"
             ),
             labels(v6Panel())
@@ -474,5 +486,23 @@ class MangaDebugSlidersTest {
             "large_box 开关应写 ppocrv6_large_box_enabled",
             prefs().getBoolean("ppocrv6_large_box_enabled", false)
         )
+    }
+
+    @Test
+    fun edgeSliderDragInvokesRealTimeCallbackAndPersistsValues() {
+        var callbacks = 0
+        val panel = host(MangaDebugSliders.createPPOcrV6ParamSlidersView(prefs(), ctx) { callbacks++ })
+        val bars = seekBars(panel)
+        val expandBar = bars[11]
+        val featherBar = bars[12]
+
+        dragTo(expandBar, 0.90f)
+        assertTrue("拖动边缘扩展应触发实时刷新", callbacks >= 1)
+        assertTrue(prefs().getInt(com.moe.starflow.manga.render.erase.EraserFactory.KEY_ERASE_EXPAND_PX, 0) > 0)
+
+        val beforeFeather = callbacks
+        dragTo(featherBar, 0.80f)
+        assertTrue("拖动边缘羽化应触发实时刷新", callbacks > beforeFeather)
+        assertTrue(prefs().getInt(com.moe.starflow.manga.render.erase.EraserFactory.KEY_ERASE_FEATHER_PX, 2) > 2)
     }
 }

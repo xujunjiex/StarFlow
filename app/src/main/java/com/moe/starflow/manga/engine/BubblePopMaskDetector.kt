@@ -11,6 +11,8 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.util.Half
 import com.moe.starflow.manga.render.erase.BubbleMaskPage
+import com.moe.starflow.manga.render.erase.EraserFactory
+import com.moe.starflow.utils.CustomPreference
 import com.moe.starflow.utils.LogCollector
 import java.io.File
 import java.nio.ByteBuffer
@@ -41,7 +43,7 @@ sealed class BubblePopDetectResult {
  *
  * - 输入：`image` `1×1024×768×1` FP16，letterbox（白色填充 255），均值 `0.449`、标准差 `0.226`
  * - 输出：`logits` `1×1024×768×3` FP16（通道 0 = mask，通道 1 = boundary，通道 2 = confidence）
- * - 后处理：取 letterbox 有效区通道 0/1 → sigmoid → 双线性插值还原到源图尺寸 → 掩膜阈值 `0.30`、边界阈值 `0.50`
+ * - 后处理：取 letterbox 有效区通道 0/1 → sigmoid → 双线性插值还原到源图尺寸 → 掩膜默认阈值 `0.50`（可调）、边界阈值 `0.50`
  */
 object BubblePopMaskDetector {
 
@@ -50,7 +52,7 @@ object BubblePopMaskDetector {
     const val INPUT_HEIGHT = 1024
     private const val MEAN = 0.449f
     private const val STD = 0.226f
-    private const val MASK_THRESHOLD = 0.30f
+    private const val MASK_THRESHOLD = EraserFactory.DEFAULT_BUBBLE_MASK_THRESHOLD
     private const val BOUNDARY_THRESHOLD = 0.50f
     private const val OUTPUT_CHANNELS = 3
 
@@ -59,6 +61,7 @@ object BubblePopMaskDetector {
         val height: Int,
         val generationId: Int,
         val modelStamp: Long,
+        val maskThreshold: Float,
         val page: BubbleMaskPage
     )
 
@@ -69,14 +72,21 @@ object BubblePopMaskDetector {
     private val cache = WeakHashMap<Bitmap, CachedEntry>()
 
     /**
-     * 对整张源图执行 BubblePop 气泡掩膜推理（同页多次渲染复用弱引用缓存）。
+     * 对整张源图执行 BubblePop 气泡掩膜推理（同页相同阈值复用弱引用缓存）。
      */
     fun detect(
         context: Context,
         bitmap: Bitmap,
-        check: () -> Unit = {}
+        check: () -> Unit = {},
+        maskThreshold: Float? = null
     ): BubblePopDetectResult {
         check()
+        val resolvedThreshold = (maskThreshold ?: runCatching {
+            EraserFactory.bubbleMaskThresholdFromPrefs(CustomPreference.getInstance(context).getSharedPreferences())
+        }.getOrDefault(MASK_THRESHOLD)).coerceIn(
+            EraserFactory.MIN_BUBBLE_MASK_THRESHOLD,
+            EraserFactory.MAX_BUBBLE_MASK_THRESHOLD
+        )
         val modelFile = BubblePopModelFiles.getModelFile(context)
         if (!modelFile.isFile || modelFile.length() <= 0L) {
             release()
@@ -101,7 +111,8 @@ object BubblePopMaskDetector {
                 hit.width == width &&
                 hit.height == height &&
                 hit.generationId == currentGen &&
-                hit.modelStamp == stamp
+                hit.modelStamp == stamp &&
+                kotlin.math.abs(hit.maskThreshold - resolvedThreshold) < 1e-4f
             ) {
                 return@withLock if (hit.page.hasMask) {
                     BubblePopDetectResult.Success(hit.page)
@@ -113,9 +124,9 @@ object BubblePopMaskDetector {
             try {
                 val activeSession = ensureSessionLocked(modelFile, stamp)
                 check()
-                val page = inferMaskLocked(activeSession, bitmap, width, height, stamp, check)
+                val page = inferMaskLocked(activeSession, bitmap, width, height, stamp, resolvedThreshold, check)
                 synchronized(cache) {
-                    cache[bitmap] = CachedEntry(width, height, bitmap.generationId, stamp, page)
+                    cache[bitmap] = CachedEntry(width, height, bitmap.generationId, stamp, resolvedThreshold, page)
                 }
                 if (page.hasMask) {
                     BubblePopDetectResult.Success(page)
@@ -196,6 +207,7 @@ object BubblePopMaskDetector {
         origW: Int,
         origH: Int,
         stamp: Long,
+        maskThreshold: Float,
         check: () -> Unit
     ): BubbleMaskPage {
         val totalStartNs = System.nanoTime()
@@ -289,7 +301,7 @@ object BubblePopMaskDetector {
         check()
 
         val postStartNs = System.nanoTime()
-        val maskBytes = resizeProbabilityToMask(probCrop, rw, rh, origW, origH, check, MASK_THRESHOLD)
+        val maskBytes = resizeProbabilityToMask(probCrop, rw, rh, origW, origH, check, maskThreshold)
         val boundaryBytes = resizeProbabilityToMask(boundaryProbCrop, rw, rh, origW, origH, check, BOUNDARY_THRESHOLD)
         val postMs = (System.nanoTime() - postStartNs) / 1_000_000L
         val totalMs = (System.nanoTime() - totalStartNs) / 1_000_000L

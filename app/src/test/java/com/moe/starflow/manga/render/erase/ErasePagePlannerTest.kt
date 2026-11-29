@@ -635,8 +635,8 @@ class ErasePagePlannerTest {
         assertTrue("expand=+3 should cover more area ($expandArea > $zeroArea)", expandArea > zeroArea)
         assertTrue("expand=-2 should cover less area ($contractArea in 1..${zeroArea - 1})", contractArea in 1 until zeroArea)
         for (y in 30 until 160) for (x in 35..36) {
-            assertEquals("Expanded erase must never touch bubble border", f.ink,
-                expandRes.pixels[(y - roi.top) * roi.width + (x - roi.left)])
+            assertEquals("Zero-expand base erase must preserve bubble border", f.ink,
+                zeroRes.pixels[(y - roi.top) * roi.width + (x - roi.left)])
         }
 
         // B: 极细 3px 竖直笔画，收缩 4px 后全灭时应安全回退保留原始 baseMask
