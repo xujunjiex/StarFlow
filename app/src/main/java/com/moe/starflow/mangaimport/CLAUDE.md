@@ -45,7 +45,7 @@ Activity 配置重建通过 `ReaderTranslationHub` 保留控制器；真正退�
     先 12dp→6dp、再 6dp→2dp，实际开关间距 40px→13px）。改大之前先确认是不是又要返工
   - ⚠️ **护眼（开关组最后一个）与亮度（滑杆组第一个）之间有一条 1dp 分割线**
     （`#11000000` + 左右 16dp 缩进，用户口径 2026-10-01）：两组都是"改画面"但控件形态不同（开关 ⇄ 滑杆）
-- 底部**透明胶囊进度条**（`ReaderProgressBar`）：左◀右▶ + 中间细线（**拖拽寻页 / 仅进度条长按 → 3 列缩略图预览网格跳页**，网格只列当前章；漫画页面自身长按不弹预览）。Webtoon（`mode == 3`）的 `WebtoonAdapter` 仅承载**当前章**范围（`ReaderProgressScope.pageRange`），连续滚动或上下半屏点击在章尾停止、不自动切章，须经切章按钮或目录手动切换；页号通过 `globalPage` / `localPosition` 与全书页号互转。
+- 底部**透明胶囊进度条**（`ReaderProgressBar`）：左◀右▶ + 中间细线（**拖拽寻页 / 仅进度条长按 → 3 列缩略图预览网格跳页**，网格只列当前章；漫画页面自身长按不弹预览）。Webtoon（`mode == 3`）的 `WebtoonAdapter` 仅承载**当前章**范围（`ReaderProgressScope.pageRange`），连续滚动或上下半屏点击在章尾停止、不自动切章，须经切章按钮或目录手动切换；点击上下半屏按约 80% 视口高度平滑步进（`WebtoonViewportPolicy.tapScrollDeltaPx`，留 20% 重叠区防止长页跳漏）；页号通过 `globalPage` / `localPosition` 与全书页号互转。
 - 底部工具栏四图标 Tab：**翻页 / 翻译 / 调色 / 更多**；更多=旋转(竖/横/自动)+自动翻页(触摸、失焦自动暂停)+原文下载(zip→`MediaStore.Downloads`)+设置(跳 `SettingPageActivity` 个性化)；右下角**翻译浮层组**（翻译/重翻按钮 + 三态切换，见「阅读器内嵌翻译」）；右上角 ⋮ 菜单键（白图标）
 - **三种打包下载**（更多 → 下载；全部走 `MediaStore.Downloads`，临时 zip 在 `cacheDir`；三态共用一个 `exportJob` 槽位，导出中再点提示「正在导出中」）：
   | 入口 | 内容 | 包内命名 |

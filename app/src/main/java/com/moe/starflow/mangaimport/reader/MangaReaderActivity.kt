@@ -32,7 +32,6 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
-import androidx.recyclerview.widget.LinearSmoothScroller
 import androidx.recyclerview.widget.RecyclerView
 import androidx.viewpager2.widget.ViewPager2
 import com.moe.starflow.R
@@ -1128,7 +1127,7 @@ class MangaReaderActivity : AppCompatActivity() {
                 updateFromWebtoonScroll(userScrolled = dy != 0)
             }
         })
-        // Webtoon 点击 = 平滑定位到每页开始位置（仅底板进度条长按才弹当前章页面选择，页面自身不触发长按选页）
+        // Webtoon 点击 = 按 80% 视口高度平滑步进（仅底板进度条长按才弹当前章页面选择，页面自身不触发长按选页）
         webtoonTapDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
                 if (mode != 3) return false
@@ -1220,7 +1219,8 @@ class MangaReaderActivity : AppCompatActivity() {
     }
 
     /**
-     * Webtoon 点击：点下半屏=平滑滚动到下一页顶部，上半屏=上一页顶部；中间一格=显隐 UI，右上角=菜单。
+     * Webtoon 点击：点下半屏/上半屏按 80% 视口高度平滑滚动（保留 20% 重叠区，长页不会整张跳过）；
+     * 中间一格=显隐 UI，右上角=菜单。
      *
      * ⚠️ 触摸坐标是**列表坐标**（整列放大后列表比视口宽），而分区必须按**视口**算：
      *    减去横向滚动量，宽度取缩放容器宽度 —— 否则放大后「右上角菜单」「中间格」都会整体右移。
@@ -1231,14 +1231,16 @@ class MangaReaderActivity : AppCompatActivity() {
         if (w <= 0f || h <= 0f) return
         val viewportX = x - binding.webtoonZoom.scrollX
         if (consumeChromeOrMenuTap(viewportX, y, w, h)) return
-        val lm = binding.webtoonList.layoutManager as? androidx.recyclerview.widget.LinearLayoutManager ?: return
-        val adapter = binding.webtoonList.adapter ?: return
+        val rv = binding.webtoonList
+        val adapter = rv.adapter ?: return
         if (adapter.itemCount <= 0) return
-        val cur = lm.findFirstVisibleItemPosition()
-        if (cur == androidx.recyclerview.widget.RecyclerView.NO_POSITION) return
-        val delta = if (y >= h / 2f) 1 else -1
+        val dy = WebtoonViewportPolicy.tapScrollDeltaPx(
+            viewportHeight = rv.height.takeIf { it > 0 } ?: h.roundToInt(),
+            forward = y >= h / 2f,
+        )
+        if (dy == 0) return
         pinnedWebtoonPage = -1
-        webtoonSmoothScrollToTop((cur + delta).coerceIn(0, adapter.itemCount - 1))
+        rv.smoothScrollBy(0, dy)
         lastInteractionMs = SystemClock.elapsedRealtime()
     }
 
@@ -1294,21 +1296,6 @@ class MangaReaderActivity : AppCompatActivity() {
             }
         }
         lm.scrollToPositionWithOffset(anchor.page, offset.roundToInt())
-    }
-
-    /** Webtoon 平滑滚动到指定页顶部（Koto 式点击定位每页开始位置）。 */
-    private fun webtoonSmoothScrollToTop(page: Int) {
-        val rv = binding.webtoonList
-        val lm = rv.layoutManager as? androidx.recyclerview.widget.LinearLayoutManager ?: return
-        // 页面一般已预取可见：精确贴顶 = 平滑滚动 targetView.top 像素（其顶部对齐可视区顶）
-        val targetView = lm.findViewByPosition(page)
-        if (targetView != null && targetView.top != 0) {
-            rv.smoothScrollBy(0, targetView.top)
-            return
-        }
-        val scroller = object : LinearSmoothScroller(this) {}
-        scroller.targetPosition = page
-        lm.startSmoothScroll(scroller)
     }
 
     /**

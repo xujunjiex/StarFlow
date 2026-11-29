@@ -1,11 +1,23 @@
 package com.moe.starflow.mangaimport.reader
 
+import kotlin.math.roundToInt
+
 /**
  * 连续滚动（Webtoon）视口焦点页、可见页与翻译队列目标规划的纯逻辑。
  *
  * 与 RecyclerView 解耦，便于单测直接覆盖短页同屏、边缘露头、显式跳页锚定等边界。
  */
 internal object WebtoonViewportPolicy {
+
+    /** 连续滚动点击上下半屏的滚动步长比例（保留 20% 屏幕重叠，避免长页跳漏或截断气泡）。 */
+    const val TAP_SCROLL_VIEWPORT_RATIO = 0.80f
+
+    /** 计算连续滚动点击翻屏时的纵向平滑滚动像素位移（向下为正，向上为负）。 */
+    fun tapScrollDeltaPx(viewportHeight: Int, forward: Boolean): Int {
+        if (viewportHeight <= 0) return 0
+        val step = (viewportHeight * TAP_SCROLL_VIEWPORT_RATIO).roundToInt().coerceAtLeast(1)
+        return if (forward) step else -step
+    }
 
     data class VisibleItemSpan(
         val page: Int,

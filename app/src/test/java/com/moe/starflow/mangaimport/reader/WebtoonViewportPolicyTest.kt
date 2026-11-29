@@ -132,4 +132,16 @@ class WebtoonViewportPolicyTest {
         )
         assertEquals(listOf(4, 6, 7), pagedTargets)
     }
+
+    @Test
+    fun tapScrollDeltaPx_scrolls80PercentOfViewportHeightAndHandlesBounds() {
+        assertEquals(800, WebtoonViewportPolicy.tapScrollDeltaPx(viewportHeight = 1000, forward = true))
+        assertEquals(-800, WebtoonViewportPolicy.tapScrollDeltaPx(viewportHeight = 1000, forward = false))
+        assertEquals(960, WebtoonViewportPolicy.tapScrollDeltaPx(viewportHeight = 1200, forward = true))
+        assertEquals(-960, WebtoonViewportPolicy.tapScrollDeltaPx(viewportHeight = 1200, forward = false))
+        assertEquals(1, WebtoonViewportPolicy.tapScrollDeltaPx(viewportHeight = 1, forward = true))
+        assertEquals(-1, WebtoonViewportPolicy.tapScrollDeltaPx(viewportHeight = 1, forward = false))
+        assertEquals(0, WebtoonViewportPolicy.tapScrollDeltaPx(viewportHeight = 0, forward = true))
+        assertEquals(0, WebtoonViewportPolicy.tapScrollDeltaPx(viewportHeight = -100, forward = false))
+    }
 }
