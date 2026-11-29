@@ -461,7 +461,8 @@ class MangaFloatingService : LifecycleService() {
             TranslationCacheManager.KEY_MANGA_LEADING,
             // 字号：设置页 / 阅读器面板改完要立刻重读 config，否则悬浮窗还用旧字号渲染
             com.moe.starflow.utils.MangaFontSize.KEY_SIZE,
-            com.moe.starflow.utils.MangaFontSize.KEY_AUTO
+            com.moe.starflow.utils.MangaFontSize.KEY_AUTO,
+            com.moe.starflow.utils.MangaFontSize.KEY_SCALE
         )
         prefChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
             when {
@@ -785,6 +786,7 @@ class MangaFloatingService : LifecycleService() {
             autoDetectBubble = autoDetectBubble,
             fontSize = prefs.getFloat("Manga_Font_Size", 16f),
             autoFontSize = prefs.getBoolean("Manga_Auto_Font_Size", true),
+            fontScale = MangaFontSize.scaleFromPrefs(prefs.getSharedPreferences()),
             sourceLang = prefs.getString("Source_Language", "ja"),
             targetLang = prefs.getString("Target_Language", "zh"),
             textColor = prefs.getInt("Manga_Text_Color", android.graphics.Color.BLACK),
@@ -1358,7 +1360,8 @@ class MangaFloatingService : LifecycleService() {
             // 弹窗里改完要立刻反映到下一次渲染：config 是启动时读一次的快照
             config = config.copy(
                 fontSize = MangaFontSize.size(this),
-                autoFontSize = MangaFontSize.isAuto(this)
+                autoFontSize = MangaFontSize.isAuto(this),
+                fontScale = MangaFontSize.scale(this)
             )
         }
         dialog.window?.setType(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY)
@@ -3010,6 +3013,7 @@ class MangaFloatingService : LifecycleService() {
                 regions = newBubbles,
                 fontSize = config.fontSize,
                 autoFit = config.autoFontSize,
+                fontScale = config.fontScale,
                 textColor = config.textColor,
                 bgColor = config.bgColor,
                 verticalDirection = config.renderTextDirection,   // RT-DETR 用 RT 渲染方向；PP 用竖排方向
@@ -3096,6 +3100,7 @@ class MangaFloatingService : LifecycleService() {
                 regions = newBubbles,
                 fontSize = config.fontSize,
                 autoFit = config.autoFontSize,
+                fontScale = config.fontScale,
                 textColor = config.textColor,
                 bgColor = config.bgColor,
                 verticalDirection = config.renderTextDirection,   // RT-DETR 用 RT 渲染方向；PP 用竖排方向
@@ -3721,6 +3726,7 @@ class MangaFloatingService : LifecycleService() {
                         regions = bubbles,
                         fontSize = config.fontSize,
                         autoFit = config.autoFontSize,
+                        fontScale = config.fontScale,
                         textColor = config.textColor,
                         bgColor = config.bgColor,
                         useOriginalText = renderOriginal,

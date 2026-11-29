@@ -364,7 +364,7 @@ class ReaderMenuSheet(
                 notifyTranslateChanged()
             } else if (key == "Source_Language" || key == "Target_Language") {
                 view?.let { refreshLangRow(it) }
-            } else if (key == EraserFactory.KEY_ERASE_ENABLED || key == MangaFontSize.KEY_AUTO || key == MangaFontSize.KEY_SIZE) {
+            } else if (key == EraserFactory.KEY_ERASE_ENABLED || key == MangaFontSize.KEY_AUTO || key == MangaFontSize.KEY_SIZE || key == MangaFontSize.KEY_SCALE) {
                 refreshFontSizeRow?.invoke()
             }
         }
@@ -643,12 +643,20 @@ class ReaderMenuSheet(
                     CustomPreference.getInstance(ctx).getSharedPreferences()
                 )
                 val auto = MangaFontSize.isAuto(ctx)
-                tvFontSizeValue.text = MangaFontSize.summary(ctx)
+                tvFontSizeValue.text = if (auto) {
+                    MangaFontSize.formatScale(MangaFontSize.scale(ctx))
+                } else {
+                    MangaFontSize.summary(ctx)
+                }
                 tvFontSizeHint.text = getString(
-                    if (eraseEnabled) R.string.manga_font_size_erase_locked_hint
-                    else R.string.reader_translate_font_size_hint
+                    when {
+                        eraseEnabled -> R.string.manga_font_size_erase_locked_hint
+                        auto -> R.string.reader_translate_font_scale_hint
+                        else -> R.string.reader_translate_font_size_hint
+                    }
                 )
-                sbFontSize.progress = MangaFontSize.presetIndexOf(ctx).coerceIn(0, sbFontSize.max)
+                sbFontSize.progress = (if (auto) MangaFontSize.scaleIndexOf(ctx) else MangaFontSize.presetIndexOf(ctx))
+                    .coerceIn(0, sbFontSize.max)
                 sbFontSize.isEnabled = true
                 sbFontSize.alpha = 1f
                 btnFontAuto.isEnabled = true
@@ -666,7 +674,7 @@ class ReaderMenuSheet(
         updateFontSizeRow()
         btnFontAuto.setOnClickListener {
             val ctx = requireContext()
-            // 切自动：按气泡自适应（滑块位置保留上一次的固定值，切回来还在）
+            // 切自动：按气泡自适应 + 整体倍率（两套进度互不覆盖）
             MangaFontSize.setAuto(ctx, !MangaFontSize.isAuto(ctx))
             updateFontSizeRow()
             // ⚠️ 字号不在渲染缓存 key 里，改完必须作废已渲染译图，否则屏幕上还是旧字号
@@ -675,7 +683,11 @@ class ReaderMenuSheet(
         sbFontSize.setOnSeekBarChangeListener(slider {
             val ctx = requireContext()
             val index = sbFontSize.progress.coerceIn(0, sbFontSize.max)
-            MangaFontSize.setSize(ctx, MangaFontSize.PRESET_SIZES[index].toFloat())
+            if (MangaFontSize.isAuto(ctx)) {
+                MangaFontSize.setScale(ctx, MangaFontSize.PRESET_SCALES[index])
+            } else {
+                MangaFontSize.setSize(ctx, MangaFontSize.PRESET_SIZES[index].toFloat())
+            }
             updateFontSizeRow()
             cb.onFontSizeChanged()
         })

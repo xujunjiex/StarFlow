@@ -79,23 +79,47 @@ object MangaFontSizeDialog {
                 minOf(dp(ITEM_HEIGHT_DP) * labels.size, maxListHeight)
             ))
         }
-        val container: View = if (eraseEnabled) {
-            LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
+        val scaleLabel = TextView(context).apply {
+            text = context.getString(R.string.manga_font_scale_label, MangaFontSize.formatScale(MangaFontSize.scale(context)))
+            setTextColor(textColor)
+            textSize = 13f
+        }
+        val scaleSeek = android.widget.SeekBar(context).apply {
+            max = (MangaFontSize.PRESET_SCALES.size - 1).coerceAtLeast(1)
+            progress = MangaFontSize.scaleIndexOf(context).coerceIn(0, max)
+            setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: android.widget.SeekBar?, p: Int, fromUser: Boolean) {
+                    if (!fromUser) return
+                    val s = MangaFontSize.PRESET_SCALES[p.coerceIn(0, max)]
+                    scaleLabel.text = context.getString(R.string.manga_font_scale_label, MangaFontSize.formatScale(s))
+                    MangaFontSize.setScale(context, s)
+                    onPicked()
+                }
+                override fun onStartTrackingTouch(sb: android.widget.SeekBar?) = Unit
+                override fun onStopTrackingTouch(sb: android.widget.SeekBar?) = Unit
+            })
+        }
+        val container: View = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            if (eraseEnabled) {
                 addView(TextView(context).apply {
                     text = context.getString(R.string.manga_font_size_erase_locked_hint)
                     setTextColor(if (dark) 0xFF9A9A9F.toInt() else 0xFF666666.toInt())
                     textSize = 12f
-                    setPadding(dp(16), dp(4), dp(16), dp(8))
+                    setPadding(dp(16), dp(4), dp(16), dp(6))
                     gravity = Gravity.CENTER_HORIZONTAL
                 })
-                addView(listFrame, LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ))
             }
-        } else {
-            listFrame
+            addView(LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(16), dp(4), dp(16), dp(8))
+                addView(scaleLabel)
+                addView(scaleSeek)
+            })
+            addView(listFrame, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ))
         }
 
         val dialog = AlertDialog.Builder(context)

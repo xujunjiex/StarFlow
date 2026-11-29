@@ -684,7 +684,8 @@
     <string name="manga_translate_failed">Translation failed: %s</string>
     <string name="manga_font_size_auto">Auto</string>
     <string name="manga_font_size_erase_locked_summary">Auto (erasure on)</string>
-    <string name="manga_font_size_erase_locked_hint">Erasure on: applies to un-erased bubbles only (erased bubbles auto-fit)</string>
+    <string name="manga_font_size_erase_locked_hint">Erasure on: Auto adjusts relative scale (soft halo expansion if needed); fixed size applies to all bubbles</string>
+    <string name="manga_font_scale_label">Auto scale: %1$s</string>
     <string name="manga_font_size_erase_summary_fmt">%1$s · un-erased bubbles only (erased auto-fit)</string>
     <string name="stop_service_first">Please stop the translation service before changing settings</string>
     <string name="not_applies_to_manga">(Not applicable to manga translation)</string>
@@ -1824,7 +1825,8 @@
     <string name="novel_translate_ahead">Incremental look-ahead</string>
     <string name="novel_translate_batch_group">Batch handling</string>
     <string name="reader_translate_font_size_label">Font size</string>
-    <string name="reader_translate_font_size_hint">Drag the slider to fix a size; tap Auto to fit each bubble</string>
+    <string name="reader_translate_font_size_hint">Fixed size mode: slider sets fixed sp; tap Auto for scaled adaptive fit</string>
+    <string name="reader_translate_font_scale_hint">Auto scale mode: slider adjusts overall multiplier; tap Auto to fix sp</string>
     <string name="novel_chapter_label">Chapter %1$d</string>
     <string name="novel_chapter_unread">Not translated</string>
     <string name="novel_chapter_partial">%1$d/%2$d</string>

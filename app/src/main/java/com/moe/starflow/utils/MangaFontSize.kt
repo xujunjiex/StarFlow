@@ -28,11 +28,17 @@ object MangaFontSize {
     /** 固定字号（sp/px，取值即预置档位里的数值）。 */
     const val KEY_SIZE = "Manga_Font_Size"
 
-    /** 自动字号开关：true = 由排版按气泡大小自适应，此时 [KEY_SIZE] 不生效。 */
+    /** 自动字号开关：true = 由排版按气泡大小自适应（叠加 [KEY_SCALE] 整体倍率），false = 使用固定字号 [KEY_SIZE]。 */
     const val KEY_AUTO = "Manga_Auto_Font_Size"
+
+    /** 自动字号下的整体相对倍率（0.7f ~ 2.0f，默认 1.0f）。 */
+    const val KEY_SCALE = "Manga_Font_Scale"
 
     const val DEFAULT_SIZE = 16f
     const val DEFAULT_AUTO = true
+    const val DEFAULT_SCALE = 1.0f
+    const val MIN_SCALE = 0.7f
+    const val MAX_SCALE = 2.0f
 
     /**
      * Estimate a conservative automatic-size ceiling when OCR returns only a region box, not a
@@ -59,6 +65,9 @@ object MangaFontSize {
      */
     val PRESET_SIZES = listOf(8, 10, 12, 14, 16, 18, 20, 24, 28, 32, 40, 48)
 
+    /** 自动字号相对倍率档位（12 档，与 [PRESET_SIZES] 等长以共用滑块刻度）。 */
+    val PRESET_SCALES = listOf(0.7f, 0.8f, 0.9f, 1.0f, 1.1f, 1.2f, 1.3f, 1.4f, 1.5f, 1.6f, 1.8f, 2.0f)
+
     /** 字号下限/上限（滑块与档位都需要）。 */
     const val MIN_SIZE = 8
     const val MAX_SIZE = 48
@@ -74,10 +83,26 @@ object MangaFontSize {
     fun size(context: android.content.Context): Float =
         prefs(context).getFloat(KEY_SIZE, DEFAULT_SIZE)
 
-    /** 一句话描述当前设置，供设置页 summary 与面板显示（自动 / 16 sp）。 */
+    /** 自动字号下的整体相对倍率。 */
+    fun scale(context: android.content.Context): Float =
+        scaleFromPrefs(prefs(context))
+
+    fun scaleFromPrefs(sp: SharedPreferences): Float {
+        val raw = sp.getFloat(KEY_SCALE, DEFAULT_SCALE)
+        return (if (raw.isFinite()) raw else DEFAULT_SCALE).coerceIn(MIN_SCALE, MAX_SCALE)
+    }
+
+    fun formatScale(scale: Float): String = "${(scale.coerceIn(MIN_SCALE, MAX_SCALE) * 100f).toInt()}%"
+
+    /** 一句话描述当前设置，供设置页 summary 与面板显示（自动 / 自动 130% / 16 sp）。 */
     fun summary(context: android.content.Context): String =
-        if (isAuto(context)) context.getString(R.string.manga_font_size_auto)
-        else "${size(context).toInt()} sp"
+        if (isAuto(context)) {
+            val s = scale(context)
+            val base = context.getString(R.string.manga_font_size_auto)
+            if (kotlin.math.abs(s - DEFAULT_SCALE) < 0.01f) base else "$base ${formatScale(s)}"
+        } else {
+            "${size(context).toInt()} sp"
+        }
 
     /** 是否与预置档位完全相等（不等说明是自定义值）。 */
     fun isPreset(context: android.content.Context): Boolean =
@@ -88,12 +113,26 @@ object MangaFontSize {
         prefs(context).edit().putBoolean(KEY_AUTO, auto).apply()
     }
 
+    /** 设置自动字号整体相对倍率（同时启用自动字号）。 */
+    fun setScale(context: android.content.Context, scale: Float) {
+        prefs(context).edit()
+            .putFloat(KEY_SCALE, scale.coerceIn(MIN_SCALE, MAX_SCALE))
+            .putBoolean(KEY_AUTO, true)
+            .apply()
+    }
+
     /** 设置固定字号（自动字号同时关掉 —— 用户选了数值就是要这个数值）。 */
     fun setSize(context: android.content.Context, sp: Float) {
         prefs(context).edit()
             .putFloat(KEY_SIZE, sp.coerceIn(MIN_SIZE.toFloat(), MAX_SIZE.toFloat()))
             .putBoolean(KEY_AUTO, false)
             .apply()
+    }
+
+    /** 倍率档位列表里的下标（找不到最接近的档位时回退默认 1.0x 下标）。 */
+    fun scaleIndexOf(context: android.content.Context): Int {
+        val cur = scale(context)
+        return PRESET_SCALES.indices.minByOrNull { kotlin.math.abs(PRESET_SCALES[it] - cur) } ?: 3
     }
 
     /** 档位列表里的下标（不在档位内时回退到默认 16 的下标）。 */

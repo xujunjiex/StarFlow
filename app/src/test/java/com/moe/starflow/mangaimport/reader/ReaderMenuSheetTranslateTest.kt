@@ -436,4 +436,48 @@ class ReaderMenuSheetTranslateTest {
         view.findViewById<View>(R.id.btn_developer).performClick()
         assertTrue("点击「调试与开发者选项」应触发 onDeveloperSettings 回调", opened)
     }
+
+    @Test
+    fun fontScaleSlider_inAutoModeWritesKeyScaleWithoutDisablingAuto() {
+        val sp = com.moe.starflow.utils.CustomPreference.getInstance(ctx).getSharedPreferences()
+        sp.edit().clear().commit()
+        try {
+            com.moe.starflow.utils.MangaFontSize.setAuto(ctx, true)
+            var changedCallbacks = 0
+            val s = ReaderMenuSheet(
+                ReaderMenuState(pageTranslations = emptyList(), isDarkPanel = false),
+                ReaderMenuCallbacks(
+                    onMode = {}, onAnimation = {}, onBackground = {}, onAutoTurn = { _, _ -> },
+                    onColorFilterChanged = {}, onResetColor = {}, onRotate = {}, onDownload = {},
+                    onSettings = {},
+                    onFontSizeChanged = { changedCallbacks++ },
+                    currentTranslateMode = { 0 },
+                ),
+            ).apply { languagesList = { _, _ -> emptyList() } }
+
+            val controller = Robolectric.buildActivity(androidx.fragment.app.FragmentActivity::class.java).create().start().resume()
+            controller.get().supportFragmentManager.beginTransaction().add(s, "font-scale-test").commitNow()
+            val view = s.requireView()
+
+            val sb = view.findViewById<android.widget.SeekBar>(R.id.sb_font_size)
+            val valueTv = view.findViewById<TextView>(R.id.tv_font_size_value)
+            assertEquals("100%", valueTv.text.toString())
+
+            sb.measure(
+                View.MeasureSpec.makeMeasureSpec(1000, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(100, View.MeasureSpec.EXACTLY),
+            )
+            sb.layout(0, 0, sb.measuredWidth, sb.measuredHeight)
+            val now = android.os.SystemClock.uptimeMillis()
+            sb.dispatchTouchEvent(android.view.MotionEvent.obtain(now, now, android.view.MotionEvent.ACTION_DOWN, 900f, 10f, 0))
+            sb.dispatchTouchEvent(android.view.MotionEvent.obtain(now, now + 20, android.view.MotionEvent.ACTION_UP, 900f, 10f, 0))
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+
+            assertTrue("自动模式下拖动滑块仍保持自动字号", com.moe.starflow.utils.MangaFontSize.isAuto(ctx))
+            assertTrue("自动倍率应写入高于 1.0 的档位", com.moe.starflow.utils.MangaFontSize.scale(ctx) > 1.0f)
+            assertTrue("修改倍率后应通知阅读器重渲染", changedCallbacks >= 1)
+        } finally {
+            sp.edit().clear().commit()
+        }
+    }
 }

@@ -3253,6 +3253,7 @@ class ReaderTranslationController(
             regions = bubbles,
             fontSize = cfg.fontSize,
             autoFit = cfg.autoFit,
+            fontScale = cfg.fontScale,
             textColor = cfg.textColor,
             bgColor = cfg.bgColor,
             useOriginalText = useOriginal,

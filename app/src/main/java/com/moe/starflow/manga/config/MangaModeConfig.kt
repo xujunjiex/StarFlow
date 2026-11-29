@@ -20,6 +20,7 @@ data class MangaModeConfig(
     val autoDetectBubble: Boolean = true,
     val fontSize: Float = 16f,
     val autoFontSize: Boolean = true,
+    val fontScale: Float = 1.0f,
     val sourceLang: String = "ja",
     val targetLang: String = "zh",
     val textColor: Int = android.graphics.Color.BLACK,

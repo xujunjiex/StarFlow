@@ -1,9 +1,11 @@
 package com.moe.starflow.manga.render
 
+import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
+import android.graphics.RectF
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.shadows.ShadowLegacyCanvas
@@ -25,6 +27,7 @@ class RecordingCanvasFixture:ShadowLegacyCanvas() {
                 .invoke(shape,x+.5,y+.5) as Boolean
         }
     }
+    data class RoundRectDraw(val rect: RectF, val rx: Float, val ry: Float, val color: Int, val hasBlurMask: Boolean)
     companion object {
         val texts=mutableListOf<String>()
         val textPaints=mutableListOf<TextPaint>()
@@ -32,6 +35,17 @@ class RecordingCanvasFixture:ShadowLegacyCanvas() {
         val translations=mutableListOf<Pair<Float,Float>>()
         val operations=mutableListOf<String>()
         val backgrounds=mutableListOf<Background>()
+        val roundRects=mutableListOf<RoundRectDraw>()
+
+        fun clear() {
+            texts.clear()
+            textPaints.clear()
+            textPositions.clear()
+            translations.clear()
+            operations.clear()
+            backgrounds.clear()
+            roundRects.clear()
+        }
     }
 
     @Implementation public override fun translate(dx:Float,dy:Float) {
@@ -73,5 +87,11 @@ class RecordingCanvasFixture:ShadowLegacyCanvas() {
         operations+="background"
         backgrounds+=Background(Path(path),paint.color)
         super.drawPath(path,paint)
+    }
+
+    @Implementation public override fun drawRoundRect(rect: RectF, rx: Float, ry: Float, paint: Paint) {
+        operations += "halo"
+        roundRects += RoundRectDraw(RectF(rect), rx, ry, paint.color, paint.maskFilter is BlurMaskFilter)
+        super.drawRoundRect(rect, rx, ry, paint)
     }
 }

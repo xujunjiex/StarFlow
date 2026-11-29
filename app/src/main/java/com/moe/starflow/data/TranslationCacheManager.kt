@@ -34,6 +34,7 @@ class TranslationCacheManager(private val context: Context) {
             buildString {
                 append(config.fontSize).append('|')
                 append(config.autoFit).append('|')
+                append(config.fontScale).append('|')
                 append(config.textColor).append('|')
                 append(config.bgColor).append('|')
                 append(config.textDirection.name).append('|')
@@ -150,7 +151,9 @@ class TranslationCacheManager(private val context: Context) {
         /** 原文擦除档位（[com.moe.starflow.manga.render.erase.EraserFactory]）：0=关 / 1=快速 / 2=精细。 */
         val eraseMode: Int = 0,
         /** 是否使用 BubblePop 模型生成气泡 mask（总开关关闭或填充模式为 0 时恒为 false）。 */
-        val bubbleModel: Boolean = false
+        val bubbleModel: Boolean = false,
+        /** 自动字号模式下的整体相对倍率（[com.moe.starflow.utils.MangaFontSize.KEY_SCALE]）。 */
+        val fontScale: Float = com.moe.starflow.utils.MangaFontSize.DEFAULT_SCALE
     )
 
     /**
@@ -245,7 +248,8 @@ class TranslationCacheManager(private val context: Context) {
                         eraseContext = if (fullPlan != null) {
                             com.moe.starflow.manga.render.erase.EraseRenderContext(fullBitmap, precomputedPlan = fullPlan)
                         } else null,
-                        density = context.resources.displayMetrics.density
+                        density = context.resources.displayMetrics.density,
+                        fontScale = config.fontScale
                     )
                 } finally {
                     // fullBitmap 由 OverlayRenderer 内部 copy 后返回，需要 recycle 原图
@@ -297,7 +301,8 @@ class TranslationCacheManager(private val context: Context) {
                         eraseContext = if (cropPlan != null) {
                             com.moe.starflow.manga.render.erase.EraseRenderContext(croppedBitmap, precomputedPlan = cropPlan)
                         } else null,
-                        density = context.resources.displayMetrics.density
+                        density = context.resources.displayMetrics.density,
+                        fontScale = config.fontScale
                     )
                 }
             } catch (e: Exception) {
@@ -336,7 +341,8 @@ class TranslationCacheManager(private val context: Context) {
             // 替换表现读（与 mergeOverlap 同口径）：改完规则重新渲染即生效，不必重翻
             replacementRules = com.moe.starflow.manga.config.TranslationTextRules.load(prefs),
             eraseMode = effectiveEraseMode,
-            bubbleModel = bubbleModel
+            bubbleModel = bubbleModel,
+            fontScale = com.moe.starflow.utils.MangaFontSize.scaleFromPrefs(prefs)
         )
     }
 

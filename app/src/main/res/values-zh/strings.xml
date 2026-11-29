@@ -621,7 +621,8 @@
     <string name="manga_translate_failed">翻译失败：%s</string>
     <string name="manga_font_size_auto">自动</string>
     <string name="manga_font_size_erase_locked_summary">自动（擦除已锁定）</string>
-    <string name="manga_font_size_erase_locked_hint">已开启原文擦除：仅对未擦除气泡生效（已擦除自动适配字号）</string>
+    <string name="manga_font_size_erase_locked_hint">已开启原文擦除：自动模式可调整体倍率（超框同色柔边外扩）；关闭自动则按固定字号显示</string>
+    <string name="manga_font_scale_label">自动字号倍率：%1$s</string>
     <string name="manga_font_size_erase_summary_fmt">%1$s · 仅对未擦除气泡生效（已擦除自动适配）</string>
     <string name="stop_service_first">请先关闭翻译服务再修改设置</string>
     <string name="not_applies_to_manga">（不适用于漫画翻译）</string>
@@ -1824,7 +1825,8 @@
     <string name="novel_translate_ahead">启动增量翻译向后</string>
     <string name="novel_translate_batch_group">批次处理</string>
     <string name="reader_translate_font_size_label">字体大小</string>
-    <string name="reader_translate_font_size_hint">滑块 = 固定字号；「自动」按气泡尺寸自适应。</string>
+    <string name="reader_translate_font_size_hint">固定字号：滑块调整固定 sp；点「自动」切回按倍率自适应。</string>
+    <string name="reader_translate_font_scale_hint">自动倍率：滑块整体缩放气泡字号；点「自动」切换固定 sp。</string>
     <string name="novel_chapter_label">第 %1$d 章</string>
     <string name="novel_chapter_unread">未翻译</string>
     <string name="novel_chapter_partial">%1$d/%2$d</string>

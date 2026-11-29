@@ -24,6 +24,7 @@ import com.moe.starflow.utils.CustomPreference
 import com.moe.starflow.utils.LogCollector
 
 private const val MAX_RENDER_SCALE = 2f
+private const val MAX_ERASE_FONT_EXPANSION = 1.85f
 
 private val FILTER_PAINT = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
 
@@ -268,7 +269,9 @@ object OverlayRenderer {
         eraser: com.moe.starflow.manga.render.erase.BubbleEraser? = null,
         eraseContext: EraseRenderContext? = null,
         preserveBaseSize: Boolean = false,
-        bubbleMask: BubbleMaskPage? = null
+        bubbleMask: BubbleMaskPage? = null,
+        /** 自动字号模式下的整体相对倍率（默认 1.0f；超框时按气泡采样底色做柔边虚化外扩）。 */
+        fontScale: Float = com.moe.starflow.utils.MangaFontSize.DEFAULT_SCALE
     ): Bitmap {
         val g = if(preserveBaseSize && eraseContext!=null) OverlayCanvasGeometry(
             eraseContext.source.width,eraseContext.source.height,original.width,original.height,
@@ -627,8 +630,77 @@ object OverlayRenderer {
                 BubbleLayoutAllocation.rotatedBounds(rect,item.angle,item.centerX,item.centerY)
             }
             val plannedRects=allocated.mapIndexed { i,rect -> rect ?: anchors[i] }
-            val layouts=sorted.mapIndexed { i,item -> layout(item,plannedRects[i],!fallback[i] || autoFit) }
-            val desired=sorted.mapIndexed { i,item -> BubbleLayoutAllocation.rotatedBounds(plannedRects[i],item.angle,item.centerX,item.centerY) }
+            val obstacles=reservations + unowned
+            val clampedScale = fontScale.coerceIn(
+                com.moe.starflow.utils.MangaFontSize.MIN_SCALE,
+                com.moe.starflow.utils.MangaFontSize.MAX_SCALE
+            )
+            data class PlannedErasedItem(
+                val drawRect: Rect,
+                val layout: TextLayout,
+                val haloColor: Int?,
+            )
+            val resolved=sorted.mapIndexed { i,item ->
+                val baseRect = plannedRects[i]
+                if (fallback[i]) {
+                    PlannedErasedItem(baseRect, layout(item, baseRect, autoFit), null)
+                } else {
+                    val baseAutoLayout = layout(item, baseRect, true)
+                    val baseFontSize = baseAutoLayout.fontSize
+                    val targetSize = if (autoFit) {
+                        if (kotlin.math.abs(clampedScale - 1f) < 0.01f) null
+                        else (baseFontSize * clampedScale).coerceAtLeast(
+                            minOf(baseFontSize, com.moe.starflow.utils.MangaFontSize.MIN_SIZE.toFloat())
+                        )
+                    } else {
+                        fontSize
+                    }
+                    if (targetSize == null) {
+                        PlannedErasedItem(baseRect, baseAutoLayout, null)
+                    } else if (targetSize <= baseFontSize + 0.25f) {
+                        val fitLayout = LayoutEngine.plan(
+                            textMeasurer, text(item), Box.from(baseRect), item.direction,
+                            targetSize, false, align, trackingRatio, leadingRatio, LayoutEngine.MIN_PADDING_DP * density
+                        )
+                        PlannedErasedItem(baseRect, fitLayout, null)
+                    } else {
+                        val measured = calculateCompactRect(
+                            baseRect, text(item), item.direction, targetSize,
+                            trackingRatio, leadingRatio, LayoutEngine.MIN_PADDING_DP * density
+                        )
+                        val expandRect = expandedErasedRect(
+                            baseRect = baseRect,
+                            measuredRect = measured,
+                            obstacles = obstacles,
+                            ownReservation = reservations[i],
+                            pageW = g.spaceW,
+                            pageH = g.spaceH,
+                            density = density,
+                        )
+                        val ceiling = layout(item, expandRect, true).fontSize
+                        val effectiveSize = minOf(targetSize, ceiling).coerceAtLeast(baseFontSize)
+                        val fitLayout = LayoutEngine.plan(
+                            textMeasurer, text(item), Box.from(expandRect), item.direction,
+                            effectiveSize, false, align, trackingRatio, leadingRatio, LayoutEngine.MIN_PADDING_DP * density
+                        )
+                        val expandedOutside = expandRect.left < baseRect.left || expandRect.top < baseRect.top ||
+                            expandRect.right > baseRect.right || expandRect.bottom > baseRect.bottom
+                        val haloColor = if (expandedOutside) {
+                            val bgs = item.sourceIndices.mapNotNull { idx ->
+                                plan?.entries?.getOrNull(idx)?.backgroundColor?.takeIf { (it ushr 24) != 0 }
+                            }.ifEmpty {
+                                sampleResultColors(result, baseRect, item.angle, item.centerX, item.centerY, g.spaceW, g.spaceH)
+                            }
+                            val rawBg = bgs.firstOrNull() ?: bgColor
+                            Color.argb(242, Color.red(rawBg), Color.green(rawBg), Color.blue(rawBg))
+                        } else null
+                        PlannedErasedItem(expandRect, fitLayout, haloColor)
+                    }
+                }
+            }
+            val finalRects = resolved.map { it.drawRect }
+            val layouts = resolved.map { it.layout }
+            val desired=sorted.mapIndexed { i,item -> BubbleLayoutAllocation.rotatedBounds(finalRects[i],item.angle,item.centerX,item.centerY) }
             LogCollector.d("MangaErase","mode=$mode regions=${effectiveRegions.size} " +
                 "geometry=${effectiveRegions.count { it.originalGeometry!=null }} accepted=${plan?.entries?.count { it.accepted } ?: 0} " +
                 "committed=${states.count { it!=EraseDisplayState.NOT_ERASED }} transactions=${staged.size + stagedPrecomputed.size}/${transactions.size} " +
@@ -648,7 +720,7 @@ object OverlayRenderer {
                     hasFallback=true
                     TranslationCover.sourceRects(effectiveRegions,item.sourceIndices,g.spaceW,g.spaceH)
                         .forEach { background.addRect(it.left.toFloat(),it.top.toFloat(),it.right.toFloat(),it.bottom.toFloat(),Path.Direction.CW) }
-                    val rect=plannedRects[i]
+                    val rect=finalRects[i]
                     val layoutBackground=Path().apply { addRect(rect.left.toFloat(),rect.top.toFloat(),
                         rect.right.toFloat(),rect.bottom.toFloat(),Path.Direction.CW) }
                     val transform=Matrix().apply {
@@ -658,17 +730,47 @@ object OverlayRenderer {
                 }
             }
             if(hasFallback) canvas.drawPath(background,bgPaint)
+            // 超框放大的已擦除气泡：在所有文字绘制之前，先用该气泡采样底色画高斯柔边虚化托底。
+            sorted.forEachIndexed { i, item ->
+                check()
+                val haloColor = resolved[i].haloColor ?: return@forEachIndexed
+                val rect = finalRects[i]
+                val effectiveSize = layouts[i].fontSize.coerceAtLeast(8f)
+                val blurR = (effectiveSize * 0.45f).coerceIn(6f * density, 18f * density)
+                val cornerR = (effectiveSize * 0.55f).coerceIn(8f * density, 24f * density)
+                val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = haloColor
+                    style = Paint.Style.FILL
+                    maskFilter = android.graphics.BlurMaskFilter(blurR, android.graphics.BlurMaskFilter.Blur.NORMAL)
+                }
+                val padF = blurR * 0.5f
+                val haloRect = android.graphics.RectF(
+                    (rect.left - padF).coerceAtLeast(0f),
+                    (rect.top - padF).coerceAtLeast(0f),
+                    (rect.right + padF).coerceAtMost(g.spaceW.toFloat()),
+                    (rect.bottom + padF).coerceAtMost(g.spaceH.toFloat()),
+                )
+                canvas.save()
+                if (kotlin.math.abs(item.angle) > 0.5f) canvas.rotate(item.angle, item.centerX, item.centerY)
+                canvas.drawRoundRect(haloRect, cornerR, cornerR, haloPaint)
+                canvas.restore()
+            }
             sorted.forEachIndexed { i,item ->
                 check();canvas.save()
                 if(kotlin.math.abs(item.angle)>.5f)canvas.rotate(item.angle,item.centerX,item.centerY)
-                canvas.clipRect(plannedRects[i])
+                canvas.clipRect(finalRects[i])
                 val drawTextColor = if (fallback[i]) {
                     textColor
                 } else {
-                    val bgs = item.sourceIndices.mapNotNull { idx ->
-                        plan?.entries?.getOrNull(idx)?.backgroundColor?.takeIf { (it ushr 24) != 0 }
-                    }.ifEmpty {
-                        sampleResultColors(result, plannedRects[i], item.angle, item.centerX, item.centerY, g.spaceW, g.spaceH)
+                    val halo = resolved[i].haloColor
+                    val bgs = if (halo != null) {
+                        listOf(halo)
+                    } else {
+                        item.sourceIndices.mapNotNull { idx ->
+                            plan?.entries?.getOrNull(idx)?.backgroundColor?.takeIf { (it ushr 24) != 0 }
+                        }.ifEmpty {
+                            sampleResultColors(result, finalRects[i], item.angle, item.centerX, item.centerY, g.spaceW, g.spaceH)
+                        }
                     }
                     EraseReadability.autoTextColor(bgs)
                 }
@@ -840,6 +942,45 @@ object OverlayRenderer {
         val left = rect.centerX() - w / 2
         val top = rect.centerY() - h / 2
         return Rect(left, top, left + w, top + h)
+    }
+
+    /**
+     * 为已擦除但放大超框的气泡计算受限外扩矩形（最多约 [MAX_ERASE_FONT_EXPANSION] 倍，避免压到邻泡或出画布）。
+     */
+    private fun expandedErasedRect(
+        baseRect: Rect,
+        measuredRect: Rect,
+        obstacles: List<Rect>,
+        ownReservation: Rect,
+        pageW: Int,
+        pageH: Int,
+        density: Float,
+    ): Rect {
+        val padPx = (24f * density).toInt()
+        val maxW = maxOf((baseRect.width() * MAX_ERASE_FONT_EXPANSION).toInt(), baseRect.width() + padPx)
+        val maxH = maxOf((baseRect.height() * MAX_ERASE_FONT_EXPANSION).toInt(), baseRect.height() + padPx)
+        val w = measuredRect.width().coerceIn(baseRect.width(), maxW).coerceAtMost(pageW)
+        val h = measuredRect.height().coerceIn(baseRect.height(), maxH).coerceAtMost(pageH)
+        var left = (baseRect.centerX() - w / 2).coerceIn(0, (pageW - w).coerceAtLeast(0))
+        var top = (baseRect.centerY() - h / 2).coerceIn(0, (pageH - h).coerceAtLeast(0))
+        var right = (left + w).coerceAtMost(pageW)
+        var bottom = (top + h).coerceAtMost(pageH)
+        val gap = maxOf(2, (4f * density).toInt())
+        for (obs in obstacles) {
+            if (obs == ownReservation || Rect.intersects(baseRect, obs) || Rect.intersects(ownReservation, obs)) continue
+            if (!Rect.intersects(Rect(left, top, right, bottom), obs)) continue
+            if (obs.right <= baseRect.left) left = maxOf(left, obs.right + gap)
+            if (obs.left >= baseRect.right) right = minOf(right, obs.left - gap)
+            if (obs.bottom <= baseRect.top) top = maxOf(top, obs.bottom + gap)
+            if (obs.top >= baseRect.bottom) bottom = minOf(bottom, obs.top - gap)
+        }
+        val out = Rect(
+            minOf(left, baseRect.left).coerceAtLeast(0),
+            minOf(top, baseRect.top).coerceAtLeast(0),
+            maxOf(right, baseRect.right).coerceAtMost(pageW),
+            maxOf(bottom, baseRect.bottom).coerceAtMost(pageH),
+        )
+        return out
     }
 
     /** 兜底从已提交擦除像素的结果位图中采样 3×3 背景色（仅在未记录 backgroundColor 时使用）。 */
