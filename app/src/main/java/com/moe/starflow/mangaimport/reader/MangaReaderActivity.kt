@@ -594,8 +594,12 @@ class MangaReaderActivity : AppCompatActivity() {
             webtoonScrollState = RecyclerView.SCROLL_STATE_IDLE
             webtoonVisiblePages = emptyList()
             pinnedWebtoonPage = currentPage
-            // Webtoon：连续竖滚列表（无翻页动画/自动翻页，滚动即翻页）
-            binding.webtoonList.adapter = WebtoonAdapter(source) { colorFilter }.also { a ->
+            // Webtoon：连续竖滚列表只承载当前章，到章末不自动切章（必须通过切章按钮或目录手动切换）
+            val scope = progressScopeForPage(currentPage)
+            val range = scope.pageRange(source.size)
+            val chapStart = if (range.isEmpty()) 0 else range.first
+            val chapCount = if (range.isEmpty()) 0 else range.last - range.first + 1
+            binding.webtoonList.adapter = WebtoonAdapter(source, startPage = chapStart, pageCount = chapCount) { colorFilter }.also { a ->
                 // 已翻译页显示渲染好的译图（未翻译页回落原图）。
                 // 渲染由 prewarmWebtoon 按当前位置上下几页限范围预热，适配器只读缓存。
                 a.setPageImageProvider { p -> translationController?.webtoonCachedBitmap(p) }
@@ -991,9 +995,21 @@ class MangaReaderActivity : AppCompatActivity() {
         // 显式跳页后，尺寸变化前记下的「待对齐页」已过期（见 realignPagerAfterResize）
         pendingRealignPage = -1
         if (mode == 3) {
-            // Webtoon：定位到顶部（scrollToPosition 不保证贴顶）；锚定目标页防止短页布局回调把焦点拽走
+            // Webtoon：定位到顶部（scrollToPosition 不保证贴顶）；锚定目标页防止短页布局回调把焦点拽走。
+            // 若跳到另一章（切章按钮/章节目录/翻译记录），先把列表范围切换到目标章再定位章内下标。
+            binding.webtoonList.stopScroll()
+            val adapter = binding.webtoonList.adapter as? WebtoonAdapter
+            if (adapter != null && !adapter.containsGlobalPage(p)) {
+                val range = progressScopeForPage(p).pageRange(source.size)
+                val chapStart = if (range.isEmpty()) 0 else range.first
+                val chapCount = if (range.isEmpty()) 0 else range.last - range.first + 1
+                webtoonVisiblePages = emptyList()
+                binding.webtoonZoom.resetZoom()
+                adapter.setPageRange(chapStart, chapCount)
+            }
+            val localPos = adapter?.localPosition(p)?.takeIf { it != RecyclerView.NO_POSITION } ?: 0
             pinnedWebtoonPage = p
-            (binding.webtoonList.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(p, 0)
+            (binding.webtoonList.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(localPos, 0)
             currentPage = p
             cancelPendingManualTranslateClick()
             lastTranslateClickMs = 0L
@@ -1112,20 +1128,16 @@ class MangaReaderActivity : AppCompatActivity() {
                 updateFromWebtoonScroll(userScrolled = dy != 0)
             }
         })
-        // Webtoon 点击 = 平滑定位到每页开始位置；长按 = 预览（与分页模式一致）
+        // Webtoon 点击 = 平滑定位到每页开始位置（仅底板进度条长按才弹当前章页面选择，页面自身不触发长按选页）
         webtoonTapDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
                 if (mode != 3) return false
                 webtoonTapToPage(e.y, e.x)
                 return true
             }
-
-            override fun onLongPress(e: MotionEvent) {
-                if (mode != 3) return
-                lastInteractionMs = SystemClock.elapsedRealtime()
-                openPagePreview()
-            }
-        })
+        }).apply {
+            setIsLongpressEnabled(false)
+        }
         binding.webtoonList.setOnTouchListener { _, e ->
             webtoonTapDetector?.onTouchEvent(e)
             false // 不消费，交给 RecyclerView 正常滚动
@@ -1143,6 +1155,7 @@ class MangaReaderActivity : AppCompatActivity() {
     private fun updateFromWebtoonScroll(userScrolled: Boolean = false) {
         if (mode != 3) return
         val rv = binding.webtoonList
+        val adapter = rv.adapter as? WebtoonAdapter ?: return
         val lm = rv.layoutManager as? androidx.recyclerview.widget.LinearLayoutManager ?: return
         val first = lm.findFirstVisibleItemPosition()
         if (first == androidx.recyclerview.widget.RecyclerView.NO_POSITION) return
@@ -1151,13 +1164,13 @@ class MangaReaderActivity : AppCompatActivity() {
             val child = rv.getChildAt(i) ?: continue
             val pos = rv.getChildAdapterPosition(child)
             if (pos == androidx.recyclerview.widget.RecyclerView.NO_POSITION) continue
-            spans.add(WebtoonViewportPolicy.VisibleItemSpan(pos, child.top, child.bottom))
+            spans.add(WebtoonViewportPolicy.VisibleItemSpan(adapter.globalPage(pos), child.top, child.bottom))
         }
         val snapshot = WebtoonViewportPolicy.resolveViewport(
             items = spans,
             viewportHeight = rv.height,
             pageCount = source.size,
-            fallbackPage = first,
+            fallbackPage = adapter.globalPage(first),
             pinnedPage = if (userScrolled) -1 else pinnedWebtoonPage,
         )
         if (pinnedWebtoonPage >= 0 && pinnedWebtoonPage !in snapshot.visiblePages) {
@@ -1185,10 +1198,12 @@ class MangaReaderActivity : AppCompatActivity() {
      *  ⚠️ 必须并入**当前可见页范围**：预热的中心是首个可见页，遇到一屏装得下 3 页以上的短页时，
      *  屏幕尾部会落出 ±半径 之外 —— 只按中心重绑，那几页在切回「原图」后仍停在旧译图上。 */
     private fun refreshWebtoonRange(center: Int) {
-        val a = binding.webtoonList.adapter ?: return
+        val adapter = binding.webtoonList.adapter as? WebtoonAdapter ?: return
+        if (adapter.itemCount <= 0) return
         val radius = ReaderTranslationController.WEBTOON_PREWARM_RADIUS
-        var from = (center - radius).coerceAtLeast(0)
-        var to = (center + radius).coerceAtMost((source.size - 1).coerceAtLeast(0))
+        val centerLocal = adapter.localPosition(center)
+        var from = if (centerLocal != RecyclerView.NO_POSITION) centerLocal - radius else Int.MAX_VALUE
+        var to = if (centerLocal != RecyclerView.NO_POSITION) centerLocal + radius else Int.MIN_VALUE
         val lm = binding.webtoonList.layoutManager as? LinearLayoutManager
         val first = lm?.findFirstVisibleItemPosition() ?: androidx.recyclerview.widget.RecyclerView.NO_POSITION
         val last = lm?.findLastVisibleItemPosition() ?: androidx.recyclerview.widget.RecyclerView.NO_POSITION
@@ -1198,7 +1213,10 @@ class MangaReaderActivity : AppCompatActivity() {
             from = minOf(from, first)
             to = maxOf(to, last)
         }
-        for (p in from..to) a.notifyItemChanged(p)
+        if (from > to) return
+        val clampedFrom = from.coerceIn(0, adapter.itemCount - 1)
+        val clampedTo = to.coerceIn(clampedFrom, adapter.itemCount - 1)
+        for (p in clampedFrom..clampedTo) adapter.notifyItemChanged(p)
     }
 
     /**
@@ -1214,11 +1232,13 @@ class MangaReaderActivity : AppCompatActivity() {
         val viewportX = x - binding.webtoonZoom.scrollX
         if (consumeChromeOrMenuTap(viewportX, y, w, h)) return
         val lm = binding.webtoonList.layoutManager as? androidx.recyclerview.widget.LinearLayoutManager ?: return
+        val adapter = binding.webtoonList.adapter ?: return
+        if (adapter.itemCount <= 0) return
         val cur = lm.findFirstVisibleItemPosition()
         if (cur == androidx.recyclerview.widget.RecyclerView.NO_POSITION) return
         val delta = if (y >= h / 2f) 1 else -1
         pinnedWebtoonPage = -1
-        webtoonSmoothScrollToTop((cur + delta).coerceIn(0, (source.size - 1).coerceAtLeast(0)))
+        webtoonSmoothScrollToTop((cur + delta).coerceIn(0, adapter.itemCount - 1))
         lastInteractionMs = SystemClock.elapsedRealtime()
     }
 
@@ -1600,19 +1620,21 @@ class MangaReaderActivity : AppCompatActivity() {
 
     private fun currentChapter(): MangaChapter? = chapters.getOrNull(currentChapterIndex())
 
+    private fun progressScopeForPage(page: Int): ReaderProgressScope =
+        ReaderProgressScope.of(chapters.getOrNull(chapterIndexOf(chapters, page)), page, source.size)
+
     /**
      * 底部进度条的坐标域：**当前章**（章表与当前页对不上时退回整本，见 [ReaderProgressScope]）。
      * 拖拽寻页、绿条（已翻译）、紫条（已超分）都必须用同一个 scope，否则区间会落到别的章上。
      */
-    private fun progressScope(): ReaderProgressScope =
-        ReaderProgressScope.of(currentChapter(), currentPage, source.size)
+    private fun progressScope(): ReaderProgressScope = progressScopeForPage(currentPage)
 
     /**
      * 切章提示（用户口径 2026-10）：换到另一章时用 **app 内提示条**（[notifyUser] → `AppNotice`，
      * 与阅读器其它提示同一个出口，位置就在顶部章节胶囊下方）告知当前章 —— 进度条按章走，
      * 归零不该被当成丢进度。
      *
-     * 判据是**章下标的变化**，所以箭头切章、目录/面板跳章、翻页跨章（含 Webtoon 连续滚动）都会提示一次。
+     * 判据是**章下标的变化**，所以箭头切章、目录/面板跳章、翻页跨章都会提示一次（Webtoon 仅承载当前章，须手动切章）。
      * ⚠️ 首次落点不提示（进阅读器 / 从设置返回重建不是"切换"），同章也不重复提示；
      * 章表为空（异常来源）时什么都不做。连按箭头那种高频切换按 [CHAPTER_NOTICE_MIN_MS] 节流：
      * 提示可以少发一条，但**不能排队**——晚到的「已切换到第 2 章」会跟用户眼前那一章对不上。
@@ -2659,14 +2681,15 @@ class MangaReaderActivity : AppCompatActivity() {
         }
     }
 
-    /** Webtoon 单页视觉更新：只重绑刚完成/删除/预热的那一页，避免无谓重绑邻页。 */
+    /** Webtoon 单页视觉更新：只重绑刚完成/删除/预热的那一页（仅当前章内有效），避免无谓重绑邻页。 */
     private fun applyWebtoonPageVisual(pageIndex: Int) {
         if (translationController == null) return
         refreshTranslationChrome()
         refreshProgressTranslation()
-        val adapter = binding.webtoonList.adapter ?: return
-        if (pageIndex in 0 until adapter.itemCount) {
-            adapter.notifyItemChanged(pageIndex)
+        val adapter = binding.webtoonList.adapter as? WebtoonAdapter ?: return
+        val local = adapter.localPosition(pageIndex)
+        if (local != RecyclerView.NO_POSITION) {
+            adapter.notifyItemChanged(local)
         }
     }
 

@@ -158,11 +158,19 @@ class ReaderPageAdapter(
     }
 }
 
-/** Webtoon 连续滚动适配器（竖列表，懒加载，图片按宽度铺满）。 */
+/** Webtoon 连续滚动适配器（竖列表，懒加载，图片按宽度铺满；仅承载当前章页范围，切章需显式切换）。 */
 class WebtoonAdapter(
     private val source: ReaderPageSource,
+    startPage: Int = 0,
+    pageCount: Int = source.size,
     filter: () -> ReaderColorFilter?
 ) : RecyclerView.Adapter<WebtoonAdapter.VH>() {
+
+    var startPage: Int = startPage.coerceAtLeast(0)
+        private set
+
+    var pageCount: Int = pageCount.coerceAtLeast(0)
+        private set
 
     private val shared = Shared(source).apply { this.filter = filter }
 
@@ -170,9 +178,29 @@ class WebtoonAdapter(
         /** 本次绑定的取图任务。重绑前必须取消，见 [onBindViewHolder]。 */
         var loadJob: Job? = null
 
-        /** 当前 holder 正在显示哪一页（-1 = 还没绑过）。用于区分「同页重绑」与「复用去显示别页」。 */
+        /** 当前 holder 正在显示哪一页（**全书页号**，-1 = 还没绑过）。切章后 position=0 也不能复用旧章图像。 */
         var boundPage = -1
     }
+
+    /** 切换当前章显示范围（全书起始页号与页数）。仅范围变化时整体重绑。 */
+    fun setPageRange(start: Int, count: Int) {
+        val nextStart = start.coerceAtLeast(0)
+        val nextCount = count.coerceAtLeast(0)
+        if (nextStart == startPage && nextCount == pageCount) return
+        startPage = nextStart
+        pageCount = nextCount
+        notifyDataSetChanged()
+    }
+
+    /** 适配器局部下标 → 全书页号。 */
+    fun globalPage(adapterPosition: Int): Int = startPage + adapterPosition
+
+    /** 全书页号 → 适配器局部下标（不在当前章内返回 [RecyclerView.NO_POSITION]）。 */
+    fun localPosition(globalPage: Int): Int =
+        (globalPage - startPage).takeIf { it in 0 until pageCount } ?: RecyclerView.NO_POSITION
+
+    /** 全书页号是否落在当前章适配器范围内。 */
+    fun containsGlobalPage(globalPage: Int): Boolean = globalPage in startPage until (startPage + pageCount)
 
     /**
      * 注入「页图提供者」：已翻译页返回**已经渲染好的译图**（无则 null → 回落未缩放原图）。
@@ -188,21 +216,22 @@ class WebtoonAdapter(
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH =
         VH(ItemWebtoonPageBinding.inflate(LayoutInflater.from(parent.context), parent, false))
 
-    override fun getItemCount(): Int = source.size
+    override fun getItemCount(): Int = pageCount
 
     override fun onBindViewHolder(holder: VH, position: Int) {
+        val page = globalPage(position)
         val img = holder.binding.webtoonImage
         val loading = holder.binding.webtoonLoading
         holder.binding.sourcePageError.visibility = View.GONE
-        if (!source.pageAvailable(position)) {
+        if (!source.pageAvailable(page)) {
             holder.loadJob?.cancel()
-            holder.boundPage = position
+            holder.boundPage = page
             img.setImageDrawable(null)
             img.layoutParams = img.layoutParams.apply { height = (240 * img.resources.displayMetrics.density).toInt() }
             loading.visibility = View.GONE
             holder.binding.sourcePageError.apply {
                 visibility = View.VISIBLE
-                text = context.getString(R.string.manga_source_page_placeholder, position + 1, source.pageError(position).orEmpty())
+                text = context.getString(R.string.manga_source_page_placeholder, page + 1, source.pageError(page).orEmpty())
             }
             return
         }
@@ -218,8 +247,8 @@ class WebtoonAdapter(
         // ImageView 是 wrap_content + adjustViewBounds：`setImageDrawable(null)` 会让行高塌成 0，
         // 图片到达后再撑开 → 列表连锁重排，用户看到的就是「页面一直跳、旧图清不掉、新图不进来」。
         // 原图与译图的宽高比一致（译图渲在按屏宽缩放出来的原图上），所以钉一次就够、永久有效。
-        val ow = source.originalWidth(position)
-        val oh = source.originalHeight(position)
+        val ow = source.originalWidth(page)
+        val oh = source.originalHeight(page)
         val pinned = if (ow > 0 && oh > 0) {
             (targetW.toLong() * oh / ow).toInt().coerceIn(1, MAX_WEBTOON_ITEM_HEIGHT)
         } else {
@@ -233,10 +262,10 @@ class WebtoonAdapter(
 
         img.colorFilter = shared.filter()?.toColorFilter()
         // **同一个 holder 重新绑定同一页**（切显示态 / 预热刷新）→ 保留当前图，等新图到了原地替换：
-        // 既不闪一帧空白，也不让列表跳动。只有 holder 被复用去显示**别的页**时才清图 + 转圈。
+        // 既不闪一帧空白，也不让列表跳动。只有 holder 被复用去显示**别的页**（或切到另一章同序号）时才清图 + 转圈。
         // ⚠️ 别改回无条件 `setImageDrawable(null)`：每次重绑都会闪白。
-        if (holder.boundPage != position) {
-            holder.boundPage = position
+        if (holder.boundPage != page) {
+            holder.boundPage = page
             img.setImageDrawable(null)
             loading.visibility = View.VISIBLE
         }
@@ -246,8 +275,8 @@ class WebtoonAdapter(
         // 状态自己弹回去"。同理，切到原图时在途的译图取回后也会盖住新绑定的原图。
         holder.loadJob?.cancel()
         holder.loadJob = shared.scope.launch {
-            val dimensions = withContext(Dispatchers.IO) { source.originalWidth(position) to source.originalHeight(position) }
-            if (!isActive || holder.adapterPosition != position) return@launch
+            val dimensions = withContext(Dispatchers.IO) { source.originalWidth(page) to source.originalHeight(page) }
+            if (!isActive || holder.adapterPosition != position || globalPage(position) != page) return@launch
             if (dimensions.first > 0 && dimensions.second > 0) {
                 img.layoutParams = img.layoutParams.apply {
                     height = (targetW.toLong() * dimensions.second / dimensions.first).toInt().coerceIn(1, MAX_WEBTOON_ITEM_HEIGHT)
@@ -256,19 +285,19 @@ class WebtoonAdapter(
             // 已翻译页优先用渲染好的译图；否则回落到按宽度降采样的原图
             val bmp = runCatching {
                 withContext(Dispatchers.IO) {
-                    if (!shared.source.pageAvailable(position)) null else shared.pageImage?.invoke(position) ?: shared.source.loadWebtoon(position, targetW)
+                    if (!shared.source.pageAvailable(page)) null else shared.pageImage?.invoke(page) ?: shared.source.loadWebtoon(page, targetW)
                 }
             }.getOrNull()
             if (!isActive) return@launch
-            // 校验 holder 仍绑定同一 position，避免复用 holder 残留旧页图/转圈状态
-            if (holder.adapterPosition == position) {
+            // 校验 holder 仍绑定同一局部 position 与全书页号，避免复用/切章后旧协程残留旧页图
+            if (holder.adapterPosition == position && globalPage(position) == page) {
                 if (bmp != null) img.setImageBitmap(bmp)
                 else {
                     img.setImageDrawable(null)
                     img.layoutParams = img.layoutParams.apply { height = (240 * img.resources.displayMetrics.density).toInt() }
                     holder.binding.sourcePageError.apply {
                         visibility = View.VISIBLE
-                        text = context.getString(R.string.manga_source_page_placeholder, position + 1, source.pageError(position).orEmpty())
+                        text = context.getString(R.string.manga_source_page_placeholder, page + 1, source.pageError(page).orEmpty())
                     }
                 }
                 loading.visibility = View.GONE
@@ -298,8 +327,9 @@ class WebtoonAdapter(
             val position = list.getChildAdapterPosition(child)
             if (position == RecyclerView.NO_POSITION) continue
             val img = child.findViewById<ImageView>(R.id.webtoon_image) ?: continue
-            val ow = source.originalWidth(position)
-            val oh = source.originalHeight(position)
+            val page = globalPage(position)
+            val ow = source.originalWidth(page)
+            val oh = source.originalHeight(page)
             if (ow <= 0 || oh <= 0) continue
             val height = (targetWidth.toLong() * oh / ow).toInt().coerceIn(1, MAX_WEBTOON_ITEM_HEIGHT)
             val lp = img.layoutParams

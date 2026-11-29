@@ -9,8 +9,10 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.moe.starflow.R
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -99,5 +101,35 @@ class WebtoonAdapterLiveColorTest {
         adapter.applyLiveColor(ReaderColorFilter.EMPTY)
 
         assertNull("解绑后不再写入", image.colorFilter)
+    }
+
+    /** 连续滚动适配器限定当前章范围时，只暴露本章页数并正确映射全书/章内页号。 */
+    @Test
+    fun chapterScope_mapsGlobalAndLocalPages_andUpdatesOnManualSwitch() {
+        val adapter = WebtoonAdapter(
+            source = ReaderPageSource(isArchive = false, localRoot = ""),
+            startPage = 10,
+            pageCount = 6,
+            filter = { null },
+        )
+
+        assertEquals(6, adapter.itemCount)
+        assertEquals(10, adapter.globalPage(0))
+        assertEquals(15, adapter.globalPage(5))
+        assertEquals(0, adapter.localPosition(10))
+        assertEquals(5, adapter.localPosition(15))
+        assertEquals(RecyclerView.NO_POSITION, adapter.localPosition(9))
+        assertEquals(RecyclerView.NO_POSITION, adapter.localPosition(16))
+        assertTrue(adapter.containsGlobalPage(10))
+        assertTrue(adapter.containsGlobalPage(15))
+        assertFalse(adapter.containsGlobalPage(9))
+        assertFalse(adapter.containsGlobalPage(16))
+
+        adapter.setPageRange(start = 16, count = 4)
+        assertEquals(4, adapter.itemCount)
+        assertEquals(16, adapter.globalPage(0))
+        assertEquals(2, adapter.localPosition(18))
+        assertFalse(adapter.containsGlobalPage(15))
+        assertTrue(adapter.containsGlobalPage(19))
     }
 }
