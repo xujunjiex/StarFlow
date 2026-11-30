@@ -761,4 +761,89 @@ class ErasePagePlannerTest {
         assertEquals("Top black border must not be washed out by default feathering",
             border, res.pixels[(21 - roi.top) * roi.width + (100 - roi.left)])
     }
+
+    @Test fun overshotBubblePopMaskPastThinBlackOutline_trimsToInnerOutlineAtZeroExpand() {
+        // 复现用户反馈「掩膜阈值怎么调都会侵蚀气泡黑框，必须边缘扩展设为负值才行」：
+        // 模拟 BubblePop 上采样过冲 3px，把 2px 细黑气泡框整条包进 mask 内部，外沿落到泡外白底上。
+        val w = 240
+        val h = 180
+        val paper = 0xffffffff.toInt()
+        val border = 0xff101010.toInt()
+        val outerWhite = 0xfff8f8f8.toInt()
+        val pixels = IntArray(w * h) { outerWhite }
+        val mask = ByteArray(w * h)
+        // 气泡实际范围 40..200, 30..150，黑框占 40..41 / 199..200 / 30..31 / 149..150
+        for (y in 30..150) {
+            for (x in 40..200) {
+                val isBorder = x <= 41 || x >= 199 || y <= 31 || y >= 149
+                pixels[y * w + x] = if (isBorder) border else paper
+            }
+        }
+        // 模型掩膜向外过冲 3px（37..203, 27..153），完全越过黑框落到外部白底上
+        for (y in 27..153) for (x in 37..203) mask[y * w + x] = 1
+        // 泡内文字
+        for (y in 70..110) for (x in 80..160) pixels[y * w + x] = 0xff141414.toInt()
+        val quad = floatArrayOf(76f, 66f, 164f, 66f, 164f, 114f, 76f, 114f)
+        val region = TranslatedBubble(
+            Rect(76, 66, 164, 114), "src", "译文", android.graphics.Color.WHITE, 28f,
+            originalGeometry = OcrSourceGeometry.fromBoxes(w, h, listOf(quad)).group(0, listOf(0))
+        )
+        val boundary = BubblePopBoundaryAdapter.build(w, h, listOf(region), BubbleMaskPage(w, h, mask))
+        val entry = ErasePagePlanner.planFromBoundary(w, h, listOf(region), boundary, { roi ->
+            IntArray(roi.area).also { out ->
+                for (yy in 0 until roi.height) System.arraycopy(pixels, (roi.top + yy) * w + roi.left, out, yy * roi.width, roi.width)
+            }
+        }).entries.single()
+        assertEquals(EraseRefusal.ACCEPTED, entry.reason)
+        val roi = entry.roi!!
+        val res = ErasePagePlanner.fillWithMask(entry, EraserFactory.MODE_SOLID, EraseEdgeConfig.DEFAULT)!!
+        // 文字必须清除
+        assertEquals("Text must be erased", paper, res.pixels[(90 - roi.top) * roi.width + (120 - roi.left)])
+        // 即使 expand=0、feather=2，被模型过冲包进去的 2px 黑框线必须 100% 无损保留！
+        assertEquals("Left black outline must stay intact despite mask overshoot",
+            border, res.pixels[(90 - roi.top) * roi.width + (40 - roi.left)])
+        assertEquals("Left inner black outline must stay intact",
+            border, res.pixels[(90 - roi.top) * roi.width + (41 - roi.left)])
+        assertEquals("Right black outline must stay intact despite mask overshoot",
+            border, res.pixels[(90 - roi.top) * roi.width + (199 - roi.left)])
+        assertEquals("Overshoot pixel outside black outline must not be written",
+            0, res.writeMask[(90 - roi.top) * roi.width + (202 - roi.left)].toInt())
+    }
+
+    @Test fun pageEdgeClippedBubble_erasesUpToImageBoundaryWithoutFakeWall() {
+        // 复现图片右边缘被裁切的气泡：图边 (x=w-1) 不应被误判为气泡黑框保护墙
+        val w = 180
+        val h = 160
+        val paper = 0xfffefefe.toInt()
+        val border = 0xff101010.toInt()
+        val pixels = IntArray(w * h) { 0xff505050.toInt() }
+        val mask = ByteArray(w * h)
+        for (y in 20..140) {
+            for (x in 80 until w) {
+                val isBorder = x <= 81 || y <= 21 || y >= 139
+                pixels[y * w + x] = if (isBorder) border else paper
+                if (!isBorder) mask[y * w + x] = 1
+            }
+        }
+        // 文字紧贴图片最右边缘 (x=150..179)
+        for (y in 50..110) for (x in 150 until w) pixels[y * w + x] = 0xff121212.toInt()
+        val quad = floatArrayOf(148f, 48f, 179f, 48f, 179f, 112f, 148f, 112f)
+        val region = TranslatedBubble(
+            Rect(148, 48, 179, 112), "src", "译文", android.graphics.Color.WHITE, 28f,
+            originalGeometry = OcrSourceGeometry.fromBoxes(w, h, listOf(quad)).group(0, listOf(0))
+        )
+        val boundary = BubblePopBoundaryAdapter.build(w, h, listOf(region), BubbleMaskPage(w, h, mask))
+        val entry = ErasePagePlanner.planFromBoundary(w, h, listOf(region), boundary, { roi ->
+            IntArray(roi.area).also { out ->
+                for (yy in 0 until roi.height) System.arraycopy(pixels, (roi.top + yy) * w + roi.left, out, yy * roi.width, roi.width)
+            }
+        }).entries.single()
+        assertEquals(EraseRefusal.ACCEPTED, entry.reason)
+        val roi = entry.roi!!
+        val res = ErasePagePlanner.fillWithMask(entry, EraserFactory.MODE_SOLID, EraseEdgeConfig.DEFAULT)!!
+        assertEquals("Text right at image right edge (x=w-1) must be erased",
+            paper, res.pixels[(80 - roi.top) * roi.width + (w - 1 - roi.left)])
+        assertEquals("Real left bubble border must stay intact",
+            border, res.pixels[(80 - roi.top) * roi.width + (80 - roi.left)])
+    }
 }

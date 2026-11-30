@@ -84,7 +84,7 @@ class BubbleMaskPage(
         const val DEFAULT_VERSION = "bubblepop-v1"
 
         internal fun softRecallThreshold(maskThreshold: Float): Float =
-            (maskThreshold * 0.42f).coerceIn(0.18f, min(0.35f, maskThreshold))
+            (maskThreshold * 0.40f).coerceIn(0.18f, min(0.28f, maskThreshold))
 
         private fun hasSoftCandidate(probability: ByteArray, maskThreshold: Float): Boolean {
             val minByte = (softRecallThreshold(maskThreshold) * 255f).toInt().coerceIn(1, 255)

@@ -22,9 +22,10 @@ import kotlin.math.roundToInt
 internal object BubblePopBoundaryAdapter {
 
     const val MIN_TEXT_COVERAGE = 0.58f
+    const val MIN_EDGE_CLIPPED_TEXT_COVERAGE = 0.50f
     const val MIN_SINGLE_TEXT_COVERAGE = 0.55f
     const val MIN_MEMBER_TEXT_COVERAGE = 0.40f
-    const val MIN_EDGE_MEMBER_TEXT_COVERAGE = 0.25f
+    const val MIN_EDGE_MEMBER_TEXT_COVERAGE = 0.20f
     const val HIGH_TEXT_COVERAGE = 0.85f
     private const val SOFT_MIN_TEXT_COVERAGE = 0.70f
     private const val SOFT_MIN_MEMBER_COVERAGE = 0.45f
@@ -690,8 +691,9 @@ internal object BubblePopBoundaryAdapter {
             }
             val pageX = roi.left + x
             val pageY = roi.top + y
+            // 图片边界处是被画幅裁切的气泡开口，不是气泡黑框线，不应生成假保护墙阻拦贴边文字擦除
             if (pageX !in 0 until maskPage.width || pageY !in 0 until maskPage.height) {
-                return true
+                return false
             }
             return extSourceMask?.let { it[pageY * maskPage.width + pageX].toInt() == 0 } ?: true
         }
@@ -740,6 +742,7 @@ internal object BubblePopBoundaryAdapter {
 
         val textCoverage = if (textTotal > 0) textCovered.toFloat() / textTotal else 0f
         var minMemberCoverage = if (textTotal > 0) 1f else 0f
+        var maxMemberCoverage = 0f
         var belowNormalCount = 0
         val normalMemberFloor = if (softRecall) SOFT_MIN_MEMBER_COVERAGE else MIN_MEMBER_TEXT_COVERAGE
         val edgeMemberFloor = if (softRecall) SOFT_MIN_EDGE_MEMBER_COVERAGE else MIN_EDGE_MEMBER_TEXT_COVERAGE
@@ -763,6 +766,7 @@ internal object BubblePopBoundaryAdapter {
             if (memberTotal > 0) {
                 val cov = memberCovered.toFloat() / memberTotal
                 minMemberCoverage = min(minMemberCoverage, cov)
+                maxMemberCoverage = max(maxMemberCoverage, cov)
                 if (cov < normalMemberFloor) belowNormalCount++
             }
         }
@@ -777,8 +781,26 @@ internal object BubblePopBoundaryAdapter {
             softRecalled = softRecall
         )
 
+        val edgeTol = max(12f, group.fontSize * 0.6f)
+        val touchesPageEdge = group.members.any { m ->
+            val p = m.points
+            var touches = false
+            for (i in 0..3) {
+                val mx = p[2 * i]
+                val my = p[2 * i + 1]
+                if (mx <= edgeTol || mx >= maskPage.width - edgeTol ||
+                    my <= edgeTol || my >= maskPage.height - edgeTol
+                ) {
+                    touches = true
+                    break
+                }
+            }
+            touches
+        }
         val minWholeCoverage = when {
             softRecall -> SOFT_MIN_TEXT_COVERAGE
+            !softRecall && (touchesPageEdge || (group.members.size >= 2 && maxMemberCoverage >= 0.78f)) ->
+                MIN_EDGE_CLIPPED_TEXT_COVERAGE
             group.members.size <= 1 -> MIN_SINGLE_TEXT_COVERAGE
             else -> MIN_TEXT_COVERAGE
         }
@@ -790,7 +812,14 @@ internal object BubblePopBoundaryAdapter {
                 textCoverage >= HIGH_TEXT_COVERAGE &&
                 belowNormalCount == 1 &&
                 minMemberCoverage >= 0.10f
-            (minMemberCoverage >= edgeMemberFloor && belowNormalCount <= 1) || highWholeSingleEdgeOk
+            val pageEdgeSingleLineOk = !softRecall &&
+                touchesPageEdge &&
+                textCoverage >= MIN_EDGE_CLIPPED_TEXT_COVERAGE &&
+                belowNormalCount <= 1 &&
+                minMemberCoverage >= 0.12f
+            (minMemberCoverage >= edgeMemberFloor && belowNormalCount <= 1) ||
+                highWholeSingleEdgeOk ||
+                pageEdgeSingleLineOk
         }
         if (textCoverage < minWholeCoverage || !memberGateOk) {
             return BoundaryResult(

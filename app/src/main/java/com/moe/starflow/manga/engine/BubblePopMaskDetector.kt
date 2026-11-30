@@ -54,7 +54,7 @@ object BubblePopMaskDetector {
     private const val STD = 0.226f
     private const val MASK_THRESHOLD = EraserFactory.DEFAULT_BUBBLE_MASK_THRESHOLD
     private const val BOUNDARY_THRESHOLD = 0.50f
-    private const val BOUNDARY_SEED_OVERRIDE = 0.85f
+    private const val BOUNDARY_SEED_OVERRIDE = 0.95f
     private const val OUTPUT_CHANNELS = 3
 
     private data class CachedEntry(

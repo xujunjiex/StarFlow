@@ -243,32 +243,50 @@ internal object ErasePagePlanner {
         }
         val (bg, bgTolerance) = bgEstimate
 
-        // 实际写入保护带：保留真实高对比气泡边框线，不让空白内沿缓冲带拦住贴边文字；排版候选仍使用原始 protection。
+        // 实际写入保护带：
+        // 1) 图片边沿（贴画幅裁切边）不当作气泡黑框；
+        // 2) BubblePop 模型在长图/高分辨率下上采样会存在 2~6px 空间过冲（掩膜外沿越过 1~2px 细黑框落到外部底色上），
+        //    因此在原图分辨率的 outerRimBand 内直接识别非文字高对比黑框墙，再从文字内区反向洪泛裁去过冲到黑框外侧的掩膜，
+        //    使默认 expandPx=0 也能像素级齐平贴停在真实黑框内侧，不侵蚀气泡边框。
+        val pageWidth = geometry.source.width
+        val pageHeight = geometry.source.height
+        val enclosed = result.enclosedText?.takeIf { !unframed && it.size == roi.area }
         val writeProtection = if (unframed) {
             protection
         } else {
-            val borderAdj=ByteArray(roi.area)
-            for(y in 0 until h) {
-                if(y%64==0) check()
-                val row=y*w
-                for(x in 0 until w) {
-                    val i=row+x
-                    if(interior[i].toInt()==0) continue
-                    var adj=x==0 || x==w-1 || y==0 || y==h-1
-                    if(!adj) {
-                        loop@ for(yy in y-1..y+1) for(xx in x-1..x+1) {
-                            if(interior[yy*w+xx].toInt()==0) { adj=true; break@loop }
+            val borderAdj = ByteArray(roi.area)
+            for (y in 0 until h) {
+                if (y % 64 == 0) check()
+                val row = y * w
+                val pageY = roi.top + y
+                for (x in 0 until w) {
+                    val i = row + x
+                    if (interior[i].toInt() == 0) continue
+                    val pageX = roi.left + x
+                    var adj = (x == 0 && pageX > 0) ||
+                        (x == w - 1 && pageX + 1 < pageWidth) ||
+                        (y == 0 && pageY > 0) ||
+                        (y == h - 1 && pageY + 1 < pageHeight)
+                    if (!adj) {
+                        loop@ for (yy in max(0, y - 1)..min(h - 1, y + 1)) {
+                            for (xx in max(0, x - 1)..min(w - 1, x + 1)) {
+                                if (interior[yy * w + xx].toInt() == 0) {
+                                    adj = true
+                                    break@loop
+                                }
+                            }
                         }
                     }
-                    if(adj) borderAdj[i]=1
+                    if (adj) borderAdj[i] = 1
                 }
             }
-            val strongBorder=ByteArray(roi.area)
-            for(i in pixels.indices) {
-                if(i%4096==0) check()
-                if(protection[i].toInt()!=0 && borderAdj[i].toInt()!=0 &&
-                    distance(pixels[i],bg)>=BoundaryPolicy.STRONG_EDGE) {
-                    strongBorder[i]=1
+            val strongBorder = ByteArray(roi.area)
+            for (i in pixels.indices) {
+                if (i % 4096 == 0) check()
+                if (protection[i].toInt() != 0 && borderAdj[i].toInt() != 0 &&
+                    distance(pixels[i], bg) >= BoundaryPolicy.STRONG_EDGE
+                ) {
+                    strongBorder[i] = 1
                 }
             }
             val wp = ByteArray(roi.area)
@@ -282,7 +300,6 @@ internal object ErasePagePlanner {
                     wpQueue[wpTail++] = i
                 }
             }
-            // 沿 protection 内连通的高对比边框线适度向内保边（最多覆盖模型边界保护带内的真实黑框，不误伤空白内沿）
             while (wpHead < wpTail) {
                 if (wpHead % 4096 == 0) check()
                 val cur = wpQueue[wpHead++]
@@ -300,6 +317,96 @@ internal object ErasePagePlanner {
                     }
                 }
             }
+
+            // BubblePop 分支原图级外沿护边：检测 interior 外侧 rimRadius 环带内被模型过冲包进来的非文字黑框线
+            if (enclosed == null) {
+                val origInterior = interior
+                val rimRadius = max(4, ceil(max(pageWidth, pageHeight) / 768f * 2.5f).toInt()).coerceIn(4, 9)
+                val coreInside = erodeInteriorRespectingPageEdge(origInterior, roi, pageWidth, pageHeight, rimRadius, check)
+                val rimWall = ByteArray(roi.area)
+                var hasRimWall = false
+                for (i in pixels.indices) {
+                    if (i % 4096 == 0) check()
+                    if (origInterior[i].toInt() != 0 && coreInside[i].toInt() == 0 && own[i].toInt() == 0 &&
+                        distance(pixels[i], bg) >= BoundaryPolicy.STRONG_EDGE
+                    ) {
+                        rimWall[i] = 1
+                        wp[i] = 1
+                        hasRimWall = true
+                    }
+                }
+                if (hasRimWall) {
+                    // 连带保护黑框线紧邻的 1px 抗锯齿灰边（同样排除 own 内文字），防 4 邻域斜向渗漏与细框变细
+                    val aaHaloTol = max(bgTolerance + 8, 28)
+                    val rimWallExpanded = rimWall.copyOf()
+                    for (y in 0 until h) {
+                        if (y % 64 == 0) check()
+                        val row = y * w
+                        for (x in 0 until w) {
+                            val i = row + x
+                            if (rimWall[i].toInt() == 0) continue
+                            for (yy in max(0, y - 1)..min(h - 1, y + 1)) {
+                                for (xx in max(0, x - 1)..min(w - 1, x + 1)) {
+                                    val j = yy * w + xx
+                                    if (rimWallExpanded[j].toInt() == 0 && origInterior[j].toInt() != 0 &&
+                                        own[j].toInt() == 0 && distance(pixels[j], bg) >= aaHaloTol
+                                    ) {
+                                        rimWallExpanded[j] = 1
+                                        wp[j] = 1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // 从文字内区反向洪泛裁剪 interior：自动截断过冲到黑框外侧的虚假掩膜像素
+                    val trimmed = ByteArray(roi.area)
+                    val trimQueue = IntArray(roi.area)
+                    var tHead = 0
+                    var tTail = 0
+                    var ownInOrig = 0
+                    for (i in pixels.indices) {
+                        if (i % 4096 == 0) check()
+                        if (own[i].toInt() != 0 && origInterior[i].toInt() != 0) {
+                            ownInOrig++
+                            if (wp[i].toInt() == 0) {
+                                trimmed[i] = 1
+                                trimQueue[tTail++] = i
+                            }
+                        }
+                    }
+                    if (tTail == 0) {
+                        for (i in pixels.indices) {
+                            if (coreInside[i].toInt() != 0 && wp[i].toInt() == 0) {
+                                trimmed[i] = 1
+                                trimQueue[tTail++] = i
+                            }
+                        }
+                    }
+                    while (tHead < tTail) {
+                        if (tHead % 4096 == 0) check()
+                        val cur = trimQueue[tHead++]
+                        val cx = cur % w
+                        val cy = cur / w
+                        fun pushTrim(ni: Int) {
+                            if (trimmed[ni].toInt() == 0 && origInterior[ni].toInt() != 0 && wp[ni].toInt() == 0) {
+                                trimmed[ni] = 1
+                                trimQueue[tTail++] = ni
+                            }
+                        }
+                        if (cx > 0) pushTrim(cur - 1)
+                        if (cx + 1 < w) pushTrim(cur + 1)
+                        if (cy > 0) pushTrim(cur - w)
+                        if (cy + 1 < h) pushTrim(cur + w)
+                    }
+                    var ownInTrimmed = 0
+                    for (i in pixels.indices) {
+                        if (own[i].toInt() != 0 && trimmed[i].toInt() != 0) ownInTrimmed++
+                    }
+                    if (tTail > 0 && (ownInOrig == 0 || ownInTrimmed * 2 >= ownInOrig)) {
+                        interior = trimmed
+                    }
+                }
+            }
             wp
         }
 
@@ -313,8 +420,6 @@ internal object ErasePagePlanner {
             val dst=if(otherRegion.translatedText.isBlank()) untranslatedOwn else otherTranslatedOwn
             for(member in otherGeo.members) raster(member,roi,check) { i -> dst[i]=1 }
         }
-
-        val enclosed=result.enclosedText?.takeIf { !unframed && it.size==roi.area }
         // BubblePop 分支：若模型掩膜在文字处仍留局部缺口（例如黄底旁白框一角未覆盖），
         // 1) 纯色聚类气泡（bgCluster != null）：从 interior 出发沿同色背景在 expandedOwn 内安全洪泛，
         //    自动停在黑框墙线或异色画稿边界，再吸纳被同色背景包围的文字笔画（不越过 writeProtection/黑框墙线）；
@@ -834,6 +939,88 @@ internal object ErasePagePlanner {
         return out
     }
 
+    /**
+     * 对 interior 执行方形腐蚀以获取内部核心区；落在整页画幅边缘的被裁切气泡开口视作延续（不产生假外环）。
+     */
+    private fun erodeInteriorRespectingPageEdge(
+        mask: ByteArray,
+        roi: BoundaryRoi,
+        pageW: Int,
+        pageH: Int,
+        radius: Int,
+        check: () -> Unit
+    ): ByteArray {
+        val w = roi.width
+        val h = roi.height
+        if (w <= 0 || h <= 0 || radius <= 0) return mask.copyOf()
+        val tmp = ByteArray(mask.size)
+        val out = ByteArray(mask.size)
+        val touchLeft = roi.left == 0
+        val touchRight = roi.right >= pageW
+        val touchTop = roi.top == 0
+        val touchBottom = roi.bottom >= pageH
+        for (y in 0 until h) {
+            if (y % 64 == 0) check()
+            val row = y * w
+            var zeroCount = 0
+            for (x in -radius..radius) {
+                val isZero = when {
+                    x < 0 -> !touchLeft
+                    x >= w -> !touchRight
+                    else -> mask[row + x].toInt() == 0
+                }
+                if (isZero) zeroCount++
+            }
+            for (x in 0 until w) {
+                if (zeroCount == 0) tmp[row + x] = 1
+                val remX = x - radius
+                val remZero = when {
+                    remX < 0 -> !touchLeft
+                    remX >= w -> !touchRight
+                    else -> mask[row + remX].toInt() == 0
+                }
+                if (remZero) zeroCount--
+                val addX = x + radius + 1
+                val addZero = when {
+                    addX < 0 -> !touchLeft
+                    addX >= w -> !touchRight
+                    else -> mask[row + addX].toInt() == 0
+                }
+                if (addZero) zeroCount++
+            }
+        }
+        for (x in 0 until w) {
+            if (x % 64 == 0) check()
+            var zeroCount = 0
+            for (y in -radius..radius) {
+                val isZero = when {
+                    y < 0 -> !touchTop
+                    y >= h -> !touchBottom
+                    else -> tmp[y * w + x].toInt() == 0
+                }
+                if (isZero) zeroCount++
+            }
+            for (y in 0 until h) {
+                if (zeroCount == 0) out[y * w + x] = 1
+                val remY = y - radius
+                val remZero = when {
+                    remY < 0 -> !touchTop
+                    remY >= h -> !touchBottom
+                    else -> tmp[remY * w + x].toInt() == 0
+                }
+                if (remZero) zeroCount--
+                val addY = y + radius + 1
+                val addZero = when {
+                    addY < 0 -> !touchTop
+                    addY >= h -> !touchBottom
+                    else -> tmp[addY * w + x].toInt() == 0
+                }
+                if (addZero) zeroCount++
+            }
+        }
+        return out
+    }
+
     private fun erodeBox(mask: ByteArray, w: Int, h: Int, radius: Int, check: () -> Unit): ByteArray {
         if (w <= 0 || h <= 0 || radius <= 0) return mask.copyOf()
         val tmp = ByteArray(mask.size)
@@ -1043,10 +1230,10 @@ internal object ErasePagePlanner {
 
             fun tryFeather(nb: Int) {
                 if (dist[nb] != -1) return
-                // 羽化严格避让强对比黑框线（保护带内或泡外强边），避免默认 2px 羽化洗淡日漫细黑气泡框
-                if ((protection[nb].toInt() != 0 || inside[nb].toInt() == 0) &&
-                    distance(colors[nb], entry.backgroundColor) >= BoundaryPolicy.STRONG_EDGE
-                ) return
+                // 羽化严格避让黑框保护带（含抗锯齿灰沿）与泡外强边，避免默认 2px 羽化把日漫细黑气泡框洗淡
+                val d = distance(colors[nb], entry.backgroundColor)
+                if (protection[nb].toInt() != 0 && d >= 24) return
+                if (inside[nb].toInt() == 0 && d >= BoundaryPolicy.STRONG_EDGE) return
                 dist[nb] = nextDist
                 nearestColor[nb] = fillCol
                 featherQueue[fTail++] = nb
