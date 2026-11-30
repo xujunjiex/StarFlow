@@ -768,4 +768,52 @@ class TextRegionMergerTest {
         assertTrue("「地獄耳！」应归入右侧思考泡", rightGroup.texts.any { it.contains("地獄耳") })
         assertTrue("「地獄耳！」绝不得跨分镜并入左侧气泡", leftGroup.texts.none { it.contains("地獄耳") })
     }
+
+    @Test
+    fun multiLobeBubbleSameHeightHorizontalParagraphs_doNotWeldAcrossColumns() {
+        // 复现实机图 3/4：连体多瓣白泡内左瓣 CAN I / SIT / DOWN / NOW...? 与中瓣 IS / THIS / GOOD / ..?
+        // 的 CAN I 与 GOOD 处于同一水平高度且横向间距很窄；无论有无 BubblePop 均不得把 CAN I 焊入 GOOD。
+        val regions = listOf(
+            hRegion("I-", 1063, 143, 1113, 190),
+            hRegion("IS", 1018, 166, 1052, 192),
+            hRegion("THIS", 1008, 194, 1062, 218),
+            hRegion("GOOD", 1006, 220, 1068, 246),
+            hRegion("..?", 1020, 248, 1054, 268),
+            hRegion("CAN I", 916, 218, 994, 246),
+            hRegion("SIT", 930, 248, 980, 272),
+            hRegion("DOWN", 920, 274, 990, 298),
+            hRegion("NOW...?", 908, 300, 998, 324)
+        )
+
+        // 1) 无 BubblePop 模式：依靠并行双列段落结构防护拦截
+        val noBpGroups = TextRegionMerger.merge(regions)
+        val canIGroupNoBp = noBpGroups.first { it.texts.any { t -> t.contains("CAN I") } }
+        val goodGroupNoBp = noBpGroups.first { it.texts.any { t -> t.contains("GOOD") } }
+        assertTrue("无 BP 时 CAN I 应与 SIT/DOWN/NOW...? 同组", canIGroupNoBp.texts.any { it.contains("SIT") })
+        assertTrue("无 BP 时 CAN I 绝不得并入 IS/THIS/GOOD", goodGroupNoBp.texts.none { it.contains("CAN I") })
+
+        // 2) 有 BubblePop 连体双瓣掩膜：左瓣与中瓣在 x=995..1006 处存在上下双侧凹腰
+        val w = 1200
+        val h = 420
+        val mask = ByteArray(w * h)
+        for (y in 120..370) for (x in 885..998) mask[y * w + x] = 1
+        for (y in 110..295) for (x in 1002..1125) mask[y * w + x] = 1
+        for (y in 175..260) for (x in 995..1006) mask[y * w + x] = 1 // 缩腰瓶颈
+        val bp = BubbleMaskPage(w, h, mask)
+
+        val bpGroups = TextRegionMerger.merge(regions, bubbleMask = bp)
+        val canIGroupBp = bpGroups.first { it.texts.any { t -> t.contains("CAN I") } }
+        val goodGroupBp = bpGroups.first { it.texts.any { t -> t.contains("GOOD") } }
+        assertTrue("有 BP 时 CAN I 应与 SIT/DOWN/NOW...? 同组", canIGroupBp.texts.any { it.contains("SIT") })
+        assertTrue("有 BP 时 CAN I 绝不得并入 IS/THIS/GOOD", goodGroupBp.texts.none { it.contains("CAN I") })
+
+        // 3) 正向对照：同一段落内单行断裂的两段（下有跨两段的整行）仍应正常续接并合为 1 组
+        val brokenLine = listOf(
+            hRegion("DON'T", 100, 100, 175, 126),
+            hRegion("STOP", 183, 101, 248, 126),
+            hRegion("ME NOW PLEASE", 104, 130, 246, 156)
+        )
+        val brokenGroups = TextRegionMerger.merge(brokenLine)
+        assertEquals("正常段落内的单行断裂仍须合并为 1 组", 1, brokenGroups.size)
+    }
 }

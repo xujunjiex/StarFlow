@@ -846,4 +846,63 @@ class ErasePagePlannerTest {
         assertEquals("Real left bubble border must stay intact",
             border, res.pixels[(80 - roi.top) * roi.width + (80 - roi.left)])
     }
+
+    @Test fun spikyNarrowBubbleWithOversizedTextQuad_neverPaintsExteriorRectangleOutsideOutline() {
+        // 复现实机图 1/2（要出来了！/ 别……不要！）：窄/尖角气泡的 OCR 矩形框四角探出黑框外，
+        // 无论是灰底泡在白底上，还是白底泡在白底上，MODE_SOLID 与 MODE_MASK 均绝不得跨过黑框在泡外涂出矩形补丁。
+        fun verifyNoExteriorLeak(bubbleColor: Int, exteriorColor: Int, label: String) {
+            val w = 180
+            val h = 180
+            val border = 0xff101010.toInt()
+            val ink = 0xff141414.toInt()
+            val pixels = IntArray(w * h) { exteriorColor }
+            val mask = ByteArray(w * h)
+            // 菱形/尖角细长气泡：中心 (90, 90)，竖半轴 62，横半轴 26，外围 2px 黑框
+            for (y in 20..160) {
+                for (x in 55..125) {
+                    val norm = kotlin.math.abs(x - 90) / 26f + kotlin.math.abs(y - 90) / 62f
+                    if (norm <= 1.0f) {
+                        pixels[y * w + x] = bubbleColor
+                        mask[y * w + x] = 1
+                    } else if (norm <= 1.12f) {
+                        pixels[y * w + x] = border
+                    }
+                }
+            }
+            // 泡内文字墨迹
+            for (y in 64..116) for (x in 84..96) pixels[y * w + x] = ink
+            // OCR 检测大长方形四角明显探出尖角黑框外（例如 (68, 46) 和 (112, 134) 都在气泡黑框外侧）
+            val quad = floatArrayOf(66f, 44f, 114f, 44f, 114f, 136f, 66f, 136f)
+            val region = TranslatedBubble(
+                Rect(66, 44, 114, 136), "src", "要出来了！", android.graphics.Color.WHITE, 26f,
+                originalGeometry = OcrSourceGeometry.fromBoxes(w, h, listOf(quad)).group(0, listOf(0))
+            )
+            val boundary = BubblePopBoundaryAdapter.build(w, h, listOf(region), BubbleMaskPage(w, h, mask))
+            val entry = ErasePagePlanner.planFromBoundary(w, h, listOf(region), boundary, { roi ->
+                IntArray(roi.area).also { out ->
+                    for (yy in 0 until roi.height) System.arraycopy(pixels, (roi.top + yy) * w + roi.left, out, yy * roi.width, roi.width)
+                }
+            }).entries.single()
+            assertEquals("$label should be accepted", EraseRefusal.ACCEPTED, entry.reason)
+            val roi = entry.roi!!
+            for (mode in listOf(EraserFactory.MODE_SOLID, EraserFactory.MODE_MASK)) {
+                val res = ErasePagePlanner.fillWithMask(entry, mode, EraseEdgeConfig.DEFAULT)!!
+                // 泡内中心文字必须被清除
+                assertEquals("$label mode=$mode center text must be erased",
+                    bubbleColor, res.pixels[(90 - roi.top) * roi.width + (90 - roi.left)])
+                // 探出气泡黑框外的 OCR 矩形四角绝不得被写入掩膜或涂改颜色
+                val exteriorCorners = listOf(68 to 48, 112 to 48, 68 to 132, 112 to 132)
+                for ((ex, ey) in exteriorCorners) {
+                    val idx = (ey - roi.top) * roi.width + (ex - roi.left)
+                    assertEquals("$label mode=$mode exterior ($ex,$ey) must not be written",
+                        0, res.writeMask[idx].toInt())
+                    assertEquals("$label mode=$mode exterior ($ex,$ey) pixel must stay untouched",
+                        exteriorColor, res.pixels[idx])
+                }
+            }
+        }
+
+        verifyNoExteriorLeak(0xff8c8c8c.toInt(), 0xfffefefe.toInt(), "gray-bubble-on-white")
+        verifyNoExteriorLeak(0xfffefefe.toInt(), 0xfffefefe.toInt(), "white-bubble-on-white")
+    }
 }

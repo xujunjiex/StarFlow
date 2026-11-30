@@ -348,6 +348,71 @@ object TextRegionMerger {
             return false
         }
 
+        fun hasParallelStackNeighbors(
+            posA: Int,
+            posB: Int,
+            vertical: Boolean,
+            angle: Float,
+            pa: Projection,
+            pb: Projection,
+            charSize: Float
+        ): Boolean {
+            val aFirst = pa.center <= pb.center
+            val firstIdx = if (aFirst) bodyIndices[posA] else bodyIndices[posB]
+            val secondIdx = if (aFirst) bodyIndices[posB] else bodyIndices[posA]
+            val firstP = if (aFirst) pa else pb
+            val secondP = if (aFirst) pb else pa
+            val maxStackGap = charSize * max(lineGapFactor * 1.15f, 0.75f)
+            var hasStrictFirst = false
+            var hasStrictSecond = false
+            var hasSpanning = false
+            for (k in 0 until m) {
+                if (k == posA || k == posB) continue
+                val idxK = bodyIndices[k]
+                val rk = regions[idxK]
+                val fsK = rk.quad.fontSize
+                if (fsK <= 0f) continue
+                val fsRatio = max(fsK, charSize) / min(fsK, charSize)
+                if (fsRatio > 1.65f) continue
+                if (!isShortOrSquare(rk) && rk.quad.isVertical != vertical) continue
+
+                val pk = projected(rk, vertical, angle)
+                val cGapFirst = max(0f, max(pk.crossStart - firstP.crossEnd, firstP.crossStart - pk.crossEnd))
+                val cOvFirst = min(pk.crossEnd, firstP.crossEnd) - max(pk.crossStart, firstP.crossStart)
+                val cGapSecond = max(0f, max(pk.crossStart - secondP.crossEnd, secondP.crossStart - pk.crossEnd))
+                val cOvSecond = min(pk.crossEnd, secondP.crossEnd) - max(pk.crossStart, secondP.crossStart)
+                val adjacentFirst = cOvFirst <= min(pk.crossLen, firstP.crossLen) * 0.35f && cGapFirst <= maxStackGap
+                val adjacentSecond = cOvSecond <= min(pk.crossLen, secondP.crossLen) * 0.35f && cGapSecond <= maxStackGap
+                if (!adjacentFirst && !adjacentSecond) continue
+
+                val ovFirst = max(0f, min(pk.end, firstP.end) - max(pk.start, firstP.start))
+                val ovSecond = max(0f, min(pk.end, secondP.end) - max(pk.start, secondP.start))
+                val minLenFirst = max(1f, min(pk.len, firstP.len))
+                val minLenSecond = max(1f, min(pk.len, secondP.len))
+                if (ovFirst >= minLenFirst * 0.25f && ovSecond >= minLenSecond * 0.25f) {
+                    hasSpanning = true
+                    break
+                }
+                if (adjacentFirst &&
+                    (bubbleComponents == null || !bubbleComponents.inDistinctBubbles(firstIdx, idxK)) &&
+                    ovFirst >= minLenFirst * 0.45f &&
+                    ovSecond <= minLenSecond * 0.10f &&
+                    pk.end <= secondP.start + charSize * 0.15f
+                ) {
+                    hasStrictFirst = true
+                }
+                if (adjacentSecond &&
+                    (bubbleComponents == null || !bubbleComponents.inDistinctBubbles(secondIdx, idxK)) &&
+                    ovSecond >= minLenSecond * 0.45f &&
+                    ovFirst <= minLenFirst * 0.10f &&
+                    pk.start >= firstP.end - charSize * 0.15f
+                ) {
+                    hasStrictSecond = true
+                }
+            }
+            return !hasSpanning && hasStrictFirst && hasStrictSecond
+        }
+
         for (p1 in 0 until m) {
             val idxA = bodyIndices[p1]
             val a = regions[idxA]
@@ -378,8 +443,11 @@ object TextRegionMerger {
                     if (angleDiff > TILTED_ANGLE_DIFF_MAX) continue
                 }
 
-                // 若两段已分别落入不同 BubblePop 气泡分量，不强行同轴续接
-                if (bubbleComponents != null && bubbleComponents.inDistinctBubbles(idxA, idxB)) continue
+                // 若两段已分别落入不同 BubblePop 气泡分量或隔着双瓣凹腰瓶颈，不强行同轴续接
+                if (bubbleComponents != null &&
+                    (bubbleComponents.inDistinctBubbles(idxA, idxB) ||
+                        bubbleComponents.isCollinearLobeSplit(idxA, idxB, regions, vertical))
+                ) continue
 
                 val angle = (quadTopEdgeAngle(a.quad) + quadTopEdgeAngle(b.quad)) / 2f
                 val pa = projected(a, vertical, angle)
@@ -405,6 +473,7 @@ object TextRegionMerger {
                 }
                 if (!collinearOk) continue
                 if (hasMajorIntervening(p1, p2, vertical, angle, pa, pb)) continue
+                if (hasParallelStackNeighbors(p1, p2, vertical, angle, pa, pb, charSize)) continue
                 if (barrier?.allows(idxA, idxB) == false) continue
 
                 adj[p1].add(p2)
@@ -947,6 +1016,70 @@ object TextRegionMerger {
                     return true
                 }
                 if (gapRange.width < refSpan * 0.45f) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        /**
+         * 同轴续接（同行左右片段或同列上下片段）的跨瓣瓶颈检测：
+         * 沿两段主轴间隙扫描垂直方向的气泡掩膜厚度，若两侧均明显向内缩腰（连体双瓣气泡）则拦截误焊。
+         */
+        fun isCollinearLobeSplit(i: Int, j: Int, regions: List<TextRegion>, textVertical: Boolean): Boolean {
+            val lbl = regionLabels[i]
+            if (lbl <= 0 || lbl != regionLabels[j]) return false
+            val a = regions[i]
+            val b = regions[j]
+            val charSize = min(a.quad.fontSize, b.quad.fontSize)
+            if (charSize <= 0f) return false
+            val scanVertical = !textVertical
+            val angle = (quadTopEdgeAngle(a.quad) + quadTopEdgeAngle(b.quad)) / 2f
+            val cosA = cos(angle)
+            val sinA = sin(angle)
+            val pa = projected(a, scanVertical, angle)
+            val pb = projected(b, scanVertical, angle)
+            val cA = pa.crossCenter
+            val cB = pb.crossCenter
+            if (abs(cB - cA) < step * 2f) return false
+
+            val extent = charSize * 8f
+            val majorMin = min(pa.start, pb.start) - extent
+            val majorMax = max(pa.end, pb.end) + extent
+            val spanA = maskSpanRangeAt(lbl, cA, pa.center, majorMin, majorMax, scanVertical, cosA, sinA) ?: return false
+            val spanB = maskSpanRangeAt(lbl, cB, pb.center, majorMin, majorMax, scanVertical, cosA, sinA) ?: return false
+            val refSpan = min(spanA.width, spanB.width)
+            if (refSpan <= charSize * 1.8f) return false
+
+            val (firstEnd, secondStart) = if (cA <= cB) pa.crossEnd to pb.crossStart else pb.crossEnd to pa.crossStart
+            val scanStart: Float
+            val scanEnd: Float
+            if (secondStart - firstEnd >= step * 1.5f) {
+                scanStart = firstEnd
+                scanEnd = secondStart
+            } else {
+                val loC = min(cA, cB)
+                val hiC = max(cA, cB)
+                scanStart = loC + (hiC - loC) * 0.30f
+                scanEnd = loC + (hiC - loC) * 0.70f
+            }
+
+            val steps = max(4, ((scanEnd - scanStart) / step).toInt().coerceAtMost(20))
+            val maxOuterLo = max(spanA.lo, spanB.lo)
+            val minOuterHi = min(spanA.hi, spanB.hi)
+            val pinchIndent = charSize * 0.25f
+            for (k in 0..steps) {
+                val t = k.toFloat() / steps
+                val c = scanStart + (scanEnd - scanStart) * t
+                val ratio = ((c - cA) / (cB - cA)).coerceIn(0f, 1f)
+                val mSeed = pa.center + (pb.center - pa.center) * ratio
+                val gapRange = maskSpanRangeAt(lbl, c, mSeed, majorMin, majorMax, scanVertical, cosA, sinA)
+                    ?: return true
+                val bilateralPinch = gapRange.lo > maxOuterLo + pinchIndent && gapRange.hi < minOuterHi - pinchIndent
+                if (bilateralPinch && gapRange.width < refSpan * 0.72f) {
+                    return true
+                }
+                if (gapRange.width < refSpan * 0.50f) {
                     return true
                 }
             }
