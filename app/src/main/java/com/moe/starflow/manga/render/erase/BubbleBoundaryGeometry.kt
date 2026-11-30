@@ -31,7 +31,9 @@ internal data class BoundaryMetrics(
     val edgeSupport: Float = 0f,
     val colorSpread: Float = 0f,
     val compactness: Float = 0f,
-    val sourceBounds: BoundaryRoi? = null
+    val sourceBounds: BoundaryRoi? = null,
+    val minMemberCoverage: Float = 0f,
+    val softRecalled: Boolean = false
 )
 internal data class BoundaryResult(
     val group: BoundaryGroup,

@@ -181,7 +181,8 @@ internal object ErasePagePlanner {
                 continue
             }
         }
-        val fontSize=geometry.members.minOf { it.fontSize }.coerceAtLeast(8f)
+        val sortedFontSizes = geometry.members.map { it.fontSize }.sorted()
+        val fontSize = sortedFontSizes[sortedFontSizes.size / 2].coerceAtLeast(8f)
         val padPx=(fontSize*0.28f).roundToInt().coerceIn(6,18)
         val expandedOwn=dilateBox(own,w,h,padPx,check)
         val expandedAllText=dilateBox(allText,w,h,max(4,padPx/2),check)
@@ -204,13 +205,39 @@ internal object ErasePagePlanner {
                 if(interior[i].toInt()!=0 && protection[i].toInt()==0) samples[sampleCount++]=pixels[i]
             }
         }
+        // 第 4 级窄泡兜底：极细长小泡可能被 5×5 模型边界保护带挤光采样点，退回到泡内非最外 1px 像素采样
+        if(sampleCount<BoundaryPolicy.MIN_BACKGROUND_SAMPLES && !unframed) {
+            sampleCount=0
+            for(y in 0 until h) {
+                if(y%64==0) check()
+                val row=y*w
+                for(x in 0 until w) {
+                    val i=row+x
+                    if(interior[i].toInt()==0) continue
+                    val onOuterRim = x==0 || x==w-1 || y==0 || y==h-1 ||
+                        interior[i-1].toInt()==0 || interior[i+1].toInt()==0 ||
+                        interior[i-w].toInt()==0 || interior[i+w].toInt()==0
+                    if(!onOuterRim) samples[sampleCount++]=pixels[i]
+                }
+            }
+            if(sampleCount<BoundaryPolicy.MIN_BACKGROUND_SAMPLES) {
+                sampleCount=0
+                for(i in pixels.indices) {
+                    if(i%4096==0) check()
+                    if(interior[i].toInt()!=0) samples[sampleCount++]=pixels[i]
+                }
+            }
+        }
         val bgCluster=if(unframed) null else bubbleBackground(samples,sampleCount)
         val bgEstimate = if (unframed) {
             uniform(samples, sampleCount)?.let { it to ErasePolicy.BACKGROUND_P95 }
-                ?: return base.copy(reason = EraseRefusal.TEXTURE_OR_GRADIENT)
+                ?: return base.copy(reason = EraseRefusal.TEXTURE_OR_GRADIENT, detail = "unframed_non_uniform")
         } else {
             if (sampleCount < BoundaryPolicy.MIN_BACKGROUND_SAMPLES) {
-                return base.copy(reason = EraseRefusal.TEXTURE_OR_GRADIENT)
+                return base.copy(reason = EraseRefusal.TEXTURE_OR_GRADIENT, detail = "insufficient_bg_samples=$sampleCount")
+            }
+            if (result.metrics.softRecalled && bgCluster == null) {
+                return base.copy(reason = EraseRefusal.TEXTURE_OR_GRADIENT, detail = "soft_recall_non_uniform")
             }
             bgCluster ?: (channelMedianColor(samples, sampleCount) to ErasePolicy.MAX_ADAPTIVE_BG_TOLERANCE)
         }

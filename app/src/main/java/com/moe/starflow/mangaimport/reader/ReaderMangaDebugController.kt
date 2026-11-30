@@ -120,7 +120,7 @@ internal class ReaderMangaDebugController(
                     LogCollector.d("ReaderDebug", "=== Debug frame page=${target + 1} engine=$engine ===")
                     prepared.info.take(5).forEach { line -> LogCollector.d("ReaderDebug", line) }
                     prepared.boundary?.let { boundary ->
-                        BubbleBoundaryDebugOverlay.details(boundary).forEach { line ->
+                        BubbleBoundaryDebugOverlay.details(boundary, prepared.boundaryMethodLabel).forEach { line ->
                             LogCollector.d("ReaderDebug", "boundary $line")
                         }
                     }

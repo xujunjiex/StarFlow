@@ -21,9 +21,18 @@ import kotlin.math.roundToInt
  */
 internal object BubblePopBoundaryAdapter {
 
-    const val MIN_TEXT_COVERAGE = 0.60f
+    const val MIN_TEXT_COVERAGE = 0.58f
+    const val MIN_SINGLE_TEXT_COVERAGE = 0.55f
     const val MIN_MEMBER_TEXT_COVERAGE = 0.40f
+    const val MIN_EDGE_MEMBER_TEXT_COVERAGE = 0.25f
     const val HIGH_TEXT_COVERAGE = 0.85f
+    private const val SOFT_MIN_TEXT_COVERAGE = 0.70f
+    private const val SOFT_MIN_MEMBER_COVERAGE = 0.45f
+    private const val SOFT_MIN_EDGE_MEMBER_COVERAGE = 0.35f
+    private const val SOFT_MAX_TEXT_AREA_RATIO = 12L
+    private const val SOFT_MAX_PAGE_AREA_RATIO = 0.15
+    private const val SOFT_MAX_FREE_BORDER_RATIO = 0.35f
+    private const val MIN_BUBBLEPOP_PAGE_PIXELS = 18_000_000L
 
     fun build(
         width: Int,
@@ -36,7 +45,8 @@ internal object BubblePopBoundaryAdapter {
         val groups = regions.mapIndexedNotNull { index, region ->
             boundaryGroup(index, region.originalGeometry)
         }
-        val rois = BoundaryGeometry.pageRois(groups, width, height, check)
+        val rois = planCompactRois(groups, width, height, maskPage, check)
+        val maxPagePixels = max(MIN_BUBBLEPOP_PAGE_PIXELS, width.toLong() * height.toLong() * 4L)
         var used = 0L
         var peak = 0
         var exhausted = false
@@ -49,7 +59,7 @@ internal object BubblePopBoundaryAdapter {
                 exhausted -> BoundaryReason.PAGE_BUDGET_EXCEEDED
                 roi == null -> BoundaryReason.INVALID_GEOMETRY
                 roi.longArea > BoundaryPolicy.MAX_ROI_PIXELS -> BoundaryReason.ROI_TOO_LARGE
-                used + roi.longArea > BoundaryPolicy.MAX_PAGE_PIXELS -> {
+                used + roi.longArea > maxPagePixels -> {
                     exhausted = true
                     BoundaryReason.PAGE_BUDGET_EXCEEDED
                 }
@@ -71,13 +81,216 @@ internal object BubblePopBoundaryAdapter {
 
     private fun boundaryGroup(index: Int, geometry: OriginalTextGeometry?): BoundaryGroup? {
         if (geometry == null || !geometry.isReliable || geometry.members.isEmpty()) return null
+        val sortedFs = geometry.members.map { it.fontSize }.sorted()
+        val robustFs = sortedFs[sortedFs.size / 2]
         return BoundaryGroup(
             id = index,
             members = geometry.members.map { BoundaryQuad(it.points.toFloatArray()) },
-            fontSize = geometry.members.minOf { it.fontSize },
+            fontSize = robustFs,
             direction = geometry.members.first().direction.name,
             memberIndices = geometry.memberIds
         )
+    }
+
+    private class ComponentIndex(
+        val labels: IntArray,
+        val gw: Int,
+        val gh: Int,
+        val step: Int,
+        val minX: IntArray,
+        val minY: IntArray,
+        val maxX: IntArray,
+        val maxY: IntArray,
+        val gridArea: IntArray
+    )
+
+    private fun buildComponentIndex(maskPage: BubbleMaskPage, check: () -> Unit): ComponentIndex? {
+        val w = maskPage.width
+        val h = maskPage.height
+        if (w <= 0 || h <= 0) return null
+        val step = max(1, max(w, h) / 512)
+        val gw = (w + step - 1) / step
+        val gh = (h + step - 1) / step
+        val count = gw * gh
+        val labels = IntArray(count)
+        val queue = IntArray(count)
+        val mask = maskPage.mask
+        val half = step / 2
+        var nextLabel = 0
+        val minXs = ArrayList<Int>().apply { add(0) }
+        val minYs = ArrayList<Int>().apply { add(0) }
+        val maxXs = ArrayList<Int>().apply { add(0) }
+        val maxYs = ArrayList<Int>().apply { add(0) }
+        val areas = ArrayList<Int>().apply { add(0) }
+
+        for (gy in 0 until gh) {
+            if (gy % 32 == 0) check()
+            val sy = min(h - 1, gy * step + half)
+            val sRow = sy * w
+            val gRow = gy * gw
+            for (gx in 0 until gw) {
+                val gIdx = gRow + gx
+                if (labels[gIdx] != 0) continue
+                val sx = min(w - 1, gx * step + half)
+                if (mask[sRow + sx].toInt() == 0) continue
+                nextLabel++
+                var head = 0
+                var tail = 0
+                labels[gIdx] = nextLabel
+                queue[tail++] = gIdx
+                var cMinX = gx
+                var cMaxX = gx
+                var cMinY = gy
+                var cMaxY = gy
+                while (head < tail) {
+                    if (head % 4096 == 0) check()
+                    val cur = queue[head++]
+                    val cx = cur % gw
+                    val cy = cur / gw
+                    if (cx < cMinX) cMinX = cx
+                    if (cx > cMaxX) cMaxX = cx
+                    if (cy < cMinY) cMinY = cy
+                    if (cy > cMaxY) cMaxY = cy
+                    fun visit(nx: Int, ny: Int) {
+                        val nIdx = ny * gw + nx
+                        if (labels[nIdx] != 0) return
+                        val px = min(w - 1, nx * step + half)
+                        val py = min(h - 1, ny * step + half)
+                        if (mask[py * w + px].toInt() != 0) {
+                            labels[nIdx] = nextLabel
+                            queue[tail++] = nIdx
+                        }
+                    }
+                    if (cx > 0) visit(cx - 1, cy)
+                    if (cx + 1 < gw) visit(cx + 1, cy)
+                    if (cy > 0) visit(cx, cy - 1)
+                    if (cy + 1 < gh) visit(cx, cy + 1)
+                }
+                minXs.add(cMinX * step)
+                minYs.add(cMinY * step)
+                maxXs.add(min(w, (cMaxX + 1) * step))
+                maxYs.add(min(h, (cMaxY + 1) * step))
+                areas.add(tail)
+            }
+        }
+        if (nextLabel == 0) return null
+        return ComponentIndex(
+            labels = labels,
+            gw = gw,
+            gh = gh,
+            step = step,
+            minX = minXs.toIntArray(),
+            minY = minYs.toIntArray(),
+            maxX = maxXs.toIntArray(),
+            maxY = maxYs.toIntArray(),
+            gridArea = areas.toIntArray()
+        )
+    }
+
+    /**
+     * BubblePop 紧致 ROI 规划：基于模型已产出的连通气泡外接框收缩窗口，
+     * 避免沿用纯算法 8× 字号巨型搜索窗撞穿整页像素预算，同时上界仍不超过 8× 字号窗口以兼容既有边界裁剪契约。
+     */
+    private fun planCompactRois(
+        groups: List<BoundaryGroup>,
+        width: Int,
+        height: Int,
+        maskPage: BubbleMaskPage,
+        check: () -> Unit
+    ): List<BoundaryRoi?> {
+        if (groups.isEmpty()) return emptyList()
+        val compIndex = buildComponentIndex(maskPage, check)
+        val sampleWeights = floatArrayOf(0.25f, 0.5f, 0.75f)
+        return groups.map { group ->
+            check()
+            if (width <= 0 || height <= 0 || group.members.isEmpty() ||
+                !group.fontSize.isFinite() || group.fontSize <= 0f
+            ) {
+                return@map null
+            }
+            var l = width.toFloat()
+            var t = height.toFloat()
+            var r = 0f
+            var b = 0f
+            for (member in group.members) {
+                val p = member.points
+                if (p.size != 8 || p.any { !it.isFinite() }) return@map null
+                var area = 0.0
+                for (i in 0..3) {
+                    val j = (i + 1) % 4
+                    val x = p[2 * i]
+                    val y = p[2 * i + 1]
+                    if (x < 0 || y < 0 || x > width || y > height) return@map null
+                    area += x.toDouble() * p[2 * j + 1] - p[2 * j].toDouble() * y
+                    l = min(l, x)
+                    t = min(t, y)
+                    r = max(r, x)
+                    b = max(b, y)
+                }
+                if (kotlin.math.abs(area) < 2 * BoundaryPolicy.MIN_QUAD_AREA) return@map null
+            }
+            val maxPad = max(
+                BoundaryPolicy.MIN_ROI_PADDING.toDouble(),
+                ceil(group.fontSize.toDouble() * BoundaryPolicy.ROI_FONT_PADDING)
+            ).coerceAtMost(max(width, height).toDouble()).toInt()
+            val capLeft = floor(l.toDouble() - maxPad).coerceIn(0.0, width.toDouble()).toInt()
+            val capTop = floor(t.toDouble() - maxPad).coerceIn(0.0, height.toDouble()).toInt()
+            val capRight = ceil(r.toDouble() + maxPad).coerceIn(0.0, width.toDouble()).toInt()
+            val capBottom = ceil(b.toDouble() + maxPad).coerceIn(0.0, height.toDouble()).toInt()
+
+            val closeR = (group.fontSize * 0.75f).roundToInt().coerceIn(8, 28)
+            val margin = max(20, closeR + 12)
+            var roiL = floor(l.toDouble()).toInt()
+            var roiT = floor(t.toDouble()).toInt()
+            var roiR = ceil(r.toDouble()).toInt()
+            var roiB = ceil(b.toDouble()).toInt()
+            var touchedAny = false
+            if (compIndex != null) {
+                for (member in group.members) {
+                    val p = member.points
+                    for (v in sampleWeights) {
+                        for (u in sampleWeights) {
+                            val px = ((1f - u) * (1f - v) * p[0] + u * (1f - v) * p[2] +
+                                u * v * p[4] + (1f - u) * v * p[6]).toInt().coerceIn(0, maskPage.width - 1)
+                            val py = ((1f - u) * (1f - v) * p[1] + u * (1f - v) * p[3] +
+                                u * v * p[5] + (1f - u) * v * p[7]).toInt().coerceIn(0, maskPage.height - 1)
+                            val lbl = compIndex.labels[(py / compIndex.step).coerceIn(0, compIndex.gh - 1) * compIndex.gw +
+                                (px / compIndex.step).coerceIn(0, compIndex.gw - 1)]
+                            if (lbl > 0) {
+                                touchedAny = true
+                                roiL = min(roiL, compIndex.minX[lbl] - compIndex.step)
+                                roiT = min(roiT, compIndex.minY[lbl] - compIndex.step)
+                                roiR = max(roiR, compIndex.maxX[lbl] + compIndex.step)
+                                roiB = max(roiB, compIndex.maxY[lbl] + compIndex.step)
+                            }
+                        }
+                    }
+                }
+            }
+            val effectivePad = if (touchedAny) margin else max(24, (group.fontSize * 2.5f).roundToInt())
+            var planned = BoundaryRoi(
+                left = (roiL - effectivePad).coerceIn(capLeft, width),
+                top = (roiT - effectivePad).coerceIn(capTop, height),
+                right = (roiR + effectivePad).coerceIn(0, capRight),
+                bottom = (roiB + effectivePad).coerceIn(0, capBottom)
+            )
+            if (planned.longArea > BoundaryPolicy.MAX_ROI_PIXELS) {
+                fun window(pad: Int) = BoundaryRoi(
+                    floor(l.toDouble() - pad).coerceIn(0.0, width.toDouble()).toInt(),
+                    floor(t.toDouble() - pad).coerceIn(0.0, height.toDouble()).toInt(),
+                    ceil(r.toDouble() + pad).coerceIn(0.0, width.toDouble()).toInt(),
+                    ceil(b.toDouble() + pad).coerceIn(0.0, height.toDouble()).toInt()
+                )
+                var low = BoundaryPolicy.MIN_ROI_PADDING
+                var high = max(low, maxPad)
+                while (low < high) {
+                    val mid = low + (high.toLong() - low + 1).div(2).toInt()
+                    if (window(mid).longArea <= BoundaryPolicy.MAX_ROI_PIXELS) low = mid else high = mid - 1
+                }
+                planned = window(low)
+            }
+            planned.takeIf { it.width >= BoundaryPolicy.MIN_ROI_SIDE && it.height >= BoundaryPolicy.MIN_ROI_SIDE }
+        }
     }
 
     private fun adaptGroup(
@@ -90,9 +303,21 @@ internal object BubblePopBoundaryAdapter {
         val h = roi.height
         val area = roi.area
         val textMask = ByteArray(area)
-        for (quad in group.members) {
-            rasterQuad(quad, roi, check) { idx ->
+        val coreTextMask = ByteArray(area)
+        val coreQuads = group.members.map { insetQuad(it) }
+        for (i in group.members.indices) {
+            rasterQuad(group.members[i], roi, check) { idx ->
                 textMask[idx] = 1
+            }
+            var coreCount = 0
+            rasterQuad(coreQuads[i], roi, check) { idx ->
+                coreTextMask[idx] = 1
+                coreCount++
+            }
+            if (coreCount == 0) {
+                rasterQuad(group.members[i], roi, check) { idx ->
+                    coreTextMask[idx] = 1
+                }
             }
         }
 
@@ -114,16 +339,115 @@ internal object BubblePopBoundaryAdapter {
             }
         }
 
-        if (rawArea == 0) {
-            return BoundaryResult(
+        val mainResult = if (rawArea == 0) {
+            BoundaryResult(
                 group = group,
                 roi = roi,
                 confidence = BoundaryConfidence.LOW,
                 reason = BoundaryReason.NO_BACKGROUND
             )
+        } else {
+            evaluateRawMask(
+                group = group,
+                roi = roi,
+                maskPage = maskPage,
+                rawMask = rawMask,
+                extSourceMask = maskPage.mask,
+                textMask = textMask,
+                coreTextMask = coreTextMask,
+                coreQuads = coreQuads,
+                softRecall = false,
+                check = check
+            )
         }
 
-        // 只保留在 ROI 内与本组文字四边形成连通的气泡掩膜，避免邻近气泡（如黄底旁白旁的白泡）混入背景采样。
+        if (mainResult.reason == BoundaryReason.ACCEPTED || maskPage.probability == null) {
+            return mainResult
+        }
+
+        return trySoftRecall(
+            group = group,
+            roi = roi,
+            maskPage = maskPage,
+            textMask = textMask,
+            coreTextMask = coreTextMask,
+            coreQuads = coreQuads,
+            check = check
+        ) ?: mainResult
+    }
+
+    private fun trySoftRecall(
+        group: BoundaryGroup,
+        roi: BoundaryRoi,
+        maskPage: BubbleMaskPage,
+        textMask: ByteArray,
+        coreTextMask: ByteArray,
+        coreQuads: List<BoundaryQuad>,
+        check: () -> Unit
+    ): BoundaryResult? {
+        val prob = maskPage.probability ?: return null
+        val boundary = maskPage.boundary
+        val w = roi.width
+        val h = roi.height
+        val area = roi.area
+        val softThreshold = BubbleMaskPage.softRecallThreshold(maskPage.maskThreshold)
+        val softByte = (softThreshold * 255f).roundToInt().coerceIn(1, 255)
+        val highByte = (maskPage.maskThreshold * 255f).roundToInt().coerceIn(softByte, 255)
+
+        val softRaw = ByteArray(area)
+        var softRawArea = 0
+        for (y in 0 until h) {
+            if (y % 64 == 0) check()
+            val pageY = roi.top + y
+            if (pageY !in 0 until maskPage.height) continue
+            val srcRow = pageY * maskPage.width
+            val dstRow = y * w
+            for (x in 0 until w) {
+                val pageX = roi.left + x
+                if (pageX !in 0 until maskPage.width) continue
+                val srcIdx = srcRow + pageX
+                val p = prob[srcIdx].toInt() and 0xFF
+                val onBoundary = boundary != null && boundary[srcIdx].toInt() != 0
+                if (p >= softByte && (!onBoundary || p >= highByte)) {
+                    softRaw[dstRow + x] = 1
+                    softRawArea++
+                }
+            }
+        }
+        if (softRawArea == 0) return null
+
+        val candidate = evaluateRawMask(
+            group = group,
+            roi = roi,
+            maskPage = maskPage,
+            rawMask = softRaw,
+            extSourceMask = null,
+            textMask = textMask,
+            coreTextMask = coreTextMask,
+            coreQuads = coreQuads,
+            softRecall = true,
+            check = check
+        )
+        return candidate.takeIf { it.reason == BoundaryReason.ACCEPTED }
+    }
+
+    private fun evaluateRawMask(
+        group: BoundaryGroup,
+        roi: BoundaryRoi,
+        maskPage: BubbleMaskPage,
+        rawMask: ByteArray,
+        extSourceMask: ByteArray?,
+        textMask: ByteArray,
+        coreTextMask: ByteArray,
+        coreQuads: List<BoundaryQuad>,
+        softRecall: Boolean,
+        check: () -> Unit
+    ): BoundaryResult {
+        val w = roi.width
+        val h = roi.height
+        val area = roi.area
+
+        // 只保留在 ROI 内与本组文字形成连通的气泡掩膜，避免邻近气泡（如黄底旁白旁的白泡）混入背景采样。
         val interior = ByteArray(area)
         val queue = IntArray(area)
         var head = 0
@@ -148,9 +472,10 @@ internal object BubblePopBoundaryAdapter {
             }
         }
 
+        val seedMask = if (softRecall) coreTextMask else textMask
         for (i in 0 until area) {
             if (i % 4096 == 0) check()
-            if (textMask[i].toInt() != 0 && rawMask[i].toInt() != 0 && interior[i].toInt() == 0) {
+            if (seedMask[i].toInt() != 0 && rawMask[i].toInt() != 0 && interior[i].toInt() == 0) {
                 push(i)
             }
         }
@@ -163,6 +488,16 @@ internal object BubblePopBoundaryAdapter {
             if (x + 1 < w) push(i + 1)
             if (y > 0) push(i - w)
             if (y + 1 < h) push(i + w)
+        }
+
+        if (interiorArea == 0) {
+            return BoundaryResult(
+                group = group,
+                roi = roi,
+                confidence = BoundaryConfidence.LOW,
+                reason = BoundaryReason.INSUFFICIENT_TEXT_COVERAGE,
+                metrics = BoundaryMetrics(softRecalled = softRecall)
+            )
         }
 
         // 形态学闭运算：在向外扩展 closeR 的真实掩膜缓冲区内运行，避免 ROI 切边触发整边假前景（"方形小角"）；
@@ -186,36 +521,38 @@ internal object BubblePopBoundaryAdapter {
                 }
             }
         }
-        fun pushExtRing(nx: Int, ny: Int) {
-            if (nx !in 0 until extW || ny !in 0 until extH) return
-            if (nx in closeR until (closeR + w) && ny in closeR until (closeR + h)) return
-            val idx = ny * extW + nx
-            if (extMask[idx].toInt() != 0) return
-            val pageX = extL + nx
-            val pageY = extT + ny
-            if (pageX !in 0 until maskPage.width || pageY !in 0 until maskPage.height) return
-            if (maskPage.mask[pageY * maskPage.width + pageX].toInt() != 0) {
-                extMask[idx] = 1
-                extQueue[extTail++] = idx
+        if (extSourceMask != null) {
+            fun pushExtRing(nx: Int, ny: Int) {
+                if (nx !in 0 until extW || ny !in 0 until extH) return
+                if (nx in closeR until (closeR + w) && ny in closeR until (closeR + h)) return
+                val idx = ny * extW + nx
+                if (extMask[idx].toInt() != 0) return
+                val pageX = extL + nx
+                val pageY = extT + ny
+                if (pageX !in 0 until maskPage.width || pageY !in 0 until maskPage.height) return
+                if (extSourceMask[pageY * maskPage.width + pageX].toInt() != 0) {
+                    extMask[idx] = 1
+                    extQueue[extTail++] = idx
+                }
             }
-        }
-        for (y in 0 until h) {
-            if (interior[y * w].toInt() != 0) pushExtRing(closeR - 1, y + closeR)
-            if (interior[y * w + w - 1].toInt() != 0) pushExtRing(closeR + w, y + closeR)
-        }
-        for (x in 0 until w) {
-            if (interior[x].toInt() != 0) pushExtRing(x + closeR, closeR - 1)
-            if (interior[(h - 1) * w + x].toInt() != 0) pushExtRing(x + closeR, closeR + h)
-        }
-        while (extHead < extTail) {
-            if (extHead % 4096 == 0) check()
-            val idx = extQueue[extHead++]
-            val ex = idx % extW
-            val ey = idx / extW
-            pushExtRing(ex - 1, ey)
-            pushExtRing(ex + 1, ey)
-            pushExtRing(ex, ey - 1)
-            pushExtRing(ex, ey + 1)
+            for (y in 0 until h) {
+                if (interior[y * w].toInt() != 0) pushExtRing(closeR - 1, y + closeR)
+                if (interior[y * w + w - 1].toInt() != 0) pushExtRing(closeR + w, y + closeR)
+            }
+            for (x in 0 until w) {
+                if (interior[x].toInt() != 0) pushExtRing(x + closeR, closeR - 1)
+                if (interior[(h - 1) * w + x].toInt() != 0) pushExtRing(x + closeR, closeR + h)
+            }
+            while (extHead < extTail) {
+                if (extHead % 4096 == 0) check()
+                val idx = extQueue[extHead++]
+                val ex = idx % extW
+                val ey = idx / extW
+                pushExtRing(ex - 1, ey)
+                pushExtRing(ex + 1, ey)
+                pushExtRing(ex, ey - 1)
+                pushExtRing(ex, ey + 1)
+            }
         }
         // 若气泡真正贴到整张图片的边缘，只把落在图外的缓冲区像素按最近图内坐标外延（绝不整边置 1）
         for (ey in 0 until extH) {
@@ -298,6 +635,36 @@ internal object BubblePopBoundaryAdapter {
             }
         }
 
+        // 弱信号召回额外防泄漏护栏：不得膨胀成背景大海，也不得大量接触非整页边缘的 ROI 自由边界
+        if (softRecall) {
+            var tMinX = w
+            var tMaxX = 0
+            var tMinY = h
+            var tMaxY = 0
+            for (y in 0 until h) {
+                val row = y * w
+                for (x in 0 until w) {
+                    if (textMask[row + x].toInt() != 0) {
+                        tMinX = min(tMinX, x); tMaxX = max(tMaxX, x + 1)
+                        tMinY = min(tMinY, y); tMaxY = max(tMaxY, y + 1)
+                    }
+                }
+            }
+            val textBoxArea = max(1L, (tMaxX - tMinX).toLong() * (tMaxY - tMinY).toLong())
+            val pageArea = max(1L, maskPage.width.toLong() * maskPage.height.toLong())
+            val tooLarge = interiorArea.toLong() > textBoxArea * SOFT_MAX_TEXT_AREA_RATIO ||
+                interiorArea.toDouble() > pageArea * SOFT_MAX_PAGE_AREA_RATIO
+            if (tooLarge || leaksFreeRoiBorder(interior, roi, maskPage.width, maskPage.height)) {
+                return BoundaryResult(
+                    group = group,
+                    roi = roi,
+                    confidence = BoundaryConfidence.LOW,
+                    reason = BoundaryReason.INSUFFICIENT_TEXT_COVERAGE,
+                    metrics = BoundaryMetrics(interiorArea = interiorArea, softRecalled = true)
+                )
+            }
+        }
+
         val rawBoundary = maskPage.boundary?.let { boundaryMask ->
             ByteArray(area).also { dst ->
                 for (y in 0 until h) {
@@ -326,7 +693,7 @@ internal object BubblePopBoundaryAdapter {
             if (pageX !in 0 until maskPage.width || pageY !in 0 until maskPage.height) {
                 return true
             }
-            return maskPage.mask[pageY * maskPage.width + pageX].toInt() == 0
+            return extSourceMask?.let { it[pageY * maskPage.width + pageX].toInt() == 0 } ?: true
         }
 
         val protection = ByteArray(area)
@@ -363,7 +730,7 @@ internal object BubblePopBoundaryAdapter {
         var textCovered = 0
         for (i in 0 until area) {
             if (i % 4096 == 0) check()
-            if (textMask[i].toInt() != 0) {
+            if (coreTextMask[i].toInt() != 0) {
                 textTotal++
                 if (interior[i].toInt() != 0) {
                     textCovered++
@@ -373,17 +740,30 @@ internal object BubblePopBoundaryAdapter {
 
         val textCoverage = if (textTotal > 0) textCovered.toFloat() / textTotal else 0f
         var minMemberCoverage = if (textTotal > 0) 1f else 0f
-        for (quad in group.members) {
+        var belowNormalCount = 0
+        val normalMemberFloor = if (softRecall) SOFT_MIN_MEMBER_COVERAGE else MIN_MEMBER_TEXT_COVERAGE
+        val edgeMemberFloor = if (softRecall) SOFT_MIN_EDGE_MEMBER_COVERAGE else MIN_EDGE_MEMBER_TEXT_COVERAGE
+        for (idx in group.members.indices) {
             var memberTotal = 0
             var memberCovered = 0
-            rasterQuad(quad, roi, check) { idx ->
+            rasterQuad(coreQuads[idx], roi, check) { pIdx ->
                 memberTotal++
-                if (interior[idx].toInt() != 0) {
+                if (interior[pIdx].toInt() != 0) {
                     memberCovered++
                 }
             }
+            if (memberTotal == 0) {
+                rasterQuad(group.members[idx], roi, check) { pIdx ->
+                    memberTotal++
+                    if (interior[pIdx].toInt() != 0) {
+                        memberCovered++
+                    }
+                }
+            }
             if (memberTotal > 0) {
-                minMemberCoverage = min(minMemberCoverage, memberCovered.toFloat() / memberTotal)
+                val cov = memberCovered.toFloat() / memberTotal
+                minMemberCoverage = min(minMemberCoverage, cov)
+                if (cov < normalMemberFloor) belowNormalCount++
             }
         }
         val sourceBounds = if (left < right && top < bottom) {
@@ -392,10 +772,22 @@ internal object BubblePopBoundaryAdapter {
         val metrics = BoundaryMetrics(
             interiorArea = interiorArea,
             textCoverage = textCoverage,
-            sourceBounds = sourceBounds
+            sourceBounds = sourceBounds,
+            minMemberCoverage = minMemberCoverage,
+            softRecalled = softRecall
         )
 
-        if (textCoverage < MIN_TEXT_COVERAGE || minMemberCoverage < MIN_MEMBER_TEXT_COVERAGE) {
+        val minWholeCoverage = when {
+            softRecall -> SOFT_MIN_TEXT_COVERAGE
+            group.members.size <= 1 -> MIN_SINGLE_TEXT_COVERAGE
+            else -> MIN_TEXT_COVERAGE
+        }
+        val memberGateOk = if (group.members.size <= 1) {
+            true
+        } else {
+            minMemberCoverage >= edgeMemberFloor && belowNormalCount <= 1
+        }
+        if (textCoverage < minWholeCoverage || !memberGateOk) {
             return BoundaryResult(
                 group = group,
                 roi = roi,
@@ -405,7 +797,7 @@ internal object BubblePopBoundaryAdapter {
             )
         }
 
-        val confidence = if (textCoverage >= HIGH_TEXT_COVERAGE) {
+        val confidence = if (!softRecall && textCoverage >= HIGH_TEXT_COVERAGE) {
             BoundaryConfidence.HIGH
         } else {
             BoundaryConfidence.MEDIUM
@@ -421,6 +813,54 @@ internal object BubblePopBoundaryAdapter {
             candidates = emptyList(),
             enclosedText = null
         )
+    }
+
+    private fun leaksFreeRoiBorder(interior: ByteArray, roi: BoundaryRoi, pageW: Int, pageH: Int): Boolean {
+        val w = roi.width
+        val h = roi.height
+        if (w <= 0 || h <= 0) return true
+        if (roi.top > 0) {
+            var hit = 0
+            for (x in 0 until w) if (interior[x].toInt() != 0) hit++
+            if (hit.toFloat() / w > SOFT_MAX_FREE_BORDER_RATIO) return true
+        }
+        if (roi.bottom < pageH) {
+            var hit = 0
+            val row = (h - 1) * w
+            for (x in 0 until w) if (interior[row + x].toInt() != 0) hit++
+            if (hit.toFloat() / w > SOFT_MAX_FREE_BORDER_RATIO) return true
+        }
+        if (roi.left > 0) {
+            var hit = 0
+            for (y in 0 until h) if (interior[y * w].toInt() != 0) hit++
+            if (hit.toFloat() / h > SOFT_MAX_FREE_BORDER_RATIO) return true
+        }
+        if (roi.right < pageW) {
+            var hit = 0
+            for (y in 0 until h) if (interior[y * w + w - 1].toInt() != 0) hit++
+            if (hit.toFloat() / h > SOFT_MAX_FREE_BORDER_RATIO) return true
+        }
+        return false
+    }
+
+    /** 沿短边内缩 12.5% 取核心字芯区，消除 DBNet unclip 1.6× 留白伸出气泡弧边带来的虚低覆盖率。 */
+    private fun insetQuad(quad: BoundaryQuad): BoundaryQuad {
+        val p = quad.points
+        if (p.size != 8 || p.any { !it.isFinite() }) return quad
+        val cx = (p[0] + p[2] + p[4] + p[6]) * 0.25f
+        val cy = (p[1] + p[3] + p[5] + p[7]) * 0.25f
+        val edge01 = kotlin.math.hypot((p[2] - p[0]).toDouble(), (p[3] - p[1]).toDouble()).toFloat()
+        val edge12 = kotlin.math.hypot((p[4] - p[2]).toDouble(), (p[5] - p[3]).toDouble()).toFloat()
+        val shortSide = min(edge01, edge12)
+        if (shortSide < 8f) return quad
+        val shrink = (shortSide * BoundaryPolicy.OCR_PADDING_SIDE_FACTOR).coerceAtMost(4f)
+        val scale = ((shortSide - 2f * shrink) / shortSide).coerceIn(0.65f, 0.95f)
+        val out = FloatArray(8)
+        for (i in 0..3) {
+            out[2 * i] = cx + (p[2 * i] - cx) * scale
+            out[2 * i + 1] = cy + (p[2 * i + 1] - cy) * scale
+        }
+        return BoundaryQuad(out)
     }
 
     private fun rasterQuad(

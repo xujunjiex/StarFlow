@@ -398,4 +398,191 @@ class BubblePopBoundaryAdapterTest {
         assertEquals(BoundaryReason.ACCEPTED, result.reason)
         assertEquals(BoundaryConfidence.HIGH, result.confidence)
     }
+
+    @Test
+    fun hysteresisMask_bridgesLowProbInkBayAndStopsAtModelBoundary() {
+        val w = 120
+        val h = 120
+        val prob = ByteArray(w * h)
+        val boundary = ByteArray(w * h)
+        for (y in 20..100) {
+            for (x in 20..100) {
+                prob[y * w + x] = (0.80f * 255f).toInt().toByte()
+            }
+        }
+        // 模拟粗黑字处概率衰减到 0.30（低于 0.50 主阈值，高于 0.225 低阈值）
+        for (y in 45..70) {
+            for (x in 45..70) {
+                prob[y * w + x] = (0.30f * 255f).toInt().toByte()
+            }
+        }
+        // 气泡外圈 (x=101) 有模型边界线，外侧 (x=102..115) 即使概率为 0.35 也不得跨界蔓延
+        for (y in 20..100) {
+            boundary[y * w + 101] = 1
+            for (x in 102..115) {
+                prob[y * w + x] = (0.35f * 255f).toInt().toByte()
+            }
+        }
+        val mask = com.moe.starflow.manga.engine.BubblePopMaskDetector.buildHysteresisMask(
+            probBytes = prob,
+            boundaryBytes = boundary,
+            width = w,
+            height = h,
+            highThreshold = 0.50f
+        )
+        assertEquals("粗黑字低概率豁口必须由迟滞生长补实", 1, mask[58 * w + 58].toInt())
+        assertEquals("模型边界线外侧不得越界扩张", 0, mask[58 * w + 105].toInt())
+    }
+
+    @Test
+    fun weakSignalEdgeClippedBubble_isSafelyRecalledOnSolidBgAndRejectedOnNoisyBg() {
+        val w = 240
+        val h = 240
+        val mask = ByteArray(w * h) // 主阈值 0.50 完全漏检
+        val prob = ByteArray(w * h)
+        // 左侧贴页边气泡 (x=0..72, y=60..170)，概率仅 0.32
+        for (y in 60..170) {
+            for (x in 0..72) {
+                prob[y * w + x] = (0.32f * 255f).toInt().toByte()
+            }
+        }
+        val region = testRegion(w, h, Rect(12, 80, 56, 150))
+        val maskPage = BubbleMaskPage(w, h, mask, probability = prob, maskThreshold = 0.50f)
+        val boundaryPage = BubblePopBoundaryAdapter.build(w, h, listOf(region), maskPage)
+        val boundaryResult = boundaryPage.results.single()
+        assertEquals(BoundaryReason.ACCEPTED, boundaryResult.reason)
+        assertEquals(BoundaryConfidence.MEDIUM, boundaryResult.confidence)
+        assertTrue(boundaryResult.metrics.softRecalled)
+
+        // 纯白底色 + 黑色文字 → 弱信号召回必须通过 ErasePagePlanner
+        val solidPixels = IntArray(w * h) { Color.WHITE }
+        for (y in 90..140) for (x in 22..46) solidPixels[y * w + x] = 0xff111111.toInt()
+        val solidPlan = ErasePagePlanner.planFromBoundary(
+            width = w,
+            height = h,
+            regions = listOf(region),
+            page = boundaryPage,
+            read = { r ->
+                IntArray(r.area).also { out ->
+                    for (yy in 0 until r.height) {
+                        System.arraycopy(solidPixels, (r.top + yy) * w + r.left, out, yy * r.width, r.width)
+                    }
+                }
+            }
+        )
+        assertEquals(EraseRefusal.ACCEPTED, solidPlan.entries.single().reason)
+
+        // 杂乱彩色纹理背景 → 弱信号召回必须被 ErasePagePlanner 以 soft_recall_non_uniform 拦截
+        val noisyPixels = IntArray(w * h) { idx ->
+            val x = idx % w
+            val y = idx / w
+            if (((x / 4) + (y / 4)) % 2 == 0) 0xff30b040.toInt() else 0xffd04090.toInt()
+        }
+        val noisyPlan = ErasePagePlanner.planFromBoundary(
+            width = w,
+            height = h,
+            regions = listOf(region),
+            page = boundaryPage,
+            read = { r ->
+                IntArray(r.area).also { out ->
+                    for (yy in 0 until r.height) {
+                        System.arraycopy(noisyPixels, (r.top + yy) * w + r.left, out, yy * r.width, r.width)
+                    }
+                }
+            }
+        )
+        assertEquals(EraseRefusal.TEXTURE_OR_GRADIENT, noisyPlan.entries.single().reason)
+        assertEquals("soft_recall_non_uniform", noisyPlan.entries.single().detail)
+    }
+
+    @Test
+    fun weakSignalLeakingAcrossPageBackground_isRejectedByLeakGuard() {
+        val w = 300
+        val h = 300
+        val mask = ByteArray(w * h)
+        // 整页弱概率 0.30（模拟无框大背景泄露）
+        val prob = ByteArray(w * h) { (0.30f * 255f).toInt().toByte() }
+        val region = testRegion(w, h, Rect(120, 120, 170, 160))
+        val result = BubblePopBoundaryAdapter.build(
+            w, h, listOf(region), BubbleMaskPage(w, h, mask, probability = prob, maskThreshold = 0.50f)
+        ).results.single()
+        assertEquals(BoundaryConfidence.LOW, result.confidence)
+        assertTrue(result.reason != BoundaryReason.ACCEPTED)
+    }
+
+    @Test
+    fun multiLineBubbleWithSingleEdgeLineAt32Percent_isAcceptedWithoutWholeGroupPenalty() {
+        val w = 260
+        val h = 260
+        val mask = ByteArray(w * h)
+        for (y in 30..190) {
+            for (x in 30..180) {
+                mask[y * w + x] = 1
+            }
+        }
+        // 3 列在泡内，第 4 列贴泡弧边仅约 32% 核心字芯在泡内 → 整组覆写 > 0.65，不应连坐整组拒擦
+        val boxes = listOf(
+            floatArrayOf(50f, 50f, 75f, 50f, 75f, 160f, 50f, 160f),
+            floatArrayOf(85f, 50f, 110f, 50f, 110f, 160f, 85f, 160f),
+            floatArrayOf(120f, 50f, 145f, 50f, 145f, 160f, 120f, 160f),
+            floatArrayOf(155f, 150f, 180f, 150f, 180f, 250f, 155f, 250f)
+        )
+        val geometry = OcrSourceGeometry.fromBoxes(w, h, boxes).group(0, listOf(0, 1, 2, 3))
+        val region = TranslatedBubble(
+            rect = Rect(50, 50, 180, 250),
+            originalText = "col1 col2 col3 edgeCol",
+            translatedText = "译文",
+            backgroundColor = Color.WHITE,
+            fontSize = 25f,
+            originalGeometry = geometry
+        )
+        val result = BubblePopBoundaryAdapter.build(w, h, listOf(region), BubbleMaskPage(w, h, mask)).results.single()
+        assertEquals(BoundaryReason.ACCEPTED, result.reason)
+        assertTrue(result.metrics.minMemberCoverage in 0.25f..0.45f)
+    }
+
+    @Test
+    fun compactRoi_keepsMultiBubblePageWellBelowLegacyBudget() {
+        val w = 960
+        val h = 1364
+        val mask = ByteArray(w * h)
+        val regions = mutableListOf<TranslatedBubble>()
+        val allBoxes = mutableListOf<FloatArray>()
+        // 放置 20 个真实大小的小气泡（每个约 80×120）
+        for (row in 0 until 5) {
+            for (col in 0 until 4) {
+                val bx = 40 + col * 220
+                val by = 40 + row * 250
+                for (y in by until by + 120) {
+                    for (x in bx until bx + 80) {
+                        mask[y * w + x] = 1
+                    }
+                }
+                allBoxes += floatArrayOf(
+                    (bx + 15).toFloat(), (by + 20).toFloat(),
+                    (bx + 65).toFloat(), (by + 20).toFloat(),
+                    (bx + 65).toFloat(), (by + 100).toFloat(),
+                    (bx + 15).toFloat(), (by + 100).toFloat()
+                )
+            }
+        }
+        val sourceGeo = OcrSourceGeometry.fromBoxes(w, h, allBoxes)
+        for (i in allBoxes.indices) {
+            val b = allBoxes[i]
+            regions += TranslatedBubble(
+                rect = Rect(b[0].toInt(), b[1].toInt(), b[2].toInt(), b[5].toInt()),
+                originalText = "t$i",
+                translatedText = "译$i",
+                backgroundColor = Color.WHITE,
+                fontSize = 35f,
+                originalGeometry = sourceGeo.group(i, listOf(i))
+            )
+        }
+        val page = BubblePopBoundaryAdapter.build(w, h, regions, BubbleMaskPage(w, h, mask))
+        assertEquals(20, page.results.count { it.reason == BoundaryReason.ACCEPTED })
+        assertTrue(
+            "紧致 ROI 像素总量应远低于旧版 6M 盲扩（实际=${page.analyzedPixels}）",
+            page.analyzedPixels < 1_500_000L
+        )
+    }
 }

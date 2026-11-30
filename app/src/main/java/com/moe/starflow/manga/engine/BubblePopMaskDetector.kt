@@ -301,8 +301,9 @@ object BubblePopMaskDetector {
         check()
 
         val postStartNs = System.nanoTime()
-        val maskBytes = resizeProbabilityToMask(probCrop, rw, rh, origW, origH, check, maskThreshold)
+        val probBytes = resizeProbabilityToQuantized(probCrop, rw, rh, origW, origH, check)
         val boundaryBytes = resizeProbabilityToMask(boundaryProbCrop, rw, rh, origW, origH, check, BOUNDARY_THRESHOLD)
+        val maskBytes = buildHysteresisMask(probBytes, boundaryBytes, origW, origH, maskThreshold, check)
         val postMs = (System.nanoTime() - postStartNs) / 1_000_000L
         val totalMs = (System.nanoTime() - totalStartNs) / 1_000_000L
         LogCollector.d(
@@ -314,13 +315,114 @@ object BubblePopMaskDetector {
             height = origH,
             mask = maskBytes,
             version = "${BubbleMaskPage.DEFAULT_VERSION}:$stamp",
-            boundary = boundaryBytes
+            boundary = boundaryBytes,
+            probability = probBytes,
+            maskThreshold = maskThreshold
         )
     }
 
     private fun halfLogitToProb(logitHalf: Short): Float {
         val logit = Half.toFloat(logitHalf)
         return if (logit.isNaN()) 0f else 1.0f / (1.0f + exp(-logit))
+    }
+
+    /**
+     * 将 letterbox 有效区域 (rw × rh) 的概率图双线性插值回源图尺寸 (origW × origH)，量化为 0..255 无符号字节。
+     */
+    internal fun resizeProbabilityToQuantized(
+        prob: FloatArray,
+        rw: Int,
+        rh: Int,
+        origW: Int,
+        origH: Int,
+        check: () -> Unit = {}
+    ): ByteArray {
+        val out = ByteArray(origW * origH)
+        if (rw <= 0 || rh <= 0) return out
+        val scaleX = rw.toFloat() / origW
+        val scaleY = rh.toFloat() / origH
+
+        val x0s = IntArray(origW)
+        val x1s = IntArray(origW)
+        val wxs = FloatArray(origW)
+        for (x in 0 until origW) {
+            val fx = ((x + 0.5f) * scaleX - 0.5f).coerceIn(0f, (rw - 1).toFloat())
+            val ix = floor(fx).toInt().coerceIn(0, rw - 1)
+            x0s[x] = ix
+            x1s[x] = min(rw - 1, ix + 1)
+            wxs[x] = fx - ix
+        }
+
+        for (y in 0 until origH) {
+            if (y % 64 == 0) check()
+            val fy = ((y + 0.5f) * scaleY - 0.5f).coerceIn(0f, (rh - 1).toFloat())
+            val y0 = floor(fy).toInt().coerceIn(0, rh - 1)
+            val y1 = min(rh - 1, y0 + 1)
+            val wy = fy - y0
+            val row0 = y0 * rw
+            val row1 = y1 * rw
+            val dstRow = y * origW
+            for (x in 0 until origW) {
+                val x0 = x0s[x]
+                val x1 = x1s[x]
+                val wx = wxs[x]
+                val top = prob[row0 + x0] * (1f - wx) + prob[row0 + x1] * wx
+                val bottom = prob[row1 + x0] * (1f - wx) + prob[row1 + x1] * wx
+                val p = (top * (1f - wy) + bottom * wy).coerceIn(0f, 1f)
+                out[dstRow + x] = (p * 255f).roundToInt().coerceIn(0, 255).toByte()
+            }
+        }
+        return out
+    }
+
+    /**
+     * 双阈值迟滞二值化：以 `highThreshold` 为高置信种子，向 `>= max(0.15, 0.45 * highThreshold)` 且未触及模型边界的连通像素生长，
+     * 修补粗黑字造成的局部概率凹陷与边缘缺口，同时在气泡边界线处精准止步。
+     */
+    internal fun buildHysteresisMask(
+        probBytes: ByteArray,
+        boundaryBytes: ByteArray?,
+        width: Int,
+        height: Int,
+        highThreshold: Float = MASK_THRESHOLD,
+        check: () -> Unit = {}
+    ): ByteArray {
+        val total = width * height
+        val mask = ByteArray(total)
+        if (total <= 0 || probBytes.size < total) return mask
+        val highByte = (highThreshold.coerceIn(0.01f, 1f) * 255f).roundToInt().coerceIn(1, 255)
+        val lowThreshold = (highThreshold * 0.45f).coerceIn(0.15f, highThreshold)
+        val lowByte = (lowThreshold * 255f).roundToInt().coerceIn(1, highByte)
+        val queue = IntArray(total)
+        var head = 0
+        var tail = 0
+        for (i in 0 until total) {
+            if (i % 8192 == 0) check()
+            if ((probBytes[i].toInt() and 0xFF) >= highByte) {
+                mask[i] = 1
+                queue[tail++] = i
+            }
+        }
+        if (tail == 0 || lowByte >= highByte) return mask
+        fun tryPush(idx: Int) {
+            if (mask[idx].toInt() != 0) return
+            if (boundaryBytes != null && boundaryBytes[idx].toInt() != 0) return
+            if ((probBytes[idx].toInt() and 0xFF) >= lowByte) {
+                mask[idx] = 1
+                queue[tail++] = idx
+            }
+        }
+        while (head < tail) {
+            if (head % 8192 == 0) check()
+            val i = queue[head++]
+            val x = i % width
+            val y = i / width
+            if (x > 0) tryPush(i - 1)
+            if (x + 1 < width) tryPush(i + 1)
+            if (y > 0) tryPush(i - width)
+            if (y + 1 < height) tryPush(i + width)
+        }
+        return mask
     }
 
     /**

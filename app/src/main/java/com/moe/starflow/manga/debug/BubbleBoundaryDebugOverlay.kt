@@ -378,7 +378,8 @@ internal object BubbleBoundaryDebugOverlay {
 
     fun details(page: BoundaryPage, methodLabel: String = METHOD_ALGO): List<String> = listOf(summary(page, methodLabel)) + page.results.map {
         "#${it.group.id+1} members=${it.group.memberIndices} ${it.confidence}/${it.reason} ${ms(it.elapsedNanos)}ms " +
-            "coverage=${fmt(it.metrics.textCoverage)} edge=${fmt(it.metrics.edgeSupport)} spread=${fmt(it.metrics.colorSpread)} compact=${fmt(it.metrics.compactness)} candidates=${it.candidates.size}"
+            "coverage=${fmt(it.metrics.textCoverage)} minMem=${fmt(it.metrics.minMemberCoverage)} soft=${if (it.metrics.softRecalled) 1 else 0} " +
+            "edge=${fmt(it.metrics.edgeSupport)} spread=${fmt(it.metrics.colorSpread)} compact=${fmt(it.metrics.compactness)} candidates=${it.candidates.size}"
     }
     private fun fmt(v: Float) = String.format(Locale.ROOT, "%.2f", v)
     private fun ms(n: Long) = String.format(Locale.ROOT, "%.1f", n / 1_000_000.0)

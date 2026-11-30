@@ -18,7 +18,14 @@ import com.moe.starflow.manga.types.VerticalFlow
 import com.moe.starflow.utils.CustomPreference
 
 /** Owns one original page and immutable analysis. No translation, history, or reader cache writes. */
-internal class MangaPageDebugFrame(val source: Bitmap, val boundary: BoundaryPage?, val info: List<String> = emptyList(), val erasePlan: ErasePagePlan? = null, val legacy: (() -> Bitmap)?)
+internal class MangaPageDebugFrame(
+    val source: Bitmap,
+    val boundary: BoundaryPage?,
+    val info: List<String> = emptyList(),
+    val erasePlan: ErasePagePlan? = null,
+    val boundaryMethodLabel: String = BubbleBoundaryDebugOverlay.METHOD_ALGO,
+    val legacy: (() -> Bitmap)?
+)
 
 internal object MangaPageDebugRunner {
     fun enabled(prefs: SharedPreferences, engine: DetEngine): Boolean = prefs.getBoolean(key(engine),false)
@@ -155,6 +162,13 @@ internal object MangaPageDebugRunner {
             if(v6) "ppocrv6_det_unclip_ratio" else "ppocr_det_unclip_ratio",
             if(v6) "ppocrv6_text_score" else "ppocr_text_score_thresh",.5f)+
             (page?.let { BubbleBoundaryDebugOverlay.details(it, boundaryAnalysis.methodLabel) } ?: emptyList())
-        return MangaPageDebugFrame(source,page,info + (plan?.entries?.map { "erase-plan #${it.regionIndex+1} ${it.reason} mask=${it.textMask?.count { pixel -> pixel.toInt()!=0 } ?: 0}" } ?: emptyList()),plan,render)
+        return MangaPageDebugFrame(
+            source = source,
+            boundary = page,
+            info = info + (plan?.entries?.map { "erase-plan #${it.regionIndex+1} ${it.reason} mask=${it.textMask?.count { pixel -> pixel.toInt()!=0 } ?: 0}" } ?: emptyList()),
+            erasePlan = plan,
+            legacy = render,
+            boundaryMethodLabel = boundaryAnalysis?.methodLabel ?: BubbleBoundaryDebugOverlay.METHOD_ALGO
+        )
     }
 }
