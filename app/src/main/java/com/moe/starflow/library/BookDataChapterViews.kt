@@ -120,6 +120,13 @@ internal object ChapterMetadataEditor {
         etTags.setText(current.tags.joinToString(", "))
         etSummary.setText(current.summary.orEmpty())
 
+        val hadSourceFields = initial?.let {
+            !it.title.isNullOrBlank() || !it.episode.isNullOrBlank() || !it.series.isNullOrBlank() ||
+                !it.writer.isNullOrBlank() || !it.translator.isNullOrBlank() || !it.format.isNullOrBlank() ||
+                !it.languageIso.isNullOrBlank() || !it.publishedAt.isNullOrBlank() ||
+                !it.summary.isNullOrBlank() || it.tags.isNotEmpty()
+        } == true
+
         val builder = AlertDialog.Builder(activity)
             .setTitle("${activity.getString(R.string.book_chapter_edit_title)} · ${mangaChapterLabel(activity, chapter)}")
             .setView(view)
@@ -143,14 +150,18 @@ internal object ChapterMetadataEditor {
                         withContext(Dispatchers.IO) {
                             ChapterMetadataStore.editChapterMetadata(activity, ref, chapterKey, metadata)
                         }
-                        dialog.dismiss()
-                        AppNotice.show(activity, activity.getString(messageRes))
-                        onSaved()
+                        if (!activity.isFinishing && !activity.isDestroyed && dialog.isShowing) {
+                            dialog.dismiss()
+                            AppNotice.show(activity, activity.getString(messageRes))
+                            onSaved()
+                        }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        setButtonsEnabled(true)
-                        AppNotice.show(activity, e.message ?: activity.getString(R.string.book_data_load_failed), AppNotice.Style.ERROR)
+                        if (!activity.isFinishing && !activity.isDestroyed) {
+                            setButtonsEnabled(true)
+                            AppNotice.show(activity, e.message ?: activity.getString(R.string.book_data_load_failed), AppNotice.Style.ERROR)
+                        }
                     }
                 }
             }
@@ -175,12 +186,22 @@ internal object ChapterMetadataEditor {
                     tags = parsedTags,
                     summary = etSummary.text.toString().trim().takeIf { it.isNotEmpty() },
                 )
+                val updatedHasFields = !updated.title.isNullOrBlank() || !updated.episode.isNullOrBlank() ||
+                    !updated.series.isNullOrBlank() || !updated.writer.isNullOrBlank() ||
+                    !updated.translator.isNullOrBlank() || !updated.format.isNullOrBlank() ||
+                    !updated.languageIso.isNullOrBlank() || !updated.publishedAt.isNullOrBlank() ||
+                    !updated.summary.isNullOrBlank() || updated.tags.isNotEmpty()
+                if (!updatedHasFields && !hasOverride && !hadSourceFields) {
+                    dialog.dismiss()
+                    return@setOnClickListener
+                }
                 save(updated, R.string.book_chapter_edit_saved)
             }
             dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
                 save(null, R.string.book_chapter_edit_restored)
             }
         }
+        if (activity.isFinishing || activity.isDestroyed) return
         dialog.show()
         dialog.window?.setBackgroundDrawableResource(R.drawable.dialog_background)
     }

@@ -188,6 +188,7 @@ object MangaChapterManager {
             } finally {
                 BookRecordLocks.endExclusive(ref)
             }
+            runCatching { initialSession.flushPending() }
         }
     }
 
@@ -247,6 +248,7 @@ object MangaChapterManager {
             } finally {
                 BookRecordLocks.endExclusive(ref)
             }
+            runCatching { initialSession.flushPending() }
         }
     }
 
@@ -279,19 +281,33 @@ object MangaChapterManager {
             .put("changedPages", updatedIndex.pages.count { !it.missing && it.path in updatedIndex.problems })
             .put("missingRecordKeys", filterKeys(body.optString("missingRecordKeys", "[]")))
             .put("ignoredMissingRecordKeys", filterKeys(body.optString("ignoredMissingRecordKeys", "[]")))
-        if (removedChapterKey != null) {
-            ChapterMetadataStore.removeChapterKeyInBody(body, removedChapterKey)
-        }
+        val metadataRevision = removedChapterKey?.let { ChapterMetadataStore.removeChapterKeyInBody(body, it) }
         val oldReadPage = body.optInt("lastReadPage", 0)
         if (oldReadPage in removedSet) {
             body.put("lastReadPage", 0).put("lastReadAt", 0L)
+            if (body.has("lastReadChapter")) body.put("lastReadChapter", 0)
         } else {
             val mapped = mapping.getOrNull(oldReadPage) ?: -1
-            if (mapped >= 0) body.put("lastReadPage", mapped)
-            else body.put("lastReadPage", 0).put("lastReadAt", 0L)
+            if (mapped >= 0) {
+                body.put("lastReadPage", mapped)
+                if (body.has("lastReadChapter")) {
+                    val mappedChapter = updatedIndex.chapters.indexOfFirst { it.containsPage(mapped) }.coerceAtLeast(0)
+                    body.put("lastReadChapter", mappedChapter)
+                }
+            } else {
+                body.put("lastReadPage", 0).put("lastReadAt", 0L)
+                if (body.has("lastReadChapter")) body.put("lastReadChapter", 0)
+            }
         }
         session.updateMangaLayout(book, body, mapping)
-        runCatching { session.flushPending() }
+        if (metadataRevision != null) {
+            runCatching {
+                session.database.runInTransaction {
+                    MangaDescriptions.enqueue(session, book.uuid, metadataRevision, scope = "chapter")
+                }
+            }
+        }
+        SrStore.bindPages(book.id, "${session.locationId}:manga:${book.uuid}", updatedIndex.pages.map { it.key })
         LibrarySessions.changes.value += 1
     }
 

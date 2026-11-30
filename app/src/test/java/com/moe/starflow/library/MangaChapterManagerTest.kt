@@ -137,6 +137,9 @@ class MangaChapterManagerTest {
         File(eraseDir, "2.erase").writeText("snap-2")
 
         ImportedMangaStore.patch(app, book) { it.copy(lastReadPage = 2, lastReadAt = 999L) }
+        val ch1Key = ChapterMetadataStore.chapterKey(oldIndex.chapters[0], oldIndex)
+        ChapterMetadataStore.editChapterMetadata(app, ref, ch1Key, ComicMetadata(title = "ToDelete"))
+        session.flush()
 
         val inspection = MangaChapterManager.inspectChapter(app, ref, oldIndex.chapters[0])
         assertEquals(ChapterDeleteMode.DELETE_DIRECTORY_CHAPTER, inspection.mode)
@@ -153,6 +156,10 @@ class MangaChapterManagerTest {
         assertEquals(2, book.pageCount)
         assertEquals(listOf("ch2"), book.chapters.map { it.title })
         assertEquals(0, book.lastReadPage) // 原来在 page 2 (ch2 第1页)，重排后回到 page 0
+        val bodyAfter = JSONObject(session.database.catalog().byUuid(book.bookUuid)!!.body)
+        assertFalse(ChapterMetadataStore.hasOverride(bodyAfter, ch1Key))
+        val sidecarAfter = JSONObject(File(book.localRoot, "starflow.json").readText())
+        assertFalse(sidecarAfter.optJSONObject("chapterOverrides")?.has(ch1Key) == true)
 
         val remainingTrans = session.importedPageTranslationDao().forManga(book.id, book.translationKey)
         assertEquals(1, remainingTrans.size)
@@ -162,6 +169,7 @@ class MangaChapterManagerTest {
         val remainingSr = session.importedPageSrDao().forManga(book.id, book.translationKey)
         assertEquals(1, remainingSr.size)
         assertEquals(0, remainingSr.single().pageIndex)
+        assertTrue(SrStore.exists(app, book.id, 0, book.translationKey))
         assertFalse(SrStore.existsForSource(app, book.id, book.translationKey, oldIndex.pages[0].key))
         assertTrue(SrStore.existsForSource(app, book.id, book.translationKey, oldIndex.pages[2].key))
 

@@ -157,7 +157,7 @@ data class MangaSourceIndex(val pages: List<MangaPageRef>, val problems: List<St
                 }
                 return MangaSourceIndex(ordered, problems, standalone = true)
             }
-            val ordered = pages.groupBy { it.chapter }.toSortedMap(natural).values.flatMap { chapterPages ->
+            val ordered = pages.groupBy { it.chapter }.toSortedMap(chapterComparator(natural)).values.flatMap { chapterPages ->
                 // Containers keep their authoritative page order (PDF numbers are not filename strings).
                 chapterPages.groupBy { it.path }.toSortedMap(natural).values.flatMap { sourcePages ->
                     if (sourcePages.first().kind in setOf("ZIP", "RAR", "SEVEN_ZIP") &&
@@ -168,6 +168,23 @@ data class MangaSourceIndex(val pages: List<MangaPageRef>, val problems: List<St
                 }
             }
             return MangaSourceIndex(ordered, problems)
+        }
+
+        private fun chapterComparator(natural: Comparator<String>): Comparator<String> = Comparator { a, b ->
+            if (a == b) return@Comparator 0
+            val aNested = NestedArchiveSupport.hasNested(a)
+            val bNested = NestedArchiveSupport.hasNested(b)
+            val aPrefix = if (aNested) a.substringBefore(NestedArchiveSupport.SEPARATOR) else a
+            val bPrefix = if (bNested) b.substringBefore(NestedArchiveSupport.SEPARATOR) else b
+            val prefixCmp = natural.compare(aPrefix, bPrefix)
+            if (prefixCmp != 0) return@Comparator prefixCmp
+            if (!aNested || !bNested) return@Comparator aNested.compareTo(bNested)
+            val aRest = a.substringAfter(NestedArchiveSupport.SEPARATOR)
+            val bRest = b.substringAfter(NestedArchiveSupport.SEPARATOR)
+            val aRoot = aRest == "__root_images__"
+            val bRoot = bRest == "__root_images__"
+            if (aRoot != bRoot) return@Comparator if (aRoot) -1 else 1
+            natural.compare(aRest.removePrefix("dir:"), bRest.removePrefix("dir:"))
         }
     }
 }

@@ -130,4 +130,30 @@ class NestedArchiveMangaTest {
             reader.close()
         }
     }
+
+    @Test
+    fun directoryBookWithMixedNestedArchiveOrdersRootThenFolderThenSubArchive() = runBlocking {
+        val dir = File(root, "manga_import/DirBook").apply { mkdirs() }
+        LibraryScanFixtures.zip(
+            File(dir, "Vol1.zip"),
+            "00_cover.png" to LibraryScanFixtures.png(),
+            "01_folder/p1.png" to LibraryScanFixtures.png(),
+            "02_sub.cbz" to zipBytes("p1.png" to LibraryScanFixtures.png()),
+        )
+        LibraryScanner.scan(app, "manga")
+        val book = ImportedMangaStore.load(app).single()
+        assertFalse(book.isArchive)
+        assertEquals(3, book.pageCount)
+        assertEquals(listOf("Vol1", "Vol1 · 01_folder", "Vol1 · 02_sub"), book.chapters.map { it.title })
+
+        val reader = ReaderPageSource(isArchive = false, localRoot = book.localRoot)
+        try {
+            assertEquals(3, reader.size)
+            for (i in 0 until reader.size) {
+                assertNotNull("page $i", reader.loadFull(i))
+            }
+        } finally {
+            reader.close()
+        }
+    }
 }

@@ -727,18 +727,55 @@ class BookDataActivity : BaseActivity() {
         }
 
         binding.btnChapterEdit.setOnClickListener {
-            val sourceMeta = chapterMetaCache[cacheKey]?.getOrNull()
-            val initial = overrideMeta ?: sourceMeta
-            ChapterMetadataEditor.show(
-                activity = this,
-                scope = lifecycleScope,
-                ref = ref,
-                chapter = chapter,
-                chapterKey = chapterKey,
-                initial = initial,
-                hasOverride = hasOverride,
-                onSaved = { refresh(resetRecords = false, forceMetadata = false) },
-            )
+            chapterActionJob?.cancel()
+            val cachedMeta = chapterMetaCache[cacheKey]
+            if (hasOverride || allMissing || cachedMeta != null) {
+                val initial = overrideMeta ?: cachedMeta?.getOrNull()
+                ChapterMetadataEditor.show(
+                    activity = this,
+                    scope = lifecycleScope,
+                    ref = ref,
+                    chapter = chapter,
+                    chapterKey = chapterKey,
+                    initial = initial,
+                    hasOverride = hasOverride,
+                    onSaved = { refresh(resetRecords = false, forceMetadata = false) },
+                )
+            } else {
+                chapterActionJob = lifecycleScope.launch {
+                    var lease: java.io.Closeable? = null
+                    try {
+                        lease = LibrarySessions.inspectionLease()
+                        val result = withContext(Dispatchers.IO) {
+                            val (session, record) = BookData.resolve(this@BookDataActivity, ref)
+                            val source = session.local(record.source)
+                            LibrarySources.acquire(source).use {
+                                runCatching { BookMetadataReader.chapterMetadata(source, chapter, index) }
+                            }
+                        }
+                        ensureActive()
+                        chapterMetaCache[cacheKey] = result
+                        if (selectedChapterKey == chapterKey) displayMeta(result)
+                        if (isFinishing || isDestroyed) return@launch
+                        ChapterMetadataEditor.show(
+                            activity = this@BookDataActivity,
+                            scope = lifecycleScope,
+                            ref = ref,
+                            chapter = chapter,
+                            chapterKey = chapterKey,
+                            initial = result.getOrNull(),
+                            hasOverride = false,
+                            onSaved = { refresh(resetRecords = false, forceMetadata = false) },
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        report(e)
+                    } finally {
+                        lease?.close()
+                    }
+                }
+            }
         }
 
         binding.btnChapterDelete.setOnClickListener {
@@ -746,6 +783,7 @@ class BookDataActivity : BaseActivity() {
             chapterActionJob = lifecycleScope.launch {
                 try {
                     val inspection = MangaChapterManager.inspectChapter(this@BookDataActivity, ref, chapter)
+                    if (isFinishing || isDestroyed) return@launch
                     ChapterDeletionDialogs.confirmDeleteChapter(
                         activity = this@BookDataActivity,
                         scope = lifecycleScope,
@@ -753,7 +791,10 @@ class BookDataActivity : BaseActivity() {
                         inspection = inspection,
                     ) { deletedBook ->
                         if (deletedBook) finish()
-                        else refresh(resetRecords = true, forceMetadata = true)
+                        else {
+                            initialPage = -1
+                            refresh(resetRecords = true, forceMetadata = true)
+                        }
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -768,12 +809,14 @@ class BookDataActivity : BaseActivity() {
             chapterActionJob = lifecycleScope.launch {
                 try {
                     val inspection = MangaChapterManager.inspectChapter(this@BookDataActivity, ref, chapter)
+                    if (isFinishing || isDestroyed) return@launch
                     ChapterDeletionDialogs.confirmCleanMissingPages(
                         activity = this@BookDataActivity,
                         scope = lifecycleScope,
                         ref = ref,
                         inspection = inspection,
                     ) {
+                        initialPage = -1
                         refresh(resetRecords = true, forceMetadata = true)
                     }
                 } catch (e: CancellationException) {

@@ -265,33 +265,60 @@ class ReaderPageSource(
         return try {
             val handle = synchronized(this) {
                 if (closed) return null
-                nestedChildren.getOrPut(containerEntry) {
+                nestedChildren[containerEntry]?.also { child ->
+                    child.readers++; lease = child
+                }
+            } ?: run {
+                var staged: File? = null
+                var created: ReaderPageSource? = null
+                var registered: NestedChild? = null
+                try {
                     tempNestedRoot.mkdirs()
                     val ext = containerEntry.substringAfterLast('.', "bin").lowercase()
-                    val staged = File(tempNestedRoot, "${java.util.UUID.randomUUID()}.$ext")
+                    val tempFile = File(tempNestedRoot, "${java.util.UUID.randomUUID()}.$ext")
+                    staged = tempFile
                     val kind = ArchiveTypes.detect(inputFile)
-                    check(com.moe.starflow.mangaimport.data.NestedArchiveSupport.extractEntryToFile(inputFile, kind, containerEntry, staged)) {
+                    check(com.moe.starflow.mangaimport.data.NestedArchiveSupport.extractEntryToFile(inputFile, kind, containerEntry, tempFile)) {
                         "Missing nested archive entry: $containerEntry"
                     }
-                    val innerKind = ArchiveTypes.detect(staged)
+                    val innerKind = ArchiveTypes.detect(tempFile)
                     val childSource = ReaderPageSource(
                         isArchive = innerKind != ArchiveKind.PDF,
-                        localRoot = staged.path,
+                        localRoot = tempFile.path,
                         isPdf = innerKind == ArchiveKind.PDF,
                     )
-                    NestedChild(childSource, staged)
-                }.also { child ->
-                    child.readers++; lease = child
-                    while (nestedChildren.size > 2) {
-                        val oldest = nestedChildren.entries.first(); nestedChildren.remove(oldest.key)
-                        oldest.value.retired = true
-                        if (oldest.value.readers == 0) {
-                            oldest.value.source.close()
-                            oldest.value.tempFile.delete()
+                    created = childSource
+                    synchronized(this) {
+                        if (closed) return@synchronized null
+                        val existing = nestedChildren[containerEntry]
+                        val chosen = if (existing != null) {
+                            existing
+                        } else {
+                            NestedChild(childSource, tempFile).also { nestedChildren[containerEntry] = it }
+                        }
+                        chosen.readers++
+                        lease = chosen
+                        registered = chosen
+                        while (nestedChildren.size > 2) {
+                            val oldest = nestedChildren.entries.first()
+                            nestedChildren.remove(oldest.key)
+                            oldest.value.retired = true
+                            if (oldest.value.readers == 0) {
+                                oldest.value.source.close()
+                                oldest.value.tempFile.delete()
+                            }
+                        }
+                        chosen
+                    }
+                } finally {
+                    if (registered == null || registered!!.source !== created) {
+                        runCatching { created?.close() }
+                        if (registered == null || registered!!.tempFile != staged) {
+                            staged?.delete()
                         }
                     }
                 }
-            }
+            } ?: return null
             val child = handle.source
             val page = child.orderedPageKeys().indexOf(innerEntry)
             check(page in 0 until child.size) { "Missing nested source page: $entryKey" }

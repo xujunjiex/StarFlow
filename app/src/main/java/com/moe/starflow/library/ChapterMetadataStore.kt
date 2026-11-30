@@ -104,15 +104,17 @@ object ChapterMetadataStore {
         session.scheduleFlush()
     }
 
-    fun removeChapterKeyInBody(body: JSONObject, chapterKey: String) {
+    fun removeChapterKeyInBody(body: JSONObject, chapterKey: String): String? {
         val raw = body.optString("chapterMetadataOverrides")
-        if (raw.isBlank()) return
-        val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return
-        if (!obj.has(chapterKey)) return
+        if (raw.isBlank()) return null
+        val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+        if (!obj.has(chapterKey)) return null
         obj.remove(chapterKey)
         if (obj.length() == 0) body.remove("chapterMetadataOverrides")
         else body.put("chapterMetadataOverrides", obj.toString())
-        body.put("chapterMetadataRevision", UUID.randomUUID().toString())
+        val revision = UUID.randomUUID().toString()
+        body.put("chapterMetadataRevision", revision)
+        return revision
     }
 
     internal fun toJson(meta: ComicMetadata): JSONObject = JSONObject().apply {

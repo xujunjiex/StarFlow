@@ -56,7 +56,13 @@ internal class BookDataChapterRecordsAdapter(
         groups = list
         activeType = category
         bookMissing = isBookMissing
-        if (!initializedDefault && defaultExpandKey != null) {
+        val validKeys = list.mapTo(HashSet()) { it.chapterKey }
+        val hadExpanded = expandedKeys.isNotEmpty()
+        expandedKeys.retainAll(validKeys)
+        limits.keys.retainAll(validKeys)
+        if ((!initializedDefault || (hadExpanded && expandedKeys.isEmpty())) &&
+            defaultExpandKey != null && defaultExpandKey in validKeys
+        ) {
             expandedKeys.add(defaultExpandKey)
             initializedDefault = true
         }
