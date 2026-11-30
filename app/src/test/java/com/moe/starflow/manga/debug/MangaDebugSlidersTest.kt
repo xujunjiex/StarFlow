@@ -17,6 +17,8 @@ import com.moe.starflow.utils.CustomPreference
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -85,8 +87,13 @@ class MangaDebugSlidersTest {
      */
     private fun labels(root: View) = flatten(root)
         .filterIsInstance<TextView>()
+        .filter { it.tag != MangaDebugSliders.TAG_HELP_BUTTON }
         .map { it.text.toString() }
         .filter { it.isNotEmpty() }
+
+    private fun helpButtons(root: View) = flatten(root)
+        .filterIsInstance<TextView>()
+        .filter { it.tag == MangaDebugSliders.TAG_HELP_BUTTON }
 
     private fun resetButton(root: View): TextView =
         flatten(root).filterIsInstance<TextView>()
@@ -141,45 +148,41 @@ class MangaDebugSlidersTest {
 
     @Test
     fun v5InitialProgressMatchesDefaultMapping() {
-        // 刻度 = lo + k*step，每个默认值都必须精确落在格点上（见 LinearScale 注释）
-        // box(0.01+58*0.005=0.3) · unclip(1+30*0.02=1.6) · text(0.1+50*0.008=0.5)
-        // limit_side(64+142*8=1200) · gap(0.5+20*0.05=1.5) · ratio(0.3+60*0.005=0.6)
-        // threshold(0.10+8*0.05=0.50) · expand(-10+10*1=0) · feather(0+2*1=2)
-        assertEquals(listOf(58, 30, 50, 142, 20, 60, 8, 10, 2), progresses(v5Panel()))
+        // 擦除(置顶): threshold=0.50(8) · expand=0(10) · feather=2(2)
+        // 核心检测/合并: box(0.30=58) · unclip(1.6=30) · text(0.50=50) · gap(1.5=20)
+        // 高级工程(折叠): limit_side(1200=142) · ratio(0.6=60)
+        assertEquals(listOf(8, 10, 2, 58, 30, 50, 20, 142, 60), progresses(v5Panel()))
     }
 
     @Test
     fun v6InitialProgressMatchesDefaultMapping() {
-        // thresh(0.1+50*0.004=0.3) · box(0+50*0.01=0.5) · unclip=1.6 · text=0.5
-        // batch(1+5*1=6) · limit_side(64+142*8=1200) · min_height(10+20*1=30)
-        // max_candidates(50+450*1=500) · gap=1.5 · ratio=0.6
-        // threshold=0.50(8) · expand=0(10) · feather=2(2)
-        assertEquals(listOf(50, 50, 30, 50, 5, 142, 20, 450, 20, 60, 8, 10, 2), progresses(v6Panel()))
+        // 擦除(置顶): threshold=0.50(8) · expand=0(10) · feather=2(2)
+        // 核心检测/合并: box(0.50=50) · unclip(1.6=30) · text(0.50=50) · gap(1.5=20)
+        // 高级工程(折叠): thresh(0.30=50) · batch(6=5) · limit_side(1200=142) · min_height(30=20) · max_candidates(500=450) · ratio(0.6=60)
+        assertEquals(listOf(8, 10, 2, 50, 30, 50, 20, 50, 5, 142, 20, 450, 60), progresses(v6Panel()))
     }
 
     // ── 2b. 标签序列（锁住布局形态与刻度换算）──
-    //
-    // v5 的 merge_gap 是竖排（"merge_gap\n1.5"），v6 的是横排内联（初始只有 "merge_gap"）——
-    // 两者 SeekBar 数量相同，只有标签序列能分辨。
-    // 标签显示的是**滑块位置代表的取值**（不再显示 pref 原始值），所以它同时也是刻度往返的断言。
 
     @Test
     fun v5LabelSequence() {
         assertEquals(
             listOf(
-                "检测置信度\n0.30",
-                "扩展比例\n1.6",
-                "识别置信度\n0.50",
-                "limit_side_len\n1200",
-                "limit_type", "min", "max",
-                "merge_gap\n1.5",
-                "large_box",
-                "ratio 60%",
                 "── 气泡掩膜（上游 · 重新分析生效）──",
                 "掩膜阈值\n0.50",
                 "── 擦除边缘（下游 · 擦除预览实时生效）──",
                 "边缘扩展\n0px",
                 "边缘羽化\n2px",
+                "── 检测与合并（重新分析生效）──",
+                "检测置信度\n0.30",
+                "扩展比例\n1.6",
+                "识别置信度\n0.50",
+                "merge_gap\n1.5",
+                "▸ 高级工程参数（展开）",
+                "limit_side_len\n1200",
+                "limit_type", "min", "max",
+                "large_box",
+                "ratio 60%",
                 "恢复默认"
             ),
             labels(v5Panel())
@@ -190,24 +193,26 @@ class MangaDebugSlidersTest {
     fun v6LabelSequence() {
         assertEquals(
             listOf(
-                "── Det ──",
-                "thresh\n0.30", "box_thresh\n0.50", "unclip_ratio\n1.6",
-                "── Rec ──",
-                "text_score\n0.50", "rec_batch_num\n6",
-                "limit_side_len\n1200",
-                "limit_type", "min", "max",
-                "min_height\n30", "max_candidates\n500",
-                "use_dilation",
-                "── App ──",
-                // v6 的 merge_gap 是横排内联：初始不显示值，拖动后才变成 "merge_gap 1.5"
-                "merge_gap",
-                "large_box",
-                "ratio 60%",
                 "── 气泡掩膜（上游 · 重新分析生效）──",
                 "掩膜阈值\n0.50",
                 "── 擦除边缘（下游 · 擦除预览实时生效）──",
                 "边缘扩展\n0px",
                 "边缘羽化\n2px",
+                "── 检测与合并（重新分析生效）──",
+                "检测置信度\n0.50",
+                "扩展比例\n1.6",
+                "识别置信度\n0.50",
+                "merge_gap 1.5",
+                "▸ 高级工程参数（展开）",
+                "thresh\n0.30",
+                "rec_batch_num\n6",
+                "limit_side_len\n1200",
+                "limit_type", "min", "max",
+                "min_height\n30",
+                "max_candidates\n500",
+                "use_dilation",
+                "large_box",
+                "ratio 60%",
                 "恢复默认"
             ),
             labels(v6Panel())
@@ -268,7 +273,7 @@ class MangaDebugSlidersTest {
     @Test
     fun v5TouchDragWritesGridValue() {
         val panel = v5Panel()
-        val sb = seekBars(panel)[0]                       // 检测置信度 → ppocr_det_box_thresh
+        val sb = seekBars(panel)[3]                       // 检测置信度 → ppocr_det_box_thresh
         val scale = MangaDebugSliders.SCALE_REGISTRY
             .first { it.name == "ppocr_det_box_thresh" }.scale
 
@@ -367,10 +372,7 @@ class MangaDebugSlidersTest {
         tap(resetButton(dirty))
 
         assertEquals("恢复默认后滑块位置应回到干净状态", clean, progresses(dirty))
-        // 只有一处标签与「干净状态」不同：v6 的 merge_gap 是横排内联，初始不显示值，
-        // 而「恢复默认」会把它写成带值的 "merge_gap 1.5"（原实现如此）。
-        cleanLabels[15] = "merge_gap 1.5"
-        assertEquals("恢复默认后标签（含 merge_gap 这一处固有差异）", cleanLabels, labels(dirty))
+        assertEquals("恢复默认后标签应回到干净状态", cleanLabels, labels(dirty))
         assertEquals(
             PPOcrDefault.V6_DET_THRESH,
             prefs().getFloat("ppocrv6_det_thresh", -1f), 1e-6f
@@ -493,8 +495,8 @@ class MangaDebugSlidersTest {
         var callbacks = 0
         val panel = host(MangaDebugSliders.createPPOcrV6ParamSlidersView(prefs(), ctx) { callbacks++ })
         val bars = seekBars(panel)
-        val expandBar = bars[11]
-        val featherBar = bars[12]
+        val expandBar = bars[1]
+        val featherBar = bars[2]
 
         dragTo(expandBar, 0.90f)
         assertTrue("拖动边缘扩展应触发实时刷新", callbacks >= 1)
@@ -512,6 +514,7 @@ class MangaDebugSlidersTest {
         val panel = host(MangaDebugSliders.createEraseParamSlidersView(prefs(), ctx) { callbacks++ })
         val bars = seekBars(panel)
         assertEquals("独立擦除面板应包含 3 个滑块（掩膜阈值/边缘扩展/边缘羽化）", 3, bars.size)
+        assertEquals("独立擦除面板每个参数都应有独立「?」按钮", 3, helpButtons(panel).size)
 
         dragTo(bars[1], 0.90f)
         assertTrue("拖动边缘扩展应触发实时回调", callbacks >= 1)
@@ -522,5 +525,31 @@ class MangaDebugSlidersTest {
         assertTrue("点击恢复默认应触发实时回调", callbacks > beforeReset)
         assertEquals(0, prefs().getInt(com.moe.starflow.manga.render.erase.EraserFactory.KEY_ERASE_EXPAND_PX, -1))
         assertEquals(2, prefs().getInt(com.moe.starflow.manga.render.erase.EraserFactory.KEY_ERASE_FEATHER_PX, -1))
+    }
+
+    @Test
+    fun everyParameterHasIndividualHelpButtonAndAdvancedSectionStartsCollapsed() {
+        val v5 = v5Panel()
+        val v6 = v6Panel()
+        assertEquals("v5 共 11 个独立参数（9 滑块 + 1 开关 + 1 切换），每个都应有独立「?」按钮", 11, helpButtons(v5).size)
+        assertEquals("v6 共 16 个独立参数（13 滑块 + 2 开关 + 1 切换），每个都应有独立「?」按钮", 16, helpButtons(v6).size)
+
+        val advPanel = flatten(v6).first { it.tag == MangaDebugSliders.TAG_ADVANCED_PANEL }
+        val advToggle = flatten(v6).filterIsInstance<TextView>().first { it.tag == MangaDebugSliders.TAG_ADVANCED_TOGGLE }
+        assertEquals("高级工程参数默认应折叠隐藏", View.GONE, advPanel.visibility)
+        tap(advToggle)
+        assertEquals("点击展开后高级工程参数应可见", View.VISIBLE, advPanel.visibility)
+        tap(advToggle)
+        assertEquals("再次点击应收起高级工程参数", View.GONE, advPanel.visibility)
+
+        val firstHelp = helpButtons(v6).first()
+        tap(firstHelp)
+        val popup = MangaDebugSliders.activeTooltipForTest()
+        assertNotNull("点击「?」应弹出参数说明气泡", popup)
+        assertTrue("参数说明气泡应正在显示", popup!!.isShowing)
+        val popupTexts = flatten(popup.contentView).filterIsInstance<TextView>().map { it.text.toString() }
+        assertTrue("说明气泡应包含当前参数名称与解释: $popupTexts", popupTexts.any { it.contains("掩膜阈值") } && popupTexts.any { it.contains("BubblePop") })
+        MangaDebugSliders.dismissActiveTooltip()
+        assertNull("关闭后不应残留活动 tooltip", MangaDebugSliders.activeTooltipForTest())
     }
 }

@@ -10,9 +10,14 @@ import com.moe.starflow.manga.engine.*
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.widget.LinearLayout
+import android.widget.PopupWindow
 import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
@@ -119,17 +124,66 @@ object MangaDebugSliders {
         ScaleEntry(EraserFactory.KEY_ERASE_FEATHER_PX, SCALE_ERASE_FEATHER, EraseEdgeConfig.DEFAULT_FEATHER_PX.toFloat())
     )
 
-    // ── 共用配色 ──
+    // ── 共用配色（不透明实底）──
     private val COLOR_TEXT = Color.WHITE
-    private val COLOR_PANEL_BG = Color.argb(200, 30, 30, 30)
-    private val COLOR_RESET_BG = Color.argb(150, 100, 100, 100)
+    private val COLOR_PANEL_BG = 0xFF1E1E22.toInt()
+    private val COLOR_RESET_BG = 0xFF3A3A42.toInt()
     /** limit_type 选中态（绿） */
     private val COLOR_ACCENT = Color.argb(255, 76, 175, 80)
     /** limit_type 未选中态（灰） */
     private val COLOR_DIM = Color.argb(150, 200, 200, 200)
 
+    internal const val TAG_HELP_BUTTON = "param_help_btn"
+    internal const val TAG_ADVANCED_TOGGLE = "advanced_params_toggle"
+    internal const val TAG_ADVANCED_PANEL = "advanced_params_panel"
+
+    @Volatile
+    private var activeTooltip: PopupWindow? = null
+
+    fun dismissActiveTooltip() {
+        val current = activeTooltip
+        activeTooltip = null
+        runCatching { if (current?.isShowing == true) current.dismiss() }
+    }
+
+    internal fun activeTooltipForTest(): PopupWindow? = activeTooltip
+
     /** 滑块条高度 */
     private const val SEEK_BAR_HEIGHT_DP = 24
+
+    // ── 单参数说明文案（每个参数各自对应独立「?」按钮）──
+    private const val HELP_BUBBLE_THRESHOLD =
+        "BubblePop 气泡模型判定气泡内部的概率阈值（0.10~0.85，默认 0.50，仅开启气泡掩膜模型时生效）。调高收缩选区、更保护黑框；调低扩大选区、覆盖更全。改完需点「重新分析」生效。"
+    private const val HELP_ERASE_EXPAND =
+        "PS 式擦除选区扩缩（-10~+16px，默认 0px）。正值向外扩大覆盖范围，负值向内收缩保护周边线条。在「擦除预览 / 文字 Mask」拖动实时生效；已翻译旧页需重新翻译。"
+    private const val HELP_ERASE_FEATHER =
+        "从擦除核边界向外做渐变羽化的像素宽度（0~12px，默认 2px）。0 为硬边，适当调大可柔化补丁接缝。拖动实时生效；已翻译旧页需重新翻译。"
+    private const val HELP_BOX_THRESH =
+        "文本框最低置信度阈值（v5 默认 0.30，v6 默认 0.50）。调低可减少漏字，调高可减少把背景线条误检成文字。改完需点「重新分析」生效。"
+    private const val HELP_UNCLIP_RATIO =
+        "DBNet 检测框向外扩张比例（1.0~3.0，默认 1.6）。调大避免切掉字边，调小减少相邻气泡或两行文字粘连。改完需点「重新分析」生效。"
+    private const val HELP_TEXT_SCORE =
+        "文字识别（REC）最低分数阈值（0.10~0.90，默认 0.50），用于过滤低分误识噪点。气泡边界调试跳过 REC，仅正常翻译和 OCR 调试图生效。"
+    private const val HELP_MERGE_GAP =
+        "同气泡内相邻文字行合并的最大距离倍数（0.5~5.0，默认 1.5）。调大更容易合并为同一段，调小可减少跨气泡误合并。改完需点「重新分析」生效。"
+    private const val HELP_DET_THRESH_V6 =
+        "DBNet 概率图像素二值化阈值（0.10~0.50，默认 0.30，仅 v6 开放）。调低更敏感但易连片，调高更干净但细小文字可能漏检。改完需点「重新分析」生效。"
+    private const val HELP_LIMIT_SIDE_LEN =
+        "送入检测模型前的图片缩放边长上限（64~2048，默认 1200）。调大更利于识别小字，但推理更慢且内存占用更高。改完需点「重新分析」生效。"
+    private const val HELP_LIMIT_TYPE =
+        "缩放参考边策略（默认 max）：max 限制最长边，防止长条漫爆内存；min 限制最短边，适合超小截图。改完需点「重新分析」生效。"
+    private const val HELP_REC_BATCH_NUM =
+        "ONNX 文字识别单批并行行数（1~12，默认 6，仅 v6 开放）。仅影响识别速度与内存峰值，不影响识别准确度或擦除效果。"
+    private const val HELP_MIN_HEIGHT =
+        "整张输入图片高度小于该像素时跳过检测直接整图识别（10~200，默认 30，单行游戏截图加速用）。整页漫画远高于此值，几乎不会触发。"
+    private const val HELP_MAX_CANDIDATES =
+        "单页保留的最大检测轮廓数量上限（50~2000，默认 500，仅 v6 开放）。漫画单页极少超过 500 个轮廓，保持默认即可。"
+    private const val HELP_USE_DILATION =
+        "对检测概率图做 2×2 形态学膨胀以连接断裂笔画（默认开启，仅 v6 开放）。关闭后检测框略微收紧。改完需点「重新分析」生效。"
+    private const val HELP_LARGE_BOX =
+        "开启后自动丢弃占整图宽/高/面积比例超过右侧阈值的超大检测框（默认关闭），用于过滤误框住整格画面的噪点。"
+    private const val HELP_LARGE_BOX_RATIO =
+        "配合 large_box 开关使用的大框丢弃比例阈值（30%~80%，默认 60%）。数值越小，越容易把大尺寸检测框过滤掉。"
 
     // =======================================================================
     // 公开入口
@@ -166,71 +220,83 @@ object MangaDebugSliders {
 
         val outerPanel = panelContainer(context, dp)
 
-        // ── 第一行：3 个滑块 ──
+        // ── 1. 擦除与气泡掩膜（核心高频，置顶显示）──
+        val resetErase = addEraseSlidersSection(context, dp, prefs, outerPanel, readerDark, onEraseEdgeChanged)
+
+        // ── 2. 检测与合并（v5/v6 共用核心 4 项）──
+        outerPanel.addView(sectionTitle(context, dp, "── 检测与合并（重新分析生效）──"))
         val row1 = sliderRow(context, dp, topMarginDp = 0)
-        val boxRef = addSlider(context, dp, row1, refreshEngine, SliderSpec(
+        val boxRef = addSlider(context, dp, row1, refreshEngine, readerDark, SliderSpec(
             name = "检测置信度",
             max = box.max,
             seekInit = box.toSeek(prefs.getFloat("ppocr_det_box_thresh", DEF_BOX)),
             defaultSeek = box.toSeek(DEF_BOX),
             formatValue = { k -> String.format("%.2f", box.toValue(k)) },
-            save = { k -> prefs.setFloat("ppocr_det_box_thresh", box.toValue(k)) }
+            save = { k -> prefs.setFloat("ppocr_det_box_thresh", box.toValue(k)) },
+            helpText = HELP_BOX_THRESH
         ))
-        val unclipRef = addSlider(context, dp, row1, refreshEngine, SliderSpec(
+        val unclipRef = addSlider(context, dp, row1, refreshEngine, readerDark, SliderSpec(
             name = "扩展比例",
             max = unclip.max,
             seekInit = unclip.toSeek(prefs.getFloat("ppocr_det_unclip_ratio", DEF_UNCLIP)),
             defaultSeek = unclip.toSeek(DEF_UNCLIP),
             formatValue = { k -> String.format("%.1f", unclip.toValue(k)) },
-            save = { k -> prefs.setFloat("ppocr_det_unclip_ratio", unclip.toValue(k)) }
+            save = { k -> prefs.setFloat("ppocr_det_unclip_ratio", unclip.toValue(k)) },
+            helpText = HELP_UNCLIP_RATIO
         ))
-        val textRef = addSlider(context, dp, row1, refreshEngine, SliderSpec(
+        val textRef = addSlider(context, dp, row1, refreshEngine, readerDark, SliderSpec(
             name = "识别置信度",
             max = textScore.max,
             seekInit = textScore.toSeek(prefs.getFloat("ppocr_text_score_thresh", DEF_TEXT)),
             defaultSeek = textScore.toSeek(DEF_TEXT),
             formatValue = { k -> String.format("%.2f", textScore.toValue(k)) },
-            save = { k -> prefs.setFloat("ppocr_text_score_thresh", textScore.toValue(k)) }
+            save = { k -> prefs.setFloat("ppocr_text_score_thresh", textScore.toValue(k)) },
+            helpText = HELP_TEXT_SCORE
         ))
         outerPanel.addView(row1)
 
-        // ── 第二行：limit_side_len + limit_type（max 推荐，避免细长框选被强制放大）──
-        val rowLimitV5 = sliderRow(context, dp)
-        val lslV5Ref = addSlider(context, dp, rowLimitV5, refreshEngine, SliderSpec(
-            name = "limit_side_len",
-            max = limitSide.max,
-            seekInit = limitSide.toSeek(prefs.getInt("ppocr_limit_side_len", DEF_LIMIT_SIDE_V5).toFloat()),
-            defaultSeek = limitSide.toSeek(DEF_LIMIT_SIDE_V5.toFloat()),
-            formatValue = { k -> "${limitSide.toIntValue(k)}" },
-            save = { k -> prefs.setInt("ppocr_limit_side_len", limitSide.toIntValue(k)) }
-        ))
-        val ltV5 = addLimitTypeToggle(
-            context, dp, rowLimitV5,
-            current = prefs.getString("ppocr_limit_type", DEF_LIMIT_TYPE_V5),readerDark = readerDark
-        ) { picked ->
-            prefs.setString("ppocr_limit_type", picked)
-            PPOcrV5Engine.refreshParams(context)
-        }
-        outerPanel.addView(rowLimitV5)
-
-        // ── 合并参数行：merge_discard_gap ──
         val rowMerge = sliderRow(context, dp)
-        val gapRef = addSlider(context, dp, rowMerge, refreshMerge, SliderSpec(
+        val gapRef = addSlider(context, dp, rowMerge, refreshMerge, readerDark, SliderSpec(
             name = "merge_gap",
             max = gap.max,
             seekInit = gap.toSeek(prefs.getFloat("merge_discard_gap", DEF_GAP)),
             defaultSeek = gap.toSeek(DEF_GAP),
             formatValue = { k -> String.format("%.1f", gap.toValue(k)) },
             save = { k -> prefs.setFloat("merge_discard_gap", gap.toValue(k)) },
-            // 唯一一个不刷新 OCR 引擎、改刷合并参数的滑块
-            refresh = refreshMerge
+            refresh = refreshMerge,
+            helpText = HELP_MERGE_GAP
         ))
         outerPanel.addView(rowMerge)
 
-        // ── 第三行：大框过滤开关 + 比例滑块 ──
+        // ── 3. 高级工程参数（默认折叠收起）──
+        val advancedPanel = addAdvancedSection(context, dp, outerPanel)
+
+        val rowLimitV5 = sliderRow(context, dp, topMarginDp = 2)
+        val lslV5Ref = addSlider(context, dp, rowLimitV5, refreshEngine, readerDark, SliderSpec(
+            name = "limit_side_len",
+            max = limitSide.max,
+            seekInit = limitSide.toSeek(prefs.getInt("ppocr_limit_side_len", DEF_LIMIT_SIDE_V5).toFloat()),
+            defaultSeek = limitSide.toSeek(DEF_LIMIT_SIDE_V5.toFloat()),
+            formatValue = { k -> "${limitSide.toIntValue(k)}" },
+            save = { k -> prefs.setInt("ppocr_limit_side_len", limitSide.toIntValue(k)) },
+            helpText = HELP_LIMIT_SIDE_LEN
+        ))
+        val ltV5 = addLimitTypeToggle(
+            context, dp, rowLimitV5,
+            current = prefs.getString("ppocr_limit_type", DEF_LIMIT_TYPE_V5),
+            readerDark = readerDark,
+            helpText = HELP_LIMIT_TYPE
+        ) { picked ->
+            prefs.setString("ppocr_limit_type", picked)
+            PPOcrV5Engine.refreshParams(context)
+        }
+        advancedPanel.addView(rowLimitV5)
+
         val row2 = sliderRow(context, dp, gravity = Gravity.CENTER_VERTICAL)
-        val largeBoxToggle = addSwitch(context, dp, row2, "large_box", labelPaddingEndDp = 4,
-            checked = prefs.getBoolean("ppocr_large_box_enabled", DEF_LARGE_ENABLED)
+        val largeBoxToggle = addSwitch(context, dp, row2, "large_box", labelPaddingEndDp = 2,
+            checked = prefs.getBoolean("ppocr_large_box_enabled", DEF_LARGE_ENABLED),
+            readerDark = readerDark,
+            helpText = HELP_LARGE_BOX
         ) { isChecked ->
             prefs.setBoolean("ppocr_large_box_enabled", isChecked)
             PPOcrV5Engine.refreshParams(context)
@@ -238,20 +304,21 @@ object MangaDebugSliders {
         val ratioRef = addInlineSlider(
             context, dp, row2,
             initialLabel = ratioText(prefs.getFloat("ppocr_large_box_ratio", DEF_LARGE_RATIO)),
-            labelPaddingStartDp = 8, labelPaddingEndDp = 4,
+            labelPaddingStartDp = 6, labelPaddingEndDp = 2,
             max = ratio.max,
             seekInit = ratio.toSeek(prefs.getFloat("ppocr_large_box_ratio", DEF_LARGE_RATIO)),
             defaultSeek = ratio.toSeek(DEF_LARGE_RATIO),
             defaultLabel = ratioText(DEF_LARGE_RATIO),
             labelFor = { k -> ratioText(ratio.toValue(k)) },
             save = { k -> prefs.setFloat("ppocr_large_box_ratio", ratio.toValue(k)) },
-            refresh = refreshEngine
+            refresh = refreshEngine,
+            helpTitle = "ratio",
+            helpText = HELP_LARGE_BOX_RATIO,
+            readerDark = readerDark
         )
-        outerPanel.addView(row2)
+        advancedPanel.addView(row2)
 
-        val resetErase = addEraseSlidersSection(context, dp, prefs, outerPanel, onEraseEdgeChanged)
-
-        // ── 第四行：恢复默认按钮 ──
+        // ── 4. 恢复默认按钮 ──
         val row3 = sliderRow(context, dp, gravity = Gravity.CENTER)
         row3.addView(addResetButton(context, dp) {
             // 重置 SharedPreferences
@@ -281,7 +348,7 @@ object MangaDebugSliders {
         outerPanel.addView(row3)
 
         readerDark?.let {
-            outerPanel.setBackgroundColor(if(it) 0xff202020.toInt() else 0xfffafafa.toInt())
+            outerPanel.setBackgroundColor(if(it) 0xff202024.toInt() else 0xfffafafa.toInt())
             com.moe.starflow.utils.ReaderDialogs.tintCustomView(outerPanel,it)
         }
         return outerPanel
@@ -329,155 +396,165 @@ object MangaDebugSliders {
 
         val outerPanel = panelContainer(context, dp)
 
-        // ── Det ──
-        outerPanel.addView(sectionTitle(context, dp, "── Det ──"))
-        val row1 = sliderRow(context, dp, topMarginDp = 0)
-        val threshRef = addSlider(context, dp, row1, refreshEngine, SliderSpec(
+        // ── 1. 擦除与气泡掩膜（核心高频，置顶显示）──
+        val resetErase = addEraseSlidersSection(context, dp, prefs, outerPanel, readerDark, onEraseEdgeChanged)
+
+        // ── 2. 检测与合并（v5/v6 共用核心 4 项）──
+        outerPanel.addView(sectionTitle(context, dp, "── 检测与合并（重新分析生效）──"))
+        val rowCore = sliderRow(context, dp, topMarginDp = 0)
+        val boxRef = addSlider(context, dp, rowCore, refreshEngine, readerDark, SliderSpec(
+            name = "检测置信度",
+            max = box.max,
+            seekInit = box.toSeek(prefs.getFloat("ppocrv6_det_box_thresh", DEF_BOX)),
+            defaultSeek = box.toSeek(DEF_BOX),
+            formatValue = { k -> String.format("%.2f", box.toValue(k)) },
+            save = { k -> prefs.setFloat("ppocrv6_det_box_thresh", box.toValue(k)) },
+            helpText = HELP_BOX_THRESH
+        ))
+        val unclipRef = addSlider(context, dp, rowCore, refreshEngine, readerDark, SliderSpec(
+            name = "扩展比例",
+            max = unclip.max,
+            seekInit = unclip.toSeek(prefs.getFloat("ppocrv6_det_unclip_ratio", DEF_UNCLIP)),
+            defaultSeek = unclip.toSeek(DEF_UNCLIP),
+            formatValue = { k -> String.format("%.1f", unclip.toValue(k)) },
+            save = { k -> prefs.setFloat("ppocrv6_det_unclip_ratio", unclip.toValue(k)) },
+            helpText = HELP_UNCLIP_RATIO
+        ))
+        val textRef = addSlider(context, dp, rowCore, refreshEngine, readerDark, SliderSpec(
+            name = "识别置信度",
+            max = textScore.max,
+            seekInit = textScore.toSeek(prefs.getFloat("ppocrv6_text_score", DEF_TEXT)),
+            defaultSeek = textScore.toSeek(DEF_TEXT),
+            formatValue = { k -> String.format("%.2f", textScore.toValue(k)) },
+            save = { k -> prefs.setFloat("ppocrv6_text_score", textScore.toValue(k)) },
+            helpText = HELP_TEXT_SCORE
+        ))
+        outerPanel.addView(rowCore)
+
+        val mergeRow = sliderRow(context, dp, gravity = Gravity.CENTER_VERTICAL)
+        val gapInit = prefs.getFloat("merge_discard_gap", DEF_GAP)
+        val gapRef = addInlineSlider(
+            context, dp, mergeRow,
+            initialLabel = "merge_gap ${String.format("%.1f", gap.toValue(gap.toSeek(gapInit)))}",
+            labelPaddingStartDp = 0, labelPaddingEndDp = 2,
+            max = gap.max,
+            seekInit = gap.toSeek(gapInit),
+            defaultSeek = gap.toSeek(DEF_GAP),
+            defaultLabel = "merge_gap ${String.format("%.1f", DEF_GAP)}",
+            labelFor = { k -> "merge_gap ${String.format("%.1f", gap.toValue(k))}" },
+            save = { k -> prefs.setFloat("merge_discard_gap", gap.toValue(k)) },
+            refresh = refreshMerge,
+            helpTitle = "merge_gap",
+            helpText = HELP_MERGE_GAP,
+            readerDark = readerDark
+        )
+        outerPanel.addView(mergeRow)
+
+        // ── 3. 高级工程参数（默认折叠收起）──
+        val advancedPanel = addAdvancedSection(context, dp, outerPanel)
+
+        val rowAdvDet = sliderRow(context, dp, topMarginDp = 2)
+        val threshRef = addSlider(context, dp, rowAdvDet, refreshEngine, readerDark, SliderSpec(
             name = "thresh",
             max = detThresh.max,
             seekInit = detThresh.toSeek(prefs.getFloat("ppocrv6_det_thresh", DEF_DET_THRESH)),
             defaultSeek = detThresh.toSeek(DEF_DET_THRESH),
             formatValue = { k -> String.format("%.2f", detThresh.toValue(k)) },
-            save = { k -> prefs.setFloat("ppocrv6_det_thresh", detThresh.toValue(k)) }
+            save = { k -> prefs.setFloat("ppocrv6_det_thresh", detThresh.toValue(k)) },
+            helpText = HELP_DET_THRESH_V6
         ))
-        val boxRef = addSlider(context, dp, row1, refreshEngine, SliderSpec(
-            name = "box_thresh",
-            max = box.max,
-            seekInit = box.toSeek(prefs.getFloat("ppocrv6_det_box_thresh", DEF_BOX)),
-            defaultSeek = box.toSeek(DEF_BOX),
-            formatValue = { k -> String.format("%.2f", box.toValue(k)) },
-            save = { k -> prefs.setFloat("ppocrv6_det_box_thresh", box.toValue(k)) }
-        ))
-        val unclipRef = addSlider(context, dp, row1, refreshEngine, SliderSpec(
-            name = "unclip_ratio",
-            max = unclip.max,
-            seekInit = unclip.toSeek(prefs.getFloat("ppocrv6_det_unclip_ratio", DEF_UNCLIP)),
-            defaultSeek = unclip.toSeek(DEF_UNCLIP),
-            formatValue = { k -> String.format("%.1f", unclip.toValue(k)) },
-            save = { k -> prefs.setFloat("ppocrv6_det_unclip_ratio", unclip.toValue(k)) }
-        ))
-        outerPanel.addView(row1)
-
-        // ── Rec ──
-        outerPanel.addView(sectionTitle(context, dp, "── Rec ──"))
-        val row2 = sliderRow(context, dp)
-        val textRef = addSlider(context, dp, row2, refreshEngine, SliderSpec(
-            name = "text_score",
-            max = textScore.max,
-            seekInit = textScore.toSeek(prefs.getFloat("ppocrv6_text_score", DEF_TEXT)),
-            defaultSeek = textScore.toSeek(DEF_TEXT),
-            formatValue = { k -> String.format("%.2f", textScore.toValue(k)) },
-            save = { k -> prefs.setFloat("ppocrv6_text_score", textScore.toValue(k)) }
-        ))
-        val batchRef = addSlider(context, dp, row2, refreshEngine, SliderSpec(
+        val batchRef = addSlider(context, dp, rowAdvDet, refreshEngine, readerDark, SliderSpec(
             name = "rec_batch_num",
             max = batch.max,
             seekInit = batch.toSeek(prefs.getInt("ppocrv6_rec_batch_num", DEF_BATCH).toFloat()),
             defaultSeek = batch.toSeek(DEF_BATCH.toFloat()),
             formatValue = { k -> "${batch.toIntValue(k)}" },
-            save = { k -> prefs.setInt("ppocrv6_rec_batch_num", batch.toIntValue(k)) }
+            save = { k -> prefs.setInt("ppocrv6_rec_batch_num", batch.toIntValue(k)) },
+            helpText = HELP_REC_BATCH_NUM
         ))
-        outerPanel.addView(row2)
+        advancedPanel.addView(rowAdvDet)
 
-        // ── limit_side_len + limit_type ──
         val rowLimit = sliderRow(context, dp)
-        val lslRef = addSlider(context, dp, rowLimit, refreshEngine, SliderSpec(
+        val lslRef = addSlider(context, dp, rowLimit, refreshEngine, readerDark, SliderSpec(
             name = "limit_side_len",
             max = limitSide.max,
             seekInit = limitSide.toSeek(prefs.getInt("ppocrv6_limit_side_len", DEF_LIMIT_SIDE).toFloat()),
             defaultSeek = limitSide.toSeek(DEF_LIMIT_SIDE.toFloat()),
             formatValue = { k -> "${limitSide.toIntValue(k)}" },
-            save = { k -> prefs.setInt("ppocrv6_limit_side_len", limitSide.toIntValue(k)) }
+            save = { k -> prefs.setInt("ppocrv6_limit_side_len", limitSide.toIntValue(k)) },
+            helpText = HELP_LIMIT_SIDE_LEN
         ))
         val lt = addLimitTypeToggle(
             context, dp, rowLimit,
-            current = prefs.getString("ppocrv6_limit_type", DEF_LIMIT_TYPE),readerDark = readerDark
+            current = prefs.getString("ppocrv6_limit_type", DEF_LIMIT_TYPE),
+            readerDark = readerDark,
+            helpText = HELP_LIMIT_TYPE
         ) { picked ->
             prefs.setString("ppocrv6_limit_type", picked)
             PPOcrV6Engine.refreshParams(context)
         }
-        outerPanel.addView(rowLimit)
+        advancedPanel.addView(rowLimit)
 
-        // ── min_height ──
-        val rowFilter = sliderRow(context, dp)
-        val mhRef = addSlider(context, dp, rowFilter, refreshEngine, SliderSpec(
+        val rowFilterCand = sliderRow(context, dp)
+        val mhRef = addSlider(context, dp, rowFilterCand, refreshEngine, readerDark, SliderSpec(
             name = "min_height",
             max = minHeight.max,
             seekInit = minHeight.toSeek(prefs.getInt("ppocrv6_min_height", DEF_MIN_HEIGHT).toFloat()),
             defaultSeek = minHeight.toSeek(DEF_MIN_HEIGHT.toFloat()),
             formatValue = { k -> "${minHeight.toIntValue(k)}" },
-            save = { k -> prefs.setInt("ppocrv6_min_height", minHeight.toIntValue(k)) }
+            save = { k -> prefs.setInt("ppocrv6_min_height", minHeight.toIntValue(k)) },
+            helpText = HELP_MIN_HEIGHT
         ))
-        outerPanel.addView(rowFilter)
-
-        // ── max_candidates ──
-        val rowCand = sliderRow(context, dp)
-        val mcRef = addSlider(context, dp, rowCand, refreshEngine, SliderSpec(
+        val mcRef = addSlider(context, dp, rowFilterCand, refreshEngine, readerDark, SliderSpec(
             name = "max_candidates",
             max = maxCand.max,
             seekInit = maxCand.toSeek(prefs.getInt("ppocrv6_max_candidates", DEF_MAX_CANDIDATES).toFloat()),
             defaultSeek = maxCand.toSeek(DEF_MAX_CANDIDATES.toFloat()),
             formatValue = { k -> "${maxCand.toIntValue(k)}" },
-            save = { k -> prefs.setInt("ppocrv6_max_candidates", maxCand.toIntValue(k)) }
+            save = { k -> prefs.setInt("ppocrv6_max_candidates", maxCand.toIntValue(k)) },
+            helpText = HELP_MAX_CANDIDATES
         ))
-        outerPanel.addView(rowCand)
+        advancedPanel.addView(rowFilterCand)
 
-        // use_dilation 开关（Det 最后一个）
         val rowDil = sliderRow(context, dp, gravity = Gravity.CENTER_VERTICAL)
-        addSwitch(context, dp, rowDil, "use_dilation", labelPaddingEndDp = 4,
-            checked = prefs.getBoolean("ppocrv6_use_dilation", DEF_USE_DILATION)
+        val dilationToggle = addSwitch(context, dp, rowDil, "use_dilation", labelPaddingEndDp = 2,
+            checked = prefs.getBoolean("ppocrv6_use_dilation", DEF_USE_DILATION),
+            readerDark = readerDark,
+            helpText = HELP_USE_DILATION
         ) { isChecked ->
             prefs.setBoolean("ppocrv6_use_dilation", isChecked)
             PPOcrV6Engine.refreshParams(context)
         }
-        outerPanel.addView(rowDil)
+        advancedPanel.addView(rowDil)
 
-        // ── App ──
-        outerPanel.addView(sectionTitle(context, dp, "── App ──"))
-        // 注意：v6 的 merge_gap 是**横排内联**滑块（标签在左），与 v5 的竖排列不同
-        val mergeRow = sliderRow(context, dp, gravity = Gravity.CENTER_VERTICAL)
-        val gapRef = addInlineSlider(
-            context, dp, mergeRow,
-            initialLabel = "merge_gap",
-            labelPaddingStartDp = 0, labelPaddingEndDp = 4,
-            max = gap.max,
-            seekInit = gap.toSeek(prefs.getFloat("merge_discard_gap", DEF_GAP)),
-            defaultSeek = gap.toSeek(DEF_GAP),
-            defaultLabel = "merge_gap ${String.format("%.1f", DEF_GAP)}",
-            labelFor = { k -> "merge_gap ${String.format("%.1f", gap.toValue(k))}" },
-            save = { k -> prefs.setFloat("merge_discard_gap", gap.toValue(k)) },
-            // 唯一一个不刷新 OCR 引擎、改刷合并参数的滑块
-            refresh = refreshMerge
-        )
-        outerPanel.addView(mergeRow)
-
-        // 大框过滤开关
         val row3 = sliderRow(context, dp, gravity = Gravity.CENTER_VERTICAL)
         val largeBoxToggle = addSwitch(context, dp, row3, "large_box", labelPaddingEndDp = 2,
-            checked = prefs.getBoolean("ppocrv6_large_box_enabled", DEF_LARGE_ENABLED)
+            checked = prefs.getBoolean("ppocrv6_large_box_enabled", DEF_LARGE_ENABLED),
+            readerDark = readerDark,
+            helpText = HELP_LARGE_BOX
         ) { isChecked ->
             prefs.setBoolean("ppocrv6_large_box_enabled", isChecked)
             PPOcrV6Engine.refreshParams(context)
         }
-        outerPanel.addView(row3)
+        advancedPanel.addView(row3)
 
-        // 大框丢弃比例滑块
         val row4 = sliderRow(context, dp, gravity = Gravity.CENTER_VERTICAL)
         val ratioRef = addInlineSlider(
             context, dp, row4,
             initialLabel = ratioText(prefs.getFloat("ppocrv6_large_box_ratio", DEF_LARGE_RATIO)),
-            labelPaddingStartDp = 0, labelPaddingEndDp = 4,
+            labelPaddingStartDp = 0, labelPaddingEndDp = 2,
             max = ratio.max,
             seekInit = ratio.toSeek(prefs.getFloat("ppocrv6_large_box_ratio", DEF_LARGE_RATIO)),
             defaultSeek = ratio.toSeek(DEF_LARGE_RATIO),
             defaultLabel = ratioText(DEF_LARGE_RATIO),
             labelFor = { k -> ratioText(ratio.toValue(k)) },
             save = { k -> prefs.setFloat("ppocrv6_large_box_ratio", ratio.toValue(k)) },
-            refresh = refreshEngine
+            refresh = refreshEngine,
+            helpTitle = "ratio",
+            helpText = HELP_LARGE_BOX_RATIO,
+            readerDark = readerDark
         )
-        outerPanel.addView(row4)
-
-        val resetErase = addEraseSlidersSection(context, dp, prefs, outerPanel, onEraseEdgeChanged)
+        advancedPanel.addView(row4)
 
         // 恢复默认按钮
         val row5 = sliderRow(context, dp, gravity = Gravity.CENTER)
@@ -506,6 +583,7 @@ object MangaDebugSliders {
             lslRef.resetToDefault()
             mhRef.resetToDefault()
             mcRef.resetToDefault()
+            dilationToggle.isChecked = DEF_USE_DILATION
             largeBoxToggle.isChecked = DEF_LARGE_ENABLED
             ratioRef.resetToDefault()
             lt.highlight(DEF_LIMIT_TYPE)
@@ -518,7 +596,7 @@ object MangaDebugSliders {
 
         // 包裹 ScrollView：内容过多可滚动，避免遮挡全屏（限高屏幕的 50%）
         readerDark?.let {
-            outerPanel.setBackgroundColor(if(it) 0xff202020.toInt() else 0xfffafafa.toInt())
+            outerPanel.setBackgroundColor(if(it) 0xff202024.toInt() else 0xfffafafa.toInt())
             com.moe.starflow.utils.ReaderDialogs.tintCustomView(outerPanel,it)
         }
         return android.widget.ScrollView(context).apply {
@@ -543,12 +621,12 @@ object MangaDebugSliders {
     ): View {
         val dp = context.resources.displayMetrics.density
         val outerPanel = panelContainer(context, dp)
-        val resetErase = addEraseSlidersSection(context, dp, prefs, outerPanel, onEraseEdgeChanged)
+        val resetErase = addEraseSlidersSection(context, dp, prefs, outerPanel, readerDark, onEraseEdgeChanged)
         val resetRow = sliderRow(context, dp, gravity = Gravity.CENTER)
         resetRow.addView(addResetButton(context, dp) { resetErase() })
         outerPanel.addView(resetRow)
         readerDark?.let {
-            outerPanel.setBackgroundColor(if (it) 0xff202020.toInt() else 0xfffafafa.toInt())
+            outerPanel.setBackgroundColor(if (it) 0xff202024.toInt() else 0xfffafafa.toInt())
             com.moe.starflow.utils.ReaderDialogs.tintCustomView(outerPanel, it)
         }
         return outerPanel
@@ -558,11 +636,42 @@ object MangaDebugSliders {
     // 控件构造（两个面板共用）
     // =======================================================================
 
+    private fun addAdvancedSection(
+        context: Context,
+        dp: Float,
+        outerPanel: LinearLayout
+    ): LinearLayout {
+        val advancedPanel = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            tag = TAG_ADVANCED_PANEL
+        }
+        val toggle = TextView(context).apply {
+            text = "▸ 高级工程参数（展开）"
+            setTextColor(COLOR_ACCENT)
+            textSize = 11.5f
+            tag = TAG_ADVANCED_TOGGLE
+            isClickable = true
+            isFocusable = true
+            setPadding(0, (8 * dp).toInt(), 0, (4 * dp).toInt())
+            setOnClickListener {
+                dismissActiveTooltip()
+                val opening = advancedPanel.visibility != View.VISIBLE
+                advancedPanel.visibility = if (opening) View.VISIBLE else View.GONE
+                text = if (opening) "▾ 高级工程参数（收起）" else "▸ 高级工程参数（展开）"
+            }
+        }
+        outerPanel.addView(toggle)
+        outerPanel.addView(advancedPanel)
+        return advancedPanel
+    }
+
     private fun addEraseSlidersSection(
         context: Context,
         dp: Float,
         prefs: CustomPreference,
         outerPanel: LinearLayout,
+        readerDark: Boolean?,
         onEraseEdgeChanged: (() -> Unit)?
     ): () -> Unit {
         val sp = prefs.getSharedPreferences()
@@ -571,20 +680,21 @@ object MangaDebugSliders {
 
         outerPanel.addView(sectionTitle(context, dp, "── 气泡掩膜（上游 · 重新分析生效）──"))
         val rowThreshold = sliderRow(context, dp, topMarginDp = 0)
-        val thresholdRef = addSlider(context, dp, rowThreshold, noop, SliderSpec(
+        val thresholdRef = addSlider(context, dp, rowThreshold, noop, readerDark, SliderSpec(
             name = "掩膜阈值",
             max = SCALE_BUBBLE_THRESHOLD.max,
             seekInit = SCALE_BUBBLE_THRESHOLD.toSeek(EraserFactory.bubbleMaskThresholdFromPrefs(sp)),
             defaultSeek = SCALE_BUBBLE_THRESHOLD.toSeek(EraserFactory.DEFAULT_BUBBLE_MASK_THRESHOLD),
             formatValue = { k -> String.format("%.2f", SCALE_BUBBLE_THRESHOLD.toValue(k)) },
-            save = { k -> prefs.setFloat(EraserFactory.KEY_BUBBLE_MASK_THRESHOLD, SCALE_BUBBLE_THRESHOLD.toValue(k)) }
+            save = { k -> prefs.setFloat(EraserFactory.KEY_BUBBLE_MASK_THRESHOLD, SCALE_BUBBLE_THRESHOLD.toValue(k)) },
+            helpText = HELP_BUBBLE_THRESHOLD
         ))
         outerPanel.addView(rowThreshold)
 
         outerPanel.addView(sectionTitle(context, dp, "── 擦除边缘（下游 · 擦除预览实时生效）──"))
         val edge = EraserFactory.edgeConfigFromPrefs(sp)
         val rowEdge = sliderRow(context, dp, topMarginDp = 0)
-        val expandRef = addSlider(context, dp, rowEdge, notifyEdge, SliderSpec(
+        val expandRef = addSlider(context, dp, rowEdge, notifyEdge, readerDark, SliderSpec(
             name = "边缘扩展",
             max = SCALE_ERASE_EXPAND.max,
             seekInit = SCALE_ERASE_EXPAND.toSeek(edge.expandPx.toFloat()),
@@ -593,15 +703,17 @@ object MangaDebugSliders {
                 val v = SCALE_ERASE_EXPAND.toIntValue(k)
                 if (v > 0) "+${v}px" else "${v}px"
             },
-            save = { k -> prefs.setInt(EraserFactory.KEY_ERASE_EXPAND_PX, SCALE_ERASE_EXPAND.toIntValue(k)) }
+            save = { k -> prefs.setInt(EraserFactory.KEY_ERASE_EXPAND_PX, SCALE_ERASE_EXPAND.toIntValue(k)) },
+            helpText = HELP_ERASE_EXPAND
         ))
-        val featherRef = addSlider(context, dp, rowEdge, notifyEdge, SliderSpec(
+        val featherRef = addSlider(context, dp, rowEdge, notifyEdge, readerDark, SliderSpec(
             name = "边缘羽化",
             max = SCALE_ERASE_FEATHER.max,
             seekInit = SCALE_ERASE_FEATHER.toSeek(edge.featherPx.toFloat()),
             defaultSeek = SCALE_ERASE_FEATHER.toSeek(EraseEdgeConfig.DEFAULT_FEATHER_PX.toFloat()),
             formatValue = { k -> "${SCALE_ERASE_FEATHER.toIntValue(k)}px" },
-            save = { k -> prefs.setInt(EraserFactory.KEY_ERASE_FEATHER_PX, SCALE_ERASE_FEATHER.toIntValue(k)) }
+            save = { k -> prefs.setInt(EraserFactory.KEY_ERASE_FEATHER_PX, SCALE_ERASE_FEATHER.toIntValue(k)) },
+            helpText = HELP_ERASE_FEATHER
         ))
         outerPanel.addView(rowEdge)
 
@@ -616,7 +728,109 @@ object MangaDebugSliders {
         }
     }
 
-    /** 一个调试滑块的完整描述：刻度 + prefs key + 标签格式 */
+    /** 每个参数旁的独立「?」按钮，点击悬浮显示该参数说明。 */
+    private fun createHelpButton(
+        context: Context,
+        dp: Float,
+        title: String,
+        helpText: String,
+        readerDark: Boolean?
+    ): TextView {
+        val isDark = readerDark != false
+        val strokeColor = if (isDark) 0xFF9A9AA4.toInt() else 0xFF707078.toInt()
+        val size = (16 * dp).toInt().coerceAtLeast(16)
+        return TextView(context).apply {
+            text = "?"
+            textSize = 9.5f
+            gravity = Gravity.CENTER
+            setTextColor(if (isDark) 0xFFDADAE0.toInt() else 0xFF44444C.toInt())
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.TRANSPARENT)
+                setStroke((1 * dp).toInt().coerceAtLeast(1), strokeColor)
+            }
+            contentDescription = "$title 说明"
+            tag = TAG_HELP_BUTTON
+            isClickable = true
+            isFocusable = true
+            layoutParams = LinearLayout.LayoutParams(size, size).apply {
+                marginStart = (3 * dp).toInt()
+            }
+            setOnClickListener { showTooltip(it, title, helpText, readerDark) }
+        }
+    }
+
+    private fun showTooltip(anchor: View, title: String, message: String, readerDark: Boolean?) {
+        dismissActiveTooltip()
+        val ctx = anchor.context
+        val dp = ctx.resources.displayMetrics.density
+        val isDark = readerDark != false
+        val maxWidth = minOf((ctx.resources.displayMetrics.widthPixels - (24 * dp).toInt()).coerceAtLeast((180 * dp).toInt()), (260 * dp).toInt())
+
+        val card = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            val pad = (10 * dp).toInt()
+            setPadding(pad, pad, pad, pad)
+            background = GradientDrawable().apply {
+                setColor(if (isDark) 0xFF2B2B32.toInt() else 0xFFFFFFFF.toInt())
+                cornerRadius = 8 * dp
+                setStroke((1 * dp).toInt().coerceAtLeast(1), if (isDark) 0xFF4A4A55.toInt() else 0xFFD0D0D8.toInt())
+            }
+            elevation = 8 * dp
+            addView(TextView(ctx).apply {
+                text = title
+                textSize = 12f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(if (isDark) 0xFFFFFFFF.toInt() else 0xFF1F1F24.toInt())
+            })
+            addView(TextView(ctx).apply {
+                text = message
+                textSize = 11.5f
+                setLineSpacing(0f, 1.2f)
+                setTextColor(if (isDark) 0xFFD8D8DF.toInt() else 0xFF45454E.toInt())
+                setPadding(0, (4 * dp).toInt(), 0, 0)
+            })
+        }
+
+        val popup = PopupWindow(card, ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, false).apply {
+            isOutsideTouchable = true
+            isTouchable = true
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setOnDismissListener {
+                if (activeTooltip === this) activeTooltip = null
+            }
+        }
+        card.setOnClickListener { popup.dismiss() }
+
+        card.measure(
+            View.MeasureSpec.makeMeasureSpec(maxWidth, View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        val popupW = card.measuredWidth.coerceAtMost(maxWidth)
+        val popupH = card.measuredHeight
+        popup.width = popupW
+
+        val loc = IntArray(2)
+        anchor.getLocationInWindow(loc)
+        val screenW = ctx.resources.displayMetrics.widthPixels
+        val yOff = if (loc[1] > popupH + (24 * dp).toInt()) {
+            -(anchor.height + popupH + (6 * dp).toInt())
+        } else {
+            (4 * dp).toInt()
+        }
+        val desiredX = loc[0] - popupW / 2 + anchor.width / 2
+        val clampedX = desiredX.coerceIn((12 * dp).toInt(), (screenW - popupW - (12 * dp).toInt()).coerceAtLeast((12 * dp).toInt()))
+        val xOff = clampedX - loc[0]
+
+        activeTooltip = popup
+        runCatching {
+            popup.showAsDropDown(anchor, xOff, yOff)
+        }.onFailure {
+            activeTooltip = null
+        }
+    }
+
+    /** 一个调试滑块的完整描述：刻度 + prefs key + 标签格式 + 独立说明 */
     private class SliderSpec(
         val name: String,
         /** SeekBar.max（位置刻度上限，与 [LinearScale.max] 一致） */
@@ -630,7 +844,9 @@ object MangaDebugSliders {
         /** 写 prefs（不负责刷新引擎） */
         val save: (Int) -> Unit,
         /** null = 用面板默认的刷新目标（PPOcrV5/V6Engine） */
-        val refresh: ((Context) -> Unit)? = null
+        val refresh: ((Context) -> Unit)? = null,
+        /** 点击参数旁「?」悬浮显示的说明文案 */
+        val helpText: String
     )
 
     /** 已接线的滑块，供「恢复默认」复位 */
@@ -688,6 +904,7 @@ object MangaDebugSliders {
         dp: Float,
         row: LinearLayout,
         defaultRefresh: (Context) -> Unit,
+        readerDark: Boolean?,
         spec: SliderSpec
     ): SliderRef {
         val column = LinearLayout(context).apply {
@@ -702,6 +919,12 @@ object MangaDebugSliders {
             textSize = 11f
             gravity = Gravity.CENTER
             maxLines = 2
+        }
+        val header = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            addView(label)
+            addView(createHelpButton(context, dp, spec.name, spec.helpText, readerDark))
         }
 
         val seekBar = SeekBar(context).apply {
@@ -727,7 +950,7 @@ object MangaDebugSliders {
             label, seekBar, spec.defaultSeek,
             "${spec.name}\n${spec.formatValue(spec.defaultSeek)}"
         )
-        column.addView(label)
+        column.addView(header)
         column.addView(seekBar)
         row.addView(column)
         return ref
@@ -737,8 +960,7 @@ object MangaDebugSliders {
     private fun ratioText(raw: Float) = "ratio ${String.format("%.0f%%", raw * 100)}"
 
     /**
-     * 横排内联滑块：标签在左、滑块占满剩余宽度（与 [addSlider] 的竖排「标签在上」不同）。
-     * 两个面板里的 large_box_ratio 与 v6 的 merge_gap 走这条。
+     * 横排内联滑块：标签 + 独立「?」按钮在左、滑块占满剩余宽度。
      */
     private fun addInlineSlider(
         context: Context,
@@ -753,7 +975,10 @@ object MangaDebugSliders {
         defaultLabel: String,
         labelFor: (Int) -> String,
         save: (Int) -> Unit,
-        refresh: (Context) -> Unit
+        refresh: (Context) -> Unit,
+        helpTitle: String,
+        helpText: String,
+        readerDark: Boolean?
     ): SliderRef {
         val label = TextView(context).apply {
             text = initialLabel
@@ -780,11 +1005,12 @@ object MangaDebugSliders {
         }
 
         row.addView(label)
+        row.addView(createHelpButton(context, dp, helpTitle, helpText, readerDark))
         row.addView(seekBar)
         return SliderRef(label, seekBar, defaultSeek, defaultLabel)
     }
 
-    /** 「标签 + 开关」横排 */
+    /** 「标签 + 独立「?」按钮 + 开关」横排 */
     private fun addSwitch(
         context: Context,
         dp: Float,
@@ -792,6 +1018,8 @@ object MangaDebugSliders {
         labelText: String,
         labelPaddingEndDp: Int,
         checked: Boolean,
+        readerDark: Boolean?,
+        helpText: String,
         onCheckedChange: (Boolean) -> Unit
     ): Switch {
         val label = TextView(context).apply {
@@ -805,6 +1033,7 @@ object MangaDebugSliders {
             setOnCheckedChangeListener { _, isChecked -> onCheckedChange(isChecked) }
         }
         row.addView(label)
+        row.addView(createHelpButton(context, dp, labelText, helpText, readerDark))
         row.addView(toggle)
         return toggle
     }
@@ -827,18 +1056,25 @@ object MangaDebugSliders {
         row: LinearLayout,
         current: String,
         readerDark: Boolean? = null,
+        helpText: String,
         onPick: (String) -> Unit
     ): LimitTypeToggle {
         val group = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.6f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.7f)
         }
         val label = TextView(context).apply {
             text = "limit_type"
             setTextColor(COLOR_TEXT)
             textSize = 11f
             gravity = Gravity.CENTER
+        }
+        val header = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            addView(label)
+            addView(createHelpButton(context, dp, "limit_type", helpText, readerDark))
         }
         val btnRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -874,7 +1110,7 @@ object MangaDebugSliders {
 
         btnRow.addView(minBtn)
         btnRow.addView(maxBtn)
-        group.addView(label)
+        group.addView(header)
         group.addView(btnRow)
         row.addView(group)
         return toggle

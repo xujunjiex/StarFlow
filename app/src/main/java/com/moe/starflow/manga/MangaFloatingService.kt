@@ -4279,6 +4279,7 @@ class MangaFloatingService : LifecycleService() {
      * PP-OCRv5 调试模式：渲染检测+识别+合并结果并显示
      */
     private fun dismissBoundaryDebug() {
+        MangaDebugSliders.dismissActiveTooltip()
         boundaryDebugGeneration.incrementAndGet()
         boundaryDebugSession?.close()
         boundaryDebugSession = null
@@ -4385,10 +4386,11 @@ class MangaFloatingService : LifecycleService() {
                             text = "⚙"
                             textSize = 15f
                             gravity = Gravity.CENTER
-                            setTextColor(android.graphics.Color.argb(230, 255, 255, 255))
-                            setBackgroundColor(android.graphics.Color.argb(170, 24, 24, 28))
+                            setTextColor(android.graphics.Color.WHITE)
+                            setBackgroundColor(0xFF2B2B32.toInt())
                             isClickable = true; isFocusable = true
                             setOnClickListener {
+                                MangaDebugSliders.dismissActiveTooltip()
                                 eraseSliders.visibility = if (eraseSliders.visibility == android.view.View.GONE) {
                                     android.view.View.VISIBLE
                                 } else {

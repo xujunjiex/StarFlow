@@ -126,33 +126,48 @@ internal class ReaderMangaDebugController(
         }
     }
     private fun show(target: Int, engine: DetEngine, data: MangaPageDebugFrame, options: AtomicReference<BoundaryDebugOptions>,original: AtomicBoolean) {
-        val context = ReaderDialogs.context(activity,dark())
+        val isDark = dark()
+        val context = ReaderDialogs.context(activity, isDark)
         val window = Dialog(context).apply { requestWindowFeature(Window.FEATURE_NO_TITLE) }
         fun dp(n: Int) = (n*context.resources.displayMetrics.density).toInt()
         val surface = context.obtainStyledAttributes(intArrayOf(android.R.attr.colorBackground)).let {
-            try { it.getColor(0,android.graphics.Color.TRANSPARENT) } finally { it.recycle() }
+            try { it.getColor(0, if (isDark) 0xFF121214.toInt() else 0xFFFAFAFA.toInt()) } finally { it.recycle() }
         }
+        val dockBg = if (isDark) 0xFF18181B.toInt() else 0xFFFAFAFA.toInt()
+        val panelBg = if (isDark) 0xFF202024.toInt() else 0xFFFAFAFA.toInt()
+        val dividerColor = if (isDark) 0xFF2E2E34.toInt() else 0xFFE0E0E5.toInt()
+        val maxControlWidth = (context.resources.displayMetrics.widthPixels - dp(16)).coerceAtMost(dp(420))
+
         val root = FrameLayout(context).apply { setBackgroundColor(surface) }
         image = ZoomableImageView(context)
         root.addView(image,FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.MATCH_PARENT))
+        // 顶部不透明标题条，避免浅色漫画内容透出导致文字看不清
         root.addView(TextView(context).apply {
-            text = activity.getString(R.string.reader_debug_title,target+1); textSize = 16f
-            val pad = (16*resources.displayMetrics.density).toInt(); setPadding(pad,pad,pad,pad)
-        },FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,ViewGroup.LayoutParams.WRAP_CONTENT).apply { gravity=Gravity.TOP or Gravity.START })
+            text = activity.getString(R.string.reader_debug_title,target+1); textSize = 15f
+            setBackgroundColor(dockBg)
+            elevation = dp(2).toFloat()
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+        },FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.WRAP_CONTENT).apply { gravity=Gravity.TOP })
+
+        // 底部统一不透明容器：自上而下依次容纳「参数面板（折叠）→ 图层选择栏 → 底部操作栏」
+        val bottomDock = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setBackgroundColor(dockBg)
+            elevation = dp(8).toFloat()
+            isClickable = true
+            isFocusable = true
+        }
+        bottomDock.addView(android.view.View(context).apply {
+            setBackgroundColor(dividerColor)
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1).coerceAtLeast(1)))
+
         var rawToggle: TextView?=null
         var boundaryLayer=BoundaryDebugLayer.ALL
-        if (data.boundary != null) root.addView(BubbleBoundaryDebugControls(context,data.boundary,
-            { layer, selected -> boundaryLayer=layer;original.set(false);rawToggle?.setText(R.string.reader_debug_ocr_layer)
-                options.set(selected); session?.select(layer) },::close),
-            FrameLayout.LayoutParams((context.resources.displayMetrics.widthPixels-dp(16)).coerceAtMost(dp(360)),ViewGroup.LayoutParams.WRAP_CONTENT).apply { gravity=Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL; bottomMargin=dp(52); marginStart=dp(8);marginEnd=dp(8) })
-        else root.addView(TextView(context).apply {
-            text = activity.getString(R.string.reader_debug_legacy_hint)
-            textSize = 14f; val p = (16*resources.displayMetrics.density).toInt(); setPadding(p,p,p,p)
-        })
-        val tools=LinearLayout(context).apply { gravity=Gravity.CENTER_VERTICAL;setPadding(dp(8),0,dp(8),dp(4)) }
-        root.addView(tools,FrameLayout.LayoutParams((context.resources.displayMetrics.widthPixels-dp(16)).coerceAtMost(dp(360)),ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            gravity=Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL; marginStart=dp(8);marginEnd=dp(8)
-        })
+        val tools=LinearLayout(context).apply {
+            gravity=Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(2), dp(8), dp(6))
+        }
         fun action(parent: LinearLayout,label: Int,click: ()->Unit): TextView {
             val button=TextView(context).apply {
                 text=activity.getString(label);textSize=12f;gravity=Gravity.CENTER;isClickable=true;isFocusable=true
@@ -171,7 +186,6 @@ internal class ReaderMangaDebugController(
             })
         }
         if(engine==DetEngine.PP_OCR_V5 || engine==DetEngine.PP_OCR_V6) {
-            val isDark = dark()
             val prefs = com.moe.starflow.utils.CustomPreference.getInstance(activity)
             val refreshEdgePreview: () -> Unit = {
                 if (data.boundary != null && !original.get()) session?.select(boundaryLayer)
@@ -182,12 +196,12 @@ internal class ReaderMangaDebugController(
                 MangaDebugSliders.createPPOcrParamSlidersView(prefs, context, isDark, refreshEdgePreview)
             }
             val drawerMaxHeight = minOf(
-                (context.resources.displayMetrics.heightPixels * 0.36f).toInt().coerceAtLeast(dp(180)),
-                dp(260)
+                (context.resources.displayMetrics.heightPixels * 0.42f).toInt().coerceAtLeast(dp(200)),
+                dp(320)
             )
             val drawer = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
-                setBackgroundColor(if (isDark) 0xEB202020.toInt() else 0xF2FAFAFA.toInt())
+                setBackgroundColor(panelBg)
                 setPadding(dp(8), dp(6), dp(8), dp(4))
                 visibility = android.view.View.GONE
                 addView(TextView(context).apply {
@@ -213,22 +227,20 @@ internal class ReaderMangaDebugController(
                     }
                 }
                 addView(contentView)
+                addView(android.view.View(context).apply {
+                    setBackgroundColor(dividerColor)
+                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1).coerceAtLeast(1)).apply {
+                    topMargin = dp(4)
+                })
             }
             paramsPanel = drawer
-            root.addView(
+            bottomDock.addView(
                 drawer,
-                FrameLayout.LayoutParams(
-                    (context.resources.displayMetrics.widthPixels - dp(16)).coerceAtMost(dp(360)),
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                    bottomMargin = if (data.boundary != null) dp(104) else dp(52)
-                    marginStart = dp(8)
-                    marginEnd = dp(8)
-                }
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             )
             action(tools, R.string.reader_debug_parameters) {
                 toolsDialog?.dismiss()
+                MangaDebugSliders.dismissActiveTooltip()
                 drawer.visibility = if (drawer.visibility == android.view.View.VISIBLE) {
                     android.view.View.GONE
                 } else {
@@ -236,19 +248,53 @@ internal class ReaderMangaDebugController(
                 }
             }
         }
+        if (data.boundary != null) {
+            bottomDock.addView(
+                BubbleBoundaryDebugControls(context, data.boundary,
+                    { layer, selected ->
+                        boundaryLayer = layer; original.set(false)
+                        rawToggle?.setText(R.string.reader_debug_ocr_layer)
+                        options.set(selected); session?.select(layer)
+                    }, ::close),
+                LinearLayout.LayoutParams(maxControlWidth, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(4)
+                    marginStart = dp(8); marginEnd = dp(8)
+                }
+            )
+        } else {
+            root.addView(TextView(context).apply {
+                text = activity.getString(R.string.reader_debug_legacy_hint)
+                textSize = 14f; val p = (16 * resources.displayMetrics.density).toInt(); setPadding(p, p, p, p)
+            }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.TOP or Gravity.START
+                topMargin = dp(48)
+            })
+        }
         if(data.boundary!=null && data.legacy!=null) rawToggle=action(tools,R.string.reader_debug_ocr_layer) {
             original.set(!original.get());session?.select(boundaryLayer)
             rawToggle?.setText(if(original.get()) R.string.reader_debug_boundary_layer else R.string.reader_debug_ocr_layer)
         }
         action(tools,R.string.reader_debug_rerun) { close();toggle(target,engine) }
         if(data.boundary==null) action(tools,R.string.dev_boundary_close,::close)
+        bottomDock.addView(
+            tools,
+            LinearLayout.LayoutParams(maxControlWidth, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = dp(8); marginEnd = dp(8)
+            }
+        )
+        root.addView(
+            bottomDock,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.BOTTOM
+            }
+        )
         FontSync.applyToTree(root)
-        ReaderDialogs.tintCustomView(root,dark())
+        ReaderDialogs.tintCustomView(root, isDark)
         window.setContentView(root)
         window.setOnDismissListener { close() }
         dialog = window
         window.show()
-        ReaderDialogs.style(window,dark())
+        ReaderDialogs.style(window, isDark)
         window.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.MATCH_PARENT)
     }
     private fun showTools(title: String,content: android.view.View) {
@@ -266,6 +312,7 @@ internal class ReaderMangaDebugController(
         session?.close(); session = null
         image?.setImageDrawable(null); image = null
         displayed?.recycle(); displayed = null
+        MangaDebugSliders.dismissActiveTooltip()
         toolsDialog?.dismiss();toolsDialog=null
         paramsPanel = null
         val previous = dialog; dialog = null

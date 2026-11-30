@@ -88,6 +88,10 @@ class BubbleBoundaryDebugIntegrationTest {
             val decor=dialog.window!!.decorView
             assertNotNull(find(decor,activity.getString(com.moe.starflow.R.string.reader_debug_details)))
             val paramsPanel = controller.javaClass.getDeclaredField("paramsPanel").apply { isAccessible = true }.get(controller) as android.view.View
+            val bottomDock = paramsPanel.parent as android.view.View
+            val dockColor = (bottomDock.background as? android.graphics.drawable.ColorDrawable)?.color
+            assertNotNull("底部菜单栏必须具备纯色背景", dockColor)
+            assertEquals("底部菜单栏不得透明", 255, android.graphics.Color.alpha(dockColor!!))
             assertEquals("参数面板初始应折叠隐藏", android.view.View.GONE, paramsPanel.visibility)
             val paramsBtn = find(decor,activity.getString(com.moe.starflow.R.string.reader_debug_parameters))!!
             paramsBtn.performClick()
