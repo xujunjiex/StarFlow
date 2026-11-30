@@ -179,7 +179,7 @@ Activity 配置重建通过 `ReaderTranslationHub` 保留控制器；真正退�
 
 ### 章节与压缩包格式
 
-- **复合目录**：`MangaSourceIndex` 保存跨图片目录、PDF、ZIP/RAR/7z 的章节与稳定页键，导入与阅读共用，不将容器转为图片目录。外层目录名是默认书名，用户标题以 `titleOrigin=user` 保留。来源索引为不可变 UUID 产物，读页仅缓存最近两个容器；在途读取租约结束前不能关闭被淘汰容器。
+- **复合目录与嵌套归档**：`MangaSourceIndex` 保存跨图片目录、PDF、ZIP/RAR/7z 的章节与稳定页键，导入与阅读共用，不将容器转为图片目录。主压缩包内含多个子压缩包（ZIP/CBZ/RAR/CBR/7z/PDF）时，保持外层单文件不拆包，通过 `NestedArchiveSupport`（`"!/"` 分隔符）将各子压缩包识别为独立章节，阅读器按需缓存最近 2 个内部容器临时文件并随 `ReaderPageSource.close()` 清理；`BookMetadataReader.chapterMetadata` 同路径按需读取子压缩包内 XML/JSON。外层目录名是默认书名，用户标题以 `titleOrigin=user` 保留。来源索引为不可变 UUID 产物，读页仅缓存最近两个容器；在途读取租约结束前不能关闭被淘汰容器。
 - **独立压缩包章节切分只有一个来源**：`mangaimport/data/MangaChapter.kt` 的 `MangaChapterSplitter`。
   它**同时**决定「章区间」与**权威页序**（按章分组 + 章内自然排序）—— 导入侧（`MangaImporter`）与
   阅读侧（`ReaderPageSource`）都调它。两边各算一份，章区间立刻错位（点第 3 章跳到别人的页）。

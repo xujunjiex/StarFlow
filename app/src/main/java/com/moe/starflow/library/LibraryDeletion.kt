@@ -60,6 +60,7 @@ object LibraryDeletion {
                             LibrarySessions.changes.value += 1
                             val key = BookRef(session.locationId, kind, book.uuid).key
                             if (kind == "manga") {
+                                com.moe.starflow.mangaimport.reader.ReaderActivityRegistry.closeForDeletedBook(key)
                                 ReaderTranslationHub.shutdownBook(key)
                                 com.moe.starflow.mangaimport.translate.ReaderEraseGeometryStore.deleteBook(pinned,key)
                                 SrProcessor.stopManga(id, key)

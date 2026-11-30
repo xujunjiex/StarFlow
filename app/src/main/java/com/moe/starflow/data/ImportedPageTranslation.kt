@@ -75,7 +75,11 @@ interface ImportedPageTranslationDao {
         deleteMangaScoped(mangaId, mangaKey)
         rows.forEach { row ->
             val target = mapping.getOrNull(row.pageIndex)
-            upsert(if (target != null && target >= 0) row.copy(pageIndex = target) else row)
+            if (target == null) {
+                upsert(row)
+            } else if (target >= 0) {
+                upsert(row.copy(pageIndex = target))
+            }
         }
     }
 

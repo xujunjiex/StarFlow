@@ -173,6 +173,22 @@ object SrStore {
         if(ok){mf.delete();version.value+=1}
         return ok && !mf.exists()
     }
+    @Synchronized fun deleteForSource(ctx: Context, id: Long, key: String, sourcePageKey: String): Boolean {
+        if (!libraryKey(key) || sourcePageKey.isBlank()) return false
+        val stem = book(id, portable(key)) + "_" + hash(sourcePageKey)
+        generations.merge("$key/$stem", 1L, Long::plus)
+        if (runCatching { session(ctx, key).flush() }.isFailure) return false
+        val mf = File(dir(ctx, key), "$stem.json")
+        val m = read(mf)
+        val f = m?.let { image(ctx, it, key) }
+        val ok = runCatching {
+            f?.let { session(ctx, key).deleteArtifact(it) }
+            session(ctx, key).deleteArtifact(mf)
+            true
+        }.getOrDefault(false)
+        if (ok) { mf.delete(); version.value += 1 }
+        return ok && !mf.exists()
+    }
     @Synchronized fun deleteManga(ctx: Context,id: Long,key: String) {
         if (!libraryKey(key)) return
         val prefix=book(id,portable(key))+"_"

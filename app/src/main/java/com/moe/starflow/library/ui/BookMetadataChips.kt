@@ -33,6 +33,14 @@ object BookMetadataChips {
                 com.moe.starflow.utils.FontSync.apply(this)
             })
         }
+        meta.episode?.takeIf(String::isNotBlank)?.let { episode ->
+            parent.addView(TextView(context).apply {
+                text = context.getString(R.string.book_meta_episode, episode)
+                setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+                setTextIsSelectable(true)
+                com.moe.starflow.utils.FontSync.apply(this)
+            })
+        }
         meta.summary?.takeIf(String::isNotBlank)?.let { summary ->
             parent.addView(TextView(context).apply {
                 text = android.text.Html.fromHtml(summary, android.text.Html.FROM_HTML_MODE_LEGACY)

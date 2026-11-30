@@ -32,8 +32,24 @@ object MangaDescriptions {
         val path = if (!value.isArchive && !value.isPdf) File(value.localRoot, DIRECTORY_FILE).path
             else value.localRoot + ".starflow.json"
         readSidecar(File(path))?.let(::json)?.let { data ->
-            value.copy(descriptionOverride = if (data.isNull("descriptionOverride")) null else data.getString("descriptionOverride"),
-                descriptionRevision = data.optString("revision"))
+            var restored = value
+            if (value.descriptionRevision.isEmpty()) {
+                restored = restored.copy(
+                    descriptionOverride = if (data.isNull("descriptionOverride")) null else data.getString("descriptionOverride"),
+                    descriptionRevision = data.optString("revision"),
+                )
+            }
+            if (value.chapterMetadataRevision.isEmpty()) {
+                val chapterObj = data.optJSONObject("chapterOverrides")
+                val chapterRev = data.optString("chapterRevision")
+                if (chapterObj != null || chapterRev.isNotEmpty()) {
+                    restored = restored.copy(
+                        chapterMetadataOverrides = chapterObj?.takeIf { it.length() > 0 }?.toString().orEmpty(),
+                        chapterMetadataRevision = chapterRev,
+                    )
+                }
+            }
+            restored
         } ?: value
     } catch (e: Exception) {
         if (e is kotlinx.coroutines.CancellationException) throw e
@@ -103,15 +119,20 @@ object MangaDescriptions {
         } }
     }
 
-    internal fun enqueue(session: LibrarySession, uuid: String, revision: String) {
+    internal fun enqueue(session: LibrarySession, uuid: String, revision: String, scope: String = "description") {
         val row = session.database.catalog().byUuid(uuid) ?: throw IOException("Work was removed")
         session.enqueue(JSONObject().put("component", "metadata").put("uuid", uuid)
-            .put("source", row.source).put("revision", revision))
+            .put("source", row.source).put("revision", revision).put("scope", scope))
     }
 
     /** Flush serializes file writers. A book lease excludes deletion during replacement. */
     internal fun publish(session: LibrarySession, operation: JSONObject) {
         val uuid = operation.getString("uuid")
+        val scope = operation.optString("scope", "description")
+        val expectedRevision = operation.getString("revision")
+        fun revisionMatches(body: JSONObject): Boolean =
+            if (scope == "chapter") body.optString("chapterMetadataRevision") == expectedRevision
+            else body.optString("descriptionRevision") == expectedRevision
         val catalog = session.database.catalog()
         val initial = catalog.byUuid(uuid) ?: return
         if (initial.deleting) return
@@ -120,16 +141,26 @@ object MangaDescriptions {
         lease.use {
             val row = catalog.byUuid(uuid) ?: return
             val body = JSONObject(row.body)
-            if (row.deleting || row.source != operation.getString("source") ||
-                body.optString("descriptionRevision") != operation.getString("revision")) return
+            if (row.deleting || row.source != operation.getString("source") || !revisionMatches(body)) return
             val storage = session.storage
             if (!storage.exists(row.source)) throw IOException("作品来源不可用，简介已保存在应用内")
             val directory = !body.optBoolean("isArchive") && !body.optBoolean("isPdf")
             val path = sidecarPath(row.source, directory)
-            val bytes = JSONObject().put("format", FORMAT).put("version", 1)
-                .put("revision", operation.getString("revision"))
+            val docRevision = body.optString("descriptionRevision").takeIf { LibraryCodec.UUID_PATTERN.matches(it) }
+                ?: expectedRevision
+            val payload = JSONObject().put("format", FORMAT).put("version", 1)
+                .put("revision", docRevision)
                 .put("descriptionOverride", body.opt("descriptionOverride") ?: JSONObject.NULL)
-                .toString(2).toByteArray(Charsets.UTF_8)
+            val chapterRaw = body.optString("chapterMetadataOverrides")
+            if (chapterRaw.isNotBlank()) {
+                runCatching { JSONObject(chapterRaw) }.getOrNull()?.takeIf { it.length() > 0 }?.let {
+                    payload.put("chapterOverrides", it)
+                }
+            }
+            body.optString("chapterMetadataRevision").takeIf(String::isNotBlank)?.let {
+                payload.put("chapterRevision", it)
+            }
+            val bytes = payload.toString(2).toByteArray(Charsets.UTF_8)
             require(bytes.size <= com.moe.starflow.mangaimport.data.ComicMetadataParser.MAX_METADATA_BYTES)
             json(String(bytes, Charsets.UTF_8))
             // SAF providers may append the MIME type's extension. Match it so the
@@ -157,8 +188,7 @@ object MangaDescriptions {
                 if (!matches(temporary)) throw IOException("简介临时副本校验失败")
             }
             val latest = catalog.byUuid(uuid) ?: return
-            if (latest.deleting || latest.source != row.source ||
-                JSONObject(latest.body).optString("descriptionRevision") != operation.getString("revision")) return
+            if (latest.deleting || latest.source != row.source || !revisionMatches(JSONObject(latest.body))) return
             if (storage is FileLibraryStorage) {
                 java.nio.file.Files.move(storage.file(temporary).toPath(), storage.file(path).toPath(),
                     java.nio.file.StandardCopyOption.REPLACE_EXISTING)

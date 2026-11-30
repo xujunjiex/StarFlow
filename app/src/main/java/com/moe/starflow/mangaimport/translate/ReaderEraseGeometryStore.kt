@@ -36,6 +36,51 @@ internal class ReaderEraseGeometryStore(private val directory:File) {
             val dir=directory(context,bookKey)
             if(dir.exists() && !dir.deleteRecursively())throw java.io.IOException("Cannot remove erasure evidence")
         }
+        fun deletePageRange(context: Context, bookKey: String, from: Int, to: Int) {
+            val dir = directory(context, bookKey)
+            if (!dir.isDirectory) return
+            for (page in from..to) {
+                AtomicFile(File(dir, "$page.bin")).delete()
+                AtomicFile(File(dir, "$page.erase")).delete()
+            }
+        }
+        fun rekeyPages(context: Context, bookKey: String, mapping: IntArray) {
+            val dir = directory(context, bookKey)
+            if (!dir.isDirectory || mapping.isEmpty()) return
+            val staging = File(dir, ".rekey_${java.util.UUID.randomUUID()}")
+            try {
+                val files = dir.listFiles()?.filter { it.isFile } ?: return
+                val regex = Regex("^(\\d+)\\.(bin|erase)(\\.bak)?$")
+                files.forEach { file ->
+                    val match = regex.matchEntire(file.name) ?: return@forEach
+                    val oldPage = match.groupValues[1].toIntOrNull() ?: return@forEach
+                    val ext = match.groupValues[2]
+                    val bak = match.groupValues[3]
+                    val target = mapping.getOrNull(oldPage)
+                    if (target != null && target < 0) {
+                        file.delete()
+                    } else {
+                        val destPage = target ?: oldPage
+                        staging.mkdirs()
+                        val staged = File(staging, "$destPage.$ext$bak")
+                        if (!file.renameTo(staged)) {
+                            file.copyTo(staged, overwrite = true)
+                            file.delete()
+                        }
+                    }
+                }
+                staging.listFiles()?.forEach { staged ->
+                    val target = File(dir, staged.name)
+                    if (target.exists()) target.delete()
+                    if (!staged.renameTo(target)) {
+                        staged.copyTo(target, overwrite = true)
+                        staged.delete()
+                    }
+                }
+            } finally {
+                staging.deleteRecursively()
+            }
+        }
     }
 
     private fun file(page:Int):AtomicFile {

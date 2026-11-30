@@ -271,6 +271,12 @@ class MangaReaderActivity : AppCompatActivity() {
     @Volatile private var pendingProgressPage = -1
     private var progressSaveJob: Job? = null
     private var progressFlushJob: Job? = null
+    @Volatile private var needsSourceReload = false
+
+    internal fun prepareForExternalSourceMutation() {
+        needsSourceReload = true
+        if (::source.isInitialized) source.close()
+    }
 
     private val libraryUse by lazy { com.moe.starflow.library.LibrarySessions.use() }
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -312,6 +318,7 @@ class MangaReaderActivity : AppCompatActivity() {
                     manga = ImportedMangaStore.load(this@MangaReaderActivity).first { it.id == id }
                 }
                 source = opened!!
+                ReaderActivityRegistry.register(manga.translationKey, this@MangaReaderActivity)
             } catch (e: Exception) {
                 com.moe.starflow.library.LibrarySessions.release { opened?.close() }
                 if (e is kotlinx.coroutines.CancellationException) throw e
@@ -457,6 +464,12 @@ class MangaReaderActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        if (needsSourceReload) {
+            needsSourceReload = false
+            intent.removeExtra(EXTRA_START_PAGE)
+            recreate()
+            return
+        }
         if (!::source.isInitialized) return
         // 提示条紧贴顶部胶囊下沿（用户口径：「放在当前章节胶囊的下面就行，不重叠就行，
         // 不要间隔那么大的空间」）。⚠️ 只覆盖顶距、不动用户的 `Status_Position` 设置。
@@ -795,7 +808,10 @@ class MangaReaderActivity : AppCompatActivity() {
         // ⚠️ 关闭后再问一次 hub 能不能回收：任务跑完就再也没有 `chapterJobs` 发射了，
         // 只靠那个收集协程等不到这次机会 → 控制器（renderLru 预算 100MB）+ 页图数据源常驻到进程结束。
         // 有任务在跑时 `releaseIfIdle` 会自己判断并拒绝。
-        if (::manga.isInitialized) ReaderTranslationHub.onReaderClosed(manga.id, manga.translationKey)
+        if (::manga.isInitialized) {
+            ReaderActivityRegistry.unregister(manga.translationKey, this)
+            ReaderTranslationHub.onReaderClosed(manga.id, manga.translationKey)
+        }
         // ⚠️ 必须清掉状态浮层：它是**进程级单例 + TYPE_APPLICATION_OVERLAY 系统窗口**，
         // 退出阅读器后「检测中…／翻译中…」会挂在桌面/其它页面上，且没有任何入口能消掉
         // （直到下一次翻译成功或失败）。翻译在途时退出阅读器就会触发。

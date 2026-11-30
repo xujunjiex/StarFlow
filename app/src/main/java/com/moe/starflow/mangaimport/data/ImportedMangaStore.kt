@@ -197,6 +197,8 @@ object ImportedMangaStore {
         put("description", description)
         put("descriptionOverride", descriptionOverride ?: JSONObject.NULL)
         put("descriptionRevision", descriptionRevision)
+        if (chapterMetadataOverrides.isNotEmpty()) put("chapterMetadataOverrides", chapterMetadataOverrides)
+        if (chapterMetadataRevision.isNotEmpty()) put("chapterMetadataRevision", chapterMetadataRevision)
         // 标签是 chips 的数据源（不再拼进简介正文）。空表也写，保持清单自解释。
         put("tags", JSONArray(tags))
         put("metadataVersion", metadataVersion)
@@ -240,6 +242,8 @@ object ImportedMangaStore {
         description = optString("description", ""),
         descriptionOverride = if (isNull("descriptionOverride")) null else getString("descriptionOverride"),
         descriptionRevision = optString("descriptionRevision"),
+        chapterMetadataOverrides = optString("chapterMetadataOverrides", ""),
+        chapterMetadataRevision = optString("chapterMetadataRevision", ""),
         metadataVersion = optInt("metadataVersion", 0),
         sourceIndexPath = optString("sourceIndexPath"),
         titleOrigin = optString("titleOrigin", "user"),

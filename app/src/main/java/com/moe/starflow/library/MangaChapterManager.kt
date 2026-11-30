@@ -1,0 +1,346 @@
+package com.moe.starflow.library
+
+import android.content.Context
+import com.moe.starflow.mangaimport.data.MangaChapter
+import com.moe.starflow.mangaimport.data.MangaSourceIndex
+import com.moe.starflow.mangaimport.data.NestedArchiveSupport
+import com.moe.starflow.mangaimport.reader.ReaderActivityRegistry
+import com.moe.starflow.mangaimport.translate.ReaderEraseGeometryStore
+import com.moe.starflow.mangaimport.translate.ReaderTranslationHub
+import com.moe.starflow.sr.SrProcessor
+import com.moe.starflow.sr.SrStore
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.IOException
+
+enum class ChapterDeleteMode {
+    /** 文件夹漫画的独立子目录/子压缩包/子 PDF：物理删除原文件并清理记录。 */
+    DELETE_DIRECTORY_CHAPTER,
+    /** 原文件已被外部删除留下的缺失占位章节：移除占位并重排后续页码。 */
+    REMOVE_MISSING_PLACEHOLDER,
+    /** 单文件整包内的虚拟章节：不支持物理删单章文件，仅清理本章处理记录。 */
+    CLEAR_RECORDS_ONLY,
+}
+
+data class ChapterInspection(
+    val chapter: MangaChapter,
+    val chapterKey: String,
+    val mode: ChapterDeleteMode,
+    val isLastChapter: Boolean,
+    val translationCount: Int,
+    val srCount: Int,
+    val missingPageCount: Int,
+    val totalPageCount: Int,
+    val canCleanPartialMissing: Boolean,
+)
+
+/** 漫画单章删除、缺失占位清理及页码/擦除几何/超分记录重排。 */
+object MangaChapterManager {
+
+    suspend fun inspectChapter(context: Context, ref: BookRef, chapter: MangaChapter): ChapterInspection = withContext(Dispatchers.IO) {
+        LibrarySessions.inspectionLease().use {
+            val (session, book) = BookData.resolve(context, ref)
+            require(book.kind == "manga") { "仅支持漫画章节管理" }
+            val body = JSONObject(book.body)
+            val index = MangaSourceIndex.load(session, body.optString("sourceIndexPath"))
+            val chapters = index?.chapters ?: MangaChapter.listFromJson(body.optString("chapters"))
+            val chapterKey = ChapterMetadataStore.chapterKey(chapter, index)
+            val catalog = session.database.catalog()
+            val range = chapter.startPage..chapter.endPage
+            val translationCount = catalog.bookTranslations(book.id, ref.key).count { it.pageIndex in range }
+            val srCount = catalog.bookResolutions(book.id, ref.key).count { it.pageIndex in range }
+
+            val isArchive = body.optBoolean("isArchive")
+            val isPdf = body.optBoolean("isPdf")
+            val chapterPages = if (index != null && chapter.startPage in index.pages.indices) {
+                index.pages.subList(chapter.startPage, (chapter.endPage + 1).coerceAtMost(index.pages.size))
+            } else emptyList()
+            val bookMissing = session.sourcePresence[book.source] == false || !session.storage.exists(book.source)
+            val missingPages = if (bookMissing) chapter.pageCount else chapterPages.count { it.missing }
+            val allMissing = chapterPages.isNotEmpty() && chapterPages.all { it.missing }
+            val isDirectoryBook = !isArchive && !isPdf && index != null && !index.standalone
+
+            // 目录书中若某章位于一个仍被其他章共享的嵌套主压缩包内，也不能物理删整个主压缩包
+            val sharesNestedContainer = isDirectoryBook && chapterPages.any { page ->
+                NestedArchiveSupport.hasNested(page.entry) &&
+                    index!!.pages.withIndex().any { (idx, other) -> idx !in range && other.path == page.path }
+            }
+
+            val mode = when {
+                allMissing && index != null -> ChapterDeleteMode.REMOVE_MISSING_PLACEHOLDER
+                isDirectoryBook && !sharesNestedContainer -> ChapterDeleteMode.DELETE_DIRECTORY_CHAPTER
+                else -> ChapterDeleteMode.CLEAR_RECORDS_ONLY
+            }
+
+            ChapterInspection(
+                chapter = chapter,
+                chapterKey = chapterKey,
+                mode = mode,
+                isLastChapter = chapters.size <= 1,
+                translationCount = translationCount,
+                srCount = srCount,
+                missingPageCount = missingPages,
+                totalPageCount = chapter.pageCount,
+                canCleanPartialMissing = isDirectoryBook && !allMissing && missingPages > 0 && index != null,
+            )
+        }
+    }
+
+    suspend fun deleteOrCleanChapter(
+        context: Context,
+        ref: BookRef,
+        chapter: MangaChapter,
+        clearOnly: Boolean = false,
+    ) = withContext(Dispatchers.IO) {
+        val pinned = LibrarySessions.pin(context)
+        LibraryWork.sourceMutations.withLock {
+            val (initialSession, initialBook) = BookData.resolve(pinned, ref)
+            val app = initialSession.context(pinned.applicationContext)
+            while (!BookRecordLocks.tryExclusive(ref, includeSources = false)) delay(100)
+            try {
+                ReaderActivityRegistry.prepareForChapterMutation(ref.key)
+                ReaderTranslationHub.shutdownBook(ref.key)
+                SrProcessor.stopManga(initialBook.id, ref.key)
+                val sourceRoot = initialSession.local(initialBook.source)
+                withTimeoutOrNull(3000) {
+                    while (LibrarySources.hasReaders(sourceRoot)) delay(50)
+                }
+                check(!LibrarySources.hasReaders(sourceRoot)) { "阅读器仍在读取该作品，请退出阅读后重试" }
+
+                val (session, book) = BookData.resolve(pinned, ref)
+                val body = JSONObject(book.body)
+                check(!book.deleting) { "作品正在删除" }
+                val index = MangaSourceIndex.load(session, body.optString("sourceIndexPath"))
+                val chapters = index?.chapters ?: MangaChapter.listFromJson(body.optString("chapters"))
+                val targetChapter = chapters.firstOrNull {
+                    it.startPage == chapter.startPage && it.pageCount == chapter.pageCount && it.number == chapter.number
+                } ?: throw IOException("章节列表已变化，请刷新后重试")
+                val range = targetChapter.startPage..targetChapter.endPage
+                val chapterKey = ChapterMetadataStore.chapterKey(targetChapter, index)
+
+                val isArchive = body.optBoolean("isArchive")
+                val isPdf = body.optBoolean("isPdf")
+                val chapterPages = if (index != null && targetChapter.startPage in index.pages.indices) {
+                    index.pages.subList(targetChapter.startPage, (targetChapter.endPage + 1).coerceAtMost(index.pages.size))
+                } else emptyList()
+                val allMissing = chapterPages.isNotEmpty() && chapterPages.all { it.missing }
+                val isDirectoryBook = !isArchive && !isPdf && index != null && !index.standalone
+                val sharesNestedContainer = isDirectoryBook && chapterPages.any { page ->
+                    NestedArchiveSupport.hasNested(page.entry) &&
+                        index!!.pages.withIndex().any { (idx, other) -> idx !in range && other.path == page.path }
+                }
+
+                val effectiveMode = when {
+                    clearOnly -> ChapterDeleteMode.CLEAR_RECORDS_ONLY
+                    allMissing && index != null -> ChapterDeleteMode.REMOVE_MISSING_PLACEHOLDER
+                    isDirectoryBook && !sharesNestedContainer -> ChapterDeleteMode.DELETE_DIRECTORY_CHAPTER
+                    else -> ChapterDeleteMode.CLEAR_RECORDS_ONLY
+                }
+
+                if (effectiveMode == ChapterDeleteMode.CLEAR_RECORDS_ONLY) {
+                    for (p in range) {
+                        val pageKey = index?.pages?.getOrNull(p)?.key
+                        if (pageKey != null) SrStore.deleteForSource(app, book.id, ref.key, pageKey)
+                        else SrStore.deletePage(app, book.id, p, ref.key)
+                    }
+                    ReaderEraseGeometryStore.deletePageRange(app, ref.key, range.first, range.last)
+                    session.assertWritable(ref.key)
+                    session.importedPageTranslationDao().deletePageRange(book.id, ref.key, range.first, range.last)
+                    session.importedPageSrDao().deletePageRange(book.id, ref.key, range.first, range.last)
+                    LibrarySessions.changes.value += 1
+                    return@withLock
+                }
+
+                require(index != null) { "缺少来源索引，无法移除章节" }
+                val remainingPages = index.pages.filterIndexed { i, _ -> i !in range }
+                require(remainingPages.isNotEmpty()) { "不能只剩 0 页，请直接删除整部作品" }
+
+                if (effectiveMode == ChapterDeleteMode.DELETE_DIRECTORY_CHAPTER) {
+                    deleteChapterFilesOnDisk(session, book, chapterPages, remainingPages)
+                }
+
+                for (p in range) {
+                    val pageKey = index.pages.getOrNull(p)?.key ?: continue
+                    SrStore.deleteForSource(app, book.id, ref.key, pageKey)
+                }
+
+                var nextIndex = 0
+                val mapping = IntArray(index.pages.size) { oldIdx ->
+                    if (oldIdx in range) -1 else nextIndex++
+                }
+                ReaderEraseGeometryStore.rekeyPages(app, ref.key, mapping)
+
+                val remainingPaths = remainingPages.mapTo(HashSet()) { it.path }
+                val updatedIndex = index.copy(
+                    pages = remainingPages,
+                    problems = index.problems.filter { it in remainingPaths },
+                )
+                commitIndexMutation(session, book, body, updatedIndex, mapping, range, removedChapterKey = chapterKey)
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                BookRecordLocks.endExclusive(ref)
+            }
+        }
+    }
+
+    /** 仅清理某一章中「部分手动删除」留下的缺失页占位。 */
+    suspend fun cleanMissingPagesInChapter(
+        context: Context,
+        ref: BookRef,
+        chapter: MangaChapter,
+    ) = withContext(Dispatchers.IO) {
+        val pinned = LibrarySessions.pin(context)
+        LibraryWork.sourceMutations.withLock {
+            val (initialSession, initialBook) = BookData.resolve(pinned, ref)
+            val app = initialSession.context(pinned.applicationContext)
+            while (!BookRecordLocks.tryExclusive(ref, includeSources = false)) delay(100)
+            try {
+                ReaderActivityRegistry.prepareForChapterMutation(ref.key)
+                ReaderTranslationHub.shutdownBook(ref.key)
+                SrProcessor.stopManga(initialBook.id, ref.key)
+                val sourceRoot = initialSession.local(initialBook.source)
+                withTimeoutOrNull(3000) {
+                    while (LibrarySources.hasReaders(sourceRoot)) delay(50)
+                }
+                check(!LibrarySources.hasReaders(sourceRoot)) { "阅读器仍在读取该作品，请退出阅读后重试" }
+
+                val (session, book) = BookData.resolve(pinned, ref)
+                val body = JSONObject(book.body)
+                val index = MangaSourceIndex.load(session, body.optString("sourceIndexPath"))
+                    ?: throw IOException("缺少来源索引")
+                val chapters = index.chapters
+                val targetChapter = chapters.firstOrNull {
+                    it.startPage == chapter.startPage && it.pageCount == chapter.pageCount && it.number == chapter.number
+                } ?: throw IOException("章节列表已变化，请刷新后重试")
+                val range = targetChapter.startPage..targetChapter.endPage
+                val removedIndices = range.filter { index.pages.getOrNull(it)?.missing == true }.toSet()
+                if (removedIndices.isEmpty()) return@withLock
+
+                val remainingPages = index.pages.filterIndexed { i, _ -> i !in removedIndices }
+                require(remainingPages.isNotEmpty()) { "不能只剩 0 页，请直接删除整部作品" }
+
+                removedIndices.forEach { p ->
+                    index.pages.getOrNull(p)?.key?.let { SrStore.deleteForSource(app, book.id, ref.key, it) }
+                }
+
+                var nextIndex = 0
+                val mapping = IntArray(index.pages.size) { oldIdx ->
+                    if (oldIdx in removedIndices) -1 else nextIndex++
+                }
+                ReaderEraseGeometryStore.rekeyPages(app, ref.key, mapping)
+                val remainingPaths = remainingPages.mapTo(HashSet()) { it.path }
+                val updatedIndex = index.copy(
+                    pages = remainingPages,
+                    problems = index.problems.filter { it in remainingPaths },
+                )
+                commitIndexMutation(session, book, body, updatedIndex, mapping, removedIndices, removedChapterKey = null)
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                BookRecordLocks.endExclusive(ref)
+            }
+        }
+    }
+
+    private suspend fun commitIndexMutation(
+        session: LibrarySession,
+        book: LibraryBook,
+        body: JSONObject,
+        updatedIndex: MangaSourceIndex,
+        mapping: IntArray,
+        removedIndices: Iterable<Int>,
+        removedChapterKey: String?,
+    ) {
+        val removedSet = removedIndices.toHashSet()
+        val remainingKeys = updatedIndex.pages.mapTo(HashSet()) { it.key }
+        fun filterKeys(raw: String): String {
+            val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return "[]"
+            val out = JSONArray()
+            for (i in 0 until arr.length()) {
+                val k = arr.optString(i)
+                if (k in remainingKeys) out.put(k)
+            }
+            return out.toString()
+        }
+
+        val newIndexPath = updatedIndex.store(session, book.uuid)
+        body.put("sourceIndexPath", newIndexPath)
+            .put("pageCount", updatedIndex.pages.size)
+            .put("chapters", MangaChapter.listToJson(updatedIndex.chapters))
+            .put("missingPages", updatedIndex.pages.count { it.missing })
+            .put("changedPages", updatedIndex.pages.count { !it.missing && it.path in updatedIndex.problems })
+            .put("missingRecordKeys", filterKeys(body.optString("missingRecordKeys", "[]")))
+            .put("ignoredMissingRecordKeys", filterKeys(body.optString("ignoredMissingRecordKeys", "[]")))
+        if (removedChapterKey != null) {
+            ChapterMetadataStore.removeChapterKeyInBody(body, removedChapterKey)
+        }
+        val oldReadPage = body.optInt("lastReadPage", 0)
+        if (oldReadPage in removedSet) {
+            body.put("lastReadPage", 0).put("lastReadAt", 0L)
+        } else {
+            val mapped = mapping.getOrNull(oldReadPage) ?: -1
+            if (mapped >= 0) body.put("lastReadPage", mapped)
+            else body.put("lastReadPage", 0).put("lastReadAt", 0L)
+        }
+        session.updateMangaLayout(book, body, mapping)
+        runCatching { session.flushPending() }
+        LibrarySessions.changes.value += 1
+    }
+
+    private fun deleteChapterFilesOnDisk(
+        session: LibrarySession,
+        book: LibraryBook,
+        chapterPages: List<com.moe.starflow.mangaimport.data.MangaPageRef>,
+        remainingPages: List<com.moe.starflow.mangaimport.data.MangaPageRef>,
+    ) {
+        val remainingPaths = remainingPages.mapTo(HashSet()) { it.path }
+        val namedChapters = chapterPages.map { it.chapter }.filter { it.isNotEmpty() }.distinct()
+        val targets = if (namedChapters.isNotEmpty()) {
+            namedChapters.map { chap ->
+                val clean = chap.substringBefore(NestedArchiveSupport.SEPARATOR)
+                safeLibraryPath("${book.source}/$clean")
+            }.distinct()
+        } else {
+            chapterPages.map { it.path }.filter { it !in remainingPaths }.distinct().map { rel ->
+                safeLibraryPath("${book.source}/$rel")
+            }
+        }
+        val bookPrefix = safeLibraryPath(book.source) + "/"
+        targets.forEach { target ->
+            require(target.startsWith(bookPrefix)) { "章节删除路径越界：$target" }
+            if (session.storage is FileLibraryStorage) {
+                val root = session.storage.root.canonicalPath + File.separator
+                val file = File(session.storage.root, target)
+                if (java.nio.file.Files.isSymbolicLink(file.toPath()) || !file.canonicalPath.startsWith(root)) {
+                    throw IOException("章节路径包含符号链接或越出书库：$target")
+                }
+            }
+            // 若是单个子压缩包/子 PDF 文件，同时删去仅属于它的同名侧车元数据
+            if (session.storage.exists(target)) {
+                val parent = target.substringBeforeLast('/', "")
+                val siblings = runCatching { session.storage.list(parent) }.getOrDefault(emptyList())
+                val isFileTarget = siblings.singleOrNull { it.path == target }?.directory == false
+                if (isFileTarget) {
+                    val sourceName = target.substringAfterLast('/')
+                    siblings.filter { !it.directory && BookMetadataReader.namedSidecar(sourceName, it.path.substringAfterLast('/')) }
+                        .forEach { sidecar ->
+                            if (session.storage.exists(sidecar.path)) session.storage.delete(sidecar.path)
+                            if (session.storage !is FileLibraryStorage) session.local(sidecar.path).delete()
+                        }
+                }
+                session.storage.delete(target)
+            }
+            if (session.storage !is FileLibraryStorage) {
+                session.local(target).deleteRecursively()
+            }
+        }
+    }
+}

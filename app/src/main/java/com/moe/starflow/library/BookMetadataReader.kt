@@ -134,9 +134,18 @@ object BookMetadataReader {
         val ownedChapters = index?.chapters ?: chapters
         val root = ComicMetadataParser.parse(bookRootTexts(source) + sidecarTexts(source))
         if (ownedChapters.size > 1) return root
-        val inner = if (!isDirectory(source)) ComicMetadataParser.parse(sourceTexts(source))
-            else ownedChapters.singleOrNull()?.let { chapterMetadata(source, it, index) }
+        val singleChapter = ownedChapters.singleOrNull()
+        val inner = if (!isDirectory(source)) {
+            if (singleChapter != null && index?.pages?.getOrNull(singleChapter.startPage)
+                    ?.let { com.moe.starflow.mangaimport.data.NestedArchiveSupport.hasNested(it.entry) } == true) {
+                chapterMetadata(source, singleChapter, index)
+            } else {
+                ComicMetadataParser.parse(sourceTexts(source))
+            }
+        } else {
+            singleChapter?.let { chapterMetadata(source, it, index) }
                 ?: shallowMetadata(directoryTexts(source))
+        }
         return if (root != null && inner != null) ComicMetadataParser.merge(root, inner) else root ?: inner
     }
 
@@ -146,7 +155,11 @@ object BookMetadataReader {
             if (index.standalone) return source
             val page = index.pages.getOrNull(chapter.startPage)
                 ?: throw java.io.IOException("Chapter has no source page: ${chapter.number}")
-            return if (page.chapter.isEmpty()) source else File(source, safeLibraryPath(page.chapter))
+            if (page.chapter.isEmpty()) return source
+            if (com.moe.starflow.mangaimport.data.NestedArchiveSupport.hasNested(page.chapter)) {
+                return File(source, safeLibraryPath(page.path))
+            }
+            return File(source, safeLibraryPath(page.chapter))
         }
         if (!isDirectory(source) || chapter.title.isBlank()) return source
         // Legacy directory books without an index have direct child names as chapter titles.
@@ -163,6 +176,30 @@ object BookMetadataReader {
 
     /** Read just the requested chapter. The caller holds the book's source lease. */
     fun chapterMetadata(source: File, chapter: MangaChapter, index: MangaSourceIndex?): ComicMetadata? {
+        val indexedPage = index?.pages?.getOrNull(chapter.startPage)
+        if (indexedPage != null && com.moe.starflow.mangaimport.data.NestedArchiveSupport.hasNested(indexedPage.entry)) {
+            val outerFile = if (index.standalone) source else File(source, safeLibraryPath(indexedPage.path))
+            val localOuter = LibrarySources.file(outerFile)
+            if (!localOuter.isFile) throw java.io.IOException("Chapter source is unavailable: $outerFile")
+            val containerChain = indexedPage.entry.substringBeforeLast(com.moe.starflow.mangaimport.data.NestedArchiveSupport.SEPARATOR)
+            val tempRoot = File(
+                LibrarySessions.findFile(outerFile)?.first?.app?.cacheDir
+                    ?: File(System.getProperty("java.io.tmpdir") ?: localOuter.parent ?: "."),
+                "nested_meta/${java.util.UUID.randomUUID()}"
+            )
+            val ext = containerChain.substringAfterLast('.', "bin").lowercase()
+            val staged = File(tempRoot, "chapter.$ext")
+            return try {
+                if (!com.moe.starflow.mangaimport.data.NestedArchiveSupport.extractNestedToFile(localOuter, containerChain, staged, tempRoot)) {
+                    null
+                } else {
+                    val names = archiveNames(staged).orEmpty().filter(ComicMetadataParser::isMetadataEntry)
+                    ComicMetadataParser.parse(readArchiveEntries(staged, names) + zipComment(staged))
+                }
+            } finally {
+                tempRoot.deleteRecursively()
+            }
+        }
         val target = chapterSource(source, chapter, index)
         if (isDirectory(target)) {
             if (target == source && index != null && index.chapters.size > 1)

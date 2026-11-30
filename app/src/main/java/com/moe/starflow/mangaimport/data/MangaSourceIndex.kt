@@ -17,13 +17,30 @@ data class MangaPageRef(val path: String, val kind: String, val entry: String, v
 
 data class MangaSourceIndex(val pages: List<MangaPageRef>, val problems: List<String> = emptyList(), val standalone: Boolean = false) {
     val chapters: List<MangaChapter> get() {
-        if (standalone) return if (pages.firstOrNull()?.kind == "PDF") listOf(MangaChapter(1, "", 0, pages.size))
-            else MangaChapterSplitter.split(pages.map { it.entry }).chapters
+        if (standalone) {
+            if (pages.any { NestedArchiveSupport.hasNested(it.entry) }) {
+                return NestedArchiveSupport.chaptersFromStandalonePages(pages)
+            }
+            return if (pages.firstOrNull()?.kind == "PDF") listOf(MangaChapter(1, "", 0, pages.size))
+                else MangaChapterSplitter.split(pages.map { it.entry }).chapters
+        }
         val groups = pages.groupBy { it.chapter }
         var start = 0
         return groups.entries.mapIndexed { i, (key, refs) ->
+            val title = when {
+                key.isEmpty() -> ""
+                NestedArchiveSupport.hasNested(key) -> {
+                    val outer = key.substringBefore(NestedArchiveSupport.SEPARATOR).let {
+                        if (supported(it)) File(it).nameWithoutExtension else File(it).name
+                    }
+                    val inner = NestedArchiveSupport.displayTitleForNestedKey(key.substringAfter(NestedArchiveSupport.SEPARATOR))
+                    if (inner.isEmpty()) outer else "$outer · $inner"
+                }
+                refs.any { it.path == key && supported(key) } -> File(key).nameWithoutExtension
+                else -> File(key).name
+            }
             MangaChapter(if (groups.containsKey("") && groups.size > 1) i else i + 1,
-                if (key.isEmpty()) "" else if (refs.any { it.path == key && supported(key) }) File(key).nameWithoutExtension else File(key).name, start, refs.size).also { start += refs.size }
+                title, start, refs.size).also { start += refs.size }
         }
     }
     fun json() = JSONObject().put("version", VERSION).put("pages", JSONArray(pages.map { it.json() }))
@@ -109,13 +126,17 @@ data class MangaSourceIndex(val pages: List<MangaPageRef>, val problems: List<St
                         }
                         ArchiveKind.ZIP, ArchiveKind.RAR, ArchiveKind.SEVEN_ZIP -> {
                             if (kind == ArchiveKind.ZIP && java.util.zip.ZipFile(local).use { it.getEntry("META-INF/container.xml") != null }) return@forEach
-                            val raw = if (kind == ArchiveKind.ZIP) java.util.zip.ZipFile(local).use { zip ->
-                                zip.entries().asSequence().filter { !it.isDirectory }.map { it.name }.toList()
-                            } else LibraryArchiveReader.acquire(local).use { it.reader.entries.toList() }
-                            val entries = MangaChapterSplitter.split(raw.filter(ArchivedMangaReader::isImageFile)).keys
-                            val entrySet = entries.toHashSet()
-                            entries.forEach { entry ->
-                                pages += MangaPageRef(path, kind.name, entry, chapter, bytes, modifiedAt = modifiedAt)
+                            val tempRoot = File(located?.first?.app?.cacheDir
+                                ?: File(System.getProperty("java.io.tmpdir") ?: local.parent ?: "."), "nested_index")
+                            val enumerated = NestedArchiveSupport.enumerate(local, tempRoot)
+                            val entrySet = enumerated.pages.mapTo(HashSet()) { it.entry }
+                            enumerated.pages.forEach { item ->
+                                val chap = if (onlyPath != null) {
+                                    if (enumerated.hasNestedArchives) item.chapterKey else chapter
+                                } else if (enumerated.hasNestedArchives && item.chapterKey.isNotEmpty()) {
+                                    "$path${NestedArchiveSupport.SEPARATOR}${item.chapterKey}"
+                                } else chapter
+                                pages += MangaPageRef(path, kind.name, item.entry, chap, bytes, modifiedAt = modifiedAt)
                             }
                             cached?.filter { it.entry !in entrySet }?.forEach { pages += it.copy(missing = true, sourceMissing = false, bytes = bytes, modifiedAt = modifiedAt) }
                         }
@@ -126,7 +147,11 @@ data class MangaSourceIndex(val pages: List<MangaPageRef>, val problems: List<St
             old.filterKeys { it !in present }.values.flatten().forEach { pages += it.copy(missing = true, sourceMissing = true) }
             val natural = ArchivedMangaReader.naturalComparator()
             if (onlyPath != null) {
-                val ordered = if (pages.firstOrNull()?.kind == "PDF") pages else {
+                val ordered = if (pages.firstOrNull()?.kind == "PDF" && pages.none { NestedArchiveSupport.hasNested(it.entry) }) {
+                    pages
+                } else if (pages.any { NestedArchiveSupport.hasNested(it.entry) }) {
+                    pages
+                } else {
                     val byEntry = pages.associateBy { it.entry }
                     MangaChapterSplitter.split(byEntry.keys.toList()).keys.map(byEntry::getValue)
                 }
@@ -135,7 +160,8 @@ data class MangaSourceIndex(val pages: List<MangaPageRef>, val problems: List<St
             val ordered = pages.groupBy { it.chapter }.toSortedMap(natural).values.flatMap { chapterPages ->
                 // Containers keep their authoritative page order (PDF numbers are not filename strings).
                 chapterPages.groupBy { it.path }.toSortedMap(natural).values.flatMap { sourcePages ->
-                    if (sourcePages.first().kind in setOf("ZIP", "RAR", "SEVEN_ZIP")) {
+                    if (sourcePages.first().kind in setOf("ZIP", "RAR", "SEVEN_ZIP") &&
+                        sourcePages.none { NestedArchiveSupport.hasNested(it.entry) }) {
                         val byEntry = sourcePages.associateBy { it.entry }
                         MangaChapterSplitter.split(byEntry.keys.toList()).keys.map(byEntry::getValue)
                     } else sourcePages

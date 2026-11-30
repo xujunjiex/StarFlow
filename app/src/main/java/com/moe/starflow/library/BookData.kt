@@ -85,13 +85,13 @@ object BookData {
         }
     }
 
-    suspend fun recordPage(context: Context, ref: BookRef, type: String, offset: Int): JSONArray = withContext(Dispatchers.IO) {
+    suspend fun recordPage(context: Context, ref: BookRef, type: String, offset: Int, limit: Int = 100): JSONArray = withContext(Dispatchers.IO) {
         val (session, book) = resolve(context, ref)
         val catalog = session.database.catalog()
         val rows: Any = when (type) {
-            "translation" -> catalog.bookTranslations(book.id, ref.key, 100, offset)
-            "sr" -> catalog.bookResolutions(book.id, ref.key, 100, offset)
-            else -> catalog.bookParagraphs(book.id, ref.key, 100, offset)
+            "translation" -> catalog.bookTranslations(book.id, ref.key, limit, offset)
+            "sr" -> catalog.bookResolutions(book.id, ref.key, limit, offset)
+            else -> catalog.bookParagraphs(book.id, ref.key, limit, offset)
         }
         val result = LibraryCodec.encode(rows, ref.locationId) as JSONArray
         for (i in 0 until result.length()) {

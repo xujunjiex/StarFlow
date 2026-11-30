@@ -95,6 +95,12 @@ class ReaderPageSource(
 
     /** 关闭 = **终态**（见 [close]）：之后所有读取直接返回空，不再打开文件。 */
     @Volatile private var closed = false
+    private val tempNestedRoot = File(
+        com.moe.starflow.library.LibrarySessions.findFile(File(localRoot))?.first?.app?.cacheDir
+            ?: File(System.getProperty("java.io.tmpdir") ?: File(localRoot).parent ?: "."),
+        "nested_reader/${java.util.UUID.randomUUID()}"
+    )
+    @Volatile private var enumeratedStandalone: com.moe.starflow.mangaimport.data.NestedArchiveSupport.EnumeratedArchive? = null
 
     /**
      * 页序 + 章节表：**由实际文件推导**（不与清单里存的那份对比，文件才是事实来源）。
@@ -107,7 +113,9 @@ class ReaderPageSource(
     private val rawKeys: List<String> = try { resolveRawPages() }
         catch (e: Exception) { nativeArchive?.close(); cachedZip?.close(); pdf?.close(); sourceLease.close(); throw e }
 
-    private val split: MangaChapterSplitter.Result = persistedIndex?.let { MangaChapterSplitter.Result(rawKeys, it.chapters) } ?: MangaChapterSplitter.split(rawKeys)
+    private val split: MangaChapterSplitter.Result = persistedIndex?.let { MangaChapterSplitter.Result(rawKeys, it.chapters) }
+        ?: enumeratedStandalone?.takeIf { it.hasNestedArchives }?.let { MangaChapterSplitter.Result(rawKeys, it.chapters) }
+        ?: MangaChapterSplitter.split(rawKeys)
 
     private val pageKeys: List<String> = split.keys
 
@@ -248,6 +256,65 @@ class ReaderPageSource(
         }
     }
 
+    private data class NestedChild(val source: ReaderPageSource, val tempFile: File, var readers: Int = 0, var retired: Boolean = false)
+    private val nestedChildren = LinkedHashMap<String, NestedChild>(4, 0.75f, true)
+    private fun <T> nested(entryKey: String, read: (ReaderPageSource, Int) -> T): T? {
+        if (!com.moe.starflow.mangaimport.data.NestedArchiveSupport.hasNested(entryKey)) return null
+        val (containerEntry, innerEntry) = com.moe.starflow.mangaimport.data.NestedArchiveSupport.splitFirst(entryKey)
+        var lease: NestedChild? = null
+        return try {
+            val handle = synchronized(this) {
+                if (closed) return null
+                nestedChildren.getOrPut(containerEntry) {
+                    tempNestedRoot.mkdirs()
+                    val ext = containerEntry.substringAfterLast('.', "bin").lowercase()
+                    val staged = File(tempNestedRoot, "${java.util.UUID.randomUUID()}.$ext")
+                    val kind = ArchiveTypes.detect(inputFile)
+                    check(com.moe.starflow.mangaimport.data.NestedArchiveSupport.extractEntryToFile(inputFile, kind, containerEntry, staged)) {
+                        "Missing nested archive entry: $containerEntry"
+                    }
+                    val innerKind = ArchiveTypes.detect(staged)
+                    val childSource = ReaderPageSource(
+                        isArchive = innerKind != ArchiveKind.PDF,
+                        localRoot = staged.path,
+                        isPdf = innerKind == ArchiveKind.PDF,
+                    )
+                    NestedChild(childSource, staged)
+                }.also { child ->
+                    child.readers++; lease = child
+                    while (nestedChildren.size > 2) {
+                        val oldest = nestedChildren.entries.first(); nestedChildren.remove(oldest.key)
+                        oldest.value.retired = true
+                        if (oldest.value.readers == 0) {
+                            oldest.value.source.close()
+                            oldest.value.tempFile.delete()
+                        }
+                    }
+                }
+            }
+            val child = handle.source
+            val page = child.orderedPageKeys().indexOf(innerEntry)
+            check(page in 0 until child.size) { "Missing nested source page: $entryKey" }
+            read(child, page)
+        } catch (e: Exception) {
+            LogCollector.w(TAG, "Nested archive page read failed: $entryKey", e)
+            null
+        } finally {
+            lease?.let { child ->
+                synchronized(this) {
+                    child.readers--
+                    if (child.retired && child.readers == 0) {
+                        child.source.close()
+                        child.tempFile.delete()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun isNested(position: Int): Boolean =
+        pageKeys.getOrNull(position)?.let(com.moe.starflow.mangaimport.data.NestedArchiveSupport::hasNested) == true
+
     private val readErrors = ConcurrentHashMap<Int, String>()
     fun pageProblem(position: Int): String? {
         val index = persistedIndex ?: return null
@@ -265,9 +332,10 @@ class ReaderPageSource(
     /** 某页对应的存储 key（zip 内 entry 名 / 目录相对路径），供导出等场景。 */
     fun key(position: Int): String? = pageKeys.getOrNull(position)
     fun exportKey(position: Int): String? {
-        val ref = sourceIndex?.pages?.getOrNull(position) ?: return key(position)
+        val ref = sourceIndex?.pages?.getOrNull(position) ?: return key(position)?.let(com.moe.starflow.mangaimport.data.NestedArchiveSupport::exportEntryPath)
         return if (ref.kind == "IMAGE") ref.path else ref.path + "/" +
-            (if (ref.kind == "PDF") com.moe.starflow.mangaimport.data.PdfPageKeys.of(ref.entry.toInt()) else ref.entry)
+            (if (ref.kind == "PDF") com.moe.starflow.mangaimport.data.PdfPageKeys.of(ref.entry.toInt())
+            else com.moe.starflow.mangaimport.data.NestedArchiveSupport.exportEntryPath(ref.entry))
     }
 
 
@@ -275,9 +343,16 @@ class ReaderPageSource(
     fun loadFull(position: Int): Bitmap? {
         if (closed || !pageAvailable(position)) return null
         return try {
-            if (sourceIndex?.pages?.getOrNull(position)?.kind == "PDF") indexed(position) { child, page -> child.loadFull(page) }
-            else if (isPdf) pdfLoadFull(position)
-            else openEntry(position)?.use { BitmapFactory.decodeStream(it) }
+            val ref = sourceIndex?.pages?.getOrNull(position)
+            if (ref != null && (ref.kind == "PDF" || com.moe.starflow.mangaimport.data.NestedArchiveSupport.hasNested(ref.entry))) {
+                indexed(position) { child, page -> child.loadFull(page) }
+            } else if (isPdf) {
+                pdfLoadFull(position)
+            } else if (isNested(position)) {
+                nested(pageKeys[position]) { child, page -> child.loadFull(page) }
+            } else {
+                openEntry(position)?.use { BitmapFactory.decodeStream(it) }
+            }
         } catch (e: Exception) {
             readErrors[position] = "${pageKeys.getOrNull(position)}：${e.javaClass.simpleName}：${e.message}"
             LogCollector.w(TAG, "读取原图失败 position=$position path=$localRoot", e)
@@ -307,6 +382,9 @@ class ReaderPageSource(
             return indexed(position) { child, page -> child.openEntry(page)?.use { java.io.ByteArrayInputStream(it.readBytes()) } }
         }
         if (isPdf) return pdfEntryStream(position)
+        if (com.moe.starflow.mangaimport.data.NestedArchiveSupport.hasNested(key)) {
+            return nested(key) { child, page -> child.openEntry(page)?.use { java.io.ByteArrayInputStream(it.readBytes()) } }
+        }
         return try {
             if (nativeArchive != null) nativeArchive.reader.openEntry(key)
             else if (isArchive) {
@@ -375,7 +453,14 @@ class ReaderPageSource(
      * - `0` = 原图尺寸读不到（调用方退回整页解码且不缓存）。
      */
     private fun webtoonWidthTag(position: Int, targetWidth: Int): Int {
-        if (sourceIndex?.pages?.getOrNull(position)?.kind == "PDF" || isPdf) return targetWidth
+        val ref = sourceIndex?.pages?.getOrNull(position)
+        if (ref != null && (ref.kind == "PDF" || com.moe.starflow.mangaimport.data.NestedArchiveSupport.hasNested(ref.entry))) {
+            return indexed(position) { child, page -> child.webtoonWidthTag(page, targetWidth) } ?: 0
+        }
+        if (isPdf) return targetWidth
+        if (isNested(position)) {
+            return nested(pageKeys[position]) { child, page -> child.webtoonWidthTag(page, targetWidth) } ?: 0
+        }
         val srcW = originalWidth(position)
         val srcH = originalHeight(position)
         if (srcW <= 0 || srcH <= 0) return 0
@@ -388,10 +473,13 @@ class ReaderPageSource(
     private fun decodeWebtoon(position: Int, targetWidth: Int, widthTag: Int): Bitmap? {
         if (closed) return null
         return try {
-            if (sourceIndex?.pages?.getOrNull(position)?.kind == "PDF") {
+            val ref = sourceIndex?.pages?.getOrNull(position)
+            if (ref != null && (ref.kind == "PDF" || com.moe.starflow.mangaimport.data.NestedArchiveSupport.hasNested(ref.entry))) {
                 indexed(position) { child, page -> child.loadWebtoon(page, targetWidth) }
             } else if (isPdf) {
                 pdfRenderToWidth(position, targetWidth)
+            } else if (isNested(position)) {
+                nested(pageKeys[position]) { child, page -> child.loadWebtoon(page, targetWidth) }
             } else if (widthTag <= 0) {
                 // 尺寸元数据读不到：整页解码兜底（旧 `sampleFor(0,0,…) = 1` 的行为）
                 openEntry(position)?.use { BitmapFactory.decodeStream(it) }
@@ -474,6 +562,9 @@ class ReaderPageSource(
         }
         if (closed || isPdf) return 0
         val key = pageKeys.getOrNull(position) ?: return 0
+        if (com.moe.starflow.mangaimport.data.NestedArchiveSupport.hasNested(key)) {
+            return nested(key) { child, page -> child.pageBytes(page) } ?: 0
+        }
         return runCatching {
             if (nativeArchive != null) 0L
             else if (isArchive) zip()?.getEntry(key)?.size ?: 0L
@@ -499,11 +590,14 @@ class ReaderPageSource(
         if (closed || !pageAvailable(position) || originalWidths.containsKey(position)) return
         var w = 0; var h = 0
         runCatching {
-            if (sourceIndex?.pages?.getOrNull(position)?.kind == "PDF") {
+            val ref = sourceIndex?.pages?.getOrNull(position)
+            if (ref != null && (ref.kind == "PDF" || com.moe.starflow.mangaimport.data.NestedArchiveSupport.hasNested(ref.entry))) {
                 indexed(position) { child, page -> w = child.originalWidth(page); h = child.originalHeight(page) }
             } else if (isPdf) {
                 val size = pdfCanonicalSize(position)
                 w = size?.get(0) ?: 0; h = size?.get(1) ?: 0
+            } else if (isNested(position)) {
+                nested(pageKeys[position]) { child, page -> w = child.originalWidth(page); h = child.originalHeight(page) }
             } else {
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 openEntry(position)?.use { BitmapFactory.decodeStream(it, null, bounds) }
@@ -516,9 +610,18 @@ class ReaderPageSource(
 
     private fun decodeThumb(position: Int): Bitmap? {
         if (closed) return null
-        return runCatching { if (sourceIndex?.pages?.getOrNull(position)?.kind == "PDF") indexed(position) { child, page -> child.loadThumb(page) }
-            else if (isPdf) pdfRenderSampled(position, THUMB_SAMPLE)
-            else decodeEntryScaled(position, THUMB_SAMPLE) }.getOrNull()
+        val ref = sourceIndex?.pages?.getOrNull(position)
+        return runCatching {
+            if (ref != null && (ref.kind == "PDF" || com.moe.starflow.mangaimport.data.NestedArchiveSupport.hasNested(ref.entry))) {
+                indexed(position) { child, page -> child.loadThumb(page) }
+            } else if (isPdf) {
+                pdfRenderSampled(position, THUMB_SAMPLE)
+            } else if (isNested(position)) {
+                nested(pageKeys[position]) { child, page -> child.loadThumb(page) }
+            } else {
+                decodeEntryScaled(position, THUMB_SAMPLE)
+            }
+        }.getOrNull()
     }
 
     private fun decodeEntryScaled(position: Int, sample: Int): Bitmap? =
@@ -563,25 +666,16 @@ class ReaderPageSource(
             }
             return PdfPageKeys.all(count)
         }
-        nativeArchive?.let { return it.reader.entries.filter(ArchivedMangaReader::isImageFile) }
-        return if (isArchive) {
-            val out = mutableListOf<String>()
-            try {
-                ZipFile(inputFile).use { zip ->
-                    val entries = zip.entries()
-                    while (entries.hasMoreElements()) {
-                        val e = entries.nextElement()
-                        if (!e.isDirectory && ArchivedMangaReader.isImageFile(e.name)) out.add(e.name)
-                    }
-                }
-                out
+        if (nativeArchive != null || isArchive) {
+            return try {
+                val enumerated = com.moe.starflow.mangaimport.data.NestedArchiveSupport.enumerate(inputFile, tempNestedRoot)
+                enumeratedStandalone = enumerated
+                enumerated.pages.map { it.entry }
             } catch (e: Exception) {
-                // zip 缺失/损坏时返回空，由阅读器侧展示「文件丢失」提示，而不是崩溃
                 emptyList()
             }
-        } else {
-            LibrarySources.listImages(File(localRoot)) ?: ArchivedMangaReader.listImageFilesInDir(File(localRoot))
         }
+        return LibrarySources.listImages(File(localRoot)) ?: ArchivedMangaReader.listImageFilesInDir(File(localRoot))
     }
 
     /**
@@ -600,6 +694,15 @@ class ReaderPageSource(
     fun close() {
         closed = true
         children.values.forEach { it.retired = true; if (it.readers == 0) it.source.close() }; children.clear()
+        nestedChildren.values.forEach {
+            it.retired = true
+            if (it.readers == 0) {
+                it.source.close()
+                it.tempFile.delete()
+            }
+        }
+        nestedChildren.clear()
+        runCatching { tempNestedRoot.deleteRecursively() }
         runCatching { pdf?.close() }
         runCatching { pdfGeometry?.close() }
         runCatching { cachedZip?.close() }

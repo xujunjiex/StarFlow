@@ -78,6 +78,8 @@ data class ImportedManga(
     /** null adopts the source/legacy description; empty explicitly hides it. */
     val descriptionOverride: String? = null,
     val descriptionRevision: String = "",
+    val chapterMetadataOverrides: String = "",
+    val chapterMetadataRevision: String = "",
     val lastReadAt: Long = 0,
     /** Transient shelf status, derived from the metadata outbox error; never persisted in the book. */
     val descriptionFileError: String? = null,

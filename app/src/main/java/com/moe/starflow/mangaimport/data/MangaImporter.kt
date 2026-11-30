@@ -123,19 +123,25 @@ object MangaImporter {
     private fun inspectRawArchive(
         context: Context, source: File, id: Long, title: String, coverPathOverride: String? = null,
     ): ImportedManga {
-        val (split, cover) = LibraryArchiveReader.acquire(source).use { lease ->
-            val reader = lease.reader
-            val split = MangaChapterSplitter.split(reader.entries.filter(ArchivedMangaReader::isImageFile))
-            val cover = coverPathOverride ?: split.keys.firstOrNull()?.let { entry ->
-                decodeCover { reader.openEntry(entry) }
-            }?.let { bitmap -> try { extractThumbnail(context, bitmap, id) } finally { bitmap.recycle() } }
-            split to cover
-        }
+        val tempRoot = File(context.cacheDir, "nested_import")
+        val enumerated = NestedArchiveSupport.enumerate(source, tempRoot)
+        val firstEntry = enumerated.pages.firstOrNull()?.entry
+        val cover = coverPathOverride ?: firstEntry?.let { entry ->
+            decodeCover {
+                if (NestedArchiveSupport.hasNested(entry)) {
+                    NestedArchiveSupport.openStream(source, entry, tempRoot)
+                } else {
+                    LibraryArchiveReader.acquire(source).use { lease ->
+                        lease.reader.openEntry(entry).use { it.readBytes().inputStream() }
+                    }
+                }
+            }
+        }?.let { bitmap -> try { extractThumbnail(context, bitmap, id) } finally { bitmap.recycle() } }
         // ⚠️ 只读书根（不是全包条目）：章目录里的 json 属于各章，不能顶成书简介
-        val metadata = optionalBookMetadata(source, split.chapters)
+        val metadata = optionalBookMetadata(source, enumerated.chapters)
         return ImportedManga(id = id, title = title, localRoot = source.path, isArchive = true,
-            coverPath = cover, pageCount = split.keys.size, addedAt = freshAddedAt(context),
-            sizeBytes = source.length(), chapters = split.chapters,
+            coverPath = cover, pageCount = enumerated.pages.size, addedAt = freshAddedAt(context),
+            sizeBytes = source.length(), chapters = enumerated.chapters,
             description = ComicMetadataParser.summaryText(metadata),
             tags = metadata?.let(ComicMetadataParser::bookTags).orEmpty(),
             metadataVersion = BookMetadataReader.VERSION)
@@ -311,7 +317,7 @@ object MangaImporter {
         }
     }
 
-    /** zip/cbz：保留原包，页序/章节交给 [MangaChapterSplitter]（与阅读侧同源）。 */
+    /** zip/cbz：保留原包，页序/章节交给 [NestedArchiveSupport] / [MangaChapterSplitter]（与阅读侧同源）。 */
     private fun importZipArchive(
         context: Context,
         archiveFile: File,
@@ -319,16 +325,18 @@ object MangaImporter {
         title: String,
         coverPathOverride: String? = null,
     ): ImportedManga {
-        val split = MangaChapterSplitter.split(listZipImageEntries(archiveFile))
-        val coverPath = coverPathOverride ?: extractCoverFromZipFile(context, archiveFile, split.keys, id)
-        val (description, tags) = bookMetadata(context, archiveFile, split.chapters)
+        val tempRoot = File(context.cacheDir, "nested_import")
+        val enumerated = NestedArchiveSupport.enumerate(archiveFile, tempRoot)
+        val pageEntries = enumerated.pages.map { it.entry }
+        val coverPath = coverPathOverride ?: extractCoverFromZipFile(context, archiveFile, pageEntries, id)
+        val (description, tags) = bookMetadata(context, archiveFile, enumerated.chapters)
         return ImportedManga(
             id = id,
             title = title,
             localRoot = archiveFile.absolutePath,
             isArchive = true,
             coverPath = coverPath,
-            pageCount = split.keys.size,
+            pageCount = pageEntries.size,
             addedAt = freshAddedAt(context),
             sizeBytes = archiveFile.length(),
             // 包内**书根**的 ComicInfo.xml / meta.json → 自动填简介（只填这一次，之后用户可手改）；
@@ -336,7 +344,7 @@ object MangaImporter {
             description = description,
             tags = tags,
             metadataVersion = BookMetadataReader.VERSION,
-            chapters = split.chapters
+            chapters = enumerated.chapters
         )
     }
 
@@ -857,8 +865,15 @@ object MangaImporter {
         id: Long
     ): String? {
         val first = pages.firstOrNull() ?: return null
+        if (NestedArchiveSupport.hasNested(first)) {
+            val tempRoot = File(context.cacheDir, "nested_import")
+            val bmp = decodeCover { NestedArchiveSupport.openStream(archive, first, tempRoot) } ?: return null
+            return try { extractThumbnail(context, bmp, id) } finally { bmp.recycle() }
+        }
         return ZipFile(archive).use { zip ->
-            val entry = zip.getEntry(first) ?: return null
+            val entry = zip.getEntry(first)
+                ?: zip.entries().asSequence().firstOrNull { it.name.replace('\\', '/') == first }
+                ?: return null
             val bmp = decodeCover { zip.getInputStream(entry) } ?: return null
             try { extractThumbnail(context, bmp, id) } finally { bmp.recycle() }
         }
