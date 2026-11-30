@@ -507,7 +507,12 @@ class MangaReaderActivity : AppCompatActivity() {
         // 用户在那边换了模型，这里必须重读（真机反馈「切换超分模型返回后颜色面板没有刷新更新」）。
         refreshTranslationChrome()
         (supportFragmentManager.findFragmentByTag(ReaderMenuSheet.TAG) as? ReaderMenuSheet)?.notifySrChanged()
-        if (activeDebugEngine() != null) translationController?.setMode(ReaderTranslationController.MODE_MANUAL)
+        if (activeDebugEngine() != null) {
+            // 从设置开调试返回 / 后台恢复时，自动/增量已被强制回手动；不能静默，给一次提示
+            val wasBatch = translationController?.translateMode?.value != ReaderTranslationController.MODE_MANUAL
+            translationController?.setMode(ReaderTranslationController.MODE_MANUAL)
+            if (wasBatch) notifyUser(getString(R.string.manga_debug_requires_off))
+        }
         translationController?.resumeFromBackground()
         if (TranslationJobService.hasActiveJobs()) TranslationJobService.start(applicationContext)
 
@@ -1433,7 +1438,20 @@ class MangaReaderActivity : AppCompatActivity() {
      * 已有任务时不延迟，继续保留单击提示、双击取消的既有行为。
      */
     private fun onTranslateButtonTapped() {
-        if (tryDebugCurrentPage()) return
+        if (activeDebugEngine() != null) {
+            // 调试模式下按钮是「当前页调试」入口：单击直接打开；双击是自动模式的快捷手势，
+            // 这里先关掉调试窗再提示，避免用户以为「双击没反应」。
+            val now = SystemClock.elapsedRealtime()
+            val isDouble = now - lastTranslateClickMs <= DOUBLE_CLICK_MS
+            lastTranslateClickMs = if (isDouble) 0L else now
+            if (isDouble) {
+                pageDebug?.close()
+                notifyUser(getString(R.string.manga_debug_requires_off))
+            } else {
+                tryDebugCurrentPage()
+            }
+            return
+        }
         val controller = translationController ?: return
         LogCollector.d(
             "ReaderTranslate",
@@ -1487,7 +1505,10 @@ class MangaReaderActivity : AppCompatActivity() {
     }
 
     private fun showTranslateModePopup() {
-        if (activeDebugEngine() != null) { tryDebugCurrentPage(); return }
+        if (activeDebugEngine() != null) {
+            notifyUser(getString(R.string.manga_debug_requires_off))
+            return
+        }
         val controller = translationController ?: return
         cancelPendingManualTranslateClick()
         lastTranslateClickMs = 0L
@@ -1509,6 +1530,10 @@ class MangaReaderActivity : AppCompatActivity() {
 
     private fun applyQuickTranslateMode(mode: Int) {
         val controller = translationController ?: return
+        if (mode != ReaderTranslationController.MODE_MANUAL && activeDebugEngine() != null) {
+            notifyUser(getString(R.string.manga_debug_requires_off))
+            return
+        }
         val wasActive = controller.translateMode.value != ReaderTranslationController.MODE_MANUAL ||
             controller.busySource() == BusySource.PAGE_MODE
         if (mode == ReaderTranslationController.MODE_MANUAL) {
@@ -1886,6 +1911,10 @@ class MangaReaderActivity : AppCompatActivity() {
             }
             else -> Unit
         }
+        if (activeDebugEngine() != null) {
+            notifyUser(getString(R.string.manga_debug_requires_off))
+            return
+        }
         val pages = chapter.startPage..chapter.endPage
         val ocrOnly = controller.isOcrOnlyMode()
         val untranslated = pages.count {
@@ -2062,7 +2091,10 @@ class MangaReaderActivity : AppCompatActivity() {
     }
 
     private fun startChapterBatch(chapterIndex: Int, pages: List<Int>) {
-        if (tryDebugCurrentPage()) return
+        if (activeDebugEngine() != null) {
+            notifyUser(getString(R.string.manga_debug_requires_off))
+            return
+        }
         val controller = translationController ?: return
         val chapter = chapters.getOrNull(chapterIndex) ?: return
         if (pages.isEmpty()) {
@@ -2931,12 +2963,16 @@ class MangaReaderActivity : AppCompatActivity() {
                 onTranslateMode = { m ->
                     cancelPendingManualTranslateClick()
                     lastTranslateClickMs = 0L
-                    val effective = if (activeDebugEngine() != null) ReaderTranslationController.MODE_MANUAL else m
-                    translationController?.setMode(effective)
-                    if (activeDebugEngine() != null) notifyUser(getString(R.string.reader_debug_single_page))
-                    // 切回手动时队列已停，「翻译中…」常驻芯片必须清掉，否则会一直挂在屏幕上
-                    if (effective == ReaderTranslationController.MODE_MANUAL) {
-                        TranslationStatusOverlay.getInstance(this@MangaReaderActivity).dismiss()
+                    if (activeDebugEngine() != null && m != ReaderTranslationController.MODE_MANUAL) {
+                        // 调试模式只分析当前页；批处理模式必须先关调试，不能静默改成手动
+                        translationController?.setMode(ReaderTranslationController.MODE_MANUAL)
+                        notifyUser(getString(R.string.manga_debug_requires_off))
+                    } else {
+                        translationController?.setMode(m)
+                        // 切回手动时队列已停，「翻译中…」常驻芯片必须清掉，否则会一直挂在屏幕上
+                        if (m == ReaderTranslationController.MODE_MANUAL) {
+                            TranslationStatusOverlay.getInstance(this@MangaReaderActivity).dismiss()
+                        }
                     }
                     refreshTranslationChrome()
                 },

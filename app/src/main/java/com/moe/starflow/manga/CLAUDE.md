@@ -298,7 +298,7 @@ PP 全量、REC 分批和调试合并借用当前干净源图。`SourceMergeBarr
 - MangaOcr encoder 是批处理瓶颈（~3s），分批可提前显示部分结果
 - ⚠️ **LlamaCpp 例外**：`IncrementalBatchPipeline.run` 对 `LlamaCppTranslation` 直接返回 `BatchOutcome.NotApplicable`——本地引擎不分批，走「一次翻译全部气泡 + 流式逐个显示」（避免多次 prefill 拖慢）。改增量渲染逻辑时不要破坏这个早退分支
 
-**Debug 系统：** 关于页面可开启 4 个独立 debug 开关（RT-DETR-V2 / MLKit / PP-OCRv5 / PP-OCRv6），按当前 `config.detEngine` 决定走哪条 debug 路径。调试菜单为二级结构（一级标题带图标，二级开关无图标）。
+**Debug 系统：** 关于页面可开启 4 个独立 debug 开关（RT-DETR-V2 / MLKit / PP-OCRv5 / PP-OCRv6），按当前 `config.detEngine` 决定走哪条 debug 路径。调试菜单为二级结构（一级标题带图标，二级开关无图标）。调试开启时，悬浮窗自动翻译入口直接提示先关闭调试；自动运行中打开调试会停止自动并提示。手动截图翻译仍进入调试视图。阅读器的自动/增量/长按模式菜单/双击自动/整章翻译入口同样只提示、不执行。
 
 **PP-OCRv5 参数调节：**
 用户可通过调试面板滑块实时调整 5 个参数（存 SharedPreferences，`PPOcrV5Engine.refreshParams()` 每次 OCR 前读取）：

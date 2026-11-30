@@ -2202,6 +2202,7 @@
     <string name="manga_bubble_model_failed">BubblePop model inference failed; this page was not erased, translation is shown</string>
     <string name="manga_bubble_model_unavailable">BubblePop model is not downloaded or corrupted; this page was not erased, translation is shown</string>
     <string name="manga_bubble_model_empty">No usable bubbles detected by model; this page was not erased, translation is shown</string>
+    <string name="manga_debug_requires_off">Debug mode is on. Turn it off before using this feature.</string>
     <string name="dev_boundary_debug">Bubble boundaries (requires PP-OCR debug)</string>
     <string name="dev_boundary_layers">Markers</string>
     <string name="dev_boundary_layers_count">%1$d selected</string>
@@ -2238,7 +2239,6 @@
     <string name="reader_debug_rerun">Analyze again</string>
     <string name="reader_debug_parameters_hint">Changes apply when you close this panel and tap Analyze again.</string>
     <string name="reader_debug_running">Analyzing this page. Tap translate to cancel.</string>
-    <string name="reader_debug_single_page">Debug analyzes one page. Close the menu and tap translate.</string>
     <string name="reader_debug_legacy_hint">Current OCR debug result. Pinch to zoom; close to return to reading.</string>
     <string name="dev_boundary_text_mask">Text mask</string>
     <string name="dev_boundary_erase_preview">Preview</string>

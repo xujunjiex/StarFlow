@@ -20,6 +20,7 @@ import com.moe.starflow.manga.debug.BoundaryDebugFrame
 import com.moe.starflow.manga.debug.BoundaryDebugLayers
 import com.moe.starflow.manga.debug.BoundaryDebugSession
 import com.moe.starflow.manga.debug.BubbleBoundaryDebugOverlay
+import com.moe.starflow.manga.debug.MangaPageDebugRunner
 import com.moe.starflow.manga.render.erase.BubbleBoundaryAnalyzer
 import android.annotation.SuppressLint
 import android.app.AlertDialog
@@ -208,6 +209,8 @@ class MangaFloatingService : LifecycleService() {
 
     // SharedPreferences listener（防止被 GC 回收）
     private var prefChangeListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
+    /** 四套引擎的调试开关键；悬浮窗自动翻译遇到任一开启都必须先让用户关调试。 */
+    private val debugViewKeys = DetEngine.values().map { MangaPageDebugRunner.key(it) }.toSet()
 
     // 悬浮球图标变更广播接收器（防止被 GC 回收，跨 onCreate/onDestroy 复用同一实例）
     private var iconChangeReceiver: android.content.BroadcastReceiver? = null
@@ -466,9 +469,14 @@ class MangaFloatingService : LifecycleService() {
         )
         prefChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
             when {
-                key == BubbleBoundaryDebugOverlay.KEY_ENABLED || key == "PPOcrV5_Debug_View" || key == "PPOcrV6_Debug_View" -> {
+                key == BubbleBoundaryDebugOverlay.KEY_ENABLED || key in debugViewKeys -> {
                     dismissBoundaryDebug()
                     if (::debugPanel.isInitialized) debugPanel.dismiss()
+                    // 自动翻译在调试模式下只会反复弹调试视图；开调试即停自动并提示，不能让它静默空转
+                    if (autoTranslateEngine.isAutoTranslating && isEngineDebugMode()) {
+                        stopAutoTranslate()
+                        showToast(getString(R.string.manga_debug_requires_off), true)
+                    }
                 }
                 // 翻译模型切换：重建 translator（共享 Hy-MT2 实例由 Holder 换出/重建，无需重启服务）
                 // 简繁替换表的开关/台湾用词也在这里：路由器按请求判定，重建一次即可生效
@@ -1378,7 +1386,14 @@ class MangaFloatingService : LifecycleService() {
         }
     }
 
+    private fun isEngineDebugMode(): Boolean =
+        prefs.getBoolean(MangaPageDebugRunner.key(config.detEngine), false)
+
     private fun startAutoTranslate() {
+        if (isEngineDebugMode()) {
+            showToast(getString(R.string.manga_debug_requires_off), true)
+            return
+        }
         if (TranslationExecutionMode.isOcrOnly(this)) {
             showToast(getString(R.string.execution_ocr_only_auto_disabled), true)
             return
@@ -2494,12 +2509,7 @@ class MangaFloatingService : LifecycleService() {
             }
 
             // 调试模式：最高优先级，跳过缓存直接检测
-            val isDebugMode = when (config.detEngine) {
-                DetEngine.RT_DETR_V2 -> prefs.getBoolean("RTDetrV2_Debug_View", false)
-                DetEngine.MLKIT -> prefs.getBoolean("MLKit_Debug_View", false)
-                DetEngine.PP_OCR_V5 -> prefs.getBoolean("PPOcrV5_Debug_View", false)
-                DetEngine.PP_OCR_V6 -> prefs.getBoolean("PPOcrV6_Debug_View", false)
-            }
+            val isDebugMode = isEngineDebugMode()
 
             if (isDebugMode) {
                 LogCollector.d(TAG, "processMangaScreenshot: Debug mode enabled, skip cache")

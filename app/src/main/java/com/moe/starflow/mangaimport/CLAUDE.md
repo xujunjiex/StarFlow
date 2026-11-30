@@ -14,7 +14,7 @@ Activity 配置重建通过 `ReaderTranslationHub` 保留控制器；真正退�
 
 - 阅读器结果窗口以同底色单行文字工具栏提供识别明细、PP参数滑块与“重新分析”，复用 `MangaDebugOverlays` 明细和 `MangaDebugSliders` 参数实现；边界面板已有关闭入口时不再重复添加底部关闭行。明细是当前帧快照，可选择复制；参数写入既有设置，显式重新分析才重跑OCR。边界分析成功时只显示边界图层（5 个标记可多选叠加，擦除预览是独立按钮/独立视图）；分析失败（模型未下载/推理失败/整页无掩膜）或其他引擎才显示同帧 OCR 调试图。勾选/预览切换不重跑分析。工具子窗口由同一控制器持有，主窗口关闭、换页或切后台时一起撤下。
 
-- 当前 OCR 引擎的开发者调试开关开启时，单页翻译按钮由 `ReaderMangaDebugController` 接管；支持 PP-OCRv5/v6、ML Kit、RT-DETR。自动/增量保持手动，整章翻译入口也转为当前页调试，不写翻译记录、历史或缓存。
+- 当前 OCR 引擎的开发者调试开关开启时，单页翻译按钮由 `ReaderMangaDebugController` 接管；支持 PP-OCRv5/v6、ML Kit、RT-DETR。调试只分析当前页：自动/增量模式、长按模式菜单、双击自动、翻译本章/仅 OCR 本章入口都改为提示「请先关闭调试模式」并拒绝执行，不再静默转成当前页调试；调试模式不写翻译记录、历史或缓存。
 - `manga/debug/MangaPageDebugRunner` 复用原引擎和 PP 合并入口；边界开关仅作用于 PP，开启 `Manga_Bubble_Boundary_Debug` 时改走 `runDetForDebug` + `detOnlyOcrResult`（强制 score=1.0f 以免 DET 框被 REC 阈值过滤）跳过逐行 REC 推理并附带各阶段耗时。阅读器使用 Activity 内可缩放原页窗口与截图共用边界控件，分析恒为源像素 1:1，不引入阅读器倍率。
 - Activity 创建并取消调试任务；原图由调试会话持有，OCR 锁登记实际后台执行 Job。关闭、换页、切后台使代次失效，像素/原生任务实际退出后释放源图和锁；显示图先解除 View 引用再回收。人工 UI 和原生引擎结果仍需用户实测。
 
