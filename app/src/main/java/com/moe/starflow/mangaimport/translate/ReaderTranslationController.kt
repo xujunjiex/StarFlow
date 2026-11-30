@@ -2089,6 +2089,7 @@ class ReaderTranslationController(
     private fun evictPageCaches(pageIndex: Int) {
         evictPageRenders(pageIndex)
         webtoonLru.snapshot().keys.filter { it.page==pageIndex }.forEach { webtoonLru.remove(it) }
+        clearWebtoonPartial(pageIndex)
         currentVisualByPage.remove(pageIndex)
         superResolution.evictPageCache(pageIndex)
     }
@@ -2511,8 +2512,8 @@ class ReaderTranslationController(
             val tgtLang = customPrefs.getString("Target_Language", "zh")
             val overlayConfig = cacheManager.getOverlayConfig(appPrefs)
 
-            // 增量模式与 Webtoon 禁用分批与流式：增量翻后台页无观众；Webtoon 长图半成品会挤占 64MB 缓存并拖慢整页落盘
-            val batchingOn = translateMode.value != MODE_AHEAD && !isWebtoonActive()
+            // 增量模式禁用分批（后台页无观众）；Webtoon 仅对当前可见页开启分批，并使用独立单槽半成品缓存（不挤占 64MB webtoonLru）
+            val batchingOn = translateMode.value != MODE_AHEAD && (!isWebtoonActive() || isPageVisibleOnScreen(page))
             // 逐气泡日志（位置 / 原文 / 译文 / 来源）——阅读器排查时唯一能看清"这一页到底翻了什么"
             // 的地方，与截屏翻译的 `RT-DETR-V2(MangaOcr) [i]: rect=..., text=...` 对齐
             LogCollector.d(
@@ -2588,6 +2589,7 @@ class ReaderTranslationController(
             // 半成品不论是否上屏都要清：用户翻走后整页渲染不执行，那个 PARTIAL 会永久占着
             // 100MB 渲染缓存（只能靠 LRU 淘汰），且同页重翻时会先闪出旧半成品
             renderLru.remove(partialKey(page, baseSig(page)))
+            clearWebtoonPartial(page)
 
             val row = ImportedPageTranslation(
                 mangaId = manga.id, pageIndex = page,
@@ -2841,7 +2843,7 @@ class ReaderTranslationController(
 
         phase(ReaderTranslatePhase.TRANSLATING, null)
         val streamingOn = translateMode.value != MODE_AHEAD &&
-            !isWebtoonActive() &&
+            (!isWebtoonActive() || isPageVisibleOnScreen(page)) &&
             appPrefs.getBoolean("Incremental_Render", true)
         return TranslateUtils.translateBubbles(
             translator, bubbleRegions, srcLang, tgtLang, customPrefs,
@@ -2901,24 +2903,44 @@ class ReaderTranslationController(
         override fun onBallState(state: BallStateManager.State) = Unit  // 阅读器没有悬浮球
 
         override fun onPartialRender(bubbles: List<TranslatedBubble>) {
-            // 阅读器已关（后台任务）、Webtoon 模式或这不是用户正在看的那一页 → 不渲染半成品：
-            // 渲染一张全页图要几十 MB 渲染缓存，后台任务没人看，纯烧内存
-            if (!uiAttached || isWebtoonActive() || page != currentPageProvider()) return
+            // 阅读器已关（后台任务）或该页当前不在屏幕上 → 不渲染半成品
+            val visibleNow = if (isWebtoonActive()) isPageVisibleOnScreen(page) else page == currentPageProvider()
+            if (!uiAttached || !visibleNow) return
             showPartial(page, bubbles, pageBitmap, det)
         }
 
         override suspend fun onBatchResult(bubbles: List<TranslatedBubble>) {
-            // ⚠️ 必须写 PARTIAL key，不能走 renderInto（后者写 renderKey 且要求 state==SUCCESS）。
-            // 此刻本页状态还是 TRANSLATING，而 cachedDisplayBitmap 对 TRANSLATING 只查 PARTIAL ——
-            // 写错 key 会让首批结果**根本显示不出来**，分批形同虚设（这就是"分批没生效"的根因）。
+            // ⚠️ 必须写 PARTIAL key（分页）或单槽 webtoonPartial（条漫），不能写正式 renderKey（此时状态仍是 TRANSLATING）。
             if (bubbles.isEmpty()) return
             // 首批已出 → 后续进度就是第二批（管线回调不带批次，只能这样推）
             batchIndex = 2
-            if (isWebtoonActive() || page != currentPageProvider()) return   // 后台队列页或 Webtoon 不渲染半成品
+            val webtoon = isWebtoonActive()
+            val visibleNow = if (webtoon) isPageVisibleOnScreen(page) else page == currentPageProvider()
+            if (!visibleNow) return
             val cfg = cacheManager.getOverlayConfig(appPrefs)
-            val sig=baseSig(page);val gen=renderGeneration
-            val out = renderPage(page, pageBitmap, bubbles, TranslationCacheManager.OverlayMode.TRANSLATED, cfg, det)
-            if(sig!=baseSig(page) || gen!=renderGeneration) {out.recycle();return}
+            val sig = baseSig(page)
+            val gen = renderGeneration
+            val partialSnapshot = computePartialEraseSnapshot(page, pageBitmap, bubbles)
+            if (webtoon) {
+                val target = webtoonTargetWidth()
+                if (target <= 0) return
+                val out = renderWebtoonPartialBitmap(page, pageBitmap, bubbles, cfg, det, partialSnapshot) ?: return
+                if (sig != baseSig(page) || gen != renderGeneration || target != webtoonTargetWidth()) {
+                    out.recycle()
+                    return
+                }
+                putWebtoonPartial(page, target, sig, out)
+                withContext(Dispatchers.Main) { onPageVisual(page) }
+                return
+            }
+            val out = renderPage(
+                page, pageBitmap, bubbles, TranslationCacheManager.OverlayMode.TRANSLATED, cfg, det,
+                complete = partialSnapshot != null, eraseSnapshot = partialSnapshot
+            )
+            if (sig != baseSig(page) || gen != renderGeneration) {
+                out.recycle()
+                return
+            }
             renderLru.put(partialKey(page, sig), out)
             withContext(Dispatchers.Main) { onVisual() }
         }
@@ -3022,15 +3044,67 @@ class ReaderTranslationController(
      * ⚠️ 同时做**合并**：已有渲染在途就直接丢弃本次回调（最终整页结果走 [renderInto]，不会丢）。
      * 否则并发的全页渲染会把内存顶爆（截屏翻译路径复用同一张截图 bitmap，无此问题）。
      */
+    /**
+     * 为首批/半成品气泡在内存中计算 BubblePop 擦除预览快照（不落盘、复用缓存掩膜、不弹失败提示），
+     * 让第一批上屏即呈现干净擦除后的气泡与真实版心排版，避免第一批出现未擦除遮罩块与气泡重叠。
+     */
+    private suspend fun computePartialEraseSnapshot(
+        page: Int,
+        source: Bitmap,
+        bubbles: List<TranslatedBubble>
+    ): com.moe.starflow.manga.render.erase.PersistedEraseSnapshot? {
+        if (source.isRecycled || bubbles.isEmpty()) return null
+        val eraseMode = com.moe.starflow.manga.render.erase.EraserFactory.effectiveModeFromPrefs(appPrefs)
+        if (eraseMode == com.moe.starflow.manga.render.erase.EraserFactory.MODE_OFF) return null
+        if (!com.moe.starflow.manga.render.erase.EraserFactory.isBubbleMaskModelEnabled(appPrefs)) return null
+        if (bubbles.none { it.originalGeometry != null }) return null
+        val ctx = currentCoroutineContext()
+        return runCatching {
+            com.moe.starflow.manga.render.erase.EraseSnapshotPlanner.compute(
+                context = context,
+                sourceBitmap = source,
+                regions = bubbles,
+                eraseMode = eraseMode,
+                bubbleModel = true,
+                payloadHash = "partial",
+                pixelHash = "partial",
+                pageKey = "reader:$mangaKey:page=$page:partial",
+                showToastOnFailure = false,
+                check = { ctx.ensureActive() }
+            ).takeIf {
+                it.eraseMode != com.moe.starflow.manga.render.erase.EraserFactory.MODE_OFF &&
+                    it.entries.any { entry -> entry.accepted }
+            }
+        }.getOrNull()
+    }
+
     private fun showPartial(page: Int, bubbles: List<TranslatedBubble>, bitmap: Bitmap, det: DetEngine) {
         if (bubbles.isEmpty()) return
-        if (isWebtoonActive() || page != currentPageProvider()) return
+        val webtoon = isWebtoonActive()
+        val visibleNow = if (webtoon) isPageVisibleOnScreen(page) else page == currentPageProvider()
+        if (!visibleNow) return
         if (partialJob?.isActive == true) return
         partialJob = scope.launch(Dispatchers.IO) {
             val gen = renderGeneration
             val sig = baseSig(page)
             val cfg = cacheManager.getOverlayConfig(appPrefs)
-            val out = renderPage(page, bitmap, bubbles, TranslationCacheManager.OverlayMode.TRANSLATED, cfg, det)
+            val partialSnapshot = computePartialEraseSnapshot(page, bitmap, bubbles)
+            if (webtoon) {
+                val target = webtoonTargetWidth()
+                if (target <= 0) return@launch
+                val out = renderWebtoonPartialBitmap(page, bitmap, bubbles, cfg, det, partialSnapshot) ?: return@launch
+                if (gen != renderGeneration || sig != baseSig(page) || target != webtoonTargetWidth()) {
+                    out.recycle()
+                    return@launch
+                }
+                putWebtoonPartial(page, target, sig, out)
+                withContext(Dispatchers.Main) { onPageVisual(page) }
+                return@launch
+            }
+            val out = renderPage(
+                page, bitmap, bubbles, TranslationCacheManager.OverlayMode.TRANSLATED, cfg, det,
+                complete = partialSnapshot != null, eraseSnapshot = partialSnapshot
+            )
             // 代次变了 = 期间替换表被改过，这张半成品是旧规则的 → 丢弃（最终整页结果会覆盖）
             if (gen != renderGeneration || sig != baseSig(page)) {
                 out.recycle()
@@ -3399,6 +3473,85 @@ class ReaderTranslationController(
 
     // ========== Webtoon 译图缓存与预热 ==========
 
+    /** Webtoon 单槽半成品缓存（最多保留 1 页，不挤占 64MB webtoonLru）。 */
+    private data class WebtoonPartialEntry(
+        val page: Int,
+        val targetWidth: Int,
+        val sig: String,
+        val bitmap: Bitmap,
+    )
+    private val webtoonPartialLock = Any()
+    private var webtoonPartial: WebtoonPartialEntry? = null
+
+    private fun putWebtoonPartial(page: Int, targetWidth: Int, sig: String, bitmap: Bitmap) {
+        synchronized(webtoonPartialLock) {
+            webtoonPartial = WebtoonPartialEntry(page, targetWidth, sig, bitmap)
+        }
+    }
+
+    private fun clearWebtoonPartial(page: Int? = null) {
+        synchronized(webtoonPartialLock) {
+            val cur = webtoonPartial ?: return
+            if (page == null || cur.page == page) {
+                webtoonPartial = null
+            }
+        }
+    }
+
+    /** Webtoon 模式下计算缩放译图的安全超采样倍率：放大低清页时保持译文清晰，同时限制总像素 ≤ 6M 防 OOM。 */
+    private fun webtoonSafeRenderScale(srcW: Int, srcH: Int, targetW: Int): Float {
+        if (srcW <= 0 || srcH <= 0 || targetW <= srcW) return 1f
+        val wanted = (targetW.toFloat() / srcW).coerceIn(1f, MAX_RENDER_SCALE)
+        val maxByPixels = kotlin.math.sqrt(6_000_000.0 / (srcW.toLong() * srcH).coerceAtLeast(1L)).toFloat()
+        return minOf(wanted, maxByPixels).coerceAtLeast(1f)
+    }
+
+    private suspend fun renderWebtoonPartialBitmap(
+        pageIndex: Int,
+        fullSource: Bitmap,
+        bubbles: List<TranslatedBubble>,
+        cfg: TranslationCacheManager.OverlayConfig,
+        det: DetEngine,
+        partialSnapshot: com.moe.starflow.manga.render.erase.PersistedEraseSnapshot?,
+    ): Bitmap? {
+        val loader = loadWebtoon ?: return null
+        val target = webtoonTargetWidth()
+        if (target <= 0 || fullSource.isRecycled) return null
+        val src = loader(pageIndex) ?: return null
+        val fullW = fullSource.width.coerceAtLeast(1)
+        val scale = src.width.toFloat() / fullW
+        val scaled = if (scale != 1f && scale > 0f) bubbles.map { it.scaledBy(scale) } else bubbles
+        val outScale = webtoonSafeRenderScale(src.width, src.height, target)
+        val ctx = currentCoroutineContext()
+        return runCatching {
+            if (partialSnapshot != null && partialSnapshot.eraseMode != 0) {
+                renderBubbles(
+                    original = fullSource,
+                    bubbles = bubbles,
+                    mode = TranslationCacheManager.OverlayMode.TRANSLATED,
+                    cfg = cfg,
+                    base = ReaderSuperResolution.SrBase(src, src.width.toFloat() / fullW, "webtoon-partial"),
+                    det = det,
+                    renderScale = (src.width.toFloat() / fullW) * outScale,
+                    complete = true,
+                    check = { ctx.ensureActive() },
+                    preserveBaseSize = outScale <= 1.05f,
+                    eraseSnapshot = partialSnapshot,
+                )
+            } else {
+                renderBubbles(
+                    original = src,
+                    bubbles = scaled,
+                    mode = TranslationCacheManager.OverlayMode.TRANSLATED,
+                    cfg = cfg,
+                    base = null,
+                    det = det,
+                    renderScale = outScale,
+                )
+            }
+        }.getOrNull()
+    }
+
     /** Webtoon 译图/原文覆盖层缓存（key = [webtoonKey]，含模式、底图签名与上屏宽度）。 */
     private val webtoonLru = object : LruCache<RenderKey, Bitmap>(WEBTOON_CACHE_KB) {
         override fun sizeOf(key: RenderKey, value: Bitmap) =
@@ -3415,10 +3568,20 @@ class ReaderTranslationController(
      *    旋转/分屏/连续滚动缩放后宽度变了就查不到旧图，于是回落到原图、由预热按新宽度重渲。
      */
     fun webtoonCachedBitmap(pageIndex: Int): Bitmap? {
-        val overlayMode = webtoonOverlayModeFor(pageIndex) ?: return null
         val target = webtoonTargetWidth()
         if (target <= 0) return null
-        return webtoonLru.get(webtoonKey(pageIndex, overlayMode, baseSig(pageIndex), target, payloadOf(pageIndex)))
+        val sig = baseSig(pageIndex)
+        if (stateOf(pageIndex) == ImportedPageTranslation.STATE_TRANSLATING &&
+            !isOcrOnlyMode() &&
+            currentVisualByPage[pageIndex] != TranslationCacheManager.OverlayMode.PLAIN
+        ) {
+            val partial = synchronized(webtoonPartialLock) { webtoonPartial }
+            if (partial != null && partial.page == pageIndex && partial.targetWidth == target && partial.sig == sig) {
+                return partial.bitmap
+            }
+        }
+        val overlayMode = webtoonOverlayModeFor(pageIndex) ?: return null
+        return webtoonLru.get(webtoonKey(pageIndex, overlayMode, sig, target, payloadOf(pageIndex)))
     }
 
     /**
@@ -3468,17 +3631,20 @@ class ReaderTranslationController(
             }
             val attached = restored?.first
             val eraseSnapshot = restored?.second
+            val outScale = webtoonSafeRenderScale(src.width, src.height, target)
             if (source != null && eraseSnapshot != null && eraseSnapshot.eraseMode != 0) {
+                val baseScale = src.width.toFloat() / source.width
                 renderBubbles(
                     original = source,
                     bubbles = attached ?: bubbles,
                     mode = mode,
                     cfg = cfg,
-                    base = ReaderSuperResolution.SrBase(src, src.width.toFloat() / source.width, "webtoon"),
+                    base = ReaderSuperResolution.SrBase(src, baseScale, "webtoon"),
                     det = det,
+                    renderScale = baseScale * outScale,
                     complete = true,
                     check = { ctx.ensureActive() },
-                    preserveBaseSize = true,
+                    preserveBaseSize = outScale <= 1.05f,
                     eraseSnapshot = eraseSnapshot,
                 )
             } else {
@@ -3489,6 +3655,7 @@ class ReaderTranslationController(
                     cfg = cfg,
                     base = null,
                     det = det,
+                    renderScale = outScale,
                 )
             }
         } catch (oom: OutOfMemoryError) {
@@ -3573,15 +3740,19 @@ class ReaderTranslationController(
                     }
                     val attached = restored?.first
                     val eraseSnapshot = restored?.second
-                    if (source != null && eraseSnapshot != null && eraseSnapshot.eraseMode != 0) renderBubbles(
-                        original = source, bubbles = attached ?: bubbles, mode = overlayMode, cfg = cfg,
-                        base = ReaderSuperResolution.SrBase(src, src.width.toFloat() / source.width, "webtoon"),
-                        det = lastDet, complete = true, check = { ctx.ensureActive() }, preserveBaseSize = true, eraseSnapshot = eraseSnapshot
-                    )
-                    else renderBubbles(
+                    val outScale = webtoonSafeRenderScale(src.width, src.height, target)
+                    if (source != null && eraseSnapshot != null && eraseSnapshot.eraseMode != 0) {
+                        val baseScale = src.width.toFloat() / source.width
+                        renderBubbles(
+                            original = source, bubbles = attached ?: bubbles, mode = overlayMode, cfg = cfg,
+                            base = ReaderSuperResolution.SrBase(src, baseScale, "webtoon"),
+                            det = lastDet, renderScale = baseScale * outScale, complete = true,
+                            check = { ctx.ensureActive() }, preserveBaseSize = outScale <= 1.05f, eraseSnapshot = eraseSnapshot
+                        )
+                    } else renderBubbles(
                         original = src, bubbles = scaled,
                         mode = overlayMode, cfg = cfg, base = null,
-                        det = lastDet,
+                        det = lastDet, renderScale = outScale,
                     )
                 } catch (oom: OutOfMemoryError) {
                     LogCollector.e(TAG, "prewarmWebtoon 内存不足 page=$p", oom)
@@ -3605,6 +3776,7 @@ class ReaderTranslationController(
     fun trimMemoryCaches() {
         renderLru.evictAll()
         webtoonLru.evictAll()
+        clearWebtoonPartial()
         eraseSession.clearRamCaches()
     }
 
@@ -3628,6 +3800,7 @@ class ReaderTranslationController(
         webtoonPrewarmJob?.cancel()
         webtoonPrewarmJob = null
         webtoonLru.evictAll()
+        clearWebtoonPartial()
     }
 
     // ========== UI 回调（由 Activity 注入） ==========

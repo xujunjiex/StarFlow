@@ -221,4 +221,63 @@ class WebtoonTranslationRenderTest {
         assertEquals(1, ocrBubbles!!.size)
         assertEquals("识别原文0", ocrBubbles[0].originalText)
     }
+
+    @Test
+    fun webtoonPartialSlot_servesFirstBatchDuringTranslatingAndClearsOnCacheClear() {
+        val f = Fixture()
+        val partialBmp = Bitmap.createBitmap(100, 80, Bitmap.Config.ARGB_8888)
+        try {
+            f.rows.value = mapOf(
+                0 to ImportedPageTranslation(
+                    mangaId = 2L,
+                    pageIndex = 0,
+                    state = ImportedPageTranslation.STATE_TRANSLATING,
+                    sourceText = null,
+                    translatedText = null,
+                    bubbleRects = null,
+                )
+            )
+            val baseSigMethod = ReaderTranslationController::class.java
+                .getDeclaredMethod("baseSig", Int::class.javaPrimitiveType).apply { isAccessible = true }
+            val sig = baseSigMethod.invoke(f.controller, 0) as String
+            val putPartialMethod = ReaderTranslationController::class.java.getDeclaredMethod(
+                "putWebtoonPartial",
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                String::class.java,
+                Bitmap::class.java,
+            ).apply { isAccessible = true }
+            putPartialMethod.invoke(f.controller, 0, 100, sig, partialBmp)
+
+            assertSame(
+                "Webtoon 翻译中应通过单槽半成品缓存立即展示首批译图",
+                partialBmp,
+                f.controller.webtoonCachedBitmap(0),
+            )
+            f.controller.clearWebtoonCache()
+            assertNull("清缓存后必须释放 Webtoon 单槽半成品", f.controller.webtoonCachedBitmap(0))
+        } finally {
+            partialBmp.recycle()
+            f.scope.cancel()
+        }
+    }
+
+    @Test
+    fun groupByProximity_withBubbleMask_neverSplitsSameBubbleAcrossBatches() {
+        val w = 300
+        val h = 400
+        val mask = ByteArray(w * h)
+        // 单个竖长气泡 (x=80..220, y=40..360)
+        for (y in 40..360) for (x in 80..220) mask[y * w + x] = 1
+        val bp = com.moe.starflow.manga.render.erase.BubbleMaskPage(w, h, mask)
+        // 气泡顶部与底部两行文字纵距 240px（dy*5 = 1200 >> 250，无掩膜时会被拆成两簇）
+        val lines = listOf(
+            Rect(100, 50, 200, 76),
+            Rect(100, 316, 200, 342),
+        )
+        val groups = com.moe.starflow.manga.merge.MangaSpatialGrouping.groupByProximity(
+            lines, { it }, "test-bp", bp
+        )
+        assertEquals("同一 BubblePop 气泡内的文字行在分批聚类时不得被劈开", 1, groups.size)
+    }
 }

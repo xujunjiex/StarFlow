@@ -313,7 +313,8 @@ class IncrementalBatchPipeline(
             return translateDetectedPp(recognizePpBatchV5(textLines, ppRecLang, bitmap))
         }
 
-        val groups = MangaSpatialGrouping.groupByProximity(textLines, { it.rect }, "PP-OCRv5")
+        val bubbleMask = PPOcrPostProcessing.resolveBubbleMaskForMerge(host.context, bitmap)
+        val groups = MangaSpatialGrouping.groupByProximity(textLines, { it.rect }, "PP-OCRv5", bubbleMask)
         val (firstBatch, secondBatch) = MangaSpatialGrouping.splitAtGroupBoundaries(groups)
         LogCollector.d(TAG, "ppOcrV5: 第一批 ${firstBatch.size} 行，第二批 ${secondBatch.size} 行")
 
@@ -390,7 +391,8 @@ class IncrementalBatchPipeline(
             return translateDetectedPp(recognizePpBatchV6(textLines, bitmap))
         }
 
-        val groups = MangaSpatialGrouping.groupByProximity(textLines, { it.rect }, "PP-OCRv6")
+        val bubbleMask = PPOcrPostProcessing.resolveBubbleMaskForMerge(host.context, bitmap)
+        val groups = MangaSpatialGrouping.groupByProximity(textLines, { it.rect }, "PP-OCRv6", bubbleMask)
         val (firstBatch, secondBatch) = MangaSpatialGrouping.splitAtGroupBoundaries(groups)
         LogCollector.d(TAG, "ppOcrV6: 第一批 ${firstBatch.size} 行，第二批 ${secondBatch.size} 行")
 

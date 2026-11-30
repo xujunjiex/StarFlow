@@ -119,8 +119,14 @@ object MangaSpatialGrouping {
     /**
      * 按 AABB 空间距离聚类，加权距离 dy×5 + dx。
      * 垂直接近的行更容易归为同一组（漫画同行文字水平可远但垂直接近）。
+     * 若提供 [bubbleMask]，同一 BubblePop 气泡连通分量内的文字行会强制归为同一簇，避免分批切分把单个气泡劈成两半。
      */
-    fun <T> groupByProximity(sorted: List<T>, getRect: (T) -> Rect, tag: String): List<List<T>> {
+    fun <T> groupByProximity(
+        sorted: List<T>,
+        getRect: (T) -> Rect,
+        tag: String,
+        bubbleMask: com.moe.starflow.manga.render.erase.BubbleMaskPage? = null
+    ): List<List<T>> {
         if (sorted.size <= 1) return listOf(sorted)
         val rects = sorted.map { getRect(it) }
         val shortSides = rects.map { minOf(it.width(), it.height()).coerceAtLeast(1) }.sorted()
@@ -135,11 +141,79 @@ object MangaSpatialGrouping {
                 if (dy * 5f + dx < threshold) uf.union(i, j)
             }
         }
+        if (bubbleMask != null) {
+            unionSameBubbleMaskComponents(rects, bubbleMask, uf)
+        }
         val groups = mutableMapOf<Int, MutableList<T>>()
         for (i in sorted.indices) groups.getOrPut(uf.find(i)) { mutableListOf() }.add(sorted[i])
         val result = groups.values.toList()
         LogCollector.d(TAG, "groupByProximity($tag): ${sorted.size} 行 → ${result.size} 组 ${result.joinToString { "${it.size}行" }}")
         return result
+    }
+
+    private fun unionSameBubbleMaskComponents(
+        rects: List<Rect>,
+        bubbleMask: com.moe.starflow.manga.render.erase.BubbleMaskPage,
+        uf: UnionFind
+    ) {
+        val w = bubbleMask.width
+        val h = bubbleMask.height
+        if (w <= 0 || h <= 0 || bubbleMask.mask.size < w * h) return
+        val step = maxOf(1, maxOf(w, h) / 512)
+        val gw = (w + step - 1) / step
+        val gh = (h + step - 1) / step
+        val labels = IntArray(gw * gh)
+        val queue = IntArray(gw * gh)
+        val mask = bubbleMask.mask
+        val half = step / 2
+        var nextLabel = 0
+        for (gy in 0 until gh) {
+            val sy = minOf(h - 1, gy * step + half)
+            val sRow = sy * w
+            val gRow = gy * gw
+            for (gx in 0 until gw) {
+                val gIdx = gRow + gx
+                if (labels[gIdx] != 0) continue
+                val sx = minOf(w - 1, gx * step + half)
+                if (mask[sRow + sx].toInt() == 0) continue
+                nextLabel++
+                var head = 0
+                var tail = 0
+                labels[gIdx] = nextLabel
+                queue[tail++] = gIdx
+                while (head < tail) {
+                    val cur = queue[head++]
+                    val cx = cur % gw
+                    val cy = cur / gw
+                    fun visit(nx: Int, ny: Int) {
+                        val nIdx = ny * gw + nx
+                        if (labels[nIdx] != 0) return
+                        val px = minOf(w - 1, nx * step + half)
+                        val py = minOf(h - 1, ny * step + half)
+                        if (mask[py * w + px].toInt() != 0) {
+                            labels[nIdx] = nextLabel
+                            queue[tail++] = nIdx
+                        }
+                    }
+                    if (cx > 0) visit(cx - 1, cy)
+                    if (cx + 1 < gw) visit(cx + 1, cy)
+                    if (cy > 0) visit(cx, cy - 1)
+                    if (cy + 1 < gh) visit(cx, cy + 1)
+                }
+            }
+        }
+        if (nextLabel == 0) return
+        val firstIndexByLabel = HashMap<Int, Int>()
+        for (i in rects.indices) {
+            val r = rects[i]
+            val cx = r.centerX().coerceIn(0, w - 1)
+            val cy = r.centerY().coerceIn(0, h - 1)
+            val lbl = labels[(cy / step).coerceIn(0, gh - 1) * gw + (cx / step).coerceIn(0, gw - 1)]
+            if (lbl > 0) {
+                val prev = firstIndexByLabel.putIfAbsent(lbl, i)
+                if (prev != null) uf.union(prev, i)
+            }
+        }
     }
 
     /** 按组边界切分，不拆开任何组。 */
