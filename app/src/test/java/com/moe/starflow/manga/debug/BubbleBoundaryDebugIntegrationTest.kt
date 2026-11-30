@@ -112,7 +112,7 @@ class BubbleBoundaryDebugIntegrationTest {
             val tools=controller.javaClass.getDeclaredField("toolsDialog").apply { isAccessible=true }.get(controller) as android.app.Dialog
             assertTrue(tools.isShowing)
             tools.dismiss()
-            val layersButton = find(decor,activity.getString(com.moe.starflow.R.string.dev_boundary_layers)+" ${BoundaryDebugLayers.DEFAULT.markerCount} ▾")!!
+            val layersButton = find(decor,activity.getString(com.moe.starflow.R.string.dev_boundary_layers)+" ▾")!!
             layersButton.performClick()
             val layerPopup=org.robolectric.Shadows.shadowOf(org.robolectric.RuntimeEnvironment.getApplication()).latestListPopupWindow
             layerPopup.listView!!.performItemClick(null,4,4)
@@ -674,8 +674,7 @@ class BubbleBoundaryDebugIntegrationTest {
         val controls = BubbleBoundaryDebugControls(activity, page, { layers, _ -> selections += layers }, {})
         activity.setContentView(android.widget.FrameLayout(activity).apply { addView(controls) })
         try {
-            val button = viewWithText(controls, activity.getString(com.moe.starflow.R.string.dev_boundary_layers) +
-                " ${BoundaryDebugLayers.DEFAULT.markerCount} ▾")!!
+            val button = viewWithText(controls, activity.getString(com.moe.starflow.R.string.dev_boundary_layers) + " ▾")!!
             button.performClick()
             val popup = org.robolectric.Shadows.shadowOf(org.robolectric.RuntimeEnvironment.getApplication()).latestListPopupWindow
             assertTrue("图层菜单应弹出", popup.isShowing)
@@ -699,8 +698,7 @@ class BubbleBoundaryDebugIntegrationTest {
             preview.performClick()
             assertTrue("擦除预览应是独立视图", selections.last().erasePreview)
             assertFalse("擦除预览不叠加任何标记", selections.last().anyMarker)
-            val layersButton = viewWithText(controls, activity.getString(com.moe.starflow.R.string.dev_boundary_layers) +
-                " ${BoundaryDebugLayers.DEFAULT.markerCount} ▾")!!
+            val layersButton = viewWithText(controls, activity.getString(com.moe.starflow.R.string.dev_boundary_layers) + " ▾")!!
             assertFalse("预览开启时标记菜单应禁用", layersButton.isEnabled)
             preview.performClick()
             assertEquals("退出预览后恢复原来的标记", BoundaryDebugLayers.DEFAULT, selections.last())
@@ -718,6 +716,28 @@ class BubbleBoundaryDebugIntegrationTest {
         try {
             assertEquals("合并框描边应为青色", android.graphics.Color.CYAN, rendered.getPixel(103, 50))
             assertEquals("合并框外不应被涂色", source.getPixel(10, 10), rendered.getPixel(10, 10))
+        } finally { rendered.recycle(); source.recycle() }
+    }
+
+    @Test fun rejectedGroupWithoutRoiStillDrawsMergeBox() {
+        val f = BoundaryFixture().apply { bubble() }
+        val group = f.group(members = listOf(f.quad(60f, 50f, 100f, 120f)))
+        val page = com.moe.starflow.manga.render.erase.BoundaryPage(
+            listOf(
+                com.moe.starflow.manga.render.erase.BoundaryResult(
+                    group = group,
+                    roi = null,
+                    confidence = com.moe.starflow.manga.render.erase.BoundaryConfidence.LOW,
+                    reason = com.moe.starflow.manga.render.erase.BoundaryReason.INVALID_GEOMETRY
+                )
+            ), 0, 0, 0
+        )
+        val source = Bitmap.createBitmap(f.pixels, f.w, f.h, Bitmap.Config.ARGB_8888)
+        val rendered = BubbleBoundaryDebugOverlay.render(
+            source, page, BoundaryDebugLayers(merge = true), BoundaryDebugOptions(showRejected = true)
+        ) {}
+        try {
+            assertEquals("缺 ROI 的拒绝组也必须画合并框", android.graphics.Color.CYAN, rendered.getPixel(60, 85))
         } finally { rendered.recycle(); source.recycle() }
     }
 

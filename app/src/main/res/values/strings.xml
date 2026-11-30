@@ -2204,6 +2204,7 @@
     <string name="manga_bubble_model_empty">No usable bubbles detected by model; this page was not erased, translation is shown</string>
     <string name="dev_boundary_debug">Bubble boundaries (requires PP-OCR debug)</string>
     <string name="dev_boundary_layers">Markers</string>
+    <string name="dev_boundary_layers_count">%1$d selected</string>
     <string name="dev_boundary_ocr_boxes">OCR boxes</string>
     <string name="dev_boundary_merge_boxes">Merge boxes</string>
     <string name="dev_boundary_interior">Bubble interior</string>
@@ -2212,9 +2213,9 @@
     <string name="dev_boundary_close">Close</string>
     <string name="dev_boundary_whole_page">Whole page</string>
     <string name="dev_boundary_partial">Partial boundaries; group rejected</string>
-    <string name="dev_boundary_show_rejected">Show rejected</string>
+    <string name="dev_boundary_show_rejected">Rejected</string>
     <string name="dev_boundary_desc_all">Green: detected interior. Blue: protected border. A detected region does not authorize erasing a whole OCR group.</string>
-    <string name="dev_boundary_desc_geometry">Cyan: text with a boundary. Orange: partial group. Red: no accepted boundary. Boxes locate OCR text; they are not bubble outlines.</string>
+    <string name="dev_boundary_desc_geometry">Green: text with a boundary. Cyan: merged group. Orange: partial group. Red: no accepted boundary. Boxes locate OCR text; they are not bubble outlines.</string>
     <string name="dev_boundary_desc_interior">Green: detected bubble interior. Check for spill across the border or into the background.</string>
     <string name="dev_boundary_desc_protection">Blue: border pixels to preserve. Check that the band follows the actual outline.</string>
     <string name="dev_boundary_select_hint">Select a number to inspect one group. Yellow dashes mark only the analysis window.</string>
@@ -2240,5 +2241,5 @@
     <string name="reader_debug_single_page">Debug analyzes one page. Close the menu and tap translate.</string>
     <string name="reader_debug_legacy_hint">Current OCR debug result. Pinch to zoom; close to return to reading.</string>
     <string name="dev_boundary_text_mask">Text mask</string>
-    <string name="dev_boundary_erase_preview">Erase preview</string>
+    <string name="dev_boundary_erase_preview">Preview</string>
 </resources>

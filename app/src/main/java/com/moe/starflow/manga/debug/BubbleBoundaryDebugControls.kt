@@ -172,7 +172,9 @@ internal class BubbleBoundaryDebugControls(
     }
 
     private fun refresh() {
-        layersButton.text = context.getString(R.string.dev_boundary_layers) + " " + markers.markerCount + " ▾"
+        // 控制条在 360dp 窄屏/英文下空间有限：按钮只留短标签，勾选数量放 contentDescription。
+        layersButton.text = context.getString(R.string.dev_boundary_layers) + " ▾"
+        layersButton.contentDescription = context.getString(R.string.dev_boundary_layers_count, markers.markerCount)
         layersButton.isEnabled = !preview
         layersButton.alpha = if (preview) 0.45f else 1f
         previewButton.isSelected = preview

@@ -2201,6 +2201,7 @@
     <string name="manga_bubble_model_empty">模型未识别到可用气泡，本页未擦除，已显示译文</string>
     <string name="dev_boundary_debug">气泡边界（需同时开启 PP-OCR 调试）</string>
     <string name="dev_boundary_layers">标记</string>
+    <string name="dev_boundary_layers_count">已选 %1$d 项</string>
     <string name="dev_boundary_ocr_boxes">OCR 框</string>
     <string name="dev_boundary_merge_boxes">合并框</string>
     <string name="dev_boundary_interior">气泡内部</string>
@@ -2211,7 +2212,7 @@
     <string name="dev_boundary_partial">有部分边界，整组未通过</string>
     <string name="dev_boundary_show_rejected">显示未通过</string>
     <string name="dev_boundary_desc_all">绿色：内部；蓝色：描边保护。找到边界不代表整组可以擦字。</string>
-    <string name="dev_boundary_desc_geometry">青框：有边界；橙色编号：部分通过；红框：无通过边界。框仅定位 OCR 文字，不是气泡轮廓。</string>
+    <string name="dev_boundary_desc_geometry">绿框：有边界；青框：合并组；橙色编号：部分通过；红框：无通过边界。框仅定位 OCR 文字，不是气泡轮廓。</string>
     <string name="dev_boundary_desc_interior">绿色覆盖：检测到的气泡内部，检查是否跨越描边或连到背景。</string>
     <string name="dev_boundary_desc_protection">蓝色覆盖：预计保留的描边范围，检查是否沿着真实边线。</string>
     <string name="dev_boundary_select_hint">选择编号可单独检查；黄色虚线仅表示分析范围。</string>

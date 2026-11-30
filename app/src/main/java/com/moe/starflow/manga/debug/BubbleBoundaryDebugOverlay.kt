@@ -235,12 +235,16 @@ internal object BubbleBoundaryDebugOverlay {
             if (options.selectedGroup != null && result.group.id != options.selectedGroup) continue
             val rejected = result.confidence == BoundaryConfidence.LOW
             if (rejected && !options.showRejected && options.selectedGroup == null) continue
-            val roi = result.roi ?: continue
+            // ROI 只用于选中组的黄色虚线框；缺 ROI 的拒绝组（INVALID_GEOMETRY / PAGE_BUDGET_EXCEEDED）
+            // 仍要画合并框/成员框/编号，不能整组跳过。
             if (options.selectedGroup != null) {
-                paint.color = Color.YELLOW
-                paint.pathEffect = android.graphics.DashPathEffect(floatArrayOf(8f, 6f), 0f)
-                canvas.drawRect(roi.left.toFloat(), roi.top.toFloat(), roi.right.toFloat(), roi.bottom.toFloat(), paint)
-                paint.pathEffect = null
+                val roi = result.roi
+                if (roi != null) {
+                    paint.color = Color.YELLOW
+                    paint.pathEffect = android.graphics.DashPathEffect(floatArrayOf(8f, 6f), 0f)
+                    canvas.drawRect(roi.left.toFloat(), roi.top.toFloat(), roi.right.toFloat(), roi.bottom.toFloat(), paint)
+                    paint.pathEffect = null
+                }
             }
             if (layers.merge) {
                 mergeBounds(result.group)?.let { box ->
@@ -249,24 +253,34 @@ internal object BubbleBoundaryDebugOverlay {
                     drawGroupLabel(canvas, paint, result, box[0], box[1], withMembers = true)
                 }
             }
-            if (layers.ocr || rejected || options.selectedGroup != null) {
+            // 勾选严格生效：成员框只在 OCR 框开启时画；选中组只额外画黄色 ROI，不强制成员框。
+            if (layers.ocr) {
                 drawMemberQuads(canvas, paint, result, rejected)
             }
-            if (!layers.merge) {
-                val p = result.group.members.firstOrNull()?.points ?: continue
+            // 编号是框的标签：只有 OCR 框或合并框开启时才画，避免只有 tint 图层时浮着孤立编号。
+            if (!layers.merge && layers.ocr) {
+                val p = firstFinitePoints(result.group) ?: continue
                 drawGroupLabel(canvas, paint, result, p[0], p[1], withMembers = false)
             }
         }
         check()
     }
 
+    private fun firstFinitePoints(group: BoundaryGroup): FloatArray? =
+        group.members.firstOrNull { member ->
+            member.points.size == 8 && member.points.all { it.isFinite() }
+        }?.points
+
     private fun drawMemberQuads(canvas: Canvas, paint: Paint, result: BoundaryResult, rejected: Boolean) {
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 2f
         for (member in result.group.members) {
-            val supported = !rejected || result.candidates.any { candidate ->
-                candidate.group.members.any { it.points.contentEquals(member.points) }
-            }
-            paint.color = if (supported) Color.rgb(0, 165, 190) else Color.rgb(205, 78, 66)
             val p = member.points
+            if (p.size != 8 || p.any { !it.isFinite() }) continue
+            val supported = !rejected || result.candidates.any { candidate ->
+                candidate.group.members.any { it.points.contentEquals(p) }
+            }
+            paint.color = if (supported) Color.rgb(0, 170, 80) else Color.rgb(205, 78, 66)
             for (i in 0..3) {
                 val j = (i + 1) % 4
                 canvas.drawLine(p[2 * i], p[2 * i + 1], p[2 * j], p[2 * j + 1], paint)
@@ -299,7 +313,7 @@ internal object BubbleBoundaryDebugOverlay {
         var any = false
         for (member in group.members) {
             val p = member.points
-            if (p.size != 8) continue
+            if (p.size != 8 || p.any { !it.isFinite() }) continue
             any = true
             for (i in 0..3) {
                 val x = p[2 * i]; val y = p[2 * i + 1]
