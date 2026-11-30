@@ -163,30 +163,51 @@ object TextRegionMerger {
         val hostToRubies: Map<Int, List<Int>>
     )
 
-    private fun isPureAsciiText(text: String?): Boolean {
+    private fun isEnglishWordText(text: String?): Boolean {
         val t = text?.trim().orEmpty()
         if (t.isEmpty() || t.startsWith("det#")) return false
-        return t.all { it.code < 128 && (it.isLetterOrDigit() || it.isWhitespace() || it in ".,!?'\"-:") }
+        if (!t.all { it.code < 128 && (it.isLetterOrDigit() || it.isWhitespace() || it in ".,!?'\"-:") }) return false
+        return t.count { it in 'A'..'Z' || it in 'a'..'z' } >= 3
+    }
+
+    private fun isPureJapaneseKana(text: String?): Boolean {
+        val t = text?.trim().orEmpty()
+        if (t.isEmpty() || t.startsWith("det#")) return false
+        var kanaCount = 0
+        for (ch in t) {
+            val isKana = ch in '\u3040'..'\u309F' || ch in '\u30A0'..'\u30FF' || ch == 'ー' || ch == '・'
+            if (isKana) {
+                kanaCount++
+            } else if (!ch.isWhitespace()) {
+                return false
+            }
+        }
+        return kanaCount > 0
     }
 
     /**
      * 严格限定识别日漫竖排汉字右侧紧贴的窄小振假名（ルビ）：
      * - 不受主体 FONT_SIZE_RATIO_AA=2.0 截断，解决细小假名无法归附反倒阻断主列的问题；
+     * - 容忍 DBNet unclip 1.6× 造成的轻度左右重叠与短假名宽度膨胀（0.62~0.78×宿主宽，同时严格约束高度与右侧贴边）；
+     * - 允许竖排极小假名被误识为纯数字/极短噪声（如 "210"/"26"），仅排除明确 3 字母以上的英文词；
      * - 绝不误伤横排欧美/中韩漫画的大字上方正常小号正文。
      */
     private fun detectRubyAttachments(
         regions: List<TextRegion>,
-        barrier: SourceMergeBarrier?
+        barrier: SourceMergeBarrier?,
+        bubbleComponents: BubbleMaskComponents?
     ): RubyAttachments {
         val rubyToHost = LinkedHashMap<Int, Int>()
         for (sIdx in regions.indices) {
             val small = regions[sIdx]
             val smallFs = small.quad.fontSize
             if (smallFs <= 0f) continue
-            if (isPureAsciiText(small.text)) continue
+            if (!small.quad.isVertical && small.quad.aspectRatio >= 1.35f) continue
+            if (isEnglishWordText(small.text)) continue
             val sRect = small.quad.aabb
             val sH = sRect.height().coerceAtLeast(1).toFloat()
             val sCx = small.quad.centroidX
+            val pureKana = isPureJapaneseKana(small.text)
 
             var bestHost = -1
             var bestDist = Float.MAX_VALUE
@@ -196,19 +217,32 @@ object TextRegionMerger {
                 // 宿主必须是明确竖排主列
                 if (!host.quad.isVertical || host.quad.aspectRatio < 1.35f) continue
                 val hostFs = host.quad.fontSize
-                if (hostFs <= 0f || smallFs > hostFs * 0.62f) continue
+                if (hostFs <= 0f) continue
 
                 val hRect = host.quad.aabb
+                val hH = hRect.height().coerceAtLeast(1).toFloat()
+                if (sH > hH * 0.92f && smallFs > hostFs * 0.58f) continue
+                val maxFsRatio = when {
+                    pureKana && sH <= hH * 0.75f -> 0.78f
+                    sH <= hH * 0.65f -> 0.74f
+                    else -> 0.62f
+                }
+                if (smallFs > hostFs * maxFsRatio) continue
+
                 // 纵向主轴需绝大部分落在宿主竖列内
                 val vOverlap = min(sRect.bottom, hRect.bottom) - max(sRect.top, hRect.top)
                 if (vOverlap < sH * 0.78f) continue
-                if (sRect.top < hRect.top - smallFs * 0.35f || sRect.bottom > hRect.bottom + smallFs * 0.35f) continue
+                if (sRect.top < hRect.top - smallFs * 0.40f || sRect.bottom > hRect.bottom + smallFs * 0.40f) continue
 
-                // 横向位于宿主右侧（标准日漫振假名侧），允许紧贴或轻度重叠
+                // 横向位于宿主右侧（标准日漫振假名侧）：以宿主中轴与右沿做尺度不变锚定，避免被 unclip 膨胀切掉
                 if (sCx <= host.quad.centroidX) continue
+                if (sRect.left < host.quad.centroidX - hostFs * 0.08f) continue
+                if (sRect.right < hRect.right - smallFs * 0.25f) continue
                 val hGap = sRect.left - hRect.right
-                if (hGap < -smallFs * 0.65f || hGap > smallFs * 0.70f) continue
+                val minAllowedGap = -max(smallFs * 0.95f, hostFs * 0.45f)
+                if (hGap < minAllowedGap || hGap > smallFs * 0.75f) continue
 
+                if (bubbleComponents != null && bubbleComponents.inDistinctBubbles(sIdx, hIdx)) continue
                 if (barrier?.allows(sIdx, hIdx) == false) continue
                 val scoreDist = abs(hGap.toFloat())
                 if (scoreDist < bestDist) {
@@ -721,19 +755,18 @@ object TextRegionMerger {
             val maxFont = candidate.maxOf { lines[it].representative.quad.fontSize }
             val previous = current.lastOrNull()
             val crossesLobe = current.any { bubbleLobeSplit(it, lineIdx) }
-            val linked = previous == null || (!crossesLobe && canMergeLine(
-                lines[previous],
-                lines[lineIdx],
-                regions,
-                sameBubbleLobe(previous, lineIdx),
-                bubbleLobeSplit(previous, lineIdx),
-                cleanCorridor(previous, lineIdx)
-            ))
+            val linked = previous == null || (!crossesLobe && run {
+                val sameLobePrev = sameBubbleLobe(previous, lineIdx)
+                val lobeSplitPrev = bubbleLobeSplit(previous, lineIdx)
+                canMergeLine(lines[previous], lines[lineIdx], regions, sameLobePrev, lobeSplitPrev, cleanCorridor = false) ||
+                    (!sameLobePrev && !lobeSplitPrev &&
+                        canMergeLine(lines[previous], lines[lineIdx], regions, sameBubbleLobe = false, bubbleLobeSplit = false, cleanCorridor = true) &&
+                        cleanCorridor(previous, lineIdx))
+            })
             val candProjs = candidate.map { projections.getValue(it) }
             val anchor = candidate.first()
             val allSameBubble = candidate.all { it == anchor || sameBubbleLobe(anchor, it) }
-            val allCleanCorridor = candidate.zipWithNext().all { (u, v) -> cleanCorridor(u, v) }
-            val hasVisualSupport = allSameBubble || allCleanCorridor
+            val hasVisualSupport = allSameBubble || candidate.zipWithNext().all { (u, v) -> cleanCorridor(u, v) }
             val paragraphTolFactor = if (hasVisualSupport) alignToleranceFactor * 1.35f else alignToleranceFactor * 1.15f
             val alignOk = alignedParagraph(candProjs, minFont, isVertical, paragraphTolFactor) ||
                 nestedParagraphOk(candProjs, minFont, hasVisualSupport)
@@ -1084,7 +1117,7 @@ object TextRegionMerger {
             val bubbleComponents = BubbleMaskComponents.build(regions, bubbleMask)
 
             // 预处理 0A：竖排振假名归附
-            val rubyAttachments = detectRubyAttachments(regions, barrier)
+            val rubyAttachments = detectRubyAttachments(regions, barrier, bubbleComponents)
             val bodyIndices = regions.indices.filter { it !in rubyAttachments.rubyToHost }
             if (debugEnabled && rubyAttachments.rubyToHost.isNotEmpty()) {
                 LogCollector.d(TAG, "merge: 识别竖排振假名 ${rubyAttachments.rubyToHost.size} 个: ${rubyAttachments.rubyToHost}")
@@ -1130,18 +1163,53 @@ object TextRegionMerger {
                 return bc.isLobeSplit(aRep, bRep, regions)
             }
 
-            // 阶段 1：逻辑行建图 → 连通分量
+            fun passesFastGeoPrefilter(la: LogicalLine, lb: LogicalLine): Boolean {
+                val a = la.representative
+                val b = lb.representative
+                val charSize = min(a.quad.fontSize, b.quad.fontSize)
+                if (charSize <= 0f) return false
+                val fsRatio = max(a.quad.fontSize, b.quad.fontSize) / charSize
+                if (fsRatio > FONT_SIZE_RATIO_AA) return false
+                val aShort = isShortOrSquare(a)
+                val bShort = isShortOrSquare(b)
+                if (!aShort && !bShort && la.isVertical != lb.isVertical) return false
+                val rawDist = aabbDistance(a, b)
+                val outerMaxGap = max(discardConnectionGap, lineGapFactor * 2.4f) * charSize
+                val rubyAllowance = if ((la.rubies.isNotEmpty() || lb.rubies.isNotEmpty()) &&
+                    (if (!aShort) la.isVertical else lb.isVertical)
+                ) {
+                    max(a.quad.fontSize, b.quad.fontSize) * 1.6f
+                } else {
+                    0f
+                }
+                return rawDist <= outerMaxGap + rubyAllowance
+            }
+
+            // 阶段 1：逻辑行建图 → 连通分量（先纯几何粗筛，仅对紧邻候选对惰性触发 BubblePop / 源图走廊像素采样）
             val n = lines.size
             val adjacency = Array(n) { mutableSetOf<Int>() }
             for (i in 0 until n) {
                 for (j in i + 1 until n) {
-                    val sameLobe = lineSameBubbleLobe(i, j)
+                    val la = lines[i]
+                    val lb = lines[j]
+                    if (!passesFastGeoPrefilter(la, lb)) continue
+
                     val lobeSplit = lineBubbleLobeSplit(i, j)
-                    val cleanCorr = !sameLobe && lineCleanCorridor(i, j)
-                    if (canMergeLine(lines[i], lines[j], regions, sameLobe, lobeSplit, cleanCorr) &&
-                        !hasInterveningLine(lines, i, j) &&
-                        lineAllows(i, j)
+                    if (lobeSplit) continue
+                    val sameLobe = lineSameBubbleLobe(i, j)
+
+                    val directOk = canMergeLine(la, lb, regions, sameLobe, bubbleLobeSplit = false, cleanCorridor = false)
+                    val mergedOk = if (directOk) {
+                        !hasInterveningLine(lines, i, j) && lineAllows(i, j)
+                    } else if (!sameLobe &&
+                        barrier != null &&
+                        canMergeLine(la, lb, regions, sameBubbleLobe = false, bubbleLobeSplit = false, cleanCorridor = true)
                     ) {
+                        !hasInterveningLine(lines, i, j) && lineCleanCorridor(i, j) && lineAllows(i, j)
+                    } else {
+                        false
+                    }
+                    if (mergedOk) {
                         adjacency[i].add(j)
                         adjacency[j].add(i)
                     }

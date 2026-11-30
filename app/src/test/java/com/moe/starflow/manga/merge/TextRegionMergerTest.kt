@@ -682,4 +682,39 @@ class TextRegionMergerTest {
         assertEquals("微倾斜手写气泡三行不应被 TILTED_FS_DIFF_MAX 拆开", 1, groups.size)
         assertEquals(3, groups[0].texts.size)
     }
+
+    @Test
+    fun verticalFuriganaWithUnclipOverlapAndMisreadDigits_attachesCleanlyWithoutSplittingBubble() {
+        // 复现间谍过家家 140 话第 4 页：
+        // 1) DBNet unclip 1.6x 造成短假名宽度膨胀到 0.68x 宿主宽且左沿压进宿主右沿（あいて/あく/たお）；
+        // 2) 极小竖排振假名被 OCR 误识为纯数字 "210"；
+        // 所有振假名均应归附对应主列（保留在 members 供擦除，剔除出 texts 防翻译污染），主泡完整合为 1 组。
+        val regions = listOf(
+            hRegion("我々の仕事は", 113, 48, 142, 171),
+            hRegion("われわれ", 134, 51, 150, 95),
+            hRegion("相手を悪と決めつけて", 83, 49, 117, 254),
+            hRegion("あいて", 106, 59, 122, 99),
+            hRegion("あく", 109, 120, 119, 139),
+            hRegion("討ち倒すことじゃない", 59, 51, 84, 251),
+            hRegion("たお", 77, 86, 94, 115)
+        )
+        val groups = TextRegionMerger.merge(regions, verticalDirection = TextDirection.VERTICAL_RL)
+        assertEquals("主列与归附振假名应完整合并为 1 组", 1, groups.size)
+        assertEquals(
+            listOf("我々の仕事は", "相手を悪と決めつけて", "討ち倒すことじゃない"),
+            groups[0].texts
+        )
+        assertEquals("全部 7 个框（含 4 个振假名）均须保留在 members 供完整擦除", 7, groups[0].members.size)
+
+        // 误识为 "210" 的竖排振假名夹在两主列之间时，也不得阻断合并或泄漏进译文
+        val digitsRubyRegions = listOf(
+            hRegion("実際に何を語り", 645, 418, 670, 551),
+            hRegion("何を行ったのか", 619, 419, 644, 543),
+            hRegion("210", 638, 451, 651, 477)
+        )
+        val digitGroups = TextRegionMerger.merge(digitsRubyRegions, verticalDirection = TextDirection.VERTICAL_RL)
+        assertEquals("误识为数字的竖排振假名不得拆开主泡", 1, digitGroups.size)
+        assertEquals(listOf("実際に何を語り", "何を行ったのか"), digitGroups[0].texts)
+        assertEquals(3, digitGroups[0].members.size)
+    }
 }

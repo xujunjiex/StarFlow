@@ -271,7 +271,7 @@ object BubblePopMaskDetector {
         val probCrop = FloatArray(rw * rh)
         val boundaryProbCrop = FloatArray(rw * rh)
         val ortStartNs = System.nanoTime()
-        var ortMs = 0L
+        val ortMs: Long
         OnnxTensor.createTensor(
             env,
             rawByteBuffer,
@@ -301,9 +301,30 @@ object BubblePopMaskDetector {
         check()
 
         val postStartNs = System.nanoTime()
-        val probBytes = resizeProbabilityToQuantized(probCrop, rw, rh, origW, origH, check)
-        val boundaryBytes = resizeProbabilityToMask(boundaryProbCrop, rw, rh, origW, origH, check, BOUNDARY_THRESHOLD)
-        val maskBytes = buildHysteresisMask(probBytes, boundaryBytes, origW, origH, maskThreshold, check)
+        val smallProbBytes = ByteArray(rw * rh) { i ->
+            (probCrop[i].coerceIn(0f, 1f) * 255f).roundToInt().coerceIn(0, 255).toByte()
+        }
+        val smallBoundaryBytes = ByteArray(rw * rh) { i ->
+            if (boundaryProbCrop[i] >= BOUNDARY_THRESHOLD) 1 else 0
+        }
+        val smallMaskBytes = buildHysteresisMask(
+            smallProbBytes,
+            smallBoundaryBytes,
+            rw,
+            rh,
+            maskThreshold,
+            check
+        )
+        val (probBytes, boundaryBytes, maskBytes) = resizeOutputsFused(
+            probCrop,
+            boundaryProbCrop,
+            smallMaskBytes,
+            rw,
+            rh,
+            origW,
+            origH,
+            check
+        )
         val postMs = (System.nanoTime() - postStartNs) / 1_000_000L
         val totalMs = (System.nanoTime() - totalStartNs) / 1_000_000L
         LogCollector.d(
@@ -324,6 +345,89 @@ object BubblePopMaskDetector {
     private fun halfLogitToProb(logitHalf: Short): Float {
         val logit = Half.toFloat(logitHalf)
         return if (logit.isNaN()) 0f else 1.0f / (1.0f + exp(-logit))
+    }
+
+    private data class ResizedBubbleOutputs(
+        val probBytes: ByteArray,
+        val boundaryBytes: ByteArray,
+        val maskBytes: ByteArray
+    )
+
+    /**
+     * 单遍融合插值：将模型分辨率 (rw × rh) 的概率图、边界图与迟滞二值掩膜一次映射到原图尺寸 (origW × origH)，
+     * 共享坐标映射表，消除 3 遍大数组扫描和原图分辨率 14MB BFS 队列开销。
+     */
+    private fun resizeOutputsFused(
+        prob: FloatArray,
+        boundaryProb: FloatArray,
+        smallMask: ByteArray,
+        rw: Int,
+        rh: Int,
+        origW: Int,
+        origH: Int,
+        check: () -> Unit
+    ): ResizedBubbleOutputs {
+        val total = origW * origH
+        val outProb = ByteArray(total)
+        val outBoundary = ByteArray(total)
+        val outMask = ByteArray(total)
+        if (rw <= 0 || rh <= 0 || total <= 0) {
+            return ResizedBubbleOutputs(outProb, outBoundary, outMask)
+        }
+        val scaleX = rw.toFloat() / origW
+        val scaleY = rh.toFloat() / origH
+
+        val x0s = IntArray(origW)
+        val x1s = IntArray(origW)
+        val wxs = FloatArray(origW)
+        for (x in 0 until origW) {
+            val fx = ((x + 0.5f) * scaleX - 0.5f).coerceIn(0f, (rw - 1).toFloat())
+            val ix = floor(fx).toInt().coerceIn(0, rw - 1)
+            x0s[x] = ix
+            x1s[x] = min(rw - 1, ix + 1)
+            wxs[x] = fx - ix
+        }
+
+        for (y in 0 until origH) {
+            if (y % 64 == 0) check()
+            val fy = ((y + 0.5f) * scaleY - 0.5f).coerceIn(0f, (rh - 1).toFloat())
+            val y0 = floor(fy).toInt().coerceIn(0, rh - 1)
+            val y1 = min(rh - 1, y0 + 1)
+            val wy = fy - y0
+            val oneMinusWy = 1f - wy
+            val row0 = y0 * rw
+            val row1 = y1 * rw
+            val dstRow = y * origW
+            for (x in 0 until origW) {
+                val x0 = x0s[x]
+                val x1 = x1s[x]
+                val wx = wxs[x]
+                val oneMinusWx = 1f - wx
+                val i00 = row0 + x0
+                val i01 = row0 + x1
+                val i10 = row1 + x0
+                val i11 = row1 + x1
+
+                val pTop = prob[i00] * oneMinusWx + prob[i01] * wx
+                val pBot = prob[i10] * oneMinusWx + prob[i11] * wx
+                val p = (pTop * oneMinusWy + pBot * wy).coerceIn(0f, 1f)
+                outProb[dstRow + x] = (p * 255f).roundToInt().coerceIn(0, 255).toByte()
+
+                val bTop = boundaryProb[i00] * oneMinusWx + boundaryProb[i01] * wx
+                val bBot = boundaryProb[i10] * oneMinusWx + boundaryProb[i11] * wx
+                val bp = bTop * oneMinusWy + bBot * wy
+                if (bp >= BOUNDARY_THRESHOLD) {
+                    outBoundary[dstRow + x] = 1
+                }
+
+                val mTop = smallMask[i00] * oneMinusWx + smallMask[i01] * wx
+                val mBot = smallMask[i10] * oneMinusWx + smallMask[i11] * wx
+                if (mTop * oneMinusWy + mBot * wy >= 0.5f) {
+                    outMask[dstRow + x] = 1
+                }
+            }
+        }
+        return ResizedBubbleOutputs(outProb, outBoundary, outMask)
     }
 
     /**

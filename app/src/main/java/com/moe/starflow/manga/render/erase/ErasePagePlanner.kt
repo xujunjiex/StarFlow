@@ -302,13 +302,15 @@ internal object ErasePagePlanner {
         }
 
         val enclosed=result.enclosedText?.takeIf { !unframed && it.size==roi.area }
-        // BubblePop 分支：若模型掩膜在文字处仍留局部缺口，由贴近气泡内区的 OCR 选区直接补洞兜底，确保已识别文字必清；
-        // 为避免侵蚀气泡黑框，own 之外的邻近区域仅纳入非强边缘像素，且永不跨过 writeProtection。
+        // BubblePop 分支：若模型掩膜在文字处仍留局部缺口（例如黄底旁白框一角未覆盖），
+        // 1) 纯色聚类气泡（bgCluster != null）：从 interior 出发沿同色背景在 expandedOwn 内安全洪泛，
+        //    自动停在黑框墙线或异色画稿边界，再吸纳被同色背景包围的文字笔画（不越过 writeProtection/黑框墙线）；
+        // 2) 非纯色/兜底：保持紧邻 interior 的 padPx 补洞逻辑，确保已识别文字完整擦除。
         val effectiveInterior = if (enclosed == null && !unframed) {
             val mandatoryRadius = max(3, padPx / 2)
             val mandatoryText = dilateBox(own, w, h, mandatoryRadius, check)
             val nearInterior = dilateBox(interior, w, h, padPx, check)
-            ByteArray(roi.area) { i ->
+            val out = ByteArray(roi.area) { i ->
                 if (i % 4096 == 0) check()
                 if (interior[i].toInt() != 0 ||
                     (nearInterior[i].toInt() != 0 && untranslatedOwn[i].toInt() == 0 && writeProtection[i].toInt() == 0 &&
@@ -316,6 +318,89 @@ internal object ErasePagePlanner {
                             (mandatoryText[i].toInt() != 0 && distance(pixels[i], bg) < BoundaryPolicy.STRONG_EDGE)))
                 ) 1 else 0
             }
+            if (bgCluster != null) {
+                val bgExpandTol = max(bgTolerance + 14, 38)
+                val floodBg = ByteArray(roi.area)
+                val bfsQueue = IntArray(roi.area)
+                var bfsHead = 0
+                var bfsTail = 0
+                for (i in pixels.indices) {
+                    if (i % 4096 == 0) check()
+                    if (out[i].toInt() != 0 && writeProtection[i].toInt() == 0 &&
+                        untranslatedOwn[i].toInt() == 0 && otherTranslatedOwn[i].toInt() == 0 &&
+                        distance(pixels[i], bg) <= bgExpandTol
+                    ) {
+                        floodBg[i] = 1
+                        bfsQueue[bfsTail++] = i
+                    }
+                }
+                while (bfsHead < bfsTail) {
+                    if (bfsHead % 4096 == 0) check()
+                    val cur = bfsQueue[bfsHead++]
+                    val cx = cur % w
+                    val cy = cur / w
+                    fun tryFlood(ni: Int) {
+                        if (floodBg[ni].toInt() != 0) return
+                        if (expandedOwn[ni].toInt() == 0 || writeProtection[ni].toInt() != 0 ||
+                            untranslatedOwn[ni].toInt() != 0 || otherTranslatedOwn[ni].toInt() != 0
+                        ) return
+                        if (distance(pixels[ni], bg) <= bgExpandTol) {
+                            floodBg[ni] = 1
+                            bfsQueue[bfsTail++] = ni
+                        }
+                    }
+                    if (cx > 0) tryFlood(cur - 1)
+                    if (cx + 1 < w) tryFlood(cur + 1)
+                    if (cy > 0) tryFlood(cur - w)
+                    if (cy + 1 < h) tryFlood(cur + w)
+                }
+                if (bfsTail > 0) {
+                    // 标记贴近 own 外部异色画稿/边框线的暗像素，防止紧贴分镜黑框的 own 边缘侵蚀边框
+                    val touchesForeign = ByteArray(roi.area)
+                    for (y in 0 until h) {
+                        if (y % 64 == 0) check()
+                        val row = y * w
+                        for (x in 0 until w) {
+                            val i = row + x
+                            if (own[i].toInt() == 0 || out[i].toInt() != 0 || floodBg[i].toInt() != 0) continue
+                            var foreign = false
+                            loop@ for (yy in max(0, y - 2)..min(h - 1, y + 2)) {
+                                for (xx in max(0, x - 2)..min(w - 1, x + 2)) {
+                                    val j = yy * w + xx
+                                    if (own[j].toInt() == 0 && out[j].toInt() == 0 && floodBg[j].toInt() == 0 &&
+                                        distance(pixels[j], bg) > bgExpandTol
+                                    ) {
+                                        foreign = true
+                                        break@loop
+                                    }
+                                }
+                            }
+                            if (foreign) touchesForeign[i] = 1
+                        }
+                    }
+                    val strokeReach = (fontSize * 0.24f).roundToInt().coerceIn(3, 9)
+                    val nearFloodBg = dilateBox(floodBg, w, h, strokeReach, check)
+                    for (i in pixels.indices) {
+                        if (i % 4096 == 0) check()
+                        if (out[i].toInt() != 0) continue
+                        if (writeProtection[i].toInt() != 0 || untranslatedOwn[i].toInt() != 0 ||
+                            otherTranslatedOwn[i].toInt() != 0
+                        ) continue
+                        if (floodBg[i].toInt() != 0) {
+                            out[i] = 1
+                        } else if (own[i].toInt() != 0 && nearFloodBg[i].toInt() != 0 &&
+                            touchesForeign[i].toInt() == 0
+                        ) {
+                            out[i] = 1
+                        } else if (mandatoryText[i].toInt() != 0 && nearFloodBg[i].toInt() != 0 &&
+                            distance(pixels[i], bg) < BoundaryPolicy.STRONG_EDGE
+                        ) {
+                            out[i] = 1
+                        }
+                    }
+                }
+            }
+            out
         } else {
             interior
         }

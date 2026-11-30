@@ -32,6 +32,34 @@ internal class SourceMergeBarrier(private val source: Bitmap, private val region
         return corridorCache.getOrPut(key) { cleanCorridor(regions[a].quad.aabb, regions[b].quad.aabb) }
     }
 
+    private fun readPatch(left: Int, top: Int, right: Int, bottom: Int): PixelPatch? {
+        val l = left.coerceIn(0, source.width)
+        val t = top.coerceIn(0, source.height)
+        val r = right.coerceIn(l, source.width)
+        val b = bottom.coerceIn(t, source.height)
+        val w = r - l
+        val h = b - t
+        if (w <= 0 || h <= 0) return null
+        val pixels = IntArray(w * h)
+        source.getPixels(pixels, 0, w, l, t, w, h)
+        return PixelPatch(l, t, w, h, pixels)
+    }
+
+    private class PixelPatch(
+        val left: Int,
+        val top: Int,
+        val width: Int,
+        val height: Int,
+        val pixels: IntArray
+    ) {
+        fun get(x: Int, y: Int): Int? {
+            val lx = x - left
+            val ly = y - top
+            if (lx !in 0 until width || ly !in 0 until height) return null
+            return pixels[ly * width + lx]
+        }
+    }
+
     private fun separated(a: Rect, b: Rect): Boolean {
         val overlapX = min(a.right, b.right) - max(a.left, b.left)
         val overlapY = min(a.bottom, b.bottom) - max(a.top, b.top)
@@ -59,29 +87,44 @@ internal class SourceMergeBarrier(private val source: Bitmap, private val region
         val low = if (horizontal) max(a.top, b.top) else max(a.left, b.left)
         val high = if (horizontal) min(a.bottom, b.bottom) else min(a.right, b.right)
         if (end - start < 2) return false
-        var crossings = 0
-        var colorJumps = 0
+
         val firstBox = if (horizontal) { if (a.right <= b.left) a else b } else { if (a.bottom <= b.top) a else b }
         val secondBox = if (firstBox === a) b else a
+        val edgePad = 8
+        val patch = if (horizontal) {
+            readPatch(start - edgePad, low, end + edgePad, high)
+        } else {
+            readPatch(low, start - edgePad, high, end + edgePad)
+        } ?: return false
+        val occluders = textBounds.filter {
+            it !== a && it !== b &&
+                it.right > (if (horizontal) start else low) &&
+                it.left < (if (horizontal) end else high) &&
+                it.bottom > (if (horizontal) low else start) &&
+                it.top < (if (horizontal) high else end)
+        }
+
+        var crossings = 0
+        var colorJumps = 0
         for (probe in 1..5) {
             OcrExecution.checkCancellation()
             val fixed = low + (high - low) * probe / 6
-            val values = ArrayList<Int>()
+            val values = IntArray(end - start)
+            var count = 0
             var occluded = false
             for (p in start until end) {
-                if (p % 64 == 0) OcrExecution.checkCancellation()
                 val x = if (horizontal) p else fixed
                 val y = if (horizontal) fixed else p
                 if (x !in 0 until source.width || y !in 0 until source.height) return true
                 // A third text member in this corridor makes a probe inconclusive.
-                if (textBounds.any { it.contains(x, y) }) { occluded = true; break }
-                val c = source.getPixel(x, y)
-                values += luma(c)
+                if (occluders.any { it.contains(x, y) }) { occluded = true; break }
+                val c = patch.get(x, y) ?: return true
+                values[count++] = luma(c)
             }
-            if (occluded || values.size < 2) continue
-            if (crossing(values)) crossings++
-            val bgA = sampleEdgeBackground(firstBox, horizontal, isEndSide = true, fixed = fixed)
-            val bgB = sampleEdgeBackground(secondBox, horizontal, isEndSide = false, fixed = fixed)
+            if (occluded || count < 2) continue
+            if (crossing(values, count)) crossings++
+            val bgA = sampleEdgeBackground(patch, firstBox, horizontal, isEndSide = true, fixed = fixed)
+            val bgB = sampleEdgeBackground(patch, secondBox, horizontal, isEndSide = false, fixed = fixed)
             if (bgA != null && bgB != null && maxChannelDiff(bgA, bgB) >= COLOR_JUMP_THRESHOLD) {
                 colorJumps++
             }
@@ -99,12 +142,22 @@ internal class SourceMergeBarrier(private val source: Bitmap, private val region
         if (high - low < 4) return false
         val first = if (horizontal) { if (a.centerX() <= b.centerX()) a else b } else { if (a.centerY() <= b.centerY()) a else b }
         val second = if (first === a) b else a
+        val edgePad = 8
+        val patch = if (horizontal) {
+            val l = min(first.right, second.left) - edgePad
+            val r = max(first.right, second.left) + edgePad
+            readPatch(l, low, r, high)
+        } else {
+            val t = min(first.bottom, second.top) - edgePad
+            val bt = max(first.bottom, second.top) + edgePad
+            readPatch(low, t, high, bt)
+        } ?: return false
         var colorJumps = 0
         for (probe in 1..5) {
             OcrExecution.checkCancellation()
             val fixed = low + (high - low) * probe / 6
-            val bg1 = sampleEdgeBackground(first, horizontal, isEndSide = true, fixed = fixed) ?: continue
-            val bg2 = sampleEdgeBackground(second, horizontal, isEndSide = false, fixed = fixed) ?: continue
+            val bg1 = sampleEdgeBackground(patch, first, horizontal, isEndSide = true, fixed = fixed) ?: continue
+            val bg2 = sampleEdgeBackground(patch, second, horizontal, isEndSide = false, fixed = fixed) ?: continue
             if (maxChannelDiff(bg1, bg2) >= COLOR_JUMP_THRESHOLD) {
                 colorJumps++
             }
@@ -115,7 +168,13 @@ internal class SourceMergeBarrier(private val source: Bitmap, private val region
     /**
      * 采样框靠交界一侧的内沿背景代表色（取局部最亮像素以避开深色文字笔画）。
      */
-    private fun sampleEdgeBackground(box: Rect, horizontal: Boolean, isEndSide: Boolean, fixed: Int): Int? {
+    private fun sampleEdgeBackground(
+        patch: PixelPatch,
+        box: Rect,
+        horizontal: Boolean,
+        isEndSide: Boolean,
+        fixed: Int
+    ): Int? {
         val depth = min(6, max(3, (if (horizontal) box.width() else box.height()) / 3))
         var bestColor = 0
         var bestLuma = -1
@@ -128,8 +187,7 @@ internal class SourceMergeBarrier(private val source: Bitmap, private val region
             }
             val x = if (horizontal) p else fixed
             val y = if (horizontal) fixed else p
-            if (x !in 0 until source.width || y !in 0 until source.height) continue
-            val c = source.getPixel(x, y)
+            val c = patch.get(x, y) ?: continue
             val l = luma(c)
             if (l > bestLuma) {
                 bestLuma = l
@@ -154,13 +212,19 @@ internal class SourceMergeBarrier(private val source: Bitmap, private val region
         val second = if (first === a) b else a
         val start = if (isH) min(a.right, b.right) else min(a.bottom, b.bottom)
         val end = if (isH) max(a.left, b.left) else max(a.top, b.top)
+        val edgePad = 8
+        val patch = if (isH) {
+            readPatch(min(start, first.right) - edgePad, low, max(end, second.left) + edgePad, high)
+        } else {
+            readPatch(low, min(start, first.bottom) - edgePad, high, max(end, second.top) + edgePad)
+        } ?: return false
         var cleanProbes = 0
         var refBg: Int? = null
         for (probe in 1..5) {
             OcrExecution.checkCancellation()
             val fixed = low + (high - low) * probe / 6
-            val bg1 = sampleEdgeBackground(first, isH, isEndSide = true, fixed = fixed) ?: continue
-            val bg2 = sampleEdgeBackground(second, isH, isEndSide = false, fixed = fixed) ?: continue
+            val bg1 = sampleEdgeBackground(patch, first, isH, isEndSide = true, fixed = fixed) ?: continue
+            val bg2 = sampleEdgeBackground(patch, second, isH, isEndSide = false, fixed = fixed) ?: continue
             if (maxChannelDiff(bg1, bg2) > CLEAN_CORRIDOR_COLOR_DIFF) continue
             val localRef = refBg ?: bg1.also { refBg = it }
             if (maxChannelDiff(bg1, localRef) > CLEAN_CORRIDOR_COLOR_DIFF) continue
@@ -169,8 +233,8 @@ internal class SourceMergeBarrier(private val source: Bitmap, private val region
                 for (p in start until end) {
                     val x = if (isH) p else fixed
                     val y = if (isH) fixed else p
-                    if (x !in 0 until source.width || y !in 0 until source.height) { ok = false; break }
-                    if (maxChannelDiff(source.getPixel(x, y), bg1) >= CLEAN_CORRIDOR_EDGE_TOL) {
+                    val px = patch.get(x, y)
+                    if (px == null || maxChannelDiff(px, bg1) >= CLEAN_CORRIDOR_EDGE_TOL) {
                         ok = false
                         break
                     }
@@ -187,33 +251,51 @@ internal class SourceMergeBarrier(private val source: Bitmap, private val region
         val ay = if (a.bottom < b.top) a.bottom.toFloat() else a.top.toFloat()
         val by = if (a.bottom < b.top) b.top.toFloat() else b.bottom.toFloat()
         val dx = bx - ax; val dy = by - ay; val length = kotlin.math.hypot(dx, dy)
+        if (length < 1f) return false
         val span = min(abs(dx), abs(dy)) * .4f
-        val steps = kotlin.math.ceil(length * 2).toInt().coerceAtLeast(2)
+        val steps = kotlin.math.ceil(length * 2).toInt().coerceIn(2, MAX_DIAGONAL_STEPS)
+        val pad = kotlin.math.ceil(span).toInt() + 2
+        val patchL = min(ax, bx).toInt() - pad
+        val patchT = min(ay, by).toInt() - pad
+        val patchR = max(ax, bx).toInt() + pad + 1
+        val patchB = max(ay, by).toInt() + pad + 1
+        val patch = readPatch(patchL, patchT, patchR, patchB) ?: return true
+        val occluders = textBounds.filter {
+            it !== a && it !== b && it.right > patchL && it.left < patchR && it.bottom > patchT && it.top < patchB
+        }
         var crossings = 0
+        val values = IntArray(steps + 1)
         for (probe in -2..2) {
             val offset = span * probe / 2f
-            val values = ArrayList<Int>()
+            var count = 0
             var occluded = false
             for (step in 0..steps) {
-                if (step % 64 == 0) OcrExecution.checkCancellation()
                 val x = kotlin.math.floor(ax + dx * step / steps - dy / length * offset).toInt()
                 val y = kotlin.math.floor(ay + dy * step / steps + dx / length * offset).toInt()
                 if (x !in 0 until source.width || y !in 0 until source.height) return true
                 if (a.contains(x, y) || b.contains(x, y)) continue
-                if (textBounds.any { it !== a && it !== b && it.contains(x, y) }) { occluded = true; break }
-                values += luma(source.getPixel(x, y))
+                if (occluders.any { it.contains(x, y) }) { occluded = true; break }
+                val px = patch.get(x, y) ?: return true
+                values[count++] = luma(px)
             }
-            if (!occluded && values.size >= 2 && crossing(values)) crossings++
+            if (!occluded && count >= 2 && crossing(values, count)) crossings++
         }
         return crossings >= 3
     }
 
-    private fun crossing(values: List<Int>): Boolean {
-        val sorted = values.sorted(); val background = sorted[sorted.size / 2]
-        return values.indices.any { i ->
-            abs(values[i] - background) >= 48 &&
-                ((i > 0 && abs(values[i] - values[i - 1]) >= 32) || (i + 1 < values.size && abs(values[i] - values[i + 1]) >= 32))
+    private fun crossing(values: IntArray, count: Int): Boolean {
+        val sorted = values.copyOf(count)
+        sorted.sort()
+        val background = sorted[count / 2]
+        for (i in 0 until count) {
+            if (abs(values[i] - background) >= 48 &&
+                ((i > 0 && abs(values[i] - values[i - 1]) >= 32) ||
+                    (i + 1 < count && abs(values[i] - values[i + 1]) >= 32))
+            ) {
+                return true
+            }
         }
+        return false
     }
 
     private fun luma(c: Int): Int =
@@ -229,5 +311,6 @@ internal class SourceMergeBarrier(private val source: Bitmap, private val region
         private const val COLOR_JUMP_THRESHOLD = 42
         private const val CLEAN_CORRIDOR_COLOR_DIFF = 22
         private const val CLEAN_CORRIDOR_EDGE_TOL = 40
+        private const val MAX_DIAGONAL_STEPS = 256
     }
 }

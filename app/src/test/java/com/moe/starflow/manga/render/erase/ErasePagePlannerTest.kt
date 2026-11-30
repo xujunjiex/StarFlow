@@ -650,4 +650,74 @@ class ErasePagePlannerTest {
         assertEquals("Thin stroke fallback must still erase ink", thinF.background,
             thinRes.pixels[(88 - thinRoi.top) * thinRoi.width + (107 - thinRoi.left)])
     }
+
+    @Test fun partialBubblePopMaskOverUniformYellowNarrationBox_erasesFullTextWithoutTouchingBorder() {
+        // 复现 Asterix P19 中部黄底旁白框：BubblePop 仅覆盖左侧 67%，右侧文字 "EVERYONE AT" 落在模型缺口中；
+        // 同色安全洪泛应完整清除右侧文字，同时严格停在分镜黑框线内侧不损边框与外部画稿。
+        val w = 360
+        val h = 160
+        val yellow = 0xffecd53f.toInt()
+        val border = 0xff141414.toInt()
+        val pinkArt = 0xffd88890.toInt()
+        val pixels = IntArray(w * h) { pinkArt }
+        val mask = ByteArray(w * h)
+        // 黄底旁白框 (20..320, 20..120)，外围 2px 黑框线
+        for (y in 20..120) {
+            for (x in 20..320) {
+                val isFrame = x < 22 || x > 318 || y < 22 || y > 118
+                pixels[y * w + x] = if (isFrame) border else yellow
+                // 模拟 BubblePop 仅覆盖 x in 22..220（缺失右侧 221..318 的 1/3 区域）
+                if (!isFrame && x <= 220) {
+                    mask[y * w + x] = 1
+                }
+            }
+        }
+        // 第一行横跨整个黄框（右侧 230..308 处于模型掩膜之外，模拟 "EVERYONE AT"）
+        for (y in 34..54) {
+            for (x in 32..308) {
+                if ((x % 12) in 2..6) pixels[y * w + x] = 0xff161616.toInt()
+            }
+        }
+        // 第二、三行完全在掩膜内
+        for (y in 62..82) for (x in 32..210) if ((x % 12) in 2..6) pixels[y * w + x] = 0xff161616.toInt()
+        for (y in 88..108) for (x in 32..160) if ((x % 12) in 2..6) pixels[y * w + x] = 0xff161616.toInt()
+
+        val quads = listOf(
+            floatArrayOf(28f, 30f, 312f, 30f, 312f, 58f, 28f, 58f),
+            floatArrayOf(28f, 58f, 214f, 58f, 214f, 86f, 28f, 86f),
+            floatArrayOf(28f, 86f, 164f, 86f, 164f, 112f, 28f, 112f)
+        )
+        val region = TranslatedBubble(
+            Rect(28, 30, 312, 112), "src", "虽然大家看起来都很开心", android.graphics.Color.WHITE, 28f,
+            originalGeometry = OcrSourceGeometry.fromBoxes(w, h, quads).group(0, listOf(0, 1, 2))
+        )
+        val boundary = BubblePopBoundaryAdapter.build(w, h, listOf(region), BubbleMaskPage(w, h, mask))
+        val entry = ErasePagePlanner.planFromBoundary(w, h, listOf(region), boundary, { roi ->
+            IntArray(roi.area).also { out ->
+                for (yy in 0 until roi.height) {
+                    System.arraycopy(pixels, (roi.top + yy) * w + roi.left, out, yy * roi.width, roi.width)
+                }
+            }
+        }).entries.single()
+        assertEquals("${entry.reason}/${entry.boundaryReason}", EraseRefusal.ACCEPTED, entry.reason)
+        val roi = entry.roi!!
+        for (mode in listOf(EraserFactory.MODE_SOLID, EraserFactory.MODE_MASK)) {
+            val filled = ErasePagePlanner.fill(entry, mode)!!
+            // 右侧 230..308 原在模型缺口中的文字必须 100% 擦除
+            for (y in 34..54) {
+                for (x in 230..308) {
+                    assertEquals(
+                        "Uncovered right-side text at ($x,$y) must be cleanly erased in mode=$mode",
+                        yellow,
+                        filled[(y - roi.top) * roi.width + (x - roi.left)]
+                    )
+                }
+            }
+            // 右侧黑框线 (x=319) 与外部粉色画稿 (x=325) 必须保持完好
+            assertEquals("Right panel border must stay intact", border,
+                filled[(44 - roi.top) * roi.width + (319 - roi.left)])
+            assertEquals("Outside pink art must stay intact", pinkArt,
+                filled[(44 - roi.top) * roi.width + (325 - roi.left)])
+        }
+    }
 }
