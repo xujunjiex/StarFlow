@@ -496,6 +496,10 @@ class MangaFloatingService : LifecycleService() {
                     dismissBoundaryDebug()
                     config = loadConfig()
                     checkLanguageHints()
+                    if (autoTranslateEngine.isAutoTranslating && isEngineDebugMode()) {
+                        stopAutoTranslate()
+                        showToast(getString(R.string.manga_debug_requires_off), true)
+                    }
                 }
             }
         }
@@ -1387,7 +1391,8 @@ class MangaFloatingService : LifecycleService() {
     }
 
     private fun isEngineDebugMode(): Boolean =
-        prefs.getBoolean(MangaPageDebugRunner.key(config.detEngine), false)
+        !TranslationExecutionMode.isImage(this) &&
+            prefs.getBoolean(MangaPageDebugRunner.key(config.detEngine), false)
 
     private fun startAutoTranslate() {
         if (isEngineDebugMode()) {

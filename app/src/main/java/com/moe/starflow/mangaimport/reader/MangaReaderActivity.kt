@@ -436,7 +436,11 @@ class MangaReaderActivity : AppCompatActivity() {
             // 而 `restoredTranslateMode` 在全新进入阅读器时是 **-1**，
             // `-1 != MODE_MANUAL` 为真 → 把 -1 当模式塞进控制器 → **一进阅读器就自动开翻**（踩过）。
             if (activeDebugEngine() != null) {
+                val hadBatch = restoredTranslateMode > ReaderTranslationController.MODE_MANUAL ||
+                    controller.translateMode.value != ReaderTranslationController.MODE_MANUAL
                 controller.setMode(ReaderTranslationController.MODE_MANUAL)
+                restoredTranslateMode = -1
+                if (hadBatch) notifyUser(getString(R.string.manga_debug_requires_off))
             } else if (restoredTranslateMode >= 0) {
                 translationController?.setMode(restoredTranslateMode)
             }
@@ -511,6 +515,8 @@ class MangaReaderActivity : AppCompatActivity() {
             // 从设置开调试返回 / 后台恢复时，自动/增量已被强制回手动；不能静默，给一次提示
             val wasBatch = translationController?.translateMode?.value != ReaderTranslationController.MODE_MANUAL
             translationController?.setMode(ReaderTranslationController.MODE_MANUAL)
+            (supportFragmentManager.findFragmentByTag(ReaderMenuSheet.TAG) as? ReaderMenuSheet)
+                ?.setTranslateMode(ReaderTranslationController.MODE_MANUAL)
             if (wasBatch) notifyUser(getString(R.string.manga_debug_requires_off))
         }
         translationController?.resumeFromBackground()
@@ -1903,6 +1909,10 @@ class MangaReaderActivity : AppCompatActivity() {
                 return
             }
             ChapterJobState.PAUSED -> {
+                if (activeDebugEngine() != null) {
+                    notifyUser(getString(R.string.manga_debug_requires_off))
+                    return
+                }
                 controller.resumeChapterJob(chapterIndex)
                 TranslationJobService.start(applicationContext)
                 chapterNotificationAccess.ensureForTask()
@@ -2966,6 +2976,8 @@ class MangaReaderActivity : AppCompatActivity() {
                     if (activeDebugEngine() != null && m != ReaderTranslationController.MODE_MANUAL) {
                         // 调试模式只分析当前页；批处理模式必须先关调试，不能静默改成手动
                         translationController?.setMode(ReaderTranslationController.MODE_MANUAL)
+                        (supportFragmentManager.findFragmentByTag(ReaderMenuSheet.TAG) as? ReaderMenuSheet)
+                            ?.setTranslateMode(ReaderTranslationController.MODE_MANUAL)
                         notifyUser(getString(R.string.manga_debug_requires_off))
                     } else {
                         translationController?.setMode(m)
