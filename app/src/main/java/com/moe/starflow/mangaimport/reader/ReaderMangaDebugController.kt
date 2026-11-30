@@ -116,7 +116,26 @@ internal class ReaderMangaDebugController(
                         LogCollector.e("ReaderDebug","Composition failed",failure)
                         close(); notice(failure.message.orEmpty(),true)
                     })
-                frame?.boundary?.let { LogCollector.d("ReaderDebug",BubbleBoundaryDebugOverlay.summary(it)) }
+                frame?.let { prepared ->
+                    LogCollector.d("ReaderDebug", "=== Debug frame page=${target + 1} engine=$engine ===")
+                    prepared.info.take(5).forEach { line -> LogCollector.d("ReaderDebug", line) }
+                    prepared.boundary?.let { boundary ->
+                        BubbleBoundaryDebugOverlay.details(boundary).forEach { line ->
+                            LogCollector.d("ReaderDebug", "boundary $line")
+                        }
+                    }
+                    prepared.erasePlan?.entries?.forEach { entry ->
+                        val maskCount = entry.textMask?.count { it.toInt() != 0 } ?: 0
+                        val solidCount = entry.solidMask?.count { it.toInt() != 0 } ?: 0
+                        val interiorCount = entry.interior?.count { it.toInt() != 0 } ?: 0
+                        LogCollector.d(
+                            "ReaderDebug",
+                            "erase-plan #${entry.regionIndex + 1} reason=${entry.reason} boundary=${entry.boundaryReason} " +
+                                "roi=${entry.roi?.let { "${it.left},${it.top}-${it.right},${it.bottom}" }} " +
+                                "interior=$interiorCount fine=$maskCount solid=$solidCount detail=${entry.detail}"
+                        )
+                    }
+                }
             } catch (e: CancellationException) { throw e }
             catch (e: OutOfMemoryError) { if(current()) { close(); notice(activity.getString(R.string.error_ocr_memory),true) } }
             catch (e: Exception) {

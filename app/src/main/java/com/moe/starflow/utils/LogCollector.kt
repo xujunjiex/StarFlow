@@ -32,53 +32,95 @@ object LogCollector {
     const val LOG_FILE_NAME = "starflow.log"
 
     /** 日志条数上限：内存缓冲 + 文件行数，超过自动换出最旧（丢最旧保留最新） */
-    private const val MAX_ENTRIES = 300
+    private const val MAX_ENTRIES = 1500
 
-    /** 旧版全量日志残留检测阈值（300 条日志不可能超过此大小，超了判定为旧版 appendText 遗留） */
-    private const val MAX_ERROR_REPORT_BYTES = 256 * 1024L
+    /** 旧版全量日志残留检测阈值（超了判定为异常残留并清理） */
+    private const val MAX_ERROR_REPORT_BYTES = 1024 * 1024L
 
     /**
      * 文件滚动检查的松弛量：**不要每写一行就扫一遍文件**。
      * [trimFileToTail] 要 readLines + writeText 整个文件，而翻译一页会打几十行日志 ——
-     * 每行都裁剪 = 每次都全量读写一遍 40~60KB 文件（还在调用线程上），纯粹白烧 I/O。
+     * 每行都裁剪 = 每次都全量读写一遍文件（还在调用线程上），纯粹白烧 I/O。
      * 攒到 MAX_ENTRIES + 这个数再裁，文件行数上限依旧只在 MAX_ENTRIES + SLACK 量级。
      */
-    private const val TRIM_SLACK_LINES = 50
+    private const val TRIM_SLACK_LINES = 200
 
     /** 崩溃块头部保留行数（banner / sig= / mem: / diag: / 前若干帧） */
     private const val CRASH_HEAD_LINES = 120
 
-    /** 日志文件目录（init 后可用） */
+    /** 主日志文件目录（私有 filesDir/logs，归属 App UID，USB 可经 run-as 直接读取） */
     @Volatile
     private var logDir: File? = null
 
-    /** 当前日志文件（追加写入） */
+    /** 主日志文件（App 私有目录，保证始终可写） */
     @Volatile
     private var logFile: File? = null
 
+    /** 外部存储镜像日志文件（仅在可写时同步写入，便于文件管理器查看） */
+    @Volatile
+    private var externalLogFile: File? = null
+
     private val buffer = CopyOnWriteArrayList<LogEntry>()
 
-    /** 文件当前行数（只在 synchronized(file) 内读写；-1 = 未知，裁剪时重新数） */
+    /** 主文件当前行数（只在 synchronized(file) 内读写；-1 = 未知，裁剪时重新数） */
     @Volatile
     private var fileLineCount = -1
 
+    /** 外部镜像文件当前行数 */
+    @Volatile
+    private var externalFileLineCount = -1
+
+    private fun ensureWritableFile(file: File): Boolean = try {
+        val parent = file.parentFile
+        if (parent != null && !parent.exists()) parent.mkdirs()
+        java.io.FileOutputStream(file, true).use { }
+        file.canWrite()
+    } catch (_: Exception) {
+        false
+    }
+
+    /** 返回当前主持久化日志文件（供诊断与测试读取）。 */
+    fun getActiveLogFile(): File? = logFile
+
     /**
      * 初始化文件落盘。幂等：重复调用只刷新路径。
+     * 优先落盘到 App 私有目录 `filesDir/logs/starflow.log` 避免外部目录权限冲突；
+     * 若外部 `getExternalFilesDir/logs/starflow.log` 可写，则同步镜像一份。
      * @param context 应用上下文（取 applicationContext）
      */
     @Synchronized
     fun init(context: Context) {
         try {
-            val dir = File(context.applicationContext.getExternalFilesDir(null), "logs")
-            if (!dir.exists()) dir.mkdirs()
-            logDir = dir
-            logFile = File(dir, LOG_FILE_NAME)
-            val file = logFile
-            if (file != null && file.exists() && file.length() > MAX_ERROR_REPORT_BYTES) {
-                file.writeText("")  // 旧版 MB 级全量日志残留清理（300 条日志不会这么大）
+            val appCtx = context.applicationContext
+            val internalDir = File(appCtx.filesDir, "logs")
+            val internalFile = File(internalDir, LOG_FILE_NAME)
+            val extFile = appCtx.getExternalFilesDir(null)?.let { File(File(it, "logs"), LOG_FILE_NAME) }
+
+            val primary = when {
+                ensureWritableFile(internalFile) -> internalFile
+                extFile != null && ensureWritableFile(extFile) -> extFile
+                else -> null
+            }
+            val mirror = if (primary != null && extFile != null && extFile.absolutePath != primary.absolutePath && ensureWritableFile(extFile)) {
+                extFile
+            } else {
+                null
+            }
+
+            logDir = primary?.parentFile
+            logFile = primary
+            externalLogFile = mirror
+            fileLineCount = -1
+            externalFileLineCount = -1
+
+            if (primary != null && primary.exists() && primary.length() > MAX_ERROR_REPORT_BYTES) {
+                primary.writeText("")
+            }
+            if (mirror != null && mirror.exists() && mirror.length() > MAX_ERROR_REPORT_BYTES) {
+                mirror.writeText("")
             }
             // 把文件内容（上次会话，含崩溃）载入缓冲，闪退后查看器仍能看到
-            loadTailFromFile()
+            loadTailFromFile(primary, extFile)
         } catch (_: Exception) {
         }
     }
@@ -87,15 +129,19 @@ object LogCollector {
      * 启动时把文件尾部日志载入内存缓冲。
      * 文件最多 [MAX_ENTRIES] 行，上次会话/崩溃的内容都在里面。
      */
-    private fun loadTailFromFile() {
-        val file = logFile ?: return
-        if (!file.exists() || file.length() == 0L) return
+    private fun loadTailFromFile(primary: File? = logFile, fallback: File? = null) {
+        val file = when {
+            primary != null && primary.exists() && primary.length() > 0L -> primary
+            fallback != null && fallback.exists() && fallback.length() > 0L -> fallback
+            else -> return
+        }
         try {
             var lastLevel = "I"
             var lastTag = "History"
             val allLines = file.readText().split('\n')
-            fileLineCount = allLines.size
+            if (file === logFile) fileLineCount = allLines.size
             val lines = allLines.takeLast(MAX_ENTRIES)
+            buffer.clear()
             for (line in lines) {
                 if (line.isBlank()) continue
                 val parsed = parseFileLine(line, lastLevel, lastTag)
@@ -218,17 +264,29 @@ object LogCollector {
         while (buffer.size > MAX_ENTRIES) {
             buffer.removeAt(0)
         }
-        // 文件持久化（所有级别）：追加写入，超 MAX_ENTRIES 行滚动丢最旧。
-        // 闪退/进程死亡后文件仍在，重开 app 时 init 载入缓冲。
+        val formattedLine = entry.format() + "\n"
+        // 文件持久化（所有级别）：追加写入主文件，并在外部镜像可写时同步写入。
+        appendToFile(logFile, formattedLine, isPrimary = true)
+        appendToFile(externalLogFile, formattedLine, isPrimary = false)
+    }
+
+    private fun appendToFile(file: File?, line: String, isPrimary: Boolean) {
+        if (file == null) return
         try {
-            val file = logFile
-            if (file != null) {
-                synchronized(file) {
-                    file.appendText(entry.format() + "\n")
-                    // 攒够再裁，别每行都扫一遍整个文件（见 TRIM_SLACK_LINES）
+            synchronized(file) {
+                file.appendText(line)
+                if (isPrimary) {
                     if (fileLineCount < 0) fileLineCount = countLines(file)
                     fileLineCount++
-                    if (fileLineCount > MAX_ENTRIES + TRIM_SLACK_LINES) trimFileToTail(file)
+                    if (fileLineCount > MAX_ENTRIES + TRIM_SLACK_LINES) {
+                        fileLineCount = trimFileToTail(file)
+                    }
+                } else {
+                    if (externalFileLineCount < 0) externalFileLineCount = countLines(file)
+                    externalFileLineCount++
+                    if (externalFileLineCount > MAX_ENTRIES + TRIM_SLACK_LINES) {
+                        externalFileLineCount = trimFileToTail(file)
+                    }
                 }
             }
         } catch (_: Exception) {
@@ -246,16 +304,14 @@ object LogCollector {
      * ⚠️ 每次调用都要 readLines + writeText 整个文件，**不要每写一行日志就调**：
      * 由 [addEntry] 按 [TRIM_SLACK_LINES] 攒批触发。
      */
-    private fun trimFileToTail(file: File) {
+    private fun trimFileToTail(file: File): Int {
         if (file.length() == 0L) {
-            fileLineCount = 0
-            return
+            return 0
         }
-        try {
+        return try {
             val lines = file.readLines()
             if (lines.size <= MAX_ENTRIES) {
-                fileLineCount = lines.size
-                return
+                return lines.size
             }
             val crashStart = lines.indexOfFirst { it.contains("NATIVE CRASH") }
             val kept: List<String> = if (crashStart >= 0) {
@@ -273,8 +329,9 @@ object LogCollector {
                 lines.takeLast(MAX_ENTRIES)
             }
             file.writeText(kept.joinToString("\n") + "\n")
-            fileLineCount = kept.size
+            kept.size
         } catch (_: Exception) {
+            -1
         }
     }
 
@@ -305,7 +362,11 @@ object LogCollector {
     fun clear() {
         buffer.clear()
         try {
-            logFile?.writeText("")
+            logFile?.let { synchronized(it) { it.writeText(""); fileLineCount = 0 } }
+        } catch (_: Exception) {
+        }
+        try {
+            externalLogFile?.let { synchronized(it) { it.writeText(""); externalFileLineCount = 0 } }
         } catch (_: Exception) {
         }
     }

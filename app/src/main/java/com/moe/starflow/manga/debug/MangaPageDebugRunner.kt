@@ -85,8 +85,13 @@ internal object MangaPageDebugRunner {
         check()
         val direction = VerticalFlow.fromPref(prefs.getString("Manga_Text_Direction","0")).toTextDirection()
         val mergeStartNs = System.nanoTime()
-        val rawMerged = PPOcrPostProcessing.runTextLineMerge(context, ocr, source.width, source.height,
-            isV6 = v6, textDirection = direction, source = source)
+        val rawMerged = try {
+            com.moe.starflow.manga.merge.TextRegionMerger.enableDebugLogging(true)
+            PPOcrPostProcessing.runTextLineMerge(context, ocr, source.width, source.height,
+                isV6 = v6, textDirection = direction, source = source)
+        } finally {
+            com.moe.starflow.manga.merge.TextRegionMerger.enableDebugLogging(false)
+        }
         val mergeMs = (System.nanoTime() - mergeStartNs) / 1_000_000L
         val (merged, groupDiscarded) = if (bubbleDebug) {
             rawMerged to emptyList()
