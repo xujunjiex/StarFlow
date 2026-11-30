@@ -3,6 +3,7 @@ package com.moe.starflow.mangaimport.reader
 import android.content.Context
 import android.graphics.drawable.ColorDrawable
 import android.view.View
+import android.widget.ImageView
 import android.widget.Switch
 import android.widget.TextView
 import androidx.fragment.app.FragmentActivity
@@ -10,9 +11,11 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.jaredrummler.android.colorpicker.ColorPickerView
 import com.moe.starflow.R
+import com.moe.starflow.utils.ReaderColorSwatch
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -136,6 +139,54 @@ class ReaderPageDividerTest {
         assertEquals(0xFF445566.toInt(), (divider.background as ColorDrawable).color)
     }
 
+    /**
+     * 切开关必须发**整列**的带 payload 更新。
+     *
+     * 只遍历已附着的子 View 会漏掉 `RecyclerView.mCachedViews` 里那 2 个刚滑出屏幕的 holder
+     * —— 它们被复用时**不触发 `onBindViewHolder`**，于是紧邻视口上下的页会留着旧的分隔线状态。
+     */
+    @Test
+    fun `切开关发带 payload 的整列更新以覆盖离屏缓存`() {
+        val a = adapter(pageCount = 3)
+        val seen = mutableListOf<Triple<Int, Int, Any?>>()
+        a.registerAdapterDataObserver(object : RecyclerView.AdapterDataObserver() {
+            override fun onItemRangeChanged(positionStart: Int, itemCount: Int, payload: Any?) {
+                seen += Triple(positionStart, itemCount, payload)
+            }
+        })
+
+        a.setPageDivider(true, 0xFF112233.toInt())
+
+        assertEquals("必须发一次整列更新", 1, seen.size)
+        assertEquals(0, seen[0].first)
+        assertEquals(3, seen[0].second)
+        assertEquals(ReaderPageDivider.PAYLOAD, seen[0].third)
+    }
+
+    /** payload 重绑只刷分隔线：清了页图就要重新解码，切一个 2dp 开关不该付这个代价。 */
+    @Test
+    fun `payload 重绑只刷分隔线不动页图`() {
+        val a = adapter(pageCount = 3)
+        a.setPageDivider(true, 0xFF112233.toInt())
+        val rv = RecyclerView(ctx).apply { layoutManager = LinearLayoutManager(ctx) }
+        rv.adapter = a
+        val holder = a.createViewHolder(rv, 0)
+        a.bindViewHolder(holder, 0)
+        val img = holder.itemView.findViewById<ImageView>(R.id.webtoon_image)
+        val marker = ColorDrawable(0xFF00FF00.toInt())
+        img.setImageDrawable(marker)
+
+        a.setPageDivider(false, 0xFF112233.toInt())
+        a.onBindViewHolder(holder, 0, mutableListOf<Any>(ReaderPageDivider.PAYLOAD))
+
+        assertSame("payload 重绑不能清页图", marker, img.drawable)
+        assertEquals(
+            "payload 重绑必须把分隔线同步成新状态",
+            View.GONE,
+            holder.itemView.findViewById<View>(R.id.webtoon_divider).visibility,
+        )
+    }
+
     // ===== 面板：仅连续滚动可用 + 接线 =====
 
     private var dividerCalls = mutableListOf<Boolean>()
@@ -213,6 +264,29 @@ class ReaderPageDividerTest {
         val found = descendants(dialog!!.window!!.decorView).any { it is ColorPickerView }
         assertTrue("取色器里必须有 HSV 取色盘", found)
         dialog.dismiss()
+    }
+
+    /** 分页/竖排下这一行是置灰的：`performClick()` 不检查 `isEnabled`，必须自己挡一道。 */
+    @Test
+    fun `置灰时点颜色行不弹取色器`() {
+        val v = buildPanel(sheet(mode = 0))
+        // ⚠️ 面板自己就是一个 BottomSheetDialog，`getLatestDialog()` 恒非 null ——
+        // 判据必须是「点完没有新弹窗」，不是「没有弹窗」
+        val before = ShadowDialog.getLatestDialog()
+
+        v.findViewById<View>(R.id.btn_page_divider_color).performClick()
+
+        assertSame("分页模式下不该弹出取色器", before, ShadowDialog.getLatestDialog())
+    }
+
+    /** 色样必须是带棋盘格的 `ReaderColorSwatch`：默认色是半透明的，普通 View 刷纯色看不出浓淡。 */
+    @Test
+    fun `色样用 ReaderColorSwatch 且颜色跟随`() {
+        val v = buildPanel(sheet(mode = 3, color = 0xFF112233.toInt()))
+
+        val swatch = v.findViewById<ReaderColorSwatch>(R.id.iv_page_divider_swatch)
+        assertNotNull("色样必须是 ReaderColorSwatch", swatch)
+        assertEquals(0xFF112233.toInt(), swatch!!.color)
     }
 
     private fun descendants(view: View): List<View> = listOf(view) +

@@ -50,7 +50,10 @@ Activity 配置重建通过 `ReaderTranslationHub` 保留控制器；真正退�
 - **页面分隔线**（更多面板，**仅连续滚动**）：键 `reader_page_divider` / `reader_page_divider_color`（`manga_reader`），
   默认**关闭**、默认色 `#80808080`。每页图片**下方**留 `ReaderPageDivider.THICKNESS_DP`(=2dp) **真实行高**画一条通栏线
   ——⚠️ 不是压在页图上的 overlay（那会裁掉每页最下面 2dp 画面），关闭时线 `GONE`（不占行高）。
-  **本章最后一页不画**（`ReaderPageDivider.visibleAt`）；切开关/改色只重灌可见页，**不重绑、不解码**。
+  **本章最后一页不画**（`ReaderPageDivider.visibleAt`）；切开关/改色发**带 payload 的整列 range change**
+  （`ReaderPageDivider.PAYLOAD`）——⚠️ 不能只遍历已附着的子 View：`mCachedViews` 里那 2 个刚滑出屏幕的
+  holder 复用时**不触发 `onBindViewHolder`**，会留着旧状态；3 参 `onBindViewHolder` 命中 payload 时只
+  刷分隔线，**不重取页图、不重解码**。
   颜色走共享取色器 `utils/ReaderColorPicker`（HSV + 透明度 + 十六进制 + 恢复默认）。分页/竖排下开关与颜色行
   **一起置灰**（`ReaderMenuSheet.applyModeDependence`，与「自动翻页在连续滚动下置灰」对称）。守卫：`ReaderPageDividerTest`。
 - **三种打包下载**（更多 → 下载；全部走 `MediaStore.Downloads`，临时 zip 在 `cacheDir`；三态共用一个 `exportJob` 槽位，导出中再点提示「正在导出中」）：

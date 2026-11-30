@@ -220,20 +220,17 @@ class WebtoonAdapter(
     /**
      * 设置页间分隔线（开关 + 颜色）。
      *
-     * ⚠️ 只改**已上屏页**的线与颜色，不重绑、不解码：切换开关时若走 `notifyItemRangeChanged`，
-     * 每一页都会重新取图（慢速解码 + 闪一下），而这里要的只是 2dp 的一条线。
+     * ⚠️ 走**带 payload 的 range change**，不能只遍历已附着的子 View：`RecyclerView` 默认把 2 个刚滑出
+     * 屏幕的 holder 留在 `mCachedViews`，小幅回滑时直接复用、**不触发 `onBindViewHolder`** → 那 1~2 页
+     * 会留着旧的分隔线状态/旧颜色。带 payload 的通知把已附着页按 payload 重绑（见 3 参
+     * [onBindViewHolder]），同时把缓存 holder 标脏，滚回来时自然重绑 —— 页图不重取、不重解码。
      */
     fun setPageDivider(enabled: Boolean, color: Int) {
         if (dividerEnabled == enabled && dividerColor == color) return
         dividerEnabled = enabled
         dividerColor = color
-        val list = attachedList ?: return
-        for (i in 0 until list.childCount) {
-            val child = list.getChildAt(i) ?: continue
-            val position = list.getChildAdapterPosition(child)
-            if (position == RecyclerView.NO_POSITION) continue
-            bindDivider(child, position)
-        }
+        if (itemCount == 0) return
+        notifyItemRangeChanged(0, itemCount, ReaderPageDivider.PAYLOAD)
     }
 
     /**
@@ -247,6 +244,20 @@ class WebtoonAdapter(
         val visible = dividerEnabled && ReaderPageDivider.visibleAt(position, pageCount)
         divider.visibility = if (visible) View.VISIBLE else View.GONE
         if (visible) divider.setBackgroundColor(dividerColor)
+    }
+
+    /**
+     * 带 payload 的重绑：只改分隔线，**不清页图、不重取图**。
+     *
+     * ⚠️ 少了这个短路，`notifyItemRangeChanged` 会让每一页重新 `loadJob`（慢速解码 + 闪一下），
+     * 而切换一个 2dp 的开关根本不该付这个代价。
+     */
+    override fun onBindViewHolder(holder: VH, position: Int, payloads: MutableList<Any>) {
+        if (payloads.contains(ReaderPageDivider.PAYLOAD)) {
+            bindDivider(holder.itemView, position)
+            return
+        }
+        super.onBindViewHolder(holder, position, payloads)
     }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH =

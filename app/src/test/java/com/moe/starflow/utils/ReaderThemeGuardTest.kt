@@ -32,6 +32,9 @@ class ReaderThemeGuardTest {
         "novel/reader/NovelReaderActivity.kt",
         "novel/reader/NovelPanelSheet.kt",
         "novel/reader/NovelColorDialogs.kt",
+        // 取色弹窗的实现在这里（NovelColorDialogs.picker 只是委托）；漫画「分隔线颜色」也用它，
+        // 漏掉这条就等于守卫不再覆盖真正的 AlertDialog 构建处
+        "utils/ReaderColorPicker.kt",
         "novel/reader/NovelTocDialog.kt",
     )
 

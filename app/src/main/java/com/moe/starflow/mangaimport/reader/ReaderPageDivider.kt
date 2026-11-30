@@ -24,6 +24,16 @@ object ReaderPageDivider {
     /** 线高（dp）。与 `item_webtoon_page.xml` 里 `webtoon_divider` 的 `layout_height` 同一个值。 */
     const val THICKNESS_DP = 2
 
+    /**
+     * `notifyItemRangeChanged` 的 payload 标识：只刷新分隔线，**不重取页图、不重解码**。
+     *
+     * ⚠️ 为什么必须是 payload 而不是直接遍历已附着的子 View：`RecyclerView` 默认把 2 个刚滑出屏幕的
+     * holder 留在 `mCachedViews`，小幅回滑时**直接复用、不触发 `onBindViewHolder`** —— 那 1~2 页会留着
+     * 旧的分隔线显隐与旧颜色。带 payload 的通知会把已附着页按 payload 重绑，同时把缓存里的 holder 标脏，
+     * 滚回来时自然重绑。
+     */
+    const val PAYLOAD = "reader_page_divider"
+
     fun isEnabled(prefs: SharedPreferences): Boolean = prefs.getBoolean(KEY_ENABLED, false)
 
     fun color(prefs: SharedPreferences): Int = prefs.getInt(KEY_COLOR, DEFAULT_COLOR)

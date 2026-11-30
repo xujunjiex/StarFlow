@@ -598,7 +598,10 @@
                     android:autoSizeTextType="uniform" android:autoSizeMinTextSize="10sp" android:autoSizeMaxTextSize="14sp" android:autoSizeStepGranularity="1sp"/>
                 <TextView android:id="@+id/tv_page_divider_color_value" android:layout_width="wrap_content" android:layout_height="wrap_content"
                     android:textSize="13sp" android:textColor="#888888" android:layout_marginEnd="8dp"/>
-                <View android:id="@+id/iv_page_divider_swatch" android:layout_width="20dp" android:layout_height="20dp" android:layout_marginEnd="6dp"
+                <!-- 色样用共享的 ReaderColorSwatch：默认色是半透明的 #80808080，
+                     普通 View 刷纯色看不出透明度，棋盘格垫底才和取色弹窗里一致。 -->
+                <com.moe.starflow.utils.ReaderColorSwatch android:id="@+id/iv_page_divider_swatch"
+                    android:layout_width="20dp" android:layout_height="20dp" android:layout_marginEnd="6dp"
                     android:importantForAccessibility="no"/>
                 <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
                     android:text="›" android:textSize="16sp" android:textColor="#BBBBBB"/>

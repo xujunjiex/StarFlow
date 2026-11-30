@@ -42,6 +42,7 @@ import com.moe.starflow.sr.SuperResolutionEngines
 import com.moe.starflow.sr.anime4k.Anime4kMode
 import com.moe.starflow.utils.OcrEngineManager
 import com.moe.starflow.utils.ReaderColorPicker
+import com.moe.starflow.utils.ReaderColorSwatch
 import com.moe.starflow.utils.ReaderDialogs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -111,9 +112,9 @@ class ReaderMenuCallbacks(
     val onAnimation: (Int) -> Unit,
     val onBackground: (Int) -> Unit,
     val onAutoTurn: (Boolean, Int) -> Unit,
-    /** 「页面分隔线」开关（仅连续滚动生效；值已由面板写入 prefs）。 */
+    /** 「页面分隔线」开关（仅连续滚动生效；prefs 由宿主写入，面板只回调）。 */
     val onPageDivider: (Boolean) -> Unit = {},
-    /** 「分隔线颜色」选色完成（值已由面板写入 prefs）。 */
+    /** 「分隔线颜色」选色完成（prefs 由宿主写入，面板只回调）。 */
     val onPageDividerColor: (Int) -> Unit = {},
     val onColorFilterChanged: (ReaderColorFilter) -> Unit,
     val onResetColor: () -> Unit,
@@ -626,18 +627,13 @@ class ReaderMenuSheet(
         // 开关只负责开/关；颜色是**下面单独一行**（色块挤在开关行里不好发现，用户口径 2026-11）。
         val swDivider = view.findViewById<Switch>(R.id.sw_page_divider)
         val tvDividerColor = view.findViewById<TextView>(R.id.tv_page_divider_color_value)
-        val ivDividerSwatch = view.findViewById<View>(R.id.iv_page_divider_swatch)
+        val ivDividerSwatch = view.findViewById<ReaderColorSwatch>(R.id.iv_page_divider_swatch)
         var dividerColor = state.pageDividerColor
         val updateDividerRow = {
             tvDividerColor.text = ReaderColorPicker.hex(dividerColor)
-            ivDividerSwatch.background = GradientDrawable().apply {
-                cornerRadius = 5f * resources.displayMetrics.density
-                setColor(dividerColor)
-                setStroke(
-                    (1f * resources.displayMetrics.density).toInt(),
-                    if (darkPanel) 0x33FFFFFF else 0x22000000,
-                )
-            }
+            // 棋盘格垫底 → 半透明色（默认 #80808080）看得出浓淡；dark 决定棋盘格与描边的深浅
+            ivDividerSwatch.color = dividerColor
+            ivDividerSwatch.dark = darkPanel
         }
         refreshDividerRow = updateDividerRow
         updateDividerRow()
@@ -645,7 +641,10 @@ class ReaderMenuSheet(
         // 否则每次打开面板都会把"关着的开关"当成一次用户操作回调出去。
         swDivider.isChecked = state.pageDivider
         swDivider.setOnCheckedChangeListener { _, checked -> cb.onPageDivider(checked) }
-        view.findViewById<View>(R.id.btn_page_divider_color).setOnClickListener {
+        view.findViewById<View>(R.id.btn_page_divider_color).setOnClickListener { row ->
+            // 分页/竖排下这一行是置灰的。触摸会被 View 的 isEnabled 拦掉，但 `performClick()`
+            // （无障碍服务或代码调用）不检查 isEnabled —— 不挡一下会在这个模式里弹出取色器。
+            if (!row.isEnabled) return@setOnClickListener
             ReaderColorPicker.picker(
                 requireContext(),
                 darkPanel,
