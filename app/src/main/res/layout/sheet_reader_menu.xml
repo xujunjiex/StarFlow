@@ -580,6 +580,30 @@
                 <Switch android:id="@+id/sw_auto_turn" android:layout_width="wrap_content" android:layout_height="wrap_content"/>
             </LinearLayout>
             <View android:layout_width="match_parent" android:layout_height="1dp" android:background="#11000000"/>
+            <!-- 页面分隔线（仅连续滚动生效）：开关 + 颜色。⚠️ 分页/竖排模式下两行一起置灰，
+                 与上面「自动翻页在连续滚动下置灰」对称（见 ReaderMenuSheet.applyModeDependence）。 -->
+            <LinearLayout android:id="@+id/row_page_divider" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:padding="12dp" android:gravity="center_vertical">
+                <TextView android:id="@+id/tv_page_divider_label" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                    android:text="@string/reader_page_divider" android:textSize="14sp" android:textColor="#333333"
+                    android:ellipsize="end" android:maxLines="1"
+                    android:autoSizeTextType="uniform" android:autoSizeMinTextSize="10sp" android:autoSizeMaxTextSize="14sp" android:autoSizeStepGranularity="1sp"/>
+                <Switch android:id="@+id/sw_page_divider" android:layout_width="wrap_content" android:layout_height="wrap_content"/>
+            </LinearLayout>
+            <LinearLayout android:id="@+id/btn_page_divider_color" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal"
+                android:paddingStart="12dp" android:paddingEnd="12dp" android:paddingTop="2dp" android:paddingBottom="12dp"
+                android:gravity="center_vertical" android:clickable="true">
+                <TextView android:id="@+id/tv_page_divider_color_label" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                    android:text="@string/reader_page_divider_color" android:textSize="14sp" android:textColor="#333333"
+                    android:ellipsize="end" android:maxLines="1"
+                    android:autoSizeTextType="uniform" android:autoSizeMinTextSize="10sp" android:autoSizeMaxTextSize="14sp" android:autoSizeStepGranularity="1sp"/>
+                <TextView android:id="@+id/tv_page_divider_color_value" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:textSize="13sp" android:textColor="#888888" android:layout_marginEnd="8dp"/>
+                <View android:id="@+id/iv_page_divider_swatch" android:layout_width="20dp" android:layout_height="20dp" android:layout_marginEnd="6dp"
+                    android:importantForAccessibility="no"/>
+                <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:text="›" android:textSize="16sp" android:textColor="#BBBBBB"/>
+            </LinearLayout>
+            <View android:layout_width="match_parent" android:layout_height="1dp" android:background="#11000000"/>
             <LinearLayout android:id="@+id/btn_download" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:padding="12dp" android:gravity="center_vertical" android:clickable="true">
                 <TextView android:ellipsize="end" android:maxLines="1" android:autoSizeTextType="uniform" android:autoSizeMinTextSize="10sp" android:autoSizeMaxTextSize="14sp" android:autoSizeStepGranularity="1sp"  android:id="@+id/tv_download_label" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="@string/reader_download" android:textSize="14sp" android:textColor="#333333"/>
                 <TextView android:id="@+id/tv_download_value" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="@string/reader_download_original" android:textSize="13sp" android:textColor="#888888"/>

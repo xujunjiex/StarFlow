@@ -41,6 +41,7 @@ import com.moe.starflow.sr.SrSettings
 import com.moe.starflow.sr.SuperResolutionEngines
 import com.moe.starflow.sr.anime4k.Anime4kMode
 import com.moe.starflow.utils.OcrEngineManager
+import com.moe.starflow.utils.ReaderColorPicker
 import com.moe.starflow.utils.ReaderDialogs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -54,6 +55,10 @@ class ReaderMenuState(
     val bg: Int = 0,
     val autoTurn: Boolean = false,
     val intervalSec: Int = 5,
+    /** 连续滚动的「页面分隔线」开关（值来自 `manga_reader` 的 [ReaderPageDivider.KEY_ENABLED]）。 */
+    val pageDivider: Boolean = false,
+    /** 分隔线颜色（值来自 `manga_reader` 的 [ReaderPageDivider.KEY_COLOR]）。 */
+    val pageDividerColor: Int = ReaderPageDivider.DEFAULT_COLOR,
     val colorFilter: ReaderColorFilter = ReaderColorFilter.EMPTY,
     val rotateLabel: String = "",
     val downloadLabel: String = "",
@@ -106,6 +111,10 @@ class ReaderMenuCallbacks(
     val onAnimation: (Int) -> Unit,
     val onBackground: (Int) -> Unit,
     val onAutoTurn: (Boolean, Int) -> Unit,
+    /** 「页面分隔线」开关（仅连续滚动生效；值已由面板写入 prefs）。 */
+    val onPageDivider: (Boolean) -> Unit = {},
+    /** 「分隔线颜色」选色完成（值已由面板写入 prefs）。 */
+    val onPageDividerColor: (Int) -> Unit = {},
     val onColorFilterChanged: (ReaderColorFilter) -> Unit,
     val onResetColor: () -> Unit,
     val onRotate: () -> Unit,
@@ -271,6 +280,15 @@ class ReaderMenuSheet(
     private var refreshFontSizeRow: (() -> Unit)? = null
 
     /**
+     * 刷新「分隔线颜色」行（色值文案 + 色块填充与描边）。
+     *
+     * ⚠️ 描边要跟着面板深浅走：深色面板下若还留浅色描边，20dp 的色块会像一块亮斑。
+     * 与 [refreshFontSizeRow] 同一个理由挂在字段上 —— 切背景时那段代码在本行定义之前，
+     * Kotlin 的局部函数不允许前向引用。
+     */
+    private var refreshDividerRow: (() -> Unit)? = null
+
+    /**
      * 每页/每章记录列表适配器。
      *
      * 章标题的本地化交给面板注入（`mangaChapterLabel` 与阅读器顶部胶囊、章节目录弹窗**同一份**），
@@ -352,6 +370,8 @@ class ReaderMenuSheet(
         // 模型/语言 prefs 变化（跳设置页返回等）→ 即时刷新模型名；无需关面板
         refreshModelRows()
         refreshFontSizeRow?.invoke()
+        // 面板深浅可能随阅读背景变过 → 色块描边要跟着重画
+        refreshDividerRow?.invoke()
         // 插件初始化期间可能没走到下面 onStart 的赋值，这里再补一次（幂等）
         setTranslateMode(cb.currentTranslateMode())
         view?.let { refreshLangRow(it) }
@@ -465,6 +485,16 @@ class ReaderMenuSheet(
         val tv = view.findViewById<TextView>(R.id.tv_interval_value)
         tv.isEnabled = !isWebtoon
         tv.alpha = if (isWebtoon) 0.4f else 1f
+        // 「页面分隔线」与自动翻页正好相反：**只在连续滚动**有效，分页/竖排下两行一起置灰。
+        // ⚠️ alpha 只加在容器上：容器和里面的 Switch 同时压 alpha 会叠成 0.16，几乎看不见。
+        for (id in intArrayOf(R.id.row_page_divider, R.id.btn_page_divider_color)) {
+            view.findViewById<View>(id).apply {
+                isEnabled = isWebtoon
+                alpha = if (isWebtoon) 1f else 0.4f
+            }
+        }
+        // 容器的 isEnabled 不会拦下子控件的事件，开关要单独禁（点上去没反应才叫置灰）
+        view.findViewById<Switch>(R.id.sw_page_divider).isEnabled = isWebtoon
     }
 
     /**
@@ -567,6 +597,7 @@ class ReaderMenuSheet(
             darkPanel = isDarkBg(newBg)
             applyPanelTheme(view, root)
             refreshFontSizeRow?.invoke()
+            refreshDividerRow?.invoke()
             cb.onBackground(newBg)
         }
 
@@ -590,6 +621,44 @@ class ReaderMenuSheet(
         }
         view.findViewById<TextView>(R.id.tv_rotate_value).text = state.rotateLabel
         view.findViewById<TextView>(R.id.tv_download_value).text = state.downloadLabel
+
+        // ── 页面分隔线（仅连续滚动生效，见 applyModeDependence）──
+        // 开关只负责开/关；颜色是**下面单独一行**（色块挤在开关行里不好发现，用户口径 2026-11）。
+        val swDivider = view.findViewById<Switch>(R.id.sw_page_divider)
+        val tvDividerColor = view.findViewById<TextView>(R.id.tv_page_divider_color_value)
+        val ivDividerSwatch = view.findViewById<View>(R.id.iv_page_divider_swatch)
+        var dividerColor = state.pageDividerColor
+        val updateDividerRow = {
+            tvDividerColor.text = ReaderColorPicker.hex(dividerColor)
+            ivDividerSwatch.background = GradientDrawable().apply {
+                cornerRadius = 5f * resources.displayMetrics.density
+                setColor(dividerColor)
+                setStroke(
+                    (1f * resources.displayMetrics.density).toInt(),
+                    if (darkPanel) 0x33FFFFFF else 0x22000000,
+                )
+            }
+        }
+        refreshDividerRow = updateDividerRow
+        updateDividerRow()
+        // ⚠️ 先灌初值再挂监听：`isChecked = ...` 同样会派发 onCheckedChanged（与超分开关同一个坑），
+        // 否则每次打开面板都会把"关着的开关"当成一次用户操作回调出去。
+        swDivider.isChecked = state.pageDivider
+        swDivider.setOnCheckedChangeListener { _, checked -> cb.onPageDivider(checked) }
+        view.findViewById<View>(R.id.btn_page_divider_color).setOnClickListener {
+            ReaderColorPicker.picker(
+                requireContext(),
+                darkPanel,
+                R.string.reader_page_divider_color,
+                dividerColor,
+                ReaderPageDivider.DEFAULT_COLOR,
+            ) { picked ->
+                // null = 用户点了「恢复默认」
+                dividerColor = picked ?: ReaderPageDivider.DEFAULT_COLOR
+                updateDividerRow()
+                cb.onPageDividerColor(dividerColor)
+            }
+        }
 
         // 翻译面板：模式骨架 + 同时请求数 + 过滤 + 章节卡片/页记录列表
         // （首帧状态也从宿主回读：onStart 会再刷一次，这里保证 onCreateView 之后立刻有值）
@@ -1058,6 +1127,8 @@ class ReaderMenuSheet(
         R.id.tv_color_title, R.id.tv_color_inverted, R.id.tv_color_grayscale, R.id.tv_color_book,
         R.id.tv_brightness_label, R.id.tv_contrast_label,
         R.id.tv_rotate_label, R.id.tv_auto_turn_label, R.id.tv_download_label, R.id.tv_settings_label, R.id.tv_developer_label, R.id.tv_book_data_label,
+        // 「页面分隔线」开关行与颜色行（仅连续滚动生效，见 applyModeDependence）
+        R.id.tv_page_divider_label, R.id.tv_page_divider_color_label,
         R.id.tv_ocr_model_row, R.id.tv_translator_model_row,
         R.id.tv_sr_model_row, R.id.tv_sr_switch_label, R.id.tv_sr_auto_label, R.id.tv_anime4k_label,
         R.id.tv_source_lang_value, R.id.tv_target_lang_value,
@@ -1074,6 +1145,8 @@ class ReaderMenuSheet(
     private val panelSubIds = intArrayOf(
         R.id.tv_brightness_value, R.id.tv_contrast_value, R.id.tv_color_hint,
         R.id.tv_rotate_value, R.id.tv_interval_value, R.id.tv_download_value,
+        // 「分隔线颜色」行的色值（色块本身是自绘 View，不走文字色）
+        R.id.tv_page_divider_color_value,
         R.id.tv_source_caption, R.id.tv_target_caption,
         R.id.tv_debounce_value, R.id.tv_ahead_value,
         // ⚠️ `tv_sr_hint` 已按用户要求删除（「把翻译自动超分的底下的描述删了」）——
@@ -1109,7 +1182,7 @@ class ReaderMenuSheet(
         val swTrack = if (dark) 0xFF3A4046.toInt() else 0xFFCFD8DC.toInt()
         listOf(
             R.id.sw_invert, R.id.sw_grayscale, R.id.sw_book, R.id.sw_auto_turn,
-            R.id.sw_reader_sr, R.id.sw_reader_sr_auto,
+            R.id.sw_reader_sr, R.id.sw_reader_sr_auto, R.id.sw_page_divider,
         ).forEach { id ->
             view.findViewById<Switch>(id).let {
                 it.thumbTintList = ColorStateList.valueOf(0xFF55AEEA.toInt())

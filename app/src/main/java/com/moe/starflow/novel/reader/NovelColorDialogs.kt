@@ -1,23 +1,14 @@
 package com.moe.starflow.novel.reader
 
 import android.content.Context
-import android.content.res.ColorStateList
-import android.graphics.Color
 import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
-import android.text.Editable
-import android.text.InputType
-import android.text.TextWatcher
 import android.view.Gravity
-import android.view.ViewGroup
-import android.widget.EditText
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import androidx.core.graphics.ColorUtils
-import com.jaredrummler.android.colorpicker.ColorPickerView
 import com.moe.starflow.R
+import com.moe.starflow.utils.ReaderColorPicker
 import com.moe.starflow.utils.ReaderDialogs
 import kotlin.math.roundToInt
 
@@ -28,8 +19,32 @@ object NovelColorDialogs {
     private fun label(dark: Boolean) = if (dark) ReaderDialogs.LABEL_DARK else ReaderDialogs.LABEL_LIGHT
     private fun secondary(dark: Boolean) = if (dark) ReaderDialogs.SUB_DARK else ReaderDialogs.SUB_LIGHT
 
-    fun hex(color: Int, alpha: Boolean = true): String =
-        if (alpha) String.format("#%08X", color) else String.format("#%06X", color and 0xFFFFFF)
+    fun hex(color: Int, alpha: Boolean = true): String = ReaderColorPicker.hex(color, alpha)
+
+    /**
+     * 小说侧的取色弹窗。
+     *
+     * 实现已提取到共享的 [ReaderColorPicker]（漫画阅读器的「分隔线颜色」也要用同一份）；
+     * 这里只把小说自己的文案与色样类传进去 —— 文案仍是 `novel_*`（说明行是小说专属口径）。
+     */
+    fun picker(
+        context: Context, dark: Boolean, title: Int, initial: Int, default: Int,
+        alpha: Boolean = true, onSave: (Int?) -> Unit,
+    ) {
+        ReaderColorPicker.picker(
+            context = context,
+            dark = dark,
+            title = title,
+            initial = initial,
+            default = default,
+            alpha = alpha,
+            opacityLabelRes = R.string.novel_color_opacity,
+            hintRes = R.string.novel_status_color_hint,
+            invalidRes = R.string.novel_color_invalid,
+            swatch = { ctx, isDark -> NovelColorSwatch(ctx).apply { this.dark = isDark } },
+            onSave = onSave,
+        )
+    }
 
     private fun dialogTitle(context: Context, title: Int, dark: Boolean) = TextView(context).apply {
         setText(title)
@@ -46,101 +61,6 @@ object NovelColorDialogs {
                 textSize = 14f
                 isAllCaps = false
             }
-        }
-    }
-
-    fun picker(
-        context: Context, dark: Boolean, title: Int, initial: Int, default: Int,
-        alpha: Boolean = true, onSave: (Int?) -> Unit,
-    ) {
-        val ctx = ReaderDialogs.context(context, dark)
-        val content = LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(ctx.dp(20), ctx.dp(8), ctx.dp(20), ctx.dp(8))
-        }
-        val picker = ColorPickerView(ctx).apply {
-            setAlphaSliderVisible(alpha)
-            setAlphaSliderText(ctx.getString(R.string.novel_color_opacity))
-            setColor(initial, false)
-            borderColor = secondary(dark)
-        }
-        picker.setOnTouchListener { view, _ -> view.parent?.requestDisallowInterceptTouchEvent(true); false }
-        val pickerHeight = (ctx.resources.configuration.screenHeightDp * 0.38f).toInt().coerceIn(120, 200)
-        content.addView(picker, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ctx.dp(pickerHeight)))
-        val valueRow = LinearLayout(ctx).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, ctx.dp(8), 0, 0)
-        }
-        val preview = NovelColorSwatch(ctx).apply { color = initial; this.dark = dark }
-        valueRow.addView(preview, LinearLayout.LayoutParams(ctx.dp(22), ctx.dp(22)).apply { marginEnd = ctx.dp(12) })
-        val input = EditText(ctx).apply {
-            setSingleLine()
-            textSize = 14f
-            typeface = Typeface.MONOSPACE
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            setTextColor(label(dark))
-            setHintTextColor(secondary(dark))
-            setSelectAllOnFocus(true)
-            hint = if (alpha) "#AARRGGBB" else "#RRGGBB"
-            backgroundTintList = ColorStateList(
-                arrayOf(intArrayOf(android.R.attr.state_focused), intArrayOf()),
-                intArrayOf(ACCENT, secondary(dark)),
-            )
-            textCursorDrawable = textCursorDrawable?.mutate()?.apply { setTint(ACCENT) }
-            setText(hex(initial, alpha))
-        }
-        valueRow.addView(input, LinearLayout.LayoutParams(0, ctx.dp(44), 1f))
-        content.addView(valueRow)
-        if (alpha) content.addView(TextView(ctx).apply {
-            setText(R.string.novel_status_color_hint)
-            setTextColor(secondary(dark))
-            textSize = 11f
-            setPadding(0, ctx.dp(4), 0, 0)
-        })
-        ReaderDialogs.tintCustomView(content, dark)
-        var syncing = false
-        var reset = false
-        fun showValue(color: Int) {
-            preview.color = color
-            syncing = true
-            input.setText(hex(color, alpha))
-            input.error = null
-            syncing = false
-        }
-        picker.setOnColorChangedListener { color -> reset = false; showValue(color) }
-        fun parsed(): Int? = runCatching {
-            val text = input.text.toString().trim().removePrefix("#")
-            require(text.length == 6 || (alpha && text.length == 8))
-            Color.parseColor("#$text").let { if (alpha) it else it or 0xFF000000.toInt() }
-        }.getOrNull()
-        input.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                if (!syncing) {
-                    reset = false
-                    parsed()?.let { picker.setColor(it, false); preview.color = it }
-                }
-            }
-            override fun afterTextChanged(s: Editable?) = Unit
-        })
-        val scroll = ScrollView(ctx).apply { addView(content) }
-        val dialog = ReaderDialogs.show(context, dark) {
-            setCustomTitle(dialogTitle(ctx, title, dark))
-            setView(scroll)
-            setPositiveButton(R.string.save, null)
-            setNegativeButton(R.string.user_cancel, null)
-            setNeutralButton(R.string.reset_default_color, null)
-        }
-        styleActions(dialog, dark)
-        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
-            picker.setColor(default, false)
-            showValue(default)
-            reset = true
-        }
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-            val color = parsed()
-            if (color == null) input.error = ctx.getString(R.string.novel_color_invalid)
-            else { onSave(if (reset) null else color); dialog.dismiss() }
         }
     }
 
@@ -195,7 +115,7 @@ object NovelColorDialogs {
             bgRow.value.text = hex(draftBackground, false)
             textRow.sample.color = draftText
             textRow.value.text = hex(draftText, false)
-            sample.background = GradientDrawable().apply {
+            sample.background = android.graphics.drawable.GradientDrawable().apply {
                 cornerRadius = ctx.dp(6).toFloat()
                 setColor(draftBackground)
                 setStroke(ctx.dp(1), if (dark) 0xFF4A4E55.toInt() else 0xFFDEE2E6.toInt())

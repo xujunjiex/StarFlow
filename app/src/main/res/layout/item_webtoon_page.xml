@@ -1,24 +1,41 @@
-<FrameLayout
+<LinearLayout
     xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
-    android:layout_height="wrap_content">
+    android:layout_height="wrap_content"
+    android:orientation="vertical">
 
-    <ProgressBar
-        android:id="@+id/webtoon_loading"
-        android:layout_width="48dp"
-        android:layout_height="48dp"
-        android:layout_gravity="center"/>
-
-    <ImageView
-        android:id="@+id/webtoon_image"
+    <!-- 页图（行高由 WebtoonAdapter 按页图原始宽高比钉死）。加载圈与失败文案都压在这一格上。 -->
+    <FrameLayout
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:adjustViewBounds="true"
-        android:scaleType="fitCenter"/>
+        android:layout_height="wrap_content">
 
-    <TextView android:id="@+id/source_page_error" android:layout_width="match_parent"
-        android:layout_height="wrap_content" android:layout_gravity="center" android:gravity="center"
-        android:padding="24dp" android:textColor="@color/red" android:visibility="gone"
-        android:textIsSelectable="true" android:textSize="15sp" />
+        <ProgressBar
+            android:id="@+id/webtoon_loading"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:layout_gravity="center"/>
 
-</FrameLayout>
+        <ImageView
+            android:id="@+id/webtoon_image"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:adjustViewBounds="true"
+            android:scaleType="fitCenter"/>
+
+        <TextView android:id="@+id/source_page_error" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:layout_gravity="center" android:gravity="center"
+            android:padding="24dp" android:textColor="@color/red" android:visibility="gone"
+            android:textIsSelectable="true" android:textSize="15sp" />
+    </FrameLayout>
+
+    <!-- 页面分隔线（「更多」面板的开关控制，仅连续滚动生效）。
+         ⚠️ 是**真实行高**（2dp），不是压在页图上的 overlay：压上去会裁掉每页最下面 2dp 画面。
+         ⚠️ 关闭时 GONE（高度 0），行高与没有这个功能时完全一致。
+         ⚠️ 高度与 ReaderPageDivider.THICKNESS_DP 是同一个值，改一处必须改另一处。 -->
+    <View
+        android:id="@+id/webtoon_divider"
+        android:layout_width="match_parent"
+        android:layout_height="2dp"
+        android:visibility="gone"/>
+
+</LinearLayout>

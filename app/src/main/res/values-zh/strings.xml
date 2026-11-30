@@ -1098,6 +1098,10 @@
     <string name="reader_dir_rtl">从右到左</string>
     <string name="reader_auto_turn">自动翻页</string>
     <string name="reader_auto_turn_hint">自动翻页（触摸自动暂停）</string>
+    <string name="reader_page_divider">页面分隔线</string>
+    <string name="reader_page_divider_color">分隔线颜色</string>
+    <string name="reader_color_opacity">不透明度</string>
+    <string name="reader_color_invalid">请输入有效的十六进制颜色值</string>
     <string name="reader_interval">翻页间隔</string>
     <string name="reader_translate_pending">翻译功能开发中…</string>
     <string name="reader_translate_busy">OCR 引擎正在处理其他任务，请稍候</string>

@@ -174,6 +174,10 @@ class WebtoonAdapter(
 
     private val shared = Shared(source).apply { this.filter = filter }
 
+    /** 页间分隔线（「更多」面板的「页面分隔线」；仅连续滚动有这一项）。 */
+    private var dividerEnabled = false
+    private var dividerColor = ReaderPageDivider.DEFAULT_COLOR
+
     class VH(val binding: ItemWebtoonPageBinding) : RecyclerView.ViewHolder(binding.root) {
         /** 本次绑定的取图任务。重绑前必须取消，见 [onBindViewHolder]。 */
         var loadJob: Job? = null
@@ -213,6 +217,38 @@ class WebtoonAdapter(
         shared.pageImage = provider
     }
 
+    /**
+     * 设置页间分隔线（开关 + 颜色）。
+     *
+     * ⚠️ 只改**已上屏页**的线与颜色，不重绑、不解码：切换开关时若走 `notifyItemRangeChanged`，
+     * 每一页都会重新取图（慢速解码 + 闪一下），而这里要的只是 2dp 的一条线。
+     */
+    fun setPageDivider(enabled: Boolean, color: Int) {
+        if (dividerEnabled == enabled && dividerColor == color) return
+        dividerEnabled = enabled
+        dividerColor = color
+        val list = attachedList ?: return
+        for (i in 0 until list.childCount) {
+            val child = list.getChildAt(i) ?: continue
+            val position = list.getChildAdapterPosition(child)
+            if (position == RecyclerView.NO_POSITION) continue
+            bindDivider(child, position)
+        }
+    }
+
+    /**
+     * 按页号决定这一页底部是否画线：**只在页与页之间**（本章最后一页不画，见 [ReaderPageDivider.visibleAt]）。
+     *
+     * ⚠️ 颜色必须每页都灌一次：holder 会被复用去显示别页，只在上屏那一刻设一次的话，
+     * 改完颜色滚动一下就会出现"一半新色一半旧色"。
+     */
+    private fun bindDivider(item: View, position: Int) {
+        val divider = item.findViewById<View>(R.id.webtoon_divider) ?: return
+        val visible = dividerEnabled && ReaderPageDivider.visibleAt(position, pageCount)
+        divider.visibility = if (visible) View.VISIBLE else View.GONE
+        if (visible) divider.setBackgroundColor(dividerColor)
+    }
+
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH =
         VH(ItemWebtoonPageBinding.inflate(LayoutInflater.from(parent.context), parent, false))
 
@@ -223,6 +259,8 @@ class WebtoonAdapter(
         val img = holder.binding.webtoonImage
         val loading = holder.binding.webtoonLoading
         holder.binding.sourcePageError.visibility = View.GONE
+        // 分隔线在**任何**分支之前定下来：缺页占位行同样要有页间距（否则断页处会贴在一起）
+        bindDivider(holder.itemView, position)
         if (!source.pageAvailable(page)) {
             holder.loadJob?.cancel()
             holder.boundPage = page

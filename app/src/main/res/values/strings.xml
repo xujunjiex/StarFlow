@@ -1162,6 +1162,10 @@
     <string name="reader_dir_rtl">RTL</string>
     <string name="reader_auto_turn">Auto page turn</string>
     <string name="reader_auto_turn_hint">Auto turn (pauses on touch)</string>
+    <string name="reader_page_divider">Page divider</string>
+    <string name="reader_page_divider_color">Divider color</string>
+    <string name="reader_color_opacity">Opacity</string>
+    <string name="reader_color_invalid">Enter a valid hexadecimal color</string>
     <string name="reader_interval">Turn interval</string>
     <string name="reader_translate_pending">Translation coming soon…</string>
     <string name="reader_translate_busy">The OCR engine is processing another task. Please wait.</string>

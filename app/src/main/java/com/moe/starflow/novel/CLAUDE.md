@@ -69,6 +69,7 @@ Robolectric 的文本引擎是**桩**：`Paint.breakText` 不按宽度换行、�
 - `NovelAppearance` 统一保存小说状态颜色及自定义背景/文字色，面板快照与宿主推送必须包含这份配色和当前字体名称。四种状态优先级不变；透明色参与优先级，不回退绘制其他状态。
 - 前五项背景继续读写共享 `reader_background`，小说自定义选中态与色值用 `novel_*` 独立键；旧值 5 显示为默认项。浅/深预设及其图标只在小说侧改色，漫画不受影响。
 - 自定义状态色同时作用于文本底色、插图边框和选中填充；未配置时保留原先半透明文本底色及不透明边框。调色复用 ColorPicker 组件，弹窗主题统一使用 `ReaderDialogs`，跟随当前阅读器深浅；草稿颜色仅作用于预览。右侧颜色样本使用 `NovelColorSwatch` 的 20dp 固定尺寸，不能使用会把长方形强制量成大圆的 ColorPanelView。
+  - 取色弹窗的实现在 **`utils/ReaderColorPicker`**（漫画阅读器「页面分隔线」的颜色也用它）：`NovelColorDialogs.picker` 只是把小说自己的文案与色样类委托过去；`NovelColorSwatch` 是 `utils/ReaderColorSwatch` 的空子类（`sheet_novel_menu.xml` 按旧类名 inflate）。改取色器行为改共享那份，别在小说侧再写一份。
 - 正文使用全局 `Custom_Result_Font`，与界面字体开关无关。`NovelReaderFont` 按文件身份缓存字体，`NovelTextStyle` 携带同一 Typeface 和字体身份，段级缓存及章级缓存都包含字体变化；缺失或无效字体回退系统。字体设置返回后重建阅读器并保存段号与段内比例。
 - 字号面板提供漫画同款「自动」胶囊：开启时读取 EPUB XHTML 的内联/样式表 `font-size`，按原文范围应用；没有有效字号范围时直接用滑块固定字号。拖动字号滑块切回固定模式，重置排版恢复自动。CSS 字号范围必须同时进入分页 `StaticLayout` 与两种阅读模式的绘制布局及其缓存键；翻译文本使用固定字号，原文与双语中的原文部分保留 EPUB 字号。
 

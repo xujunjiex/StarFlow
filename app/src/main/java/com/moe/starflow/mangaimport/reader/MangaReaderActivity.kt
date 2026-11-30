@@ -193,6 +193,10 @@ class MangaReaderActivity : AppCompatActivity() {
     private var autoTurnIntervalSec = 5
     private var autoTurnJob: Job? = null
 
+    /** 连续滚动的「页面分隔线」（仅 Webtoon 生效）：值来自 `manga_reader`，面板改完立即重灌适配器。 */
+    private var pageDividerEnabled = false
+    private var pageDividerColor = ReaderPageDivider.DEFAULT_COLOR
+
     /** 在途的打包下载任务（原文/译文/双语共用一个槽位，防并发导出）。 */
     private var exportJob: Job? = null
     private var lastInteractionMs: Long = 0L
@@ -284,6 +288,8 @@ class MangaReaderActivity : AppCompatActivity() {
         bgMode = prefs.getInt(KEY_BG, 0)
         autoTurnEnabled = prefs.getBoolean(KEY_AUTO_TURN, false)
         autoTurnIntervalSec = prefs.getInt(KEY_INTERVAL, 5)
+        pageDividerEnabled = ReaderPageDivider.isEnabled(prefs)
+        pageDividerColor = ReaderPageDivider.color(prefs)
         rotateMode = prefs.getInt(KEY_ROTATE, 0)
         colorFilter = loadColor()
 
@@ -602,6 +608,8 @@ class MangaReaderActivity : AppCompatActivity() {
                 // 已翻译页显示渲染好的译图（未翻译页回落原图）。
                 // 渲染由 prewarmWebtoon 按当前位置上下几页限范围预热，适配器只读缓存。
                 a.setPageImageProvider { p -> translationController?.webtoonCachedBitmap(p) }
+                // 页间分隔线（「更多」面板的开关）：只影响可见页，不重绑、不解码
+                a.setPageDivider(pageDividerEnabled, pageDividerColor)
             }
             binding.webtoonList.layoutManager = LinearLayoutManager(this)
             // ⚠️ 必须关掉默认 item 动画。Webtoon 靠 notifyItemChanged（译图渲染完成）刷新单页，
@@ -2813,6 +2821,8 @@ class MangaReaderActivity : AppCompatActivity() {
                     bg = bgMode,
                     autoTurn = autoTurnEnabled,
                     intervalSec = autoTurnIntervalSec,
+                    pageDivider = pageDividerEnabled,
+                    pageDividerColor = pageDividerColor,
                     colorFilter = colorFilter,
                     rotateLabel = rotateLabel(),
                     downloadLabel = getString(R.string.reader_download_original),
@@ -2860,6 +2870,17 @@ class MangaReaderActivity : AppCompatActivity() {
                     autoTurnEnabled = enabled
                     autoTurnIntervalSec = interval
                     updateAutoTurn()
+                },
+                // 「页面分隔线」（仅连续滚动）：写 prefs + 立即灌给适配器（不重绑、不重解码）
+                onPageDivider = { enabled ->
+                    prefs.edit().putBoolean(ReaderPageDivider.KEY_ENABLED, enabled).apply()
+                    pageDividerEnabled = enabled
+                    (binding.webtoonList.adapter as? WebtoonAdapter)?.setPageDivider(enabled, pageDividerColor)
+                },
+                onPageDividerColor = { color ->
+                    prefs.edit().putInt(ReaderPageDivider.KEY_COLOR, color).apply()
+                    pageDividerColor = color
+                    (binding.webtoonList.adapter as? WebtoonAdapter)?.setPageDivider(pageDividerEnabled, color)
                 },
                 onColorFilterChanged = { f -> applyColorFilter(f) },
                 onResetColor = {
