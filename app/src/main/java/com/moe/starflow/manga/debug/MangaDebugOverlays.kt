@@ -601,10 +601,11 @@ object MangaDebugOverlays {
             val curUnclip = prefs.getFloat(unclipKey, 1.6f)
             val curText = prefs.getFloat(textKey, textDefault)
             add("参数: box_thresh=${String.format("%.2f", curBox)}  unclip=${String.format("%.1f", curUnclip)}  text_score=${String.format("%.2f", curText)}")
-            val curGap = prefs.getFloat("merge_discard_gap", MergeParams.DISCARD_CONNECTION_GAP_DEFAULT)
-            add("合并参数（对齐 manga-image-translator）:")
-            add("  距离门控 = ${String.format("%.1f", curGap)} (×字号, AABB距离超过则拒绝合并)")
-            add("  其他参数: 字号比AA=2.0/Tilted=0.25  角度差Tilted=15°  长宽比=1.3")
+            val curLineGap = prefs.getFloat(MergeParams.KEY_LINE_GAP_FACTOR, MergeParams.LINE_GAP_FACTOR_DEFAULT)
+            val curAlignTol = prefs.getFloat(MergeParams.KEY_ALIGN_TOLERANCE, MergeParams.ALIGN_TOLERANCE_FACTOR_DEFAULT)
+            add("合并参数:")
+            add("  合并行距 = ${String.format("%.2f", curLineGap)}×字号  对齐宽松度 = ${String.format("%.2f", curAlignTol)}×字号")
+            add("  其他参数: 字号比=2.0/Tilted=0.25  角度差=15°  短框容忍=1.45")
             add("耗时: det=${String.format("%.2f", ocrResult.elapseList.getOrElse(0) { 0f })}s  " +
                 "cls=${String.format("%.2f", ocrResult.elapseList.getOrElse(2) { 0f })}s  " +
                 "rec=${String.format("%.2f", ocrResult.elapseList.getOrElse(3) { 0f })}s  " +

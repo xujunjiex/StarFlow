@@ -133,14 +133,14 @@ class MangaDebugSlidersTest {
     @Test
     fun v5PanelStructure() {
         val panel = v5Panel()
-        assertEquals("v5 SeekBar 数量", 9, seekBars(panel).size)
+        assertEquals("v5 SeekBar 数量", 10, seekBars(panel).size)
         assertEquals("v5 Switch 数量", 1, switches(panel).size)
     }
 
     @Test
     fun v6PanelStructure() {
         val panel = v6Panel()
-        assertEquals("v6 SeekBar 数量", 13, seekBars(panel).size)
+        assertEquals("v6 SeekBar 数量", 14, seekBars(panel).size)
         assertEquals("v6 Switch 数量", 2, switches(panel).size)
     }
 
@@ -149,17 +149,17 @@ class MangaDebugSlidersTest {
     @Test
     fun v5InitialProgressMatchesDefaultMapping() {
         // 擦除(置顶): threshold=0.50(8) · expand=0(10) · feather=2(2)
-        // 核心检测/合并: box(0.30=58) · unclip(1.6=30) · text(0.50=50) · gap(1.5=20)
+        // 核心检测/合并: box(0.30=58) · unclip(1.6=30) · text(0.50=50) · lineGap(0.65=7) · alignTol(0.75=9)
         // 高级工程(折叠): limit_side(1200=142) · ratio(0.6=60)
-        assertEquals(listOf(8, 10, 2, 58, 30, 50, 20, 142, 60), progresses(v5Panel()))
+        assertEquals(listOf(8, 10, 2, 58, 30, 50, 7, 9, 142, 60), progresses(v5Panel()))
     }
 
     @Test
     fun v6InitialProgressMatchesDefaultMapping() {
         // 擦除(置顶): threshold=0.50(8) · expand=0(10) · feather=2(2)
-        // 核心检测/合并: box(0.50=50) · unclip(1.6=30) · text(0.50=50) · gap(1.5=20)
+        // 核心检测/合并: box(0.50=50) · unclip(1.6=30) · text(0.50=50) · lineGap(0.65=7) · alignTol(0.75=9)
         // 高级工程(折叠): thresh(0.30=50) · batch(6=5) · limit_side(1200=142) · min_height(30=20) · max_candidates(500=450) · ratio(0.6=60)
-        assertEquals(listOf(8, 10, 2, 50, 30, 50, 20, 50, 5, 142, 20, 450, 60), progresses(v6Panel()))
+        assertEquals(listOf(8, 10, 2, 50, 30, 50, 7, 9, 50, 5, 142, 20, 450, 60), progresses(v6Panel()))
     }
 
     // ── 2b. 标签序列（锁住布局形态与刻度换算）──
@@ -177,7 +177,8 @@ class MangaDebugSlidersTest {
                 "检测置信度\n0.30",
                 "扩展比例\n1.6",
                 "识别置信度\n0.50",
-                "merge_gap\n1.5",
+                "合并行距\n0.65",
+                "对齐宽松度\n0.75",
                 "▸ 高级工程参数（展开）",
                 "limit_side_len\n1200",
                 "limit_type", "min", "max",
@@ -202,7 +203,8 @@ class MangaDebugSlidersTest {
                 "检测置信度\n0.50",
                 "扩展比例\n1.6",
                 "识别置信度\n0.50",
-                "merge_gap 1.5",
+                "合并行距\n0.65",
+                "对齐宽松度\n0.75",
                 "▸ 高级工程参数（展开）",
                 "thresh\n0.30",
                 "rec_batch_num\n6",
@@ -309,7 +311,8 @@ class MangaDebugSlidersTest {
         prefs().setString("ppocr_limit_type", "min")
         prefs().setBoolean("ppocr_large_box_enabled", true)
         prefs().setFloat("ppocr_large_box_ratio", 0.75f)
-        prefs().setFloat("merge_discard_gap", 4.0f)
+        prefs().setFloat(MergeParams.KEY_LINE_GAP_FACTOR, 1.25f)
+        prefs().setFloat(MergeParams.KEY_ALIGN_TOLERANCE, 1.40f)
 
         val dirty = v5Panel()
         assertNotEquals("污染后初始位置应改变", clean, progresses(dirty))
@@ -341,8 +344,12 @@ class MangaDebugSlidersTest {
             prefs().getFloat("ppocr_large_box_ratio", -1f), 1e-6f
         )
         assertEquals(
-            MergeParams.DISCARD_CONNECTION_GAP_DEFAULT,
-            prefs().getFloat("merge_discard_gap", -1f), 1e-6f
+            MergeParams.LINE_GAP_FACTOR_DEFAULT,
+            prefs().getFloat(MergeParams.KEY_LINE_GAP_FACTOR, -1f), 1e-6f
+        )
+        assertEquals(
+            MergeParams.ALIGN_TOLERANCE_FACTOR_DEFAULT,
+            prefs().getFloat(MergeParams.KEY_ALIGN_TOLERANCE, -1f), 1e-6f
         )
     }
 
@@ -364,7 +371,8 @@ class MangaDebugSlidersTest {
         prefs().setInt("ppocrv6_min_height", 180)
         prefs().setBoolean("ppocrv6_large_box_enabled", true)
         prefs().setFloat("ppocrv6_large_box_ratio", 0.75f)
-        prefs().setFloat("merge_discard_gap", 4.0f)
+        prefs().setFloat(MergeParams.KEY_LINE_GAP_FACTOR, 1.30f)
+        prefs().setFloat(MergeParams.KEY_ALIGN_TOLERANCE, 1.50f)
 
         val dirty = v6Panel()
         assertNotEquals("污染后初始位置应改变", clean, progresses(dirty))
@@ -410,8 +418,12 @@ class MangaDebugSlidersTest {
             prefs().getFloat("ppocrv6_large_box_ratio", -1f), 1e-6f
         )
         assertEquals(
-            MergeParams.DISCARD_CONNECTION_GAP_DEFAULT,
-            prefs().getFloat("merge_discard_gap", -1f), 1e-6f
+            MergeParams.LINE_GAP_FACTOR_DEFAULT,
+            prefs().getFloat(MergeParams.KEY_LINE_GAP_FACTOR, -1f), 1e-6f
+        )
+        assertEquals(
+            MergeParams.ALIGN_TOLERANCE_FACTOR_DEFAULT,
+            prefs().getFloat(MergeParams.KEY_ALIGN_TOLERANCE, -1f), 1e-6f
         )
     }
 
@@ -531,8 +543,8 @@ class MangaDebugSlidersTest {
     fun everyParameterHasIndividualHelpButtonAndAdvancedSectionStartsCollapsed() {
         val v5 = v5Panel()
         val v6 = v6Panel()
-        assertEquals("v5 共 11 个独立参数（9 滑块 + 1 开关 + 1 切换），每个都应有独立「?」按钮", 11, helpButtons(v5).size)
-        assertEquals("v6 共 16 个独立参数（13 滑块 + 2 开关 + 1 切换），每个都应有独立「?」按钮", 16, helpButtons(v6).size)
+        assertEquals("v5 共 12 个独立参数（10 滑块 + 1 开关 + 1 切换），每个都应有独立「?」按钮", 12, helpButtons(v5).size)
+        assertEquals("v6 共 17 个独立参数（14 滑块 + 2 开关 + 1 切换），每个都应有独立「?」按钮", 17, helpButtons(v6).size)
 
         val advPanel = flatten(v6).first { it.tag == MangaDebugSliders.TAG_ADVANCED_PANEL }
         val advToggle = flatten(v6).filterIsInstance<TextView>().first { it.tag == MangaDebugSliders.TAG_ADVANCED_TOGGLE }

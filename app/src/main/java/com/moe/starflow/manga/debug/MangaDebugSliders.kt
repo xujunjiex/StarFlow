@@ -78,7 +78,8 @@ object MangaDebugSliders {
     private val SCALE_UNCLIP = LinearScale(1.0f, 0.02f, 100)          // 1.0~3.0，默认 1.6 → 30
     private val SCALE_TEXT_SCORE = LinearScale(0.1f, 0.008f, 100)     // 0.1~0.9，默认 0.5 → 50
     private val SCALE_RATIO = LinearScale(0.3f, 0.005f, 100)          // 0.3~0.8，默认 0.6 → 60
-    private val SCALE_GAP = LinearScale(0.5f, 0.05f, 90)              // 0.5~5.0，默认 1.5 → 20
+    private val SCALE_LINE_GAP = LinearScale(0.30f, 0.05f, 24)        // 0.30~1.50，默认 0.65 → 7
+    private val SCALE_ALIGN_TOL = LinearScale(0.30f, 0.05f, 30)       // 0.30~1.80，默认 0.75 → 9
     private val SCALE_LIMIT_SIDE = LinearScale(64f, 8f, 248)          // 64~2048，默认 1200 → 142
     // v5 专有
     private val SCALE_BOX_V5 = LinearScale(0.01f, 0.005f, 98)         // 0.01~0.50，默认 0.3 → 58
@@ -112,7 +113,8 @@ object MangaDebugSliders {
         ScaleEntry("ppocr_det_unclip_ratio", SCALE_UNCLIP, PPOcrDefault.DET_UNCLIP_RATIO),
         ScaleEntry("ppocr_text_score_thresh", SCALE_TEXT_SCORE, PPOcrDefault.TEXT_SCORE_THRESH),
         ScaleEntry("ppocr_large_box_ratio", SCALE_RATIO, PPOcrDefault.LARGE_BOX_RATIO),
-        ScaleEntry("merge_discard_gap", SCALE_GAP, MergeParams.DISCARD_CONNECTION_GAP_DEFAULT),
+        ScaleEntry(MergeParams.KEY_LINE_GAP_FACTOR, SCALE_LINE_GAP, MergeParams.LINE_GAP_FACTOR_DEFAULT),
+        ScaleEntry(MergeParams.KEY_ALIGN_TOLERANCE, SCALE_ALIGN_TOL, MergeParams.ALIGN_TOLERANCE_FACTOR_DEFAULT),
         ScaleEntry("ppocr_limit_side_len", SCALE_LIMIT_SIDE, PPOcrDefault.LIMIT_SIDE_LEN.toFloat()),
         ScaleEntry("ppocrv6_det_thresh", SCALE_DET_THRESH_V6, PPOcrDefault.V6_DET_THRESH),
         ScaleEntry("ppocrv6_det_box_thresh", SCALE_BOX_V6, PPOcrDefault.DET_BOX_THRESH_V6),
@@ -164,8 +166,10 @@ object MangaDebugSliders {
         "DBNet 检测框向外扩张比例（1.0~3.0，默认 1.6）。调大避免切掉字边，调小减少相邻气泡或两行文字粘连。改完需点「重新分析」生效。"
     private const val HELP_TEXT_SCORE =
         "文字识别（REC）最低分数阈值（0.10~0.90，默认 0.50），用于过滤低分误识噪点。气泡边界调试跳过 REC，仅正常翻译和 OCR 调试图生效。"
-    private const val HELP_MERGE_GAP =
-        "同气泡内相邻文字行合并的最大距离倍数（0.5~5.0，默认 1.5）。调大更容易合并为同一段，调小可减少跨气泡误合并。改完需点「重新分析」生效。"
+    private const val HELP_MERGE_LINE_GAP =
+        "相邻文字行/列允许合并的最大间距倍数（0.30~1.50×字号，默认 0.65，有无气泡模型均生效）。调大更容易把行距偏宽的同气泡文字合并成一段，调小可避免相邻两个气泡误粘。改完需点「重新分析」生效。"
+    private const val HELP_MERGE_ALIGN_TOL =
+        "同气泡内居中短行、椭圆弧边缩进等错位的容忍倍数（0.30~1.80×字号，默认 0.75，有无气泡模型均生效）。调大减少居中末行或弧边列被拆开，调小更严格分离错位双瓣气泡。改完需点「重新分析」生效。"
     private const val HELP_DET_THRESH_V6 =
         "DBNet 概率图像素二值化阈值（0.10~0.50，默认 0.30，仅 v6 开放）。调低更敏感但易连片，调高更干净但细小文字可能漏检。改完需点「重新分析」生效。"
     private const val HELP_LIMIT_SIDE_LEN =
@@ -206,13 +210,15 @@ object MangaDebugSliders {
         val DEF_LARGE_RATIO = PPOcrDefault.LARGE_BOX_RATIO
         val DEF_LIMIT_SIDE_V5 = PPOcrDefault.LIMIT_SIDE_LEN
         val DEF_LIMIT_TYPE_V5 = PPOcrDefault.LIMIT_TYPE
-        val DEF_GAP = MergeParams.DISCARD_CONNECTION_GAP_DEFAULT
+        val DEF_LINE_GAP = MergeParams.LINE_GAP_FACTOR_DEFAULT
+        val DEF_ALIGN_TOL = MergeParams.ALIGN_TOLERANCE_FACTOR_DEFAULT
 
         val box = SCALE_BOX_V5
         val unclip = SCALE_UNCLIP
         val textScore = SCALE_TEXT_SCORE
         val ratio = SCALE_RATIO
-        val gap = SCALE_GAP
+        val lineGap = SCALE_LINE_GAP
+        val alignTol = SCALE_ALIGN_TOL
         val limitSide = SCALE_LIMIT_SIDE
 
         val refreshEngine: (Context) -> Unit = { PPOcrV5Engine.refreshParams(it) }
@@ -256,15 +262,25 @@ object MangaDebugSliders {
         outerPanel.addView(row1)
 
         val rowMerge = sliderRow(context, dp)
-        val gapRef = addSlider(context, dp, rowMerge, refreshMerge, readerDark, SliderSpec(
-            name = "merge_gap",
-            max = gap.max,
-            seekInit = gap.toSeek(prefs.getFloat("merge_discard_gap", DEF_GAP)),
-            defaultSeek = gap.toSeek(DEF_GAP),
-            formatValue = { k -> String.format("%.1f", gap.toValue(k)) },
-            save = { k -> prefs.setFloat("merge_discard_gap", gap.toValue(k)) },
+        val lineGapRef = addSlider(context, dp, rowMerge, refreshMerge, readerDark, SliderSpec(
+            name = "合并行距",
+            max = lineGap.max,
+            seekInit = lineGap.toSeek(prefs.getFloat(MergeParams.KEY_LINE_GAP_FACTOR, DEF_LINE_GAP)),
+            defaultSeek = lineGap.toSeek(DEF_LINE_GAP),
+            formatValue = { k -> String.format("%.2f", lineGap.toValue(k)) },
+            save = { k -> prefs.setFloat(MergeParams.KEY_LINE_GAP_FACTOR, lineGap.toValue(k)) },
             refresh = refreshMerge,
-            helpText = HELP_MERGE_GAP
+            helpText = HELP_MERGE_LINE_GAP
+        ))
+        val alignTolRef = addSlider(context, dp, rowMerge, refreshMerge, readerDark, SliderSpec(
+            name = "对齐宽松度",
+            max = alignTol.max,
+            seekInit = alignTol.toSeek(prefs.getFloat(MergeParams.KEY_ALIGN_TOLERANCE, DEF_ALIGN_TOL)),
+            defaultSeek = alignTol.toSeek(DEF_ALIGN_TOL),
+            formatValue = { k -> String.format("%.2f", alignTol.toValue(k)) },
+            save = { k -> prefs.setFloat(MergeParams.KEY_ALIGN_TOLERANCE, alignTol.toValue(k)) },
+            refresh = refreshMerge,
+            helpText = HELP_MERGE_ALIGN_TOL
         ))
         outerPanel.addView(rowMerge)
 
@@ -340,9 +356,10 @@ object MangaDebugSliders {
             ratioRef.resetToDefault()
             ltV5.highlight(DEF_LIMIT_TYPE_V5)
 
-            // 重置合并参数（仅距离门控 1 个滑块）
+            // 重置合并参数（合并行距 + 对齐宽松度）
             TextRegionMerger.resetParams(context)
-            gapRef.resetToDefault()
+            lineGapRef.resetToDefault()
+            alignTolRef.resetToDefault()
             resetErase()
         })
         outerPanel.addView(row3)
@@ -373,7 +390,8 @@ object MangaDebugSliders {
         val DEF_BATCH = PPOcrDefault.V6_REC_BATCH_NUM
         val DEF_LARGE_ENABLED = PPOcrDefault.LARGE_BOX_ENABLED
         val DEF_LARGE_RATIO = PPOcrDefault.LARGE_BOX_RATIO
-        val DEF_GAP = MergeParams.DISCARD_CONNECTION_GAP_DEFAULT
+        val DEF_LINE_GAP = MergeParams.LINE_GAP_FACTOR_DEFAULT
+        val DEF_ALIGN_TOL = MergeParams.ALIGN_TOLERANCE_FACTOR_DEFAULT
         val DEF_LIMIT_SIDE = PPOcrDefault.LIMIT_SIDE_LEN
         val DEF_LIMIT_TYPE = PPOcrDefault.LIMIT_TYPE
         val DEF_USE_DILATION = PPOcrDefault.V6_USE_DILATION
@@ -386,7 +404,8 @@ object MangaDebugSliders {
         val textScore = SCALE_TEXT_SCORE
         val batch = SCALE_BATCH
         val ratio = SCALE_RATIO
-        val gap = SCALE_GAP
+        val lineGap = SCALE_LINE_GAP
+        val alignTol = SCALE_ALIGN_TOL
         val limitSide = SCALE_LIMIT_SIDE
         val minHeight = SCALE_MIN_HEIGHT
         val maxCand = SCALE_MAX_CANDIDATES
@@ -431,23 +450,27 @@ object MangaDebugSliders {
         ))
         outerPanel.addView(rowCore)
 
-        val mergeRow = sliderRow(context, dp, gravity = Gravity.CENTER_VERTICAL)
-        val gapInit = prefs.getFloat("merge_discard_gap", DEF_GAP)
-        val gapRef = addInlineSlider(
-            context, dp, mergeRow,
-            initialLabel = "merge_gap ${String.format("%.1f", gap.toValue(gap.toSeek(gapInit)))}",
-            labelPaddingStartDp = 0, labelPaddingEndDp = 2,
-            max = gap.max,
-            seekInit = gap.toSeek(gapInit),
-            defaultSeek = gap.toSeek(DEF_GAP),
-            defaultLabel = "merge_gap ${String.format("%.1f", DEF_GAP)}",
-            labelFor = { k -> "merge_gap ${String.format("%.1f", gap.toValue(k))}" },
-            save = { k -> prefs.setFloat("merge_discard_gap", gap.toValue(k)) },
+        val mergeRow = sliderRow(context, dp)
+        val lineGapRef = addSlider(context, dp, mergeRow, refreshMerge, readerDark, SliderSpec(
+            name = "合并行距",
+            max = lineGap.max,
+            seekInit = lineGap.toSeek(prefs.getFloat(MergeParams.KEY_LINE_GAP_FACTOR, DEF_LINE_GAP)),
+            defaultSeek = lineGap.toSeek(DEF_LINE_GAP),
+            formatValue = { k -> String.format("%.2f", lineGap.toValue(k)) },
+            save = { k -> prefs.setFloat(MergeParams.KEY_LINE_GAP_FACTOR, lineGap.toValue(k)) },
             refresh = refreshMerge,
-            helpTitle = "merge_gap",
-            helpText = HELP_MERGE_GAP,
-            readerDark = readerDark
-        )
+            helpText = HELP_MERGE_LINE_GAP
+        ))
+        val alignTolRef = addSlider(context, dp, mergeRow, refreshMerge, readerDark, SliderSpec(
+            name = "对齐宽松度",
+            max = alignTol.max,
+            seekInit = alignTol.toSeek(prefs.getFloat(MergeParams.KEY_ALIGN_TOLERANCE, DEF_ALIGN_TOL)),
+            defaultSeek = alignTol.toSeek(DEF_ALIGN_TOL),
+            formatValue = { k -> String.format("%.2f", alignTol.toValue(k)) },
+            save = { k -> prefs.setFloat(MergeParams.KEY_ALIGN_TOLERANCE, alignTol.toValue(k)) },
+            refresh = refreshMerge,
+            helpText = HELP_MERGE_ALIGN_TOL
+        ))
         outerPanel.addView(mergeRow)
 
         // ── 3. 高级工程参数（默认折叠收起）──
@@ -589,7 +612,8 @@ object MangaDebugSliders {
             lt.highlight(DEF_LIMIT_TYPE)
 
             TextRegionMerger.resetParams(context)
-            gapRef.resetToDefault()
+            lineGapRef.resetToDefault()
+            alignTolRef.resetToDefault()
             resetErase()
         })
         outerPanel.addView(row5)

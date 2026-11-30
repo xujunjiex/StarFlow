@@ -38,11 +38,15 @@ class TextRegionMergerTest {
     }
 
     @Test fun overlappingRubyStaysWithItsMainColumnWithoutBridgingOffsetLobes() {
-        val lines=listOf(hRegion("ruby",1189,524,1213,585),hRegion("main1",1157,435,1201,618),
+        val lines=listOf(hRegion("ルビ",1189,524,1213,585),hRegion("main1",1157,435,1201,618),
             hRegion("main2",1124,436,1165,643),hRegion("main3",1089,435,1130,617),
             hRegion("main4",1052,433,1097,591),hRegion("other",1225,300,1270,480))
         val groups=TextRegionMerger.merge(lines)
-        assertEquals(setOf(setOf("ruby","main1","main2","main3","main4"),setOf("other")),textsOf(groups).toSet())
+        assertEquals(setOf(setOf("main1","main2","main3","main4"),setOf("other")),textsOf(groups).toSet())
+        val mainGroup = groups.first { it.texts.contains("main1") }
+        assertTrue("振假名成员必须保留在 members/memberIndices 中以完整擦除", mainGroup.memberIndices.contains(0))
+        assertEquals(5, mainGroup.members.size)
+        assertTrue("振假名不得拉低主列字号", mainGroup.fontSize >= 40f)
     }
     @Test fun offsetLobesOnRealPage243RemainTwoCompleteParagraphs() {
         val lines=listOf(
@@ -451,9 +455,9 @@ class TextRegionMergerTest {
     }
 
     @Test
-    fun zSteppedDoubleLobeWithoutPinch_separatesByDiagonalOutOfMask() {
-        // 两列字号 30，高 150，间隙 16px (< 0.6×30)，错位仅 20px (0.67×字号，纯几何层允许适度微错位)，
-        // 但 BubblePop 掩膜呈 Z 形阶梯，右列顶端投射到左侧与左列底端投射到右侧均落出掩膜之外
+    fun zSteppedDoubleLobeWithoutPinch_separatesBySourceBarrierOrStagger() {
+        // 两列字号 30，高 150，间隙 16px，微错位 20px 在凸形单泡内允许合并；
+        // 但若真实图像中两列间存在双瓣气泡黑框隔线，SourceMergeBarrier 会稳定拆分为 2 组
         val regions = listOf(
             hRegion("upperRight", 132, 40, 162, 190),
             hRegion("lowerLeft", 86, 60, 116, 210)
@@ -464,7 +468,7 @@ class TextRegionMergerTest {
             for (y in 30..220) for (x in 76..172) arr[y * w + x] = 1
         }
         assertEquals(
-            "凸形单泡内 0.67×字号微错位允许辅助合并",
+            "凸形单泡内 0.67×字号微错位允许合并",
             1,
             TextRegionMerger.merge(
                 regions,
@@ -473,16 +477,22 @@ class TextRegionMergerTest {
             ).size
         )
 
-        val zMask = ByteArray(w * h)
-        for (y in 30..195) for (x in 122..172) zMask[y * w + x] = 1
-        for (y in 55..220) for (x in 76..126) zMask[y * w + x] = 1
-        // 中缝 55..195 完全开放（无凹腰收窄），仅由对角落出掩膜识别为双瓣并拆分为 2 组
-        val groups = TextRegionMerger.merge(
-            regions,
-            verticalDirection = TextDirection.VERTICAL_RL,
-            bubbleMask = BubbleMaskPage(w, h, zMask)
-        )
-        assertEquals("Z 形错位对角落出气泡掩膜应拆分为 2 组", 2, groups.size)
+        val bmp = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(android.graphics.Color.WHITE)
+        for (y in 40..210) {
+            for (x in 123..126) bmp.setPixel(x, y, android.graphics.Color.BLACK)
+        }
+        try {
+            val groups = TextRegionMerger.merge(
+                regions,
+                verticalDirection = TextDirection.VERTICAL_RL,
+                source = bmp,
+                bubbleMask = BubbleMaskPage(w, h, convexRectMask)
+            )
+            assertEquals("中缝存在气泡黑框线应稳定拆分为 2 组", 2, groups.size)
+        } finally {
+            bmp.recycle()
+        }
     }
 
     @Test
@@ -543,5 +553,110 @@ class TextRegionMergerTest {
         val groups = TextRegionMerger.merge(regions, bubbleMask = BubbleMaskPage(w, h, ovalMask))
         assertEquals("单瓣凸椭圆气泡内居中短行应保持合并", 1, groups.size)
         assertEquals(4, groups[0].texts.size)
+    }
+
+    @Test
+    fun verticalFuriganaBetweenMainColumns_doesNotBlockMergeAndIsExcludedFromTexts() {
+        // 复现《间谍过家家》第 4 页：振假名紧贴主列右侧，字号约为主列的 45%（fsRatio=2.2 > 2.0），
+        // 夹在两主列之间把列距撑大到 26px，新逻辑应归附主列、补偿列距、合并主列、译文去重且保留擦除成员
+        val regions = listOf(
+            hRegion("情報部の人間ならば", 200, 50, 236, 320),   // 主列 1（fs=36）
+            hRegion("じょうほうぶ", 238, 60, 253, 150),        // 右侧振假名（fs=15）
+            hRegion("脳の怠惰を一瞬たりとも", 142, 55, 178, 350), // 主列 2（fs=36）
+            hRegion("のうたいだ", 180, 62, 196, 175),          // 夹在主列 1 与主列 2 之间的振假名（fs=16）
+            hRegion("許すな！", 100, 60, 136, 195)             // 主列 3（fs=36）
+        )
+        val groups = TextRegionMerger.merge(regions, verticalDirection = TextDirection.VERTICAL_RL)
+        assertEquals("带振假名的三列竖排气泡应合并为 1 组", 1, groups.size)
+        assertEquals(
+            listOf("情報部の人間ならば", "脳の怠惰を一瞬たりとも", "許すな！"),
+            groups[0].texts
+        )
+        assertEquals("所有 5 个原始框（含 2 个振假名）必须保留在 members 中供擦除", 5, groups[0].members.size)
+        assertTrue("组字号应使用主列字号而非振假名字号", groups[0].fontSize >= 35f)
+    }
+
+    @Test
+    fun verticalCollinearColumnSplitAndSquareTail_coalesceWithoutBubblePop() {
+        // 复现竖排同列上下断裂 + 列尾单字误判横排（无 BubblePop 辅助）
+        val regions = listOf(
+            hRegion("情報部の", 200, 50, 234, 170),
+            hRegion("人間ならば", 200, 186, 234, 310),
+            hRegion("脳の怠惰を", 156, 54, 190, 240),
+            hRegion("な", 154, 252, 192, 282) // 宽 38 高 30 → 误判为横排的列尾短字
+        )
+        val groups = TextRegionMerger.merge(regions, verticalDirection = TextDirection.VERTICAL_RL)
+        assertEquals("同列断裂与列尾单字应合并为 1 组", 1, groups.size)
+        assertEquals(4, groups[0].texts.size)
+    }
+
+    @Test
+    fun noBubblePopMode_cleanUniformCorridorMergesCenteredLineAndSeparatesColorJumpSeam() {
+        // 复现无 BubblePop（不擦除模式）：
+        // 1) 同一纯白气泡内居中末行 MAKE ANY MOVE（稍宽行距 22px, fs=30, normGap=0.73）经同底无墙走廊成功合并
+        // 2) 黄底旁白框紧贴下方白底 Capitol!（间隙仅 1px）经紧缝底色突变硬拦截分离
+        val w = 420
+        val h = 360
+        val bmp = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(android.graphics.Color.WHITE)
+        val yellow = android.graphics.Color.rgb(253, 233, 126)
+        for (y in 200..260) {
+            for (x in 30..240) {
+                bmp.setPixel(x, y, yellow)
+            }
+        }
+        try {
+            val regions = listOf(
+                hRegion("WATCHED. THEY WON'T", 60, 40, 340, 70),
+                hRegion("MAKE ANY MOVE", 110, 92, 290, 122),
+                hRegion("FORBEAR TO CHEER", 40, 226, 220, 258),
+                hRegion("Capitol!", 60, 259, 190, 291) // 紧缝 1px，上黄下白
+            )
+            val groups = TextRegionMerger.merge(regions, source = bmp, bubbleMask = null)
+            assertMerged(groups, "WATCHED. THEY WON'T", "MAKE ANY MOVE")
+            assertNotMerged(groups, "FORBEAR TO CHEER", "Capitol!")
+        } finally {
+            bmp.recycle()
+        }
+    }
+
+    @Test
+    fun singleBubbleMaskWithDarkInkHole_doesNotFalseSplitByLobeWaist() {
+        // 复现第 11/23 页：BubblePop 单瓣大泡内有粗黑字空洞，网格填洞后不得再触发 bubble lobe split 误拆
+        val w = 320
+        val h = 260
+        val mask = ByteArray(w * h)
+        for (y in 30..230) {
+            for (x in 40..280) {
+                mask[y * w + x] = 1
+            }
+        }
+        // 在气泡中部两列之间挖一个粗黑字空洞（原本会把截面拦腰切断触发假缩腰）
+        for (y in 90..170) {
+            for (x in 150..168) {
+                mask[y * w + x] = 0
+            }
+        }
+        val regions = listOf(
+            hRegion("膨らんでて", 172, 60, 206, 200),
+            hRegion("さ…触りたい！", 118, 72, 152, 212)
+        )
+        val groups = TextRegionMerger.merge(
+            regions,
+            verticalDirection = TextDirection.VERTICAL_RL,
+            bubbleMask = BubbleMaskPage(w, h, mask)
+        )
+        assertEquals("泡内黑字空洞填实后，同单瓣相邻列不得被误拆", 1, groups.size)
+    }
+
+    @Test
+    fun horizontalSmallEnglishLineAboveShout_isNeverTreatedAsFurigana() {
+        val regions = listOf(
+            hRegion("HEY!", 120, 40, 200, 62),    // 较小英文行（fs=22）
+            hRegion("STOP RIGHT THERE", 80, 66, 320, 108) // 较大喊叫行（fs=42）
+        )
+        val groups = TextRegionMerger.merge(regions)
+        assertEquals("横排小英文行绝不能被当成振假名删字", 1, groups.size)
+        assertEquals(listOf("HEY!", "STOP RIGHT THERE"), groups[0].texts)
     }
 }

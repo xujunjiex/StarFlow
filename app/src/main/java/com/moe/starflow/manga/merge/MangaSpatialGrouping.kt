@@ -123,13 +123,16 @@ object MangaSpatialGrouping {
     fun <T> groupByProximity(sorted: List<T>, getRect: (T) -> Rect, tag: String): List<List<T>> {
         if (sorted.size <= 1) return listOf(sorted)
         val rects = sorted.map { getRect(it) }
+        val shortSides = rects.map { minOf(it.width(), it.height()).coerceAtLeast(1) }.sorted()
+        val medianShort = shortSides[shortSides.size / 2]
+        val threshold = maxOf(CLUSTER_THRESHOLD, medianShort * 8f)
         val uf = UnionFind(sorted.size)
         for (i in rects.indices) {
             for (j in i + 1 until rects.size) {
                 val ri = rects[i]; val rj = rects[j]
                 val dx = maxOf(0, maxOf(rj.left - ri.right, ri.left - rj.right))
                 val dy = maxOf(0, maxOf(rj.top - ri.bottom, ri.top - rj.bottom))
-                if (dy * 5f + dx < CLUSTER_THRESHOLD) uf.union(i, j)
+                if (dy * 5f + dx < threshold) uf.union(i, j)
             }
         }
         val groups = mutableMapOf<Int, MutableList<T>>()
