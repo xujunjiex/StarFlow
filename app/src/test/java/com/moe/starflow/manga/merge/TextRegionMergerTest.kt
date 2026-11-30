@@ -717,4 +717,55 @@ class TextRegionMergerTest {
         assertEquals(listOf("実際に何を語り", "何を行ったのか"), digitGroups[0].texts)
         assertEquals(3, digitGroups[0].members.size)
     }
+
+    @Test
+    fun kanjiMainColumnSlightlyNarrowerThanNeighborAndHostingOwnRuby_isNeverSwallowedAsRuby() {
+        // 复现实机间谍过家家 P04 左上角：「我々の仕事は」(w=27, h=123) 略窄于左邻「相手を悪と決めつけて」(w=37, h=204)，
+        // 且自身右侧挂着「われわれ」(w=18)；绝不能把正文列「我々の仕事は」误吞成左邻振假名。
+        val regions = listOf(
+            hRegion("我々の仕事は", 114, 48, 141, 171),
+            hRegion("われわれ", 132, 49, 150, 95),
+            hRegion("相手を悪と決めつけて", 80, 45, 117, 255),
+            hRegion("討ち倒すことじゃない", 56, 48, 82, 252)
+        )
+        val groups = TextRegionMerger.merge(regions, verticalDirection = TextDirection.VERTICAL_RL)
+        assertEquals("正文主列不得被误吞，整泡应合为 1 组", 1, groups.size)
+        assertEquals(
+            listOf("我々の仕事は", "相手を悪と決めつけて", "討ち倒すことじゃない"),
+            groups[0].texts
+        )
+        assertEquals(4, groups[0].members.size)
+    }
+
+    @Test
+    fun distinctBubblePopComponents_neverMergeAcrossPanelGutterAndKeepShortFlanksInSameBubble() {
+        // 复现间谍过家家 P03「地獄耳！」：
+        // 左侧气泡分量 (x=280..344) 与右侧思考泡分量 (x=352..440) 中间隔分镜缝隙；
+        // 「地獄耳！」位于右侧分量，绝不得跨泡并入左侧，且应随同泡短侧列归回右侧思考泡。
+        val w = 480
+        val h = 500
+        val mask = ByteArray(w * h)
+        for (y in 210..480) for (x in 280..344) mask[y * w + x] = 1
+        for (y in 260..430) for (x in 352..440) mask[y * w + x] = 1
+        val bp = BubbleMaskPage(w, h, mask)
+
+        val regions = listOf(
+            hRegion("いつもと違う行動には", 312, 233, 337, 415),
+            hRegion("ちが", 331, 310, 344, 330),
+            hRegion("何か重大な理由があるはずだ", 287, 231, 312, 469),
+            hRegion("地獄耳！", 353, 314, 381, 395),
+            hRegion("さっきの会話…！", 379, 275, 407, 416),
+            hRegion("ボクの", 404, 275, 433, 336)
+        )
+        val groups = TextRegionMerger.merge(
+            regions,
+            verticalDirection = TextDirection.VERTICAL_RL,
+            bubbleMask = bp
+        )
+        assertEquals("左右两个气泡应严格分为 2 组", 2, groups.size)
+        val rightGroup = groups.first { it.texts.any { t -> t.contains("ボクの") } }
+        val leftGroup = groups.first { it.texts.any { t -> t.contains("いつもと違う") } }
+        assertTrue("「地獄耳！」应归入右侧思考泡", rightGroup.texts.any { it.contains("地獄耳") })
+        assertTrue("「地獄耳！」绝不得跨分镜并入左侧气泡", leftGroup.texts.none { it.contains("地獄耳") })
+    }
 }

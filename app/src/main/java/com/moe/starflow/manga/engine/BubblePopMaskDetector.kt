@@ -54,6 +54,7 @@ object BubblePopMaskDetector {
     private const val STD = 0.226f
     private const val MASK_THRESHOLD = EraserFactory.DEFAULT_BUBBLE_MASK_THRESHOLD
     private const val BOUNDARY_THRESHOLD = 0.50f
+    private const val BOUNDARY_SEED_OVERRIDE = 0.85f
     private const val OUTPUT_CHANNELS = 3
 
     private data class CachedEntry(
@@ -422,7 +423,7 @@ object BubblePopMaskDetector {
 
                 val mTop = smallMask[i00] * oneMinusWx + smallMask[i01] * wx
                 val mBot = smallMask[i10] * oneMinusWx + smallMask[i11] * wx
-                if (mTop * oneMinusWy + mBot * wy >= 0.5f) {
+                if (mTop * oneMinusWy + mBot * wy >= 0.5f && (bp < BOUNDARY_THRESHOLD || p >= BOUNDARY_SEED_OVERRIDE)) {
                     outMask[dstRow + x] = 1
                 }
             }
@@ -480,8 +481,9 @@ object BubblePopMaskDetector {
     }
 
     /**
-     * 双阈值迟滞二值化：以 `highThreshold` 为高置信种子，向 `>= max(0.15, 0.45 * highThreshold)` 且未触及模型边界的连通像素生长，
-     * 修补粗黑字造成的局部概率凹陷与边缘缺口，同时在气泡边界线处精准止步。
+     * 双阈值迟滞二值化：以 `highThreshold` 为高置信种子（避开模型标定的非超高置信边界像素），
+     * 向 `>= max(0.25, 0.65 * highThreshold)` 且未触及模型边界的连通像素生长，
+     * 在修补粗黑字内部凹陷的同时避免低概率外溢侵蚀日漫 1~2px 细黑边框。
      */
     internal fun buildHysteresisMask(
         probBytes: ByteArray,
@@ -495,14 +497,17 @@ object BubblePopMaskDetector {
         val mask = ByteArray(total)
         if (total <= 0 || probBytes.size < total) return mask
         val highByte = (highThreshold.coerceIn(0.01f, 1f) * 255f).roundToInt().coerceIn(1, 255)
-        val lowThreshold = (highThreshold * 0.45f).coerceIn(0.15f, highThreshold)
+        val lowThreshold = (highThreshold * 0.65f).coerceIn(0.25f, highThreshold)
         val lowByte = (lowThreshold * 255f).roundToInt().coerceIn(1, highByte)
+        val boundaryOverrideByte = (BOUNDARY_SEED_OVERRIDE * 255f).roundToInt().coerceIn(highByte, 255)
         val queue = IntArray(total)
         var head = 0
         var tail = 0
         for (i in 0 until total) {
             if (i % 8192 == 0) check()
-            if ((probBytes[i].toInt() and 0xFF) >= highByte) {
+            val pByte = probBytes[i].toInt() and 0xFF
+            val blockedByBoundary = boundaryBytes != null && boundaryBytes[i].toInt() != 0 && pByte < boundaryOverrideByte
+            if (pByte >= highByte && !blockedByBoundary) {
                 mask[i] = 1
                 queue[tail++] = i
             }

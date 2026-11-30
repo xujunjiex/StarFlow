@@ -410,17 +410,19 @@ class BubblePopBoundaryAdapterTest {
                 prob[y * w + x] = (0.80f * 255f).toInt().toByte()
             }
         }
-        // 模拟粗黑字处概率衰减到 0.30（低于 0.50 主阈值，高于 0.225 低阈值）
+        // 模拟粗黑字处概率衰减到 0.36（低于 0.50 主阈值，高于 0.325 迟滞低阈值）
         for (y in 45..70) {
             for (x in 45..70) {
-                prob[y * w + x] = (0.30f * 255f).toInt().toByte()
+                prob[y * w + x] = (0.36f * 255f).toInt().toByte()
             }
         }
-        // 气泡外圈 (x=101) 有模型边界线，外侧 (x=102..115) 即使概率为 0.35 也不得跨界蔓延
+        // 气泡外圈 (x=101) 有模型边界线且自身概率达 0.65（低于 0.85 覆盖上限），不得被种子直接吃掉；
+        // 外侧 (x=102..115) 即使概率为 0.40 也不得跨界蔓延
         for (y in 20..100) {
             boundary[y * w + 101] = 1
+            prob[y * w + 101] = (0.65f * 255f).toInt().toByte()
             for (x in 102..115) {
-                prob[y * w + x] = (0.35f * 255f).toInt().toByte()
+                prob[y * w + x] = (0.40f * 255f).toInt().toByte()
             }
         }
         val mask = com.moe.starflow.manga.engine.BubblePopMaskDetector.buildHysteresisMask(
@@ -431,6 +433,7 @@ class BubblePopBoundaryAdapterTest {
             highThreshold = 0.50f
         )
         assertEquals("粗黑字低概率豁口必须由迟滞生长补实", 1, mask[58 * w + 58].toInt())
+        assertEquals("模型边界线本身(prob=0.65<0.85)不得被种子吃掉", 0, mask[58 * w + 101].toInt())
         assertEquals("模型边界线外侧不得越界扩张", 0, mask[58 * w + 105].toInt())
     }
 

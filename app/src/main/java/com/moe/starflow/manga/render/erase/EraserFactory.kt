@@ -56,7 +56,7 @@ object EraserFactory {
 
     const val MIN_BUBBLE_MASK_THRESHOLD = 0.10f
     const val MAX_BUBBLE_MASK_THRESHOLD = 0.85f
-    const val DEFAULT_BUBBLE_MASK_THRESHOLD = 0.50f
+    const val DEFAULT_BUBBLE_MASK_THRESHOLD = 0.60f
 
     const val MODE_OFF = 0
     const val MODE_SOLID = 1

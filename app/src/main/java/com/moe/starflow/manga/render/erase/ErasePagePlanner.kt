@@ -271,23 +271,36 @@ internal object ErasePagePlanner {
                     strongBorder[i]=1
                 }
             }
-            ByteArray(roi.area).also { wp ->
-                for(y in 0 until h) {
-                    if(y%64==0) check()
-                    val row=y*w
-                    for(x in 0 until w) {
-                        val i=row+x
-                        if(protection[i].toInt()==0 || distance(pixels[i],bg)<BoundaryPolicy.STRONG_EDGE) continue
-                        var keep=strongBorder[i].toInt()!=0
-                        if(!keep) {
-                            loop@ for(yy in max(0,y-1)..min(h-1,y+1)) for(xx in max(0,x-1)..min(w-1,x+1)) {
-                                if(strongBorder[yy*w+xx].toInt()!=0) { keep=true; break@loop }
-                            }
+            val wp = ByteArray(roi.area)
+            val wpQueue = IntArray(roi.area)
+            var wpHead = 0
+            var wpTail = 0
+            for (i in pixels.indices) {
+                if (i % 4096 == 0) check()
+                if (strongBorder[i].toInt() != 0) {
+                    wp[i] = 1
+                    wpQueue[wpTail++] = i
+                }
+            }
+            // 沿 protection 内连通的高对比边框线适度向内保边（最多覆盖模型边界保护带内的真实黑框，不误伤空白内沿）
+            while (wpHead < wpTail) {
+                if (wpHead % 4096 == 0) check()
+                val cur = wpQueue[wpHead++]
+                val cx = cur % w
+                val cy = cur / w
+                for (yy in max(0, cy - 1)..min(h - 1, cy + 1)) {
+                    for (xx in max(0, cx - 1)..min(w - 1, cx + 1)) {
+                        val j = yy * w + xx
+                        if (wp[j].toInt() == 0 && protection[j].toInt() != 0 &&
+                            distance(pixels[j], bg) >= BoundaryPolicy.STRONG_EDGE
+                        ) {
+                            wp[j] = 1
+                            wpQueue[wpTail++] = j
                         }
-                        if(keep) wp[i]=1
                     }
                 }
             }
+            wp
         }
 
         val untranslatedOwn=ByteArray(roi.area)
@@ -1030,6 +1043,10 @@ internal object ErasePagePlanner {
 
             fun tryFeather(nb: Int) {
                 if (dist[nb] != -1) return
+                // 羽化严格避让强对比黑框线（保护带内或泡外强边），避免默认 2px 羽化洗淡日漫细黑气泡框
+                if ((protection[nb].toInt() != 0 || inside[nb].toInt() == 0) &&
+                    distance(colors[nb], entry.backgroundColor) >= BoundaryPolicy.STRONG_EDGE
+                ) return
                 dist[nb] = nextDist
                 nearestColor[nb] = fillCol
                 featherQueue[fTail++] = nb

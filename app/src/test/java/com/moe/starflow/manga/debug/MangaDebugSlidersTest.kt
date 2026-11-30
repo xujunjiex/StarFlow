@@ -148,18 +148,18 @@ class MangaDebugSlidersTest {
 
     @Test
     fun v5InitialProgressMatchesDefaultMapping() {
-        // 擦除(置顶): threshold=0.50(8) · expand=0(10) · feather=2(2)
+        // 擦除(置顶): threshold=0.60(10) · expand=0(10) · feather=2(2)
         // 核心检测/合并: box(0.30=58) · unclip(1.6=30) · text(0.50=50) · lineGap(0.65=7) · alignTol(0.75=9)
         // 高级工程(折叠): limit_side(1200=142) · ratio(0.6=60)
-        assertEquals(listOf(8, 10, 2, 58, 30, 50, 7, 9, 142, 60), progresses(v5Panel()))
+        assertEquals(listOf(10, 10, 2, 58, 30, 50, 7, 9, 142, 60), progresses(v5Panel()))
     }
 
     @Test
     fun v6InitialProgressMatchesDefaultMapping() {
-        // 擦除(置顶): threshold=0.50(8) · expand=0(10) · feather=2(2)
+        // 擦除(置顶): threshold=0.60(10) · expand=0(10) · feather=2(2)
         // 核心检测/合并: box(0.50=50) · unclip(1.6=30) · text(0.50=50) · lineGap(0.65=7) · alignTol(0.75=9)
         // 高级工程(折叠): thresh(0.30=50) · batch(6=5) · limit_side(1200=142) · min_height(30=20) · max_candidates(500=450) · ratio(0.6=60)
-        assertEquals(listOf(8, 10, 2, 50, 30, 50, 7, 9, 50, 5, 142, 20, 450, 60), progresses(v6Panel()))
+        assertEquals(listOf(10, 10, 2, 50, 30, 50, 7, 9, 50, 5, 142, 20, 450, 60), progresses(v6Panel()))
     }
 
     // ── 2b. 标签序列（锁住布局形态与刻度换算）──
@@ -169,7 +169,7 @@ class MangaDebugSlidersTest {
         assertEquals(
             listOf(
                 "── 气泡掩膜（上游 · 重新分析生效）──",
-                "掩膜阈值\n0.50",
+                "掩膜阈值\n0.60",
                 "── 擦除边缘（下游 · 擦除预览实时生效）──",
                 "边缘扩展\n0px",
                 "边缘羽化\n2px",
@@ -195,7 +195,7 @@ class MangaDebugSlidersTest {
         assertEquals(
             listOf(
                 "── 气泡掩膜（上游 · 重新分析生效）──",
-                "掩膜阈值\n0.50",
+                "掩膜阈值\n0.60",
                 "── 擦除边缘（下游 · 擦除预览实时生效）──",
                 "边缘扩展\n0px",
                 "边缘羽化\n2px",

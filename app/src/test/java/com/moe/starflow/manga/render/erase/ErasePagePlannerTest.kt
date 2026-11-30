@@ -720,4 +720,45 @@ class ErasePagePlannerTest {
                 filled[(44 - roi.top) * roi.width + (325 - roi.left)])
         }
     }
+
+    @Test fun outwardFeathering_stopsAtStrongBlackBubbleBorderWithoutWashingItOut() {
+        val w = 200
+        val h = 160
+        val paper = 0xfffefefe.toInt()
+        val border = 0xff101010.toInt()
+        val outerArt = 0xff808080.toInt()
+        val pixels = IntArray(w * h) { outerArt }
+        val mask = ByteArray(w * h)
+        for (y in 20..140) {
+            for (x in 20..180) {
+                val isBorder = x < 22 || x > 178 || y < 22 || y > 138
+                pixels[y * w + x] = if (isBorder) border else paper
+                if (!isBorder) mask[y * w + x] = 1
+            }
+        }
+        for (y in 60..100) for (x in 60..140) pixels[y * w + x] = 0xff121212.toInt()
+        val quad = floatArrayOf(56f, 56f, 144f, 56f, 144f, 104f, 56f, 104f)
+        val region = TranslatedBubble(
+            Rect(56, 56, 144, 104), "src", "译文", android.graphics.Color.WHITE, 28f,
+            originalGeometry = OcrSourceGeometry.fromBoxes(w, h, listOf(quad)).group(0, listOf(0))
+        )
+        val boundary = BubblePopBoundaryAdapter.build(w, h, listOf(region), BubbleMaskPage(w, h, mask))
+        val entry = ErasePagePlanner.planFromBoundary(w, h, listOf(region), boundary, { roi ->
+            IntArray(roi.area).also { out ->
+                for (yy in 0 until roi.height) {
+                    System.arraycopy(pixels, (roi.top + yy) * w + roi.left, out, yy * roi.width, roi.width)
+                }
+            }
+        }).entries.single()
+        assertEquals(EraseRefusal.ACCEPTED, entry.reason)
+        val roi = entry.roi!!
+        val res = ErasePagePlanner.fillWithMask(entry, EraserFactory.MODE_SOLID, EraseEdgeConfig.DEFAULT)!!
+        // 气泡 2px 细黑边框（x=21 与 x=179）在默认 featherPx=2 下必须完全无损，不被羽化洗淡
+        assertEquals("Left black border must not be washed out by default feathering",
+            border, res.pixels[(80 - roi.top) * roi.width + (21 - roi.left)])
+        assertEquals("Right black border must not be washed out by default feathering",
+            border, res.pixels[(80 - roi.top) * roi.width + (179 - roi.left)])
+        assertEquals("Top black border must not be washed out by default feathering",
+            border, res.pixels[(21 - roi.top) * roi.width + (100 - roi.left)])
+    }
 }

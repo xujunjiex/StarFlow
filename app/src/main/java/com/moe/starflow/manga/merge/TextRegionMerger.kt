@@ -221,11 +221,13 @@ object TextRegionMerger {
 
                 val hRect = host.quad.aabb
                 val hH = hRect.height().coerceAtLeast(1).toFloat()
-                if (sH > hH * 0.92f && smallFs > hostFs * 0.58f) continue
+                if (sH > hH * 0.92f && smallFs > hostFs * 0.55f) continue
+                val isShortNonKana = sH <= hH * 0.35f && sH <= hostFs * 2.6f
                 val maxFsRatio = when {
                     pureKana && sH <= hH * 0.75f -> 0.78f
-                    sH <= hH * 0.65f -> 0.74f
-                    else -> 0.62f
+                    pureKana -> 0.62f
+                    isShortNonKana -> 0.68f
+                    else -> 0.55f
                 }
                 if (smallFs > hostFs * maxFsRatio) continue
 
@@ -254,8 +256,19 @@ object TextRegionMerger {
                 rubyToHost[sIdx] = bestHost
             }
         }
-        // 避免链式归附（宿主本身不应也是振假名）
-        val cleaned = rubyToHost.filterValues { host -> host !in rubyToHost }
+        // 宿主锁定：若某列右侧自身已挂着更小的振假名（例如「我々の仕事は」右侧挂着「われわれ」），
+        // 则它本身必然是正文主列，绝不允许再被当成左侧主列的振假名吞掉。
+        val lockedHosts = HashSet<Int>()
+        for ((rubyIdx, hostIdx) in rubyToHost) {
+            val rFs = regions[rubyIdx].quad.fontSize
+            val hFs = regions[hostIdx].quad.fontSize
+            if (hFs > 0f && rFs <= hFs * 0.78f) {
+                lockedHosts.add(hostIdx)
+            }
+        }
+        val cleaned = rubyToHost
+            .filterKeys { it !in lockedHosts }
+            .let { step1 -> step1.filterValues { host -> host !in step1 } }
         val hostToRubies = LinkedHashMap<Int, MutableList<Int>>()
         for ((rubyIdx, hostIdx) in cleaned) {
             hostToRubies.getOrPut(hostIdx) { mutableListOf() }.add(rubyIdx)
@@ -642,7 +655,8 @@ object TextRegionMerger {
     private fun nestedParagraphOk(
         projs: List<Projection>,
         bodyMinFont: Float,
-        hasVisualSupport: Boolean
+        hasVisualSupport: Boolean,
+        allSameBubble: Boolean = false
     ): Boolean {
         if (projs.size < 2) return true
         val widest = projs.maxBy { it.len }
@@ -654,14 +668,25 @@ object TextRegionMerger {
             if (p.center < minCenter) minCenter = p.center
             if (p.center > maxCenter) maxCenter = p.center
         }
-        // 拦截等长多列沿同一方向渐进漂移（非气泡内居中/收窄）
+        // 拦截等长多列沿同一方向渐进漂移（非气泡内居中/收窄）；
+        // 同单瓣气泡内若首尾均为短列且被中间最长列完整包住（如「ボクの / さっきの会話…！ / 地獄耳！」），属于自然泡形收窄而非漂移。
         val first = projs.first()
         val last = projs.last()
         val totalStartShift = last.start - first.start
         val totalEndShift = last.end - first.end
         val sameDirDrift = (totalStartShift > 0f && totalEndShift > 0f) || (totalStartShift < 0f && totalEndShift < 0f)
+        val shortFlanksInSameBubble = allSameBubble &&
+            projs.size >= 3 &&
+            widest !== first && widest !== last &&
+            first.len < widest.len * 0.75f &&
+            last.len < widest.len * 0.75f &&
+            first.start >= widest.start - bodyMinFont * 0.35f &&
+            first.end <= widest.end + bodyMinFont * 0.35f &&
+            last.start >= widest.start - bodyMinFont * 0.35f &&
+            last.end <= widest.end + bodyMinFont * 0.35f
         val driftLimit = max(charGapTolerance2, bodyMinFont * alignToleranceFactor * 1.25f)
-        if (sameDirDrift && min(abs(totalStartShift), abs(totalEndShift)) > driftLimit * 0.85f &&
+        if (!shortFlanksInSameBubble && sameDirDrift &&
+            min(abs(totalStartShift), abs(totalEndShift)) > driftLimit * 0.85f &&
             abs(last.center - first.center) > driftLimit
         ) {
             return false
@@ -769,7 +794,7 @@ object TextRegionMerger {
             val hasVisualSupport = allSameBubble || candidate.zipWithNext().all { (u, v) -> cleanCorridor(u, v) }
             val paragraphTolFactor = if (hasVisualSupport) alignToleranceFactor * 1.35f else alignToleranceFactor * 1.15f
             val alignOk = alignedParagraph(candProjs, minFont, isVertical, paragraphTolFactor) ||
-                nestedParagraphOk(candProjs, minFont, hasVisualSupport)
+                nestedParagraphOk(candProjs, minFont, hasVisualSupport, allSameBubble = allSameBubble)
 
             if (current.isNotEmpty() && (!linked || crossesLobe || minFont <= 0f || maxFont / minFont > FONT_SIZE_RATIO_AA || !alignOk)) {
                 result += current
@@ -1163,6 +1188,13 @@ object TextRegionMerger {
                 return bc.isLobeSplit(aRep, bRep, regions)
             }
 
+            fun lineInDistinctBubbles(li: Int, lj: Int): Boolean {
+                val bc = bubbleComponents ?: return false
+                val aRep = lines[li].bodyIndices.first()
+                val bRep = lines[lj].bodyIndices.first()
+                return bc.inDistinctBubbles(aRep, bRep)
+            }
+
             fun passesFastGeoPrefilter(la: LogicalLine, lb: LogicalLine): Boolean {
                 val a = la.representative
                 val b = lb.representative
@@ -1193,6 +1225,8 @@ object TextRegionMerger {
                     val la = lines[i]
                     val lb = lines[j]
                     if (!passesFastGeoPrefilter(la, lb)) continue
+                    // 已明确落在不同 BubblePop 气泡分量的文本列（如跨分镜黑框的「地獄耳！」与左泡）硬拦截
+                    if (lineInDistinctBubbles(i, j)) continue
 
                     val lobeSplit = lineBubbleLobeSplit(i, j)
                     if (lobeSplit) continue
@@ -1252,7 +1286,7 @@ object TextRegionMerger {
                 )) {
                     var current = linkedSetOf<Int>()
                     for (lineIdx in segment) {
-                        if (current.any { !lineAllows(it, lineIdx) || lineBubbleLobeSplit(it, lineIdx) }) {
+                        if (current.any { !lineAllows(it, lineIdx) || lineInDistinctBubbles(it, lineIdx) || lineBubbleLobeSplit(it, lineIdx) }) {
                             lineGroups += current
                             current = linkedSetOf()
                         }
