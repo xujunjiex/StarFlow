@@ -531,6 +531,29 @@ object MangaDebugSliders {
         }
     }
 
+    /**
+     * 独立擦除调参视图（上游 BubblePop 掩膜阈值 + 下游边缘扩展/羽化 + 恢复默认），
+     * 供悬浮窗「气泡边界调试」直接挂载以支持实时擦除预览。
+     */
+    fun createEraseParamSlidersView(
+        prefs: CustomPreference,
+        context: Context,
+        readerDark: Boolean? = null,
+        onEraseEdgeChanged: (() -> Unit)? = null
+    ): View {
+        val dp = context.resources.displayMetrics.density
+        val outerPanel = panelContainer(context, dp)
+        val resetErase = addEraseSlidersSection(context, dp, prefs, outerPanel, onEraseEdgeChanged)
+        val resetRow = sliderRow(context, dp, gravity = Gravity.CENTER)
+        resetRow.addView(addResetButton(context, dp) { resetErase() })
+        outerPanel.addView(resetRow)
+        readerDark?.let {
+            outerPanel.setBackgroundColor(if (it) 0xff202020.toInt() else 0xfffafafa.toInt())
+            com.moe.starflow.utils.ReaderDialogs.tintCustomView(outerPanel, it)
+        }
+        return outerPanel
+    }
+
     // =======================================================================
     // 控件构造（两个面板共用）
     // =======================================================================

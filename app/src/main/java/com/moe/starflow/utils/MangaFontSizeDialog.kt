@@ -49,7 +49,7 @@ object MangaFontSizeDialog {
         )
         val labels = arrayOf(context.getString(R.string.manga_font_size_auto)) +
             MangaFontSize.PRESET_SIZES.map { "$it sp" }
-        val checked = if (MangaFontSize.isAuto(context)) 0 else MangaFontSize.presetIndexOf(context) + 1
+        var checked = if (MangaFontSize.isAuto(context)) 0 else MangaFontSize.presetIndexOf(context) + 1
 
         val list = ListView(context).apply {
             adapter = object : ArrayAdapter<String>(
@@ -93,6 +93,10 @@ object MangaFontSizeDialog {
                     val s = MangaFontSize.PRESET_SCALES[p.coerceIn(0, max)]
                     scaleLabel.text = context.getString(R.string.manga_font_scale_label, MangaFontSize.formatScale(s))
                     MangaFontSize.setScale(context, s)
+                    if (checked != 0) {
+                        checked = 0
+                        (list.adapter as? android.widget.BaseAdapter)?.notifyDataSetChanged()
+                    }
                     onPicked()
                 }
                 override fun onStartTrackingTouch(sb: android.widget.SeekBar?) = Unit

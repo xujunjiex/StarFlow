@@ -107,6 +107,7 @@ internal object NovelImageOverlay {
                 ),
                 fontSize = cfg.fontSize,
                 autoFit = cfg.autoFit,
+                fontScale = cfg.fontScale,
                 textColor = cfg.textColor,
                 bgColor = cfg.bgColor,
                 useOriginalText = visual == NovelImageVisual.ORIGINAL,

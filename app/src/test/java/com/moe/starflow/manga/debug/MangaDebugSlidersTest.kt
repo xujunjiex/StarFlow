@@ -505,4 +505,22 @@ class MangaDebugSlidersTest {
         assertTrue("拖动边缘羽化应触发实时刷新", callbacks > beforeFeather)
         assertTrue(prefs().getInt(com.moe.starflow.manga.render.erase.EraserFactory.KEY_ERASE_FEATHER_PX, 2) > 2)
     }
+
+    @Test
+    fun eraseParamSlidersViewContainsThreeSlidersAndTriggersCallbackOnDragAndReset() {
+        var callbacks = 0
+        val panel = host(MangaDebugSliders.createEraseParamSlidersView(prefs(), ctx) { callbacks++ })
+        val bars = seekBars(panel)
+        assertEquals("独立擦除面板应包含 3 个滑块（掩膜阈值/边缘扩展/边缘羽化）", 3, bars.size)
+
+        dragTo(bars[1], 0.90f)
+        assertTrue("拖动边缘扩展应触发实时回调", callbacks >= 1)
+        assertTrue(prefs().getInt(com.moe.starflow.manga.render.erase.EraserFactory.KEY_ERASE_EXPAND_PX, 0) > 0)
+
+        val beforeReset = callbacks
+        tap(resetButton(panel))
+        assertTrue("点击恢复默认应触发实时回调", callbacks > beforeReset)
+        assertEquals(0, prefs().getInt(com.moe.starflow.manga.render.erase.EraserFactory.KEY_ERASE_EXPAND_PX, -1))
+        assertEquals(2, prefs().getInt(com.moe.starflow.manga.render.erase.EraserFactory.KEY_ERASE_FEATHER_PX, -1))
+    }
 }

@@ -39,6 +39,7 @@ internal class ReaderMangaDebugController(
     private var session: BoundaryDebugSession<MangaPageDebugFrame,Bitmap>? = null
     private var dialog: Dialog? = null
     private var toolsDialog: Dialog? = null
+    private var paramsPanel: android.view.View? = null
     private var image: ZoomableImageView? = null
     private var displayed: Bitmap? = null
     private var page = -1
@@ -169,16 +170,71 @@ internal class ReaderMangaDebugController(
                 val pad=(16*resources.displayMetrics.density).toInt();setPadding(pad,pad,pad,pad)
             })
         }
-        if(engine==DetEngine.PP_OCR_V5 || engine==DetEngine.PP_OCR_V6) action(tools,R.string.reader_debug_parameters) {
-            val params=LinearLayout(context).apply { orientation=LinearLayout.VERTICAL }
-            params.addView(TextView(context).apply { text=activity.getString(R.string.reader_debug_parameters_hint) })
-            val prefs=com.moe.starflow.utils.CustomPreference.getInstance(activity)
+        if(engine==DetEngine.PP_OCR_V5 || engine==DetEngine.PP_OCR_V6) {
+            val isDark = dark()
+            val prefs = com.moe.starflow.utils.CustomPreference.getInstance(activity)
             val refreshEdgePreview: () -> Unit = {
                 if (data.boundary != null && !original.get()) session?.select(boundaryLayer)
             }
-            params.addView(if(engine==DetEngine.PP_OCR_V6) MangaDebugSliders.createPPOcrV6ParamSlidersView(prefs,context,dark(),refreshEdgePreview)
-                else MangaDebugSliders.createPPOcrParamSlidersView(prefs,context,dark(),refreshEdgePreview))
-            showTools(activity.getString(R.string.reader_debug_parameters),params)
+            val slidersView = if (engine == DetEngine.PP_OCR_V6) {
+                MangaDebugSliders.createPPOcrV6ParamSlidersView(prefs, context, isDark, refreshEdgePreview)
+            } else {
+                MangaDebugSliders.createPPOcrParamSlidersView(prefs, context, isDark, refreshEdgePreview)
+            }
+            val drawerMaxHeight = minOf(
+                (context.resources.displayMetrics.heightPixels * 0.36f).toInt().coerceAtLeast(dp(180)),
+                dp(260)
+            )
+            val drawer = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundColor(if (isDark) 0xEB202020.toInt() else 0xF2FAFAFA.toInt())
+                setPadding(dp(8), dp(6), dp(8), dp(4))
+                visibility = android.view.View.GONE
+                addView(TextView(context).apply {
+                    text = activity.getString(R.string.reader_debug_parameters_hint)
+                    textSize = 11f
+                    setPadding(dp(4), 0, dp(4), dp(4))
+                })
+                val contentView = if (slidersView is ScrollView) {
+                    slidersView.apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            drawerMaxHeight
+                        )
+                    }
+                } else {
+                    ScrollView(context).apply {
+                        addView(slidersView)
+                        isVerticalScrollBarEnabled = true
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            drawerMaxHeight
+                        )
+                    }
+                }
+                addView(contentView)
+            }
+            paramsPanel = drawer
+            root.addView(
+                drawer,
+                FrameLayout.LayoutParams(
+                    (context.resources.displayMetrics.widthPixels - dp(16)).coerceAtMost(dp(360)),
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                    bottomMargin = if (data.boundary != null) dp(104) else dp(52)
+                    marginStart = dp(8)
+                    marginEnd = dp(8)
+                }
+            )
+            action(tools, R.string.reader_debug_parameters) {
+                toolsDialog?.dismiss()
+                drawer.visibility = if (drawer.visibility == android.view.View.VISIBLE) {
+                    android.view.View.GONE
+                } else {
+                    android.view.View.VISIBLE
+                }
+            }
         }
         if(data.boundary!=null && data.legacy!=null) rawToggle=action(tools,R.string.reader_debug_ocr_layer) {
             original.set(!original.get());session?.select(boundaryLayer)
@@ -211,6 +267,7 @@ internal class ReaderMangaDebugController(
         image?.setImageDrawable(null); image = null
         displayed?.recycle(); displayed = null
         toolsDialog?.dismiss();toolsDialog=null
+        paramsPanel = null
         val previous = dialog; dialog = null
         previous?.setOnDismissListener(null); previous?.dismiss()
         page = -1

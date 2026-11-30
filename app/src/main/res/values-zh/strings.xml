@@ -623,7 +623,7 @@
     <string name="manga_font_size_erase_locked_summary">自动（擦除已锁定）</string>
     <string name="manga_font_size_erase_locked_hint">已开启原文擦除：自动模式可调整体倍率（超框同色柔边外扩）；关闭自动则按固定字号显示</string>
     <string name="manga_font_scale_label">自动字号倍率：%1$s</string>
-    <string name="manga_font_size_erase_summary_fmt">%1$s · 仅对未擦除气泡生效（已擦除自动适配）</string>
+    <string name="manga_font_size_erase_summary_fmt">%1$s · 自动按倍率柔边外扩 / 固定字号全局生效</string>
     <string name="stop_service_first">请先关闭翻译服务再修改设置</string>
     <string name="not_applies_to_manga">（不适用于漫画翻译）</string>
     <string name="manga_result_setting_title">翻译结果与排版</string>

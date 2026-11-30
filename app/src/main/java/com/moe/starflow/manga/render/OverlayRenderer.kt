@@ -455,11 +455,111 @@ object OverlayRenderer {
         }
         // 看原文时不擦：擦掉原文再显示原文没有意义，也会把用户原图信息抹掉。
         val activeEraser: BubbleEraser? = null
-        drawItems.sortedByDescending { it.drawRect.width() * it.drawRect.height() }.forEach { item ->
+        val minPaddingPx = LayoutEngine.MIN_PADDING_DP * density
+        val clampedScale = fontScale.coerceIn(
+            com.moe.starflow.utils.MangaFontSize.MIN_SCALE,
+            com.moe.starflow.utils.MangaFontSize.MAX_SCALE
+        )
+        val scaleActive = !useOriginalText && autoFit && kotlin.math.abs(clampedScale - 1f) >= 0.01f
+        val sortedItems = drawItems.sortedByDescending { it.drawRect.width().toLong() * it.drawRect.height() }
+        val occupiedRects = if (scaleActive) sortedItems.map { Rect(it.drawRect) }.toMutableList() else mutableListOf()
+        sortedItems.forEachIndexed { idx, item ->
+            val text = if (item.merged) {
+                val sep = if (item.direction == TextDirection.HORIZONTAL) HORIZONTAL_SEPARATOR else VERTICAL_SEPARATOR
+                item.displayTexts.joinToString(sep)
+            } else {
+                item.displayTexts[0]
+            }
+            val effectiveRect: Rect
+            val layout: TextLayout
+            if (!scaleActive) {
+                effectiveRect = item.drawRect
+                // 统一排版内核：字号选择 + 断行/分列 + 字距行距分配一次算完，产物保证不越出 drawRect。
+                // 自动模式由内核二分选字号；非自动模式字号原样、间距不拉伸（见三态行为矩阵）。
+                layout = LayoutEngine.plan(
+                    measurer = textMeasurer,
+                    text = text,
+                    region = Box.from(effectiveRect),
+                    direction = item.direction,
+                    requestedFontSize = item.fitFontSize,
+                    autoFit = autoFit,
+                    align = align,
+                    trackingRatio = trackingRatio,
+                    leadingRatio = leadingRatio,
+                    // 绝对内边距：竖排左右、横排上下都留白，文字不贴 overlay 边缘。
+                    // 用 px 而非「字号×比例」—— 自动字号会把字缩小，比例边距同步退化成 0。
+                    minPaddingPx = minPaddingPx
+                )
+            } else {
+                val baseAutoLayout = LayoutEngine.plan(
+                    measurer = textMeasurer,
+                    text = text,
+                    region = Box.from(item.drawRect),
+                    direction = item.direction,
+                    requestedFontSize = item.fitFontSize,
+                    autoFit = true,
+                    align = align,
+                    trackingRatio = trackingRatio,
+                    leadingRatio = leadingRatio,
+                    minPaddingPx = minPaddingPx
+                )
+                val baseFontSize = baseAutoLayout.fontSize
+                val targetSize = (baseFontSize * clampedScale).coerceAtLeast(
+                    minOf(baseFontSize, com.moe.starflow.utils.MangaFontSize.MIN_SIZE.toFloat())
+                )
+                if (targetSize <= baseFontSize + 0.25f) {
+                    effectiveRect = item.drawRect
+                    layout = LayoutEngine.plan(
+                        measurer = textMeasurer,
+                        text = text,
+                        region = Box.from(effectiveRect),
+                        direction = item.direction,
+                        requestedFontSize = targetSize,
+                        autoFit = false,
+                        align = align,
+                        trackingRatio = trackingRatio,
+                        leadingRatio = leadingRatio,
+                        minPaddingPx = minPaddingPx
+                    )
+                } else {
+                    val (expandRect, ceiling) = expandRectForTargetFont(
+                        baseRect = item.drawRect,
+                        text = text,
+                        direction = item.direction,
+                        targetFontSize = targetSize,
+                        textMeasurer = textMeasurer,
+                        align = align,
+                        trackingRatio = trackingRatio,
+                        leadingRatio = leadingRatio,
+                        minPaddingPx = minPaddingPx,
+                        obstacles = occupiedRects,
+                        ownReservation = occupiedRects[idx],
+                        pageW = g.spaceW,
+                        pageH = g.spaceH,
+                        density = density,
+                    )
+                    occupiedRects[idx] = expandRect
+                    val effectiveSize = minOf(targetSize, ceiling).coerceAtLeast(baseFontSize)
+                    effectiveRect = expandRect
+                    layout = LayoutEngine.plan(
+                        measurer = textMeasurer,
+                        text = text,
+                        region = Box.from(effectiveRect),
+                        direction = item.direction,
+                        requestedFontSize = effectiveSize,
+                        autoFit = false,
+                        align = align,
+                        trackingRatio = trackingRatio,
+                        leadingRatio = leadingRatio,
+                        minPaddingPx = minPaddingPx
+                    )
+                }
+            }
+
             val erased = activeEraser?.erase(
                 result,
                 com.moe.starflow.manga.render.erase.EraseRequest(
-                    rect = item.drawRect,
+                    rect = effectiveRect,
                     balloonRects = item.balloonRects,
                     merged = item.merged,
                     angle = item.angle,
@@ -475,7 +575,7 @@ object OverlayRenderer {
             }
             if (!erased) {
                 canvas.save()
-                canvas.clipRect(item.drawRect)
+                canvas.clipRect(effectiveRect)
                 // 在气泡框内重新铺一遍底图（白块是**半透明**的，底下这层原画是"透出来"的来源）。
                 //
                 // ⚠️ **必须映射到「坐标空间」的矩形，不能写 `drawBitmap(original, 0f, 0f, null)`**：
@@ -491,33 +591,11 @@ object OverlayRenderer {
                 )
                 canvas.restore()
 
-                canvas.drawRect(item.drawRect, bgPaint)
+                canvas.drawRect(effectiveRect, bgPaint)
             }
 
             canvas.save()
-            canvas.clipRect(item.drawRect)
-            val text = if (item.merged) {
-                val sep = if (item.direction == TextDirection.HORIZONTAL) HORIZONTAL_SEPARATOR else VERTICAL_SEPARATOR
-                item.displayTexts.joinToString(sep)
-            } else {
-                item.displayTexts[0]
-            }
-            // 统一排版内核：字号选择 + 断行/分列 + 字距行距分配一次算完，产物保证不越出 drawRect。
-            // 自动模式由内核二分选字号；非自动模式字号原样、间距不拉伸（见三态行为矩阵）。
-            val layout = LayoutEngine.plan(
-                measurer = textMeasurer,
-                text = text,
-                region = Box.from(item.drawRect),
-                direction = item.direction,
-                requestedFontSize = item.fitFontSize,
-                autoFit = autoFit,
-                align = align,
-                trackingRatio = trackingRatio,
-                leadingRatio = leadingRatio,
-                // 绝对内边距：竖排左右、横排上下都留白，文字不贴 overlay 边缘。
-                // 用 px 而非「字号×比例」—— 自动字号会把字缩小，比例边距同步退化成 0。
-                minPaddingPx = LayoutEngine.MIN_PADDING_DP * density
-            )
+            canvas.clipRect(effectiveRect)
             VerticalTextRenderer.draw(canvas, layout, textColor, fontTypeface)
             canvas.restore()
             canvas.restore()
@@ -630,7 +708,7 @@ object OverlayRenderer {
                 BubbleLayoutAllocation.rotatedBounds(rect,item.angle,item.centerX,item.centerY)
             }
             val plannedRects=allocated.mapIndexed { i,rect -> rect ?: anchors[i] }
-            val obstacles=reservations + unowned
+            val liveObstacles=(reservations + unowned).toMutableList()
             val clampedScale = fontScale.coerceIn(
                 com.moe.starflow.utils.MangaFontSize.MIN_SCALE,
                 com.moe.starflow.utils.MangaFontSize.MAX_SCALE
@@ -640,10 +718,50 @@ object OverlayRenderer {
                 val layout: TextLayout,
                 val haloColor: Int?,
             )
+            val minPaddingPx = LayoutEngine.MIN_PADDING_DP * density
             val resolved=sorted.mapIndexed { i,item ->
                 val baseRect = plannedRects[i]
                 if (fallback[i]) {
-                    PlannedErasedItem(baseRect, layout(item, baseRect, autoFit), null)
+                    if (!autoFit || kotlin.math.abs(clampedScale - 1f) < 0.01f) {
+                        PlannedErasedItem(baseRect, layout(item, baseRect, autoFit), null)
+                    } else {
+                        val baseAutoLayout = layout(item, baseRect, true)
+                        val baseFontSize = baseAutoLayout.fontSize
+                        val targetSize = (baseFontSize * clampedScale).coerceAtLeast(
+                            minOf(baseFontSize, com.moe.starflow.utils.MangaFontSize.MIN_SIZE.toFloat())
+                        )
+                        if (targetSize <= baseFontSize + 0.25f) {
+                            val fitLayout = LayoutEngine.plan(
+                                textMeasurer, text(item), Box.from(baseRect), item.direction,
+                                targetSize, false, align, trackingRatio, leadingRatio, minPaddingPx
+                            )
+                            PlannedErasedItem(baseRect, fitLayout, null)
+                        } else {
+                            val (expandRect, ceiling) = expandRectForTargetFont(
+                                baseRect = baseRect,
+                                text = text(item),
+                                direction = item.direction,
+                                targetFontSize = targetSize,
+                                textMeasurer = textMeasurer,
+                                align = align,
+                                trackingRatio = trackingRatio,
+                                leadingRatio = leadingRatio,
+                                minPaddingPx = minPaddingPx,
+                                obstacles = liveObstacles,
+                                ownReservation = liveObstacles[i],
+                                pageW = g.spaceW,
+                                pageH = g.spaceH,
+                                density = density,
+                            )
+                            liveObstacles[i] = expandRect
+                            val effectiveSize = minOf(targetSize, ceiling).coerceAtLeast(baseFontSize)
+                            val fitLayout = LayoutEngine.plan(
+                                textMeasurer, text(item), Box.from(expandRect), item.direction,
+                                effectiveSize, false, align, trackingRatio, leadingRatio, minPaddingPx
+                            )
+                            PlannedErasedItem(expandRect, fitLayout, null)
+                        }
+                    }
                 } else {
                     val baseAutoLayout = layout(item, baseRect, true)
                     val baseFontSize = baseAutoLayout.fontSize
@@ -660,28 +778,31 @@ object OverlayRenderer {
                     } else if (targetSize <= baseFontSize + 0.25f) {
                         val fitLayout = LayoutEngine.plan(
                             textMeasurer, text(item), Box.from(baseRect), item.direction,
-                            targetSize, false, align, trackingRatio, leadingRatio, LayoutEngine.MIN_PADDING_DP * density
+                            targetSize, false, align, trackingRatio, leadingRatio, minPaddingPx
                         )
                         PlannedErasedItem(baseRect, fitLayout, null)
                     } else {
-                        val measured = calculateCompactRect(
-                            baseRect, text(item), item.direction, targetSize,
-                            trackingRatio, leadingRatio, LayoutEngine.MIN_PADDING_DP * density
-                        )
-                        val expandRect = expandedErasedRect(
+                        val (expandRect, ceiling) = expandRectForTargetFont(
                             baseRect = baseRect,
-                            measuredRect = measured,
-                            obstacles = obstacles,
-                            ownReservation = reservations[i],
+                            text = text(item),
+                            direction = item.direction,
+                            targetFontSize = targetSize,
+                            textMeasurer = textMeasurer,
+                            align = align,
+                            trackingRatio = trackingRatio,
+                            leadingRatio = leadingRatio,
+                            minPaddingPx = minPaddingPx,
+                            obstacles = liveObstacles,
+                            ownReservation = liveObstacles[i],
                             pageW = g.spaceW,
                             pageH = g.spaceH,
                             density = density,
                         )
-                        val ceiling = layout(item, expandRect, true).fontSize
+                        liveObstacles[i] = expandRect
                         val effectiveSize = minOf(targetSize, ceiling).coerceAtLeast(baseFontSize)
                         val fitLayout = LayoutEngine.plan(
                             textMeasurer, text(item), Box.from(expandRect), item.direction,
-                            effectiveSize, false, align, trackingRatio, leadingRatio, LayoutEngine.MIN_PADDING_DP * density
+                            effectiveSize, false, align, trackingRatio, leadingRatio, minPaddingPx
                         )
                         val expandedOutside = expandRect.left < baseRect.left || expandRect.top < baseRect.top ||
                             expandRect.right > baseRect.right || expandRect.bottom > baseRect.bottom
@@ -736,14 +857,14 @@ object OverlayRenderer {
                 val haloColor = resolved[i].haloColor ?: return@forEachIndexed
                 val rect = finalRects[i]
                 val effectiveSize = layouts[i].fontSize.coerceAtLeast(8f)
-                val blurR = (effectiveSize * 0.45f).coerceIn(6f * density, 18f * density)
+                val blurR = (effectiveSize * 0.35f).coerceIn(5f * density, 14f * density)
                 val cornerR = (effectiveSize * 0.55f).coerceIn(8f * density, 24f * density)
                 val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = haloColor
                     style = Paint.Style.FILL
                     maskFilter = android.graphics.BlurMaskFilter(blurR, android.graphics.BlurMaskFilter.Blur.NORMAL)
                 }
-                val padF = blurR * 0.5f
+                val padF = blurR * 0.35f
                 val haloRect = android.graphics.RectF(
                     (rect.left - padF).coerceAtLeast(0f),
                     (rect.top - padF).coerceAtLeast(0f),
@@ -945,42 +1066,85 @@ object OverlayRenderer {
     }
 
     /**
-     * 为已擦除但放大超框的气泡计算受限外扩矩形（最多约 [MAX_ERASE_FONT_EXPANSION] 倍，避免压到邻泡或出画布）。
+     * 为放大超框的气泡按原宽高比向四周均衡外扩（最多约 [MAX_ERASE_FONT_EXPANSION] 倍，避免压到邻泡或出画布），
+     * 二分选取刚好能容纳 [targetFontSize] 的最小外扩矩形。
      */
-    private fun expandedErasedRect(
+    private fun expandRectForTargetFont(
         baseRect: Rect,
-        measuredRect: Rect,
+        text: String,
+        direction: TextDirection,
+        targetFontSize: Float,
+        textMeasurer: TextMeasurer,
+        align: TextAlign,
+        trackingRatio: Float,
+        leadingRatio: Float,
+        minPaddingPx: Float,
         obstacles: List<Rect>,
         ownReservation: Rect,
         pageW: Int,
         pageH: Int,
         density: Float,
-    ): Rect {
+    ): Pair<Rect, Float> {
         val padPx = (24f * density).toInt()
-        val maxW = maxOf((baseRect.width() * MAX_ERASE_FONT_EXPANSION).toInt(), baseRect.width() + padPx)
-        val maxH = maxOf((baseRect.height() * MAX_ERASE_FONT_EXPANSION).toInt(), baseRect.height() + padPx)
-        val w = measuredRect.width().coerceIn(baseRect.width(), maxW).coerceAtMost(pageW)
-        val h = measuredRect.height().coerceIn(baseRect.height(), maxH).coerceAtMost(pageH)
-        var left = (baseRect.centerX() - w / 2).coerceIn(0, (pageW - w).coerceAtLeast(0))
-        var top = (baseRect.centerY() - h / 2).coerceIn(0, (pageH - h).coerceAtLeast(0))
-        var right = (left + w).coerceAtMost(pageW)
-        var bottom = (top + h).coerceAtMost(pageH)
+        val maxW = maxOf((baseRect.width() * MAX_ERASE_FONT_EXPANSION).toInt(), baseRect.width() + padPx).coerceAtMost(pageW)
+        val maxH = maxOf((baseRect.height() * MAX_ERASE_FONT_EXPANSION).toInt(), baseRect.height() + padPx).coerceAtMost(pageH)
+        var maxLeft = (baseRect.centerX() - maxW / 2).coerceIn(0, (pageW - maxW).coerceAtLeast(0))
+        var maxTop = (baseRect.centerY() - maxH / 2).coerceIn(0, (pageH - maxH).coerceAtLeast(0))
+        var maxRight = (maxLeft + maxW).coerceAtMost(pageW)
+        var maxBottom = (maxTop + maxH).coerceAtMost(pageH)
         val gap = maxOf(2, (4f * density).toInt())
         for (obs in obstacles) {
             if (obs == ownReservation || Rect.intersects(baseRect, obs) || Rect.intersects(ownReservation, obs)) continue
-            if (!Rect.intersects(Rect(left, top, right, bottom), obs)) continue
-            if (obs.right <= baseRect.left) left = maxOf(left, obs.right + gap)
-            if (obs.left >= baseRect.right) right = minOf(right, obs.left - gap)
-            if (obs.bottom <= baseRect.top) top = maxOf(top, obs.bottom + gap)
-            if (obs.top >= baseRect.bottom) bottom = minOf(bottom, obs.top - gap)
+            if (!Rect.intersects(Rect(maxLeft, maxTop, maxRight, maxBottom), obs)) continue
+            if (obs.right <= baseRect.left) maxLeft = maxOf(maxLeft, obs.right + gap)
+            if (obs.left >= baseRect.right) maxRight = minOf(maxRight, obs.left - gap)
+            if (obs.bottom <= baseRect.top) maxTop = maxOf(maxTop, obs.bottom + gap)
+            if (obs.top >= baseRect.bottom) maxBottom = minOf(maxBottom, obs.top - gap)
         }
-        val out = Rect(
-            minOf(left, baseRect.left).coerceAtLeast(0),
-            minOf(top, baseRect.top).coerceAtLeast(0),
-            maxOf(right, baseRect.right).coerceAtMost(pageW),
-            maxOf(bottom, baseRect.bottom).coerceAtMost(pageH),
+        val maxRect = Rect(
+            minOf(maxLeft, baseRect.left).coerceAtLeast(0),
+            minOf(maxTop, baseRect.top).coerceAtLeast(0),
+            maxOf(maxRight, baseRect.right).coerceAtMost(pageW),
+            maxOf(maxBottom, baseRect.bottom).coerceAtMost(pageH),
         )
-        return out
+        fun fitFont(r: Rect): Float = LayoutEngine.plan(
+            measurer = textMeasurer,
+            text = text,
+            region = Box.from(r),
+            direction = direction,
+            requestedFontSize = targetFontSize,
+            autoFit = true,
+            align = align,
+            trackingRatio = trackingRatio,
+            leadingRatio = leadingRatio,
+            minPaddingPx = minPaddingPx,
+        ).fontSize
+        val maxFit = fitFont(maxRect)
+        if (maxFit <= targetFontSize - 0.1f) {
+            return maxRect to maxFit
+        }
+        var lo = 0f
+        var hi = 1f
+        var bestRect = maxRect
+        var bestFit = maxFit
+        repeat(8) {
+            val mid = (lo + hi) * 0.5f
+            val cand = Rect(
+                minOf(baseRect.left, (baseRect.left + (maxRect.left - baseRect.left) * mid).toInt()),
+                minOf(baseRect.top, (baseRect.top + (maxRect.top - baseRect.top) * mid).toInt()),
+                maxOf(baseRect.right, (baseRect.right + (maxRect.right - baseRect.right) * mid).toInt()),
+                maxOf(baseRect.bottom, (baseRect.bottom + (maxRect.bottom - baseRect.bottom) * mid).toInt()),
+            )
+            val candFit = fitFont(cand)
+            if (candFit >= targetFontSize - 0.1f) {
+                bestRect = cand
+                bestFit = candFit
+                hi = mid
+            } else {
+                lo = mid
+            }
+        }
+        return bestRect to bestFit
     }
 
     /** 兜底从已提交擦除像素的结果位图中采样 3×3 背景色（仅在未记录 backgroundColor 时使用）。 */

@@ -480,4 +480,55 @@ class ReaderMenuSheetTranslateTest {
             sp.edit().clear().commit()
         }
     }
+
+    @Test
+    fun fontSizeDialog_draggingScaleUpdatesHighlightToAuto() {
+        val sp = com.moe.starflow.utils.CustomPreference.getInstance(ctx).getSharedPreferences()
+        sp.edit().clear().commit()
+        try {
+            com.moe.starflow.utils.MangaFontSize.setSize(ctx, 20f)
+            val activity = Robolectric.buildActivity(androidx.fragment.app.FragmentActivity::class.java).create().start().resume().get()
+            val themedCtx = android.view.ContextThemeWrapper(activity, com.google.android.material.R.style.Theme_MaterialComponents_DayNight)
+            var picked = 0
+            val dialog = com.moe.starflow.utils.MangaFontSizeDialog.create(themedCtx, dark = false) { picked++ }
+            dialog.show()
+            try {
+                val root = dialog.window!!.decorView
+                fun findSeekBar(v: View): android.widget.SeekBar? {
+                    if (v is android.widget.SeekBar) return v
+                    if (v is android.view.ViewGroup) {
+                        for (i in 0 until v.childCount) findSeekBar(v.getChildAt(i))?.let { return it }
+                    }
+                    return null
+                }
+                fun findListView(v: View): android.widget.ListView? {
+                    if (v is android.widget.ListView) return v
+                    if (v is android.view.ViewGroup) {
+                        for (i in 0 until v.childCount) findListView(v.getChildAt(i))?.let { return it }
+                    }
+                    return null
+                }
+                val seek = findSeekBar(root)!!
+                val list = findListView(root)!!
+                seek.measure(
+                    View.MeasureSpec.makeMeasureSpec(1000, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(100, View.MeasureSpec.EXACTLY),
+                )
+                seek.layout(0, 0, seek.measuredWidth, seek.measuredHeight)
+                val now = android.os.SystemClock.uptimeMillis()
+                seek.dispatchTouchEvent(android.view.MotionEvent.obtain(now, now, android.view.MotionEvent.ACTION_DOWN, 900f, 10f, 0))
+                seek.dispatchTouchEvent(android.view.MotionEvent.obtain(now, now + 20, android.view.MotionEvent.ACTION_UP, 900f, 10f, 0))
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+
+                assertTrue("拖动倍率滑块应切换回自动模式", com.moe.starflow.utils.MangaFontSize.isAuto(ctx))
+                assertTrue("拖动倍率滑块应触发 onPicked 回调", picked >= 1)
+                val autoRow = list.adapter.getView(0, null, list).findViewById<TextView>(android.R.id.text1)
+                assertEquals("拖动倍率后列表第 0 项「自动」应变为高亮蓝色", 0xFF55AEEA.toInt(), autoRow.currentTextColor)
+            } finally {
+                dialog.dismiss()
+            }
+        } finally {
+            sp.edit().clear().commit()
+        }
+    }
 }

@@ -623,8 +623,8 @@ class OverlayRendererTest {
             assertEquals(Color.green(bubbleFill), Color.green(halo.color))
             assertEquals(Color.blue(bubbleFill), Color.blue(halo.color))
             assertTrue(
-                "柔边托底应适度外扩出原气泡 ROI (80..150)",
-                halo.rect.left < 80f || halo.rect.right > 150f || halo.rect.top < 80f || halo.rect.bottom > 150f
+                "柔边托底应按原宽高比向四周均衡外扩出原气泡 ROI (80..150): ${halo.rect}",
+                halo.rect.left < 80f && halo.rect.right > 150f && halo.rect.top < 80f && halo.rect.bottom > 150f
             )
             assertTrue(
                 "1.8x 倍率下的实际绘制字号应大于 1.0x",
@@ -708,6 +708,63 @@ class OverlayRendererTest {
         } finally {
             out.recycle()
             source.recycle()
+        }
+    }
+
+    @Test
+    @org.robolectric.annotation.Config(shadows = [RecordingCanvasFixture::class])
+    fun nonErasedAutoScale_enlargesTextAndExpandsOverlayWithoutIntrudingNeighbor() {
+        val green = Color.rgb(0, 255, 0)
+        val bitmap = solidBitmap(260, 220, green)
+        val bubble = TranslatedBubble(
+            rect = Rect(70, 70, 120, 120),
+            originalText = "你好世界",
+            translatedText = "这一段文字在倍率放大后需要适度外扩白块",
+            backgroundColor = Color.WHITE,
+            fontSize = 16f,
+            direction = TextDirection.VERTICAL_RL,
+        )
+        val neighbor = TranslatedBubble(
+            rect = Rect(142, 70, 192, 120),
+            originalText = "邻泡",
+            translatedText = "邻泡",
+            backgroundColor = Color.WHITE,
+            fontSize = 16f,
+            direction = TextDirection.VERTICAL_RL,
+        )
+        RecordingCanvasFixture.clear()
+        val normal = OverlayRenderer.renderOverlay(
+            original = bitmap,
+            regions = listOf(bubble, neighbor),
+            autoFit = true,
+            bgColor = Color.WHITE,
+            fontScale = 1.0f,
+        )
+        val normalMinSize = RecordingCanvasFixture.textPaints.minOf { it.textSize }
+
+        RecordingCanvasFixture.clear()
+        val scaled = OverlayRenderer.renderOverlay(
+            original = bitmap,
+            regions = listOf(bubble, neighbor),
+            autoFit = true,
+            bgColor = Color.WHITE,
+            fontScale = 1.8f,
+        )
+        try {
+            val scaledMinSize = RecordingCanvasFixture.textPaints.minOf { it.textSize }
+            assertTrue(
+                "未擦除自动模式下调高倍率应实际放大字号: normal=$normalMinSize scaled=$scaledMinSize",
+                scaledMinSize > normalMinSize
+            )
+            // 左侧无障碍应明显向左扩展，同时上方也同步外扩（2D 均衡外扩）
+            assertNotEquals("未擦除白块应向左外扩", green, scaled.getPixel(58, 95))
+            assertNotEquals("未擦除白块应向上外扩", green, scaled.getPixel(95, 58))
+            // 右侧与邻泡(142)之间留有安全间隔，不应压穿到邻泡内部间隙
+            assertEquals("未擦除白块外扩应避让邻泡保留间隙", green, scaled.getPixel(140, 95))
+        } finally {
+            normal.recycle()
+            scaled.recycle()
+            bitmap.recycle()
         }
     }
 }

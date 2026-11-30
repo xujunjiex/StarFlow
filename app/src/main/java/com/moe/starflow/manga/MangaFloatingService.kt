@@ -4367,8 +4367,43 @@ class MangaFloatingService : LifecycleService() {
                 if (shown) debugPanel.replacePreparedBitmap(display) else {
                     debugPanel.showDebugOverlay(display, null, screen, false, "Bubble boundary", preparedDisplay = true,
                         dismissExisting = false, onDismiss = ::dismissBoundaryDebug) { container ->
+                        var currentLayer = com.moe.starflow.manga.debug.BoundaryDebugLayer.ALL
+                        val eraseSliders = MangaDebugSliders.createEraseParamSlidersView(
+                            prefs = prefs,
+                            context = this,
+                            readerDark = null,
+                            onEraseEdgeChanged = { boundaryDebugSession?.select(currentLayer) }
+                        ).apply { visibility = android.view.View.GONE }
+                        container.addView(eraseSliders, FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.MATCH_PARENT,
+                            FrameLayout.LayoutParams.WRAP_CONTENT
+                        ).apply {
+                            gravity = Gravity.BOTTOM
+                            bottomMargin = dpToPx(56)
+                        })
+                        val slidersToggle = android.widget.TextView(this).apply {
+                            text = "⚙"
+                            textSize = 15f
+                            gravity = Gravity.CENTER
+                            setTextColor(android.graphics.Color.argb(230, 255, 255, 255))
+                            setBackgroundColor(android.graphics.Color.argb(170, 24, 24, 28))
+                            isClickable = true; isFocusable = true
+                            setOnClickListener {
+                                eraseSliders.visibility = if (eraseSliders.visibility == android.view.View.GONE) {
+                                    android.view.View.VISIBLE
+                                } else {
+                                    android.view.View.GONE
+                                }
+                            }
+                        }
+                        container.addView(slidersToggle, FrameLayout.LayoutParams(dpToPx(38), dpToPx(38)).apply {
+                            gravity = Gravity.BOTTOM or Gravity.END
+                            marginEnd = dpToPx(12)
+                            bottomMargin = dpToPx(60)
+                        })
                         val controls = com.moe.starflow.manga.debug.BubbleBoundaryDebugControls(this, page!!,
                             onSelection = { layer, selected ->
+                                currentLayer = layer
                                 options.set(selected)
                                 boundaryDebugSession?.select(layer)
                             }, onClose = { dismissResultOverlay() })

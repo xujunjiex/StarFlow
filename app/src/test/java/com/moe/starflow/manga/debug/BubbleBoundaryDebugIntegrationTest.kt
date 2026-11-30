@@ -87,19 +87,27 @@ class BubbleBoundaryDebugIntegrationTest {
             val dialog=controller.javaClass.getDeclaredField("dialog").apply { isAccessible=true }.get(controller) as android.app.Dialog
             val decor=dialog.window!!.decorView
             assertNotNull(find(decor,activity.getString(com.moe.starflow.R.string.reader_debug_details)))
-            find(decor,activity.getString(com.moe.starflow.R.string.reader_debug_parameters))!!.performClick()
-            val tools=controller.javaClass.getDeclaredField("toolsDialog").apply { isAccessible=true }.get(controller) as android.app.Dialog
-            assertTrue(tools.isShowing)
+            val paramsPanel = controller.javaClass.getDeclaredField("paramsPanel").apply { isAccessible = true }.get(controller) as android.view.View
+            assertEquals("参数面板初始应折叠隐藏", android.view.View.GONE, paramsPanel.visibility)
+            val paramsBtn = find(decor,activity.getString(com.moe.starflow.R.string.reader_debug_parameters))!!
+            paramsBtn.performClick()
+            assertEquals("点击参数调节应展开非遮挡底部面板", android.view.View.VISIBLE, paramsPanel.visibility)
+            assertNull("参数调节不应再弹出居中遮挡 Dialog", controller.javaClass.getDeclaredField("toolsDialog").apply { isAccessible = true }.get(controller))
             fun sliders(v: android.view.View): Int = (if(v is android.widget.SeekBar) 1 else 0)+
                 if(v is android.view.ViewGroup) (0 until v.childCount).sumOf { sliders(v.getChildAt(it)) } else 0
-            assertTrue(sliders(tools.window!!.decorView)>0)
+            assertTrue(sliders(paramsPanel)>0)
             fun unsafeDarkPanel(v: android.view.View): Boolean {
                 val bg=(v.background as? android.graphics.drawable.ColorDrawable)?.color
                 if(bg!=null && android.graphics.Color.alpha(bg)>150 && android.graphics.Color.red(bg)<60 &&
                     android.graphics.Color.green(bg)<60 && android.graphics.Color.blue(bg)<60) return true
                 return v is android.view.ViewGroup && (0 until v.childCount).any { unsafeDarkPanel(v.getChildAt(it)) }
             }
-            assertFalse("Light reader must not contain a fixed dark slider surface",unsafeDarkPanel(tools.window!!.decorView))
+            assertFalse("Light reader must not contain a fixed dark slider surface",unsafeDarkPanel(paramsPanel))
+            paramsBtn.performClick()
+            assertEquals("再次点击参数调节应收起面板", android.view.View.GONE, paramsPanel.visibility)
+            find(decor,activity.getString(com.moe.starflow.R.string.reader_debug_details))!!.performClick()
+            val tools=controller.javaClass.getDeclaredField("toolsDialog").apply { isAccessible=true }.get(controller) as android.app.Dialog
+            assertTrue(tools.isShowing)
             tools.dismiss()
             val layerSelector = find(decor,activity.getString(com.moe.starflow.R.string.dev_boundary_all)+" ▾")!!
             layerSelector.performClick()
