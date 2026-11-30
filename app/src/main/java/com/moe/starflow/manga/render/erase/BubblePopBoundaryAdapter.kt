@@ -785,7 +785,12 @@ internal object BubblePopBoundaryAdapter {
         val memberGateOk = if (group.members.size <= 1) {
             true
         } else {
-            minMemberCoverage >= edgeMemberFloor && belowNormalCount <= 1
+            val highWholeSingleEdgeOk = !softRecall &&
+                group.members.size >= 4 &&
+                textCoverage >= HIGH_TEXT_COVERAGE &&
+                belowNormalCount == 1 &&
+                minMemberCoverage >= 0.10f
+            (minMemberCoverage >= edgeMemberFloor && belowNormalCount <= 1) || highWholeSingleEdgeOk
         }
         if (textCoverage < minWholeCoverage || !memberGateOk) {
             return BoundaryResult(

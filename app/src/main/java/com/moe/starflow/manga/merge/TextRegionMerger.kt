@@ -33,7 +33,7 @@ object TextRegionMerger {
     private const val SHORT_BOX_LEN_FACTOR = 1.85f    // 短词（1~2字）允许随邻近明确方向走
     private const val FONT_SIZE_RATIO_AA = 2.0f       // 主体行字号比上限
     private const val TILTED_ANGLE_DIFF_MAX = 15f     // 倾斜角度差上限
-    private const val TILTED_FS_DIFF_MAX = 0.25f      // 倾斜字号差比上限
+    private const val TILTED_FS_DIFF_MAX = 0.65f      // 倾斜字号差比上限（避免 3.5° 框抖动 + 4px 高度差误拆同泡）
 
     // ========== 可调参数 ==========
     @Volatile private var discardConnectionGap: Float = MergeParams.DISCARD_CONNECTION_GAP_DEFAULT

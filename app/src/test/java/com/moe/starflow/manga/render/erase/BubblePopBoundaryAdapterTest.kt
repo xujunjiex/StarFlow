@@ -585,4 +585,37 @@ class BubblePopBoundaryAdapterTest {
             page.analyzedPixels < 1_500_000L
         )
     }
+
+    @Test
+    fun highCoverageSixLineNarrationBoxWithOneRecessedEdgeLine_isAccepted() {
+        val w = 260
+        val h = 240
+        val mask = ByteArray(w * h)
+        // 5 行完全在掩膜内，第 6 行底边贴近黑框线仅约 16% 核心字芯在掩膜内 → 整组覆写 > 0.85，不应拒擦整段旁白框
+        for (y in 30..138) {
+            for (x in 30..210) {
+                mask[y * w + x] = 1
+            }
+        }
+        val boxes = listOf(
+            floatArrayOf(40f, 40f, 190f, 40f, 190f, 56f, 40f, 56f),
+            floatArrayOf(40f, 58f, 195f, 58f, 195f, 74f, 40f, 74f),
+            floatArrayOf(40f, 76f, 185f, 76f, 185f, 92f, 40f, 92f),
+            floatArrayOf(40f, 94f, 185f, 94f, 185f, 110f, 40f, 110f),
+            floatArrayOf(40f, 112f, 140f, 112f, 140f, 128f, 40f, 128f),
+            floatArrayOf(40f, 134f, 135f, 134f, 135f, 152f, 40f, 152f)
+        )
+        val geometry = OcrSourceGeometry.fromBoxes(w, h, boxes).group(0, listOf(0, 1, 2, 3, 4, 5))
+        val region = TranslatedBubble(
+            rect = Rect(40, 40, 195, 152),
+            originalText = "l1 l2 l3 l4 l5 l6",
+            translatedText = "译文",
+            backgroundColor = Color.YELLOW,
+            fontSize = 16f,
+            originalGeometry = geometry
+        )
+        val result = BubblePopBoundaryAdapter.build(w, h, listOf(region), BubbleMaskPage(w, h, mask)).results.single()
+        assertEquals(BoundaryReason.ACCEPTED, result.reason)
+        assertTrue(result.metrics.textCoverage >= BubblePopBoundaryAdapter.HIGH_TEXT_COVERAGE)
+    }
 }

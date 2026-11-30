@@ -659,4 +659,27 @@ class TextRegionMergerTest {
         assertEquals("横排小英文行绝不能被当成振假名删字", 1, groups.size)
         assertEquals(listOf("HEY!", "STOP RIGHT THERE"), groups[0].texts)
     }
+
+    @Test
+    fun slightlyTiltedHandLetteredBubbleWithModerateHeightJitter_staysMerged() {
+        // 复现 asterix_p19 WE'RE/NOT/NUTS!：检测框 4° 微倾斜 + 27% 高度抖动（15.4px vs 19.6px）
+        val rad = Math.toRadians(4.0)
+        fun tilted(text: String, l: Float, t: Float, r: Float, b: Float): TextRegion {
+            val pts = arrayOf(PointF(l, t), PointF(r, t), PointF(r, b), PointF(l, b)).map { p ->
+                PointF(
+                    (p.x * kotlin.math.cos(rad) - p.y * kotlin.math.sin(rad)).toFloat(),
+                    (p.x * kotlin.math.sin(rad) + p.y * kotlin.math.cos(rad)).toFloat()
+                )
+            }.toTypedArray()
+            return TextRegion(QuadBox(pts, text = text), text = text)
+        }
+        val regions = listOf(
+            tilted("WE'RE", 174f, 652f, 214f, 670f),
+            tilted("NOT", 178f, 666f, 209f, 681f),
+            tilted("NUTS!", 175f, 675f, 222f, 698f)
+        )
+        val groups = TextRegionMerger.merge(regions)
+        assertEquals("微倾斜手写气泡三行不应被 TILTED_FS_DIFF_MAX 拆开", 1, groups.size)
+        assertEquals(3, groups[0].texts.size)
+    }
 }
