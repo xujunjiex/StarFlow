@@ -2199,8 +2199,9 @@
     <string name="manga_bubble_model_unavailable">BubblePop model is not downloaded or corrupted; this page was not erased, translation is shown</string>
     <string name="manga_bubble_model_empty">No usable bubbles detected by model; this page was not erased, translation is shown</string>
     <string name="dev_boundary_debug">Bubble boundaries (requires PP-OCR debug)</string>
-    <string name="dev_boundary_all">Results</string>
-    <string name="dev_boundary_geometry">Text boxes</string>
+    <string name="dev_boundary_layers">Markers</string>
+    <string name="dev_boundary_ocr_boxes">OCR boxes</string>
+    <string name="dev_boundary_merge_boxes">Merge boxes</string>
     <string name="dev_boundary_interior">Bubble interior</string>
     <string name="dev_boundary_protection">Border protection</string>
     <string name="dev_boundary_summary">Regions %1$d · Rejected groups %2$d · %3$d ms</string>
@@ -2230,14 +2231,10 @@
     <string name="reader_debug_details">Details</string>
     <string name="reader_debug_parameters">Parameters</string>
     <string name="reader_debug_rerun">Analyze again</string>
-    <string name="reader_debug_ocr_layer">OCR view</string>
-    <string name="reader_debug_boundary_layer">Bubble view</string>
     <string name="reader_debug_parameters_hint">Changes apply when you close this panel and tap Analyze again.</string>
     <string name="reader_debug_running">Analyzing this page. Tap translate to cancel.</string>
     <string name="reader_debug_single_page">Debug analyzes one page. Close the menu and tap translate.</string>
     <string name="reader_debug_legacy_hint">Current OCR debug result. Pinch to zoom; close to return to reading.</string>
-    <string name="dev_boundary_legend">Yellow: ROI · Cyan: OCR · Green: interior · Blue: protection · Red: rejected. Tap the image to close.</string>
-    <string name="dev_boundary_original">Original</string>
     <string name="dev_boundary_text_mask">Text mask</string>
     <string name="dev_boundary_erase_preview">Erase preview</string>
 </resources>

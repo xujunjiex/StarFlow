@@ -17,7 +17,7 @@ import com.moe.starflow.manga.debug.MangaDebugOverlays
 import com.moe.starflow.manga.debug.MangaDebugPanelController
 import com.moe.starflow.manga.debug.MangaDebugSliders
 import com.moe.starflow.manga.debug.BoundaryDebugFrame
-import com.moe.starflow.manga.debug.BoundaryDebugLayer
+import com.moe.starflow.manga.debug.BoundaryDebugLayers
 import com.moe.starflow.manga.debug.BoundaryDebugSession
 import com.moe.starflow.manga.debug.BubbleBoundaryDebugOverlay
 import com.moe.starflow.manga.render.erase.BubbleBoundaryAnalyzer
@@ -4368,12 +4368,12 @@ class MangaFloatingService : LifecycleService() {
                 if (shown) debugPanel.replacePreparedBitmap(display) else {
                     debugPanel.showDebugOverlay(display, null, screen, false, "Bubble boundary", preparedDisplay = true,
                         dismissExisting = false, onDismiss = ::dismissBoundaryDebug) { container ->
-                        var currentLayer = com.moe.starflow.manga.debug.BoundaryDebugLayer.ALL
+                        var currentLayers = BoundaryDebugLayers.DEFAULT
                         val eraseSliders = MangaDebugSliders.createEraseParamSlidersView(
                             prefs = prefs,
                             context = this,
                             readerDark = null,
-                            onEraseEdgeChanged = { boundaryDebugSession?.select(currentLayer) }
+                            onEraseEdgeChanged = { boundaryDebugSession?.select(currentLayers) }
                         ).apply { visibility = android.view.View.GONE }
                         container.addView(eraseSliders, FrameLayout.LayoutParams(
                             FrameLayout.LayoutParams.MATCH_PARENT,
@@ -4404,10 +4404,10 @@ class MangaFloatingService : LifecycleService() {
                             bottomMargin = dpToPx(60)
                         })
                         val controls = com.moe.starflow.manga.debug.BubbleBoundaryDebugControls(this, page!!,
-                            onSelection = { layer, selected ->
-                                currentLayer = layer
+                            onSelection = { layers, selected ->
+                                currentLayers = layers
                                 options.set(selected)
-                                boundaryDebugSession?.select(layer)
+                                boundaryDebugSession?.select(layers)
                             }, onClose = { dismissResultOverlay() })
                         container.addView(controls, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT).apply { gravity = Gravity.BOTTOM })
                         controls

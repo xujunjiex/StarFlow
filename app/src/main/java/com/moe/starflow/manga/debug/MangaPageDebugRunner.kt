@@ -167,7 +167,7 @@ internal object MangaPageDebugRunner {
             boundary = page,
             info = info + (plan?.entries?.map { "erase-plan #${it.regionIndex+1} ${it.reason} mask=${it.textMask?.count { pixel -> pixel.toInt()!=0 } ?: 0}" } ?: emptyList()),
             erasePlan = plan,
-            legacy = render,
+            legacy = if (page != null) null else render,
             boundaryMethodLabel = boundaryAnalysis?.methodLabel ?: BubbleBoundaryDebugOverlay.METHOD_ALGO
         )
     }

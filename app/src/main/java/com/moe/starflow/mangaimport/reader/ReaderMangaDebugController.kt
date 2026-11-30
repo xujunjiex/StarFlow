@@ -23,7 +23,6 @@ import com.moe.starflow.utils.ReaderDialogs
 import kotlinx.coroutines.*
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
-import java.util.concurrent.atomic.AtomicBoolean
 
 /** Activity-owned single-page debug viewer; never enters the translation/Room/cache pipeline. */
 internal class ReaderMangaDebugController(
@@ -55,7 +54,6 @@ internal class ReaderMangaDebugController(
             com.moe.starflow.utils.OcrEngineManager.getOcrEngineGroup(prefs).mangaDet == engine &&
             MangaPageDebugRunner.enabled(prefs,engine) && prefs.getBoolean(BubbleBoundaryDebugOverlay.KEY_ENABLED,false) == boundaryEnabled
         val options = AtomicReference(BoundaryDebugOptions())
-        val original = AtomicBoolean(false)
         var frame: MangaPageDebugFrame? = null
         notice(activity.getString(R.string.reader_debug_running),false)
         job = scope.launch {
@@ -91,21 +89,21 @@ internal class ReaderMangaDebugController(
                             heartbeat.cancel(); if(!released) OcrLock.release(token)
                         }
                     },
-                    render = { data, layer ->
+                    render = { data, layers ->
                         val composeJob = currentCoroutineContext()[Job]
                         fun check() { composeJob?.ensureActive(); if (!current()) throw CancellationException("Reader debug frame expired") }
                         val start = System.nanoTime()
                         val livePrefs = PreferenceManager.getDefaultSharedPreferences(activity)
                         val fillMode = com.moe.starflow.manga.render.erase.EraserFactory.fillModeFromPrefs(livePrefs)
                         val edgeConfig = com.moe.starflow.manga.render.erase.EraserFactory.edgeConfigFromPrefs(livePrefs)
-                        val bitmap = if (data.boundary != null && !original.get()) BubbleBoundaryDebugOverlay.render(data.source,data.boundary,layer,options.get(),data.erasePlan,fillMode,edgeConfig,::check)
+                        val bitmap = if (data.boundary != null) BubbleBoundaryDebugOverlay.render(data.source,data.boundary,layers,options.get(),data.erasePlan,fillMode,edgeConfig,::check)
                             else data.legacy!!.invoke()
                         try { check() } catch(e: Throwable) { bitmap.recycle(); throw e }
                         LogCollector.d("ReaderDebug","compose ms=${(System.nanoTime()-start)/1e6}")
                         bitmap
                     },
                     publish = { bitmap ->
-                        if (dialog == null) show(target,engine,frame!!,options,original)
+                        if (dialog == null) show(target,engine,frame!!,options)
                         val old = displayed
                         image!!.setImageBitmap(bitmap)
                         displayed = bitmap
@@ -144,7 +142,7 @@ internal class ReaderMangaDebugController(
             }
         }
     }
-    private fun show(target: Int, engine: DetEngine, data: MangaPageDebugFrame, options: AtomicReference<BoundaryDebugOptions>,original: AtomicBoolean) {
+    private fun show(target: Int, engine: DetEngine, data: MangaPageDebugFrame, options: AtomicReference<BoundaryDebugOptions>) {
         val isDark = dark()
         val context = ReaderDialogs.context(activity, isDark)
         val window = Dialog(context).apply { requestWindowFeature(Window.FEATURE_NO_TITLE) }
@@ -181,8 +179,7 @@ internal class ReaderMangaDebugController(
             setBackgroundColor(dividerColor)
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1).coerceAtLeast(1)))
 
-        var rawToggle: TextView?=null
-        var boundaryLayer=BoundaryDebugLayer.ALL
+        var boundaryLayers=BoundaryDebugLayers.DEFAULT
         val tools=LinearLayout(context).apply {
             gravity=Gravity.CENTER_VERTICAL
             setPadding(dp(8), dp(2), dp(8), dp(6))
@@ -207,7 +204,7 @@ internal class ReaderMangaDebugController(
         if(engine==DetEngine.PP_OCR_V5 || engine==DetEngine.PP_OCR_V6) {
             val prefs = com.moe.starflow.utils.CustomPreference.getInstance(activity)
             val refreshEdgePreview: () -> Unit = {
-                if (data.boundary != null && !original.get()) session?.select(boundaryLayer)
+                if (data.boundary != null) session?.select(boundaryLayers)
             }
             val slidersView = if (engine == DetEngine.PP_OCR_V6) {
                 MangaDebugSliders.createPPOcrV6ParamSlidersView(prefs, context, isDark, refreshEdgePreview)
@@ -270,10 +267,9 @@ internal class ReaderMangaDebugController(
         if (data.boundary != null) {
             bottomDock.addView(
                 BubbleBoundaryDebugControls(context, data.boundary,
-                    { layer, selected ->
-                        boundaryLayer = layer; original.set(false)
-                        rawToggle?.setText(R.string.reader_debug_ocr_layer)
-                        options.set(selected); session?.select(layer)
+                    { layers, selected ->
+                        boundaryLayers = layers
+                        options.set(selected); session?.select(layers)
                     }, ::close),
                 LinearLayout.LayoutParams(maxControlWidth, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     topMargin = dp(4)
@@ -288,10 +284,6 @@ internal class ReaderMangaDebugController(
                 gravity = Gravity.TOP or Gravity.START
                 topMargin = dp(48)
             })
-        }
-        if(data.boundary!=null && data.legacy!=null) rawToggle=action(tools,R.string.reader_debug_ocr_layer) {
-            original.set(!original.get());session?.select(boundaryLayer)
-            rawToggle?.setText(if(original.get()) R.string.reader_debug_boundary_layer else R.string.reader_debug_ocr_layer)
         }
         action(tools,R.string.reader_debug_rerun) { close();toggle(target,engine) }
         if(data.boundary==null) action(tools,R.string.dev_boundary_close,::close)

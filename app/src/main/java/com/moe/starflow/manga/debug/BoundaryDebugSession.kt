@@ -2,14 +2,35 @@ package com.moe.starflow.manga.debug
 
 import kotlinx.coroutines.*
 
-internal enum class BoundaryDebugLayer { ALL, GEOMETRY, INTERIOR, BOUNDARY, ORIGINAL, TEXT_MASK, ERASE_PREVIEW }
+/**
+ * 当前调试视图的合成选择。
+ *
+ * 前 5 项是可叠加的标记；[erasePreview] 是独立视图：为真时只显示擦除结果，
+ * 其余标记一律视为关闭。控件层负责让两者互斥，渲染层再做一次兜底。
+ */
+internal data class BoundaryDebugLayers(
+    val ocr: Boolean = false,
+    val merge: Boolean = false,
+    val interior: Boolean = false,
+    val protection: Boolean = false,
+    val textMask: Boolean = false,
+    val erasePreview: Boolean = false
+) {
+    val anyMarker: Boolean get() = ocr || merge || interior || protection || textMask
+    val markerCount: Int get() = listOf(ocr, merge, interior, protection, textMask).count { it }
+
+    companion object {
+        val NONE = BoundaryDebugLayers()
+        val DEFAULT = BoundaryDebugLayers(ocr = true, merge = true, interior = true, protection = true)
+    }
+}
 
 /** UI-confined session state. Workers may finish after cancellation; only the current ticket publishes. */
 internal class BoundaryDebugSession<D, T> private constructor(
     scope: CoroutineScope,
     private val data: D,
     private val isCurrent: () -> Boolean,
-    private val render: suspend (D, BoundaryDebugLayer) -> T,
+    private val render: suspend (D, BoundaryDebugLayers) -> T,
     private val publish: (T) -> Unit,
     private val discard: (T) -> Unit,
     private val onFailure: (Exception) -> Unit,
@@ -23,7 +44,7 @@ internal class BoundaryDebugSession<D, T> private constructor(
 
     init { lifetime.invokeOnCompletion { dispose(data) } }
 
-    fun select(layer: BoundaryDebugLayer) {
+    fun select(layers: BoundaryDebugLayers) {
         if (closed || !isCurrent()) { close(); return }
         val ticket = ++revision
         rendering?.cancel()
@@ -32,7 +53,7 @@ internal class BoundaryDebugSession<D, T> private constructor(
             var pending: T? = null
             var delivered = false
             try {
-                withContext(Dispatchers.Default) { pending = render(data, layer) }
+                withContext(Dispatchers.Default) { pending = render(data, layers) }
                 ensureActive()
                 if (!closed && revision == ticket && isCurrent()) {
                     @Suppress("UNCHECKED_CAST")
@@ -67,7 +88,7 @@ internal class BoundaryDebugSession<D, T> private constructor(
     suspend fun awaitClosed() { lifetime.join() }
     companion object {
         suspend fun <D, T> start(scope: CoroutineScope, enabled: Boolean, isCurrent: () -> Boolean,
-                                prepare: suspend () -> D, render: suspend (D, BoundaryDebugLayer) -> T,
+                                prepare: suspend () -> D, render: suspend (D, BoundaryDebugLayers) -> T,
                                 publish: (T) -> Unit, discard: (T) -> Unit = {}, dispose: (D) -> Unit = {},
                                 onFailure: (Exception) -> Unit = {}): BoundaryDebugSession<D, T>? {
             if (!enabled || !isCurrent()) return null
@@ -80,7 +101,7 @@ internal class BoundaryDebugSession<D, T> private constructor(
                 @Suppress("UNCHECKED_CAST")
                 val session = BoundaryDebugSession(scope, prepared as D, isCurrent, render, publish, discard, onFailure, dispose)
                 transferred = true
-                session.select(BoundaryDebugLayer.ALL)
+                session.select(BoundaryDebugLayers.DEFAULT)
                 return session
             } finally {
                 if (!transferred) prepared?.let(dispose)
