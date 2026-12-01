@@ -350,13 +350,14 @@ class IncrementalBatchPipelineTest {
 
     @Test
     fun smallPpPagesReuseDetectionAndRecognizeOneBatch() = runTest {
+        val threshold = IncrementalBatchPipeline.INCREMENTAL_THRESHOLD
         for ((det, ocr) in listOf(DetEngine.PP_OCR_V5 to OcrEngine.PPOcrV5, DetEngine.PP_OCR_V6 to OcrEngine.PPOcrV6)) {
-            ops = FakeOps().apply { lineCount = 6 }
+            ops = FakeOps().apply { lineCount = threshold }
             val host = FakeHost(ctx, FakeTranslator())
             val outcome = pipeline(host, config(det = det, ocr = ocr), this).run(bitmap())
             assertTrue("Already detected pages must not ask the host to run DET again", outcome is BatchOutcome.Handled)
             assertEquals(1, ops.calls.count { it.name.startsWith("detectLines") })
-            assertEquals(listOf(6), ops.calls.filter { it.name.startsWith("recognizeV") }.map { it.count })
+            assertEquals(listOf(threshold), ops.calls.filter { it.name.startsWith("recognizeV") }.map { it.count })
             assertTrue(ops.ownedCrops.all { it.isRecycled })
         }
     }
@@ -501,14 +502,15 @@ class IncrementalBatchPipelineTest {
      */
     @Test
     fun `rt-detr 气泡等于阈值时交回检测结果且不回收`() = runTest {
-        ops.bubbleCount = 6   // == INCREMENTAL_THRESHOLD，判定是 > 而非 >=
+        val threshold = IncrementalBatchPipeline.INCREMENTAL_THRESHOLD
+        ops.bubbleCount = threshold   // == INCREMENTAL_THRESHOLD，判定是 > 而非 >=
         val host = FakeHost(ctx, FakeTranslator())
         val cfg = config(det = DetEngine.RT_DETR_V2, ocr = OcrEngine.MangaOcr)
 
         val outcome = pipeline(host, cfg, this).run(bitmap())
 
         val reusable = outcome as BatchOutcome.DetectedNotBatched
-        assertEquals(6, reusable.bubbles.size)
+        assertEquals(threshold, reusable.bubbles.size)
         assertEquals("只检测一次，识别交给调用方", 1, ops.calls.count { it.name == "detectBubblesRTDetr" })
         assertEquals(0, ops.calls.count { it.name == "recognizeCroppedBubbles" })
         assertTrue(

@@ -1,15 +1,17 @@
 package com.moe.starflow.manga.config
 
+import android.content.Context
 import android.content.SharedPreferences
+import androidx.preference.PreferenceManager
 import com.moe.starflow.translate.TranslationTextAPI
 import com.moe.starflow.utils.Constants
 import com.moe.starflow.utils.CustomPreference
 
 /**
  * 漫画前台单页翻译（手动 / 自动 / 截屏）的请求方式三态：
- * - [SPLIT_TWO]：气泡超 6 个时一页拆两次请求，首屏最快，多耗约 1 份系统提示词，审核拦截只波及半页；
- * - [WHOLE_PAGE]：整页合并为 1 次请求，请求次数和 token 最省，需等整页译完才显示；
- * - [PER_BUBBLE]：每个气泡独立发请求，译出一个实时渲染一个，单句拦截互不影响，但请求最多、最耗 token。
+ * - [SPLIT_TWO]：一页拆两次请求，OCR 与 API 并行，首屏最快；
+ * - [WHOLE_PAGE]：整页合并为 1 次请求，请求次数和 token 最省，需等整页译完才显示（配合流式输出可边吐边显）；
+ * - [PER_BUBBLE]：每个气泡独立发请求，边 OCR 边并发发包并实时渲染，单句拦截互不影响，但请求最多、最耗 token。
  */
 enum class MangaPageRequestMode(val prefValue: String) {
     SPLIT_TWO("split_2"),
@@ -33,10 +35,12 @@ object MangaRequestPolicy {
     const val KEY_PAGE_REQUEST_MODE = "Manga_Page_Request_Mode"
     const val KEY_LEGACY_INCREMENTAL_RENDER = "Incremental_Render"
     const val KEY_BATCH_PAGES = "Manga_Batch_Pages"
+    const val KEY_STREAM_OUTPUT = "OpenAI_Stream_Output"
 
     const val MIN_BATCH_PAGES = 1
     const val MAX_BATCH_PAGES = 5
     const val DEFAULT_BATCH_PAGES = 1
+    const val DEFAULT_STREAM_OUTPUT = true
 
     /** 跨页合并请求的单次安全软上限，避免超密多页撑爆模型输出或导致编号漂移。 */
     const val MAX_MULTI_PAGE_BUBBLES = 80
@@ -66,6 +70,17 @@ object MangaRequestPolicy {
         prefs.edit()
             .putInt(KEY_BATCH_PAGES, pages.coerceIn(MIN_BATCH_PAGES, MAX_BATCH_PAGES))
             .apply()
+    }
+
+    /** 云端 OpenAI 兼容接口是否启用 SSE 流式输出（默认开启；非兼容中转站可手动关闭）。 */
+    fun isStreamOutputEnabled(prefs: SharedPreferences): Boolean =
+        prefs.getBoolean(KEY_STREAM_OUTPUT, DEFAULT_STREAM_OUTPUT)
+
+    fun isStreamOutputEnabled(context: Context): Boolean =
+        isStreamOutputEnabled(PreferenceManager.getDefaultSharedPreferences(context.applicationContext))
+
+    fun setStreamOutputEnabled(prefs: SharedPreferences, enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_STREAM_OUTPUT, enabled).apply()
     }
 
     /**

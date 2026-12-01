@@ -2373,7 +2373,7 @@ class MangaFloatingService : LifecycleService() {
             textDirection = config.textDirection,
             keepTextFree = config.keepTextFree,
             prefs = prefs,
-            incrementalEnabled = pageRequestMode == MangaPageRequestMode.SPLIT_TWO,
+            incrementalEnabled = pageRequestMode == MangaPageRequestMode.SPLIT_TWO || pageRequestMode == MangaPageRequestMode.PER_BUBBLE,
             isAutoTranslating = autoTranslateEngine.isAutoTranslating,
             rtTextDirection = config.rtTextDirection,
             pageRequestMode = pageRequestMode,

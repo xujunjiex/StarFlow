@@ -477,6 +477,13 @@ class PersonalizationConfig : PreferenceFragmentCompat() {
                 true
             }
         }
+        findPreference<SwitchPreference>(MangaRequestPolicy.KEY_STREAM_OUTPUT)?.apply {
+            isChecked = MangaRequestPolicy.isStreamOutputEnabled(sp)
+            setOnPreferenceChangeListener { _, newValue ->
+                MangaRequestPolicy.setStreamOutputEnabled(sp, newValue as Boolean)
+                true
+            }
+        }
         findPreference<SeekBarPreference>(MangaRequestPolicy.KEY_BATCH_PAGES)?.apply {
             min = MangaRequestPolicy.MIN_BATCH_PAGES
             max = MangaRequestPolicy.MAX_BATCH_PAGES

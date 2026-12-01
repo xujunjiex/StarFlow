@@ -870,7 +870,7 @@
     <string name="pixel_check_interval_title">检测间隔</string>
     <string name="pixel_check_interval_summary">当前: %s。像素快检的间隔时间</string>
     <string name="game_context_title">AI 上下文</string>
-    <string name="game_context_summary">携带前文提升称呼与语气连贯性；会增加输入 token 费用、略降速度，且前文敏感词可能连带触发审核，不节省 API 请求次数（游戏与漫画批量模式生效）。</string>
+    <string name="game_context_summary">携带前文提升称呼与语气连贯性；会增加输入 token 与审核波及风险、不节省请求次数。单页分两次模式下开启会让第 2 批等待第 1 批返回；整章批量模式下 OCR 与多批并发请求不会阻塞停顿，每批自动携带当时已完成的前文（游戏与漫画批量模式生效）。</string>
     <string name="game_context_budget_title">上下文长度</string>
     <string name="game_context_budget_summary">保留最近 %s 的翻译作为上下文。越大越慢、越费 token；本地 LlamaCpp 模型固定用模型自身的上下文长度，不受此设置影响。</string>
 
@@ -1374,9 +1374,11 @@
     <string name="manga_page_request_mode_split_2_short">拆2次</string>
     <string name="manga_page_request_mode_whole_page_short">整页1次</string>
     <string name="manga_page_request_mode_per_bubble_short">逐气泡</string>
-    <string name="manga_page_request_mode_summary_split_2">响应最快（先出前半页），多耗约 1 份系统提示词，审核拦截只波及半页。</string>
-    <string name="manga_page_request_mode_summary_whole_page">最省请求与 token，需等整页译完才显示，单句审核拦截会影响整页。</string>
-    <string name="manga_page_request_mode_summary_per_bubble">译出一个实时显示一个，单句拦截互不波及，但请求最多、最耗 token 且易限流。</string>
+    <string name="manga_page_request_mode_summary_split_2">先识别前 1/3 立刻发网，后半 OCR 与请求并行；关闭上下文时两批并发更快，多耗约 1 份提示词。</string>
+    <string name="manga_page_request_mode_summary_whole_page">最省请求与 token，需等整页译完才显示（配合流式输出可边生成边显示），单句审核拦截会影响整页。</string>
+    <string name="manga_page_request_mode_summary_per_bubble">边 OCR 边并发发请求，首字极快且单句审核互不波及；请求数与 token 消耗最高，易触发限流。</string>
+    <string name="manga_stream_output_title">云端流式输出</string>
+    <string name="manga_stream_output_summary">开启后云端 AI 边生成边渲染，缩短首字等待且不增加请求费用；若中转站不兼容 SSE 可关闭。</string>
     <string name="manga_batch_pages_title">多页合并请求数（增量/整章）</string>
     <string name="manga_batch_pages_value">%1$d 页</string>
     <string name="manga_batch_pages_summary">当前合并 %1$d 页为 1 次请求，越省钱但等待更久且遇错需拆页重试；增量模式兼顾实时性与稳定性建议 1~2 页（仅云端 AI 生效，本地模型固定 1 页）。</string>

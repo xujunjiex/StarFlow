@@ -22,22 +22,27 @@ import translationapi.TranslationResponseDiagnostics
 
 import android.content.Context
 import com.moe.starflow.R
+import com.moe.starflow.manga.config.MangaRequestPolicy
 import com.moe.starflow.me.apiconfig.OpenAIProviderConfig
 import com.moe.starflow.utils.ContextBudget
 import com.moe.starflow.utils.LogCollector
 import com.moe.starflow.translate.ContextAwareTranslation
 import com.moe.starflow.translate.CustomLocale
+import com.moe.starflow.translate.TranslationRequest
 import com.moe.starflow.translate.TranslationResult
 import com.moe.starflow.translate.TranslationTextAPI
 import kotlinx.coroutines.*
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.BufferedSource
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * OpenAI规范的AI翻译
@@ -133,9 +138,66 @@ class OpenAITranslation(
         targetLanguage: String,
         callback: (TranslationResult) -> Unit
     ) {
-        inFlight.track(coroutineScope) {
+        startRequest(
+            text = text,
+            sourceLanguage = sourceLanguage,
+            targetLanguage = targetLanguage,
+            allowStream = false,
+            onPhase = {},
+            onPartial = {},
+            callback = callback,
+        )
+    }
+
+    override fun getTranslationStreaming(
+        text: String,
+        sourceLanguage: String,
+        targetLanguage: String,
+        onPhase: (String) -> Unit,
+        onPartial: (String) -> Unit,
+        callback: (TranslationResult) -> Unit,
+    ) {
+        startTranslation(text, sourceLanguage, targetLanguage, onPhase, onPartial, callback)
+    }
+
+    override fun startTranslation(
+        text: String,
+        sourceLanguage: String,
+        targetLanguage: String,
+        onPhase: (String) -> Unit,
+        onPartial: (String) -> Unit,
+        callback: (TranslationResult) -> Unit,
+    ): TranslationRequest = startRequest(
+        text = text,
+        sourceLanguage = sourceLanguage,
+        targetLanguage = targetLanguage,
+        allowStream = MangaRequestPolicy.isStreamOutputEnabled(appContext) && continuationType != "json",
+        onPhase = onPhase,
+        onPartial = onPartial,
+        callback = callback,
+    )
+
+    private fun startRequest(
+        text: String,
+        sourceLanguage: String,
+        targetLanguage: String,
+        allowStream: Boolean,
+        onPhase: (String) -> Unit,
+        onPartial: (String) -> Unit,
+        callback: (TranslationResult) -> Unit,
+    ): TranslationRequest {
+        val activeCall = AtomicReference<Call?>()
+        val job = inFlight.track(coroutineScope) {
             try {
-                val result = translate(text, sourceLanguage, targetLanguage)
+                onPhase("generate")
+                val result = translate(
+                    text = text,
+                    from = sourceLanguage,
+                    to = targetLanguage,
+                    stream = allowStream,
+                    onPartial = onPartial,
+                    callRef = activeCall,
+                )
                 withContext(Dispatchers.Main) {
                     callback(TranslationResult.Success(result))
                 }
@@ -143,15 +205,31 @@ class OpenAITranslation(
                 // 协程被取消，不调用callback
                 throw e
             } catch (e: Exception) {
+                if (!currentCoroutineContext().isActive) {
+                    throw CancellationException("OpenAI request cancelled", e)
+                }
                 LogCollector.e(TAG, "Translation error", e)
                 withContext(Dispatchers.Main) {
                     callback(TranslationResult.Error(e))
                 }
+            } finally {
+                activeCall.set(null)
             }
+        }
+        return TranslationRequest {
+            activeCall.getAndSet(null)?.cancel()
+            job.cancel()
         }
     }
 
-    private suspend fun translate(text: String, from: String, to: String): String = withContext(Dispatchers.IO) {
+    private suspend fun translate(
+        text: String,
+        from: String,
+        to: String,
+        stream: Boolean = false,
+        onPartial: (String) -> Unit = {},
+        callRef: AtomicReference<Call?>? = null,
+    ): String = withContext(Dispatchers.IO) {
         ensureActive()
 
         // ⚠️ 模型名为空必须在这里拦下：不预置模型的厂商（DeepSeek / 通义千问）老用户升级后
@@ -167,8 +245,8 @@ class OpenAITranslation(
         val userPrompt = buildUserPrompt(text, from, to)
 
         // 构建请求体：按思考模式决定是否发送 thinking 参数（0=不发送，1=强制关闭，2=强制开启）
-        val requestBody = buildRequestBody(systemPrompt, userPrompt, thinkingMode)
-        LogCollector.d(TAG, "Request: $requestBody")
+        val requestBody = buildRequestBody(systemPrompt, userPrompt, thinkingMode, stream = stream)
+        LogCollector.d(TAG, "Request (stream=$stream): $requestBody")
 
         val endpoint = if (continuationType == "prefix") {
             if (autoAppendPath) {
@@ -196,39 +274,55 @@ class OpenAITranslation(
             }
         }
 
-        val request = Request.Builder()
+        val requestBuilder = Request.Builder()
             .url(endpoint)
             .post(requestBody.toRequestBody(JSON))
             .addHeader("Authorization", "Bearer $apiKey")
             .addHeader("Content-Type", "application/json")
-            .build()
-
-        val response = client.newCall(request).execute()
-        ensureActive()
-
-        if (!response.isSuccessful) {
-            val errorBody = response.body?.string() ?: ""
-            val contentType = response.header("Content-Type")
-            val statusCode = response.code
-            response.close()
-            // 和「获取模型列表」走同一条文案（服务端说明优先），中文/英文随应用语言
-            throw IOException(extractServerError(errorBody, statusCode, contentType))
+        if (stream) {
+            requestBuilder.addHeader("Accept", "text/event-stream")
         }
+        val call = client.newCall(requestBuilder.build())
+        callRef?.set(call)
+        try {
+            call.execute().use { response ->
+                ensureActive()
+                val contentType = response.header("Content-Type")
+                val statusCode = response.code
 
-        // 解析响应
-        val responseBody = response.body?.string().orEmpty()
-        val contentType = response.header("Content-Type")
-        val statusCode = response.code
-        response.close()
+                if (!response.isSuccessful) {
+                    val errorBody = response.body?.string() ?: ""
+                    // 和「获取模型列表」走同一条文案（服务端说明优先），中文/英文随应用语言
+                    throw IOException(extractServerError(errorBody, statusCode, contentType))
+                }
 
-        if (responseBody.isBlank()) {
-            throw TranslationResponseDiagnostics.emptyBody(
-                "OpenAI-compatible API (model=$model)", statusCode, contentType
-            )
+                if (stream && contentType?.contains("application/json", ignoreCase = true) != true) {
+                    val body = response.body ?: throw TranslationResponseDiagnostics.emptyBody(
+                        "OpenAI-compatible API (model=$model)", statusCode, contentType
+                    )
+                    val ctx = currentCoroutineContext()
+                    return@withContext parseSseStream(
+                        source = body.source(),
+                        statusCode = statusCode,
+                        contentType = contentType,
+                        onPartial = onPartial,
+                        isCancelled = { !ctx.isActive },
+                    )
+                }
+
+                // 非流式或服务端忽略 stream=true 直接返回了 JSON：按标准 JSON 解析
+                val responseBody = response.body?.string().orEmpty()
+                if (responseBody.isBlank()) {
+                    throw TranslationResponseDiagnostics.emptyBody(
+                        "OpenAI-compatible API (model=$model)", statusCode, contentType
+                    )
+                }
+                LogCollector.d(TAG, "Response: $responseBody")
+                parseResponse(responseBody)
+            }
+        } finally {
+            callRef?.compareAndSet(call, null)
         }
-
-        LogCollector.d(TAG, "Response: $responseBody")
-        parseResponse(responseBody)
     }
 
     private fun buildSystemPrompt(toLang: String): String {
@@ -261,7 +355,8 @@ class OpenAITranslation(
     private fun buildRequestBody(
         systemPrompt: String,
         userPrompt: String,
-        thinkingMode: Int = OpenAIProviderConfig.THINKING_DEFAULT
+        thinkingMode: Int = OpenAIProviderConfig.THINKING_DEFAULT,
+        stream: Boolean = false,
     ): String {
         val messages = JSONArray().apply {
             put(JSONObject().apply {
@@ -308,7 +403,7 @@ class OpenAITranslation(
             put("messages", messages)
             put("max_tokens", effectiveMaxTokens)
             put("temperature", temperature)
-            put("stream", false)
+            put("stream", stream)
             // 思考模式三态：0=跟随模型默认（不发送参数，兼容不支持的模型如硅基流动 Hunyuan）；
             // 1=强制关闭（发送 disabled，针对"默认会思考"的推理模型）；2=强制开启（发送 enabled）
             when (thinkingMode) {
@@ -389,6 +484,101 @@ class OpenAITranslation(
         }
 
         return content
+    }
+
+    /**
+     * 解析 OpenAI 兼容 SSE 流（`data: {...}`）。
+     * 兼容非标准中转站忽略 `stream: true`、直接返回整段 JSON 响应体的情况（首非空行以 `{` 开头时自动转交 [parseResponse]）。
+     */
+    internal fun parseSseStream(
+        source: BufferedSource,
+        statusCode: Int = 200,
+        contentType: String? = "text/event-stream",
+        onPartial: (String) -> Unit = {},
+        isCancelled: () -> Boolean = { false },
+    ): String {
+        val accumulated = StringBuilder()
+        var sawSseData = false
+        var lastFinishReason: String? = null
+        var lastRefusal: String? = null
+
+        while (true) {
+            if (isCancelled()) throw CancellationException("OpenAI SSE stream cancelled")
+            val line = source.readUtf8Line() ?: break
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith(":")) continue
+
+            // 中转站未设置 application/json 头却直接吐普通 JSON：读完剩余内容走常规解析
+            if (!sawSseData && trimmed.startsWith("{")) {
+                val rest = source.readUtf8()
+                val fullBody = if (rest.isEmpty()) line else "$line\n$rest"
+                LogCollector.d(TAG, "Response (SSE->JSON fallback): $fullBody")
+                return parseResponse(fullBody)
+            }
+
+            if (!trimmed.startsWith("data:")) continue
+            sawSseData = true
+            val payload = trimmed.substring(5).trim()
+            if (payload.isEmpty()) continue
+            if (payload == "[DONE]") break
+
+            val chunk = try {
+                JSONObject(payload)
+            } catch (e: Exception) {
+                LogCollector.w(TAG, "忽略异常 SSE 分片: ${TranslationResponseDiagnostics.responsePreview(payload)}")
+                continue
+            }
+
+            if (chunk.has("error")) {
+                val error = chunk.optJSONObject("error")
+                val message = error?.optString("message")?.takeIf(String::isNotBlank)?.let {
+                    TranslationResponseDiagnostics.safeMessage(it)
+                } ?: "Unknown error; response=${TranslationResponseDiagnostics.responsePreview(payload)}"
+                val type = error?.optString("type")?.takeIf(String::isNotBlank) ?: "unknown"
+                throw IOException("OpenAI API error ($type): $message")
+            }
+
+            val choices = chunk.optJSONArray("choices") ?: continue
+            if (choices.length() == 0) continue
+            val firstChoice = choices.optJSONObject(0) ?: continue
+            firstChoice.optString("finish_reason").takeIf(String::isNotBlank)?.let { lastFinishReason = it }
+
+            val delta = firstChoice.optJSONObject("delta") ?: firstChoice.optJSONObject("message") ?: continue
+            delta.optString("refusal").takeIf(String::isNotBlank)?.let { lastRefusal = it }
+            val piece = extractContentText(delta.opt("content"))
+            if (piece.isNotEmpty()) {
+                accumulated.append(piece)
+                onPartial(accumulated.toString())
+            }
+        }
+
+        val finalContent = accumulated.toString().trim()
+        if (finalContent.isEmpty()) {
+            if (!sawSseData) {
+                throw TranslationResponseDiagnostics.emptyBody(
+                    "OpenAI-compatible API (model=$model)", statusCode, contentType
+                )
+            }
+            val refusalDetail = lastRefusal?.let {
+                "; refusal=${TranslationResponseDiagnostics.responsePreview(it)}"
+            }.orEmpty()
+            throw IOException(
+                "OpenAI-compatible API stream returned no translation text " +
+                    "(model=$model, finish_reason=${lastFinishReason ?: "unknown"}$refusalDetail)"
+            )
+        }
+        LogCollector.d(TAG, "流式翻译完成: ${finalContent.length} 字符")
+        return finalContent
+    }
+
+    private fun extractContentText(rawContent: Any?): String = when (rawContent) {
+        is String -> rawContent
+        is JSONArray -> buildString {
+            for (index in 0 until rawContent.length()) {
+                rawContent.optJSONObject(index)?.optString("text")?.takeIf(String::isNotBlank)?.let { append(it) }
+            }
+        }
+        else -> ""
     }
 
     override fun cancelTranslation() {

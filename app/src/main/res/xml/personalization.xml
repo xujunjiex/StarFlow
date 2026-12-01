@@ -260,6 +260,13 @@
             android:defaultValue="split_2"
             app:iconSpaceReserved="false" />
 
+        <SwitchPreference
+            android:key="OpenAI_Stream_Output"
+            android:title="@string/manga_stream_output_title"
+            android:summary="@string/manga_stream_output_summary"
+            android:defaultValue="true"
+            app:iconSpaceReserved="false" />
+
         <androidx.preference.SeekBarPreference
             android:key="Manga_Batch_Pages"
             android:title="@string/manga_batch_pages_title"

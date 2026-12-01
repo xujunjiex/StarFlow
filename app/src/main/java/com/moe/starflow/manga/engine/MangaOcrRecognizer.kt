@@ -264,6 +264,80 @@ object MangaOcrRecognizer {
     }
 
     /**
+     * 真正的流式批量识别：Encoder 一次推理后，按阅读顺序由各 Decoder 会话并发解码，
+     * 每解完 1 个气泡立即调用 [onDecoded]（不等整批解码完毕），便于立刻并发发起翻译请求。
+     */
+    suspend fun recognizeBatchStreaming(
+        bitmaps: List<Bitmap>,
+        onDecoded: suspend (index: Int, text: String) -> Unit,
+    ) = OcrExecution.cancellable {
+        recognizeBatchStreamingCancellable(bitmaps, onDecoded)
+    }
+
+    private suspend fun recognizeBatchStreamingCancellable(
+        bitmaps: List<Bitmap>,
+        onDecoded: suspend (index: Int, text: String) -> Unit,
+    ) {
+        if (!isInitialized) {
+            throw IllegalStateException("MangaOcrRecognizer 未初始化")
+        }
+        if (bitmaps.isEmpty()) return
+        if (bitmaps.size == 1) {
+            onDecoded(0, recognize(bitmaps[0]))
+            return
+        }
+
+        val context = appContext ?: throw IllegalStateException("MangaOcrRecognizer 未初始化")
+        PpRecRecognizer.withMemoryGuardSuspend(
+            context, TAG, "manga-ocr streaming callback count=${bitmaps.size}"
+        ) {
+            val encSession = encoderSessions[0]
+            val tok = tokenizer!!
+            val inputTensor = preprocessImages(bitmaps)
+            try {
+                LogCollector.d(TAG, "Encoder batch 推理(streaming): ${bitmaps.size} 张图片")
+                val t0 = System.currentTimeMillis()
+                val encoderResults = sessionLock.withLock {
+                    OcrExecution.run(encSession, Collections.singletonMap("pixel_values", inputTensor))
+                }
+                try {
+                    val encoderOutputs = encoderResults.get("last_hidden_state").get() as OnnxTensor
+                    val encoderBuffer = encoderOutputs.floatBuffer
+                    LogCollector.d(TAG, "Encoder batch 完成(streaming): ${System.currentTimeMillis() - t0}ms")
+
+                    val t1 = System.currentTimeMillis()
+                    val nextIndex = java.util.concurrent.atomic.AtomicInteger(0)
+                    val workerCount = decoderSessions.size.coerceAtLeast(1).coerceAtMost(bitmaps.size)
+                    coroutineScope {
+                        (0 until workerCount).map { workerIdx ->
+                            launch(Dispatchers.Default) {
+                                val decSession = decoderSessions[workerIdx % decoderSessions.size]
+                                while (true) {
+                                    val i = nextIndex.getAndIncrement()
+                                    if (i >= bitmaps.size) break
+                                    OcrExecution.cancellable {
+                                        extractSingleBatch(encoderBuffer, i, encoderOutputs.info.shape).use { singleHidden ->
+                                            val tokenIds = runDecoderWithSession(decSession, singleHidden)
+                                            val text = tok.decode(tokenIds)
+                                            LogCollector.d(TAG, "Decoder streaming [$i] 完成: ${System.currentTimeMillis() - t1}ms")
+                                            onDecoded(i, text)
+                                        }
+                                    }
+                                }
+                            }
+                        }.forEach { it.join() }
+                    }
+                    LogCollector.d(TAG, "Decoder streaming 全部完成: ${System.currentTimeMillis() - t1}ms, 共 ${bitmaps.size} 个")
+                } finally {
+                    encoderResults.close()
+                }
+            } finally {
+                inputTensor.close()
+            }
+        }
+    }
+
+    /**
      * 流式批量识别：encoder 一次推理，decoder 并行解码，每个完成立即返回。
      * @return Channel<Pair<Int, String>> (索引, 文字)，按完成顺序返回
      */

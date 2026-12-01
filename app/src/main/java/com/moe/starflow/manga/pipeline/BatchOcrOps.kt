@@ -51,6 +51,20 @@ interface BatchOcrOps {
         lang: String,
         rtDirection: TextDirection,
     ): List<TextBlockInfo>
+
+    /**
+     * MangaOcr 真流式识别：每解完 1 个气泡立刻触发 [onBlock]，便于边 OCR 边并发发请求。
+     * 默认回退到 [recognizeCroppedBubbles] 以兼容旧测试桩。
+     */
+    suspend fun recognizeCroppedBubblesStreaming(
+        crops: List<CroppedBubble>,
+        lang: String,
+        rtDirection: TextDirection,
+        onBlock: suspend (index: Int, block: TextBlockInfo) -> Unit,
+    ) {
+        val blocks = recognizeCroppedBubbles(crops, lang, rtDirection)
+        blocks.forEachIndexed { index, block -> onBlock(index, block) }
+    }
 }
 
 /** 直连真实引擎（生产用）。 */
@@ -80,4 +94,11 @@ object RealBatchOcrOps : BatchOcrOps {
     override suspend fun recognizeCroppedBubbles(
         crops: List<CroppedBubble>, lang: String, rtDirection: TextDirection,
     ): List<TextBlockInfo> = DetectionBridge.recognizeCroppedBubbles(crops, lang, rtDirection)
+
+    override suspend fun recognizeCroppedBubblesStreaming(
+        crops: List<CroppedBubble>,
+        lang: String,
+        rtDirection: TextDirection,
+        onBlock: suspend (index: Int, block: TextBlockInfo) -> Unit,
+    ) = DetectionBridge.recognizeCroppedBubblesStreamingCallback(crops, rtDirection, onBlock)
 }

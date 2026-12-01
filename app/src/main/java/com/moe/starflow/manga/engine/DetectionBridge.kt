@@ -635,6 +635,40 @@ object DetectionBridge {
     }
 
     /**
+     * 真正的流式识别裁剪气泡：Encoder 一次推理后，Decoder 每解完一个气泡立刻触发 [onBlock]，
+     * 调用方无需等整页解码结束就能并发发出翻译请求。裁剪图所有权归本函数，结束或异常时统一回收。
+     */
+    suspend fun recognizeCroppedBubblesStreamingCallback(
+        croppedBubbles: List<CroppedBubble>,
+        rtDirection: TextDirection = TextDirection.VERTICAL_RL,
+        onBlock: suspend (index: Int, block: TextBlockInfo) -> Unit,
+    ) = withContext(Dispatchers.IO + OcrExecution.context()) {
+        if (croppedBubbles.isEmpty()) return@withContext
+        try {
+            LogCollector.d(TAG, "recognizeCroppedBubblesStreamingCallback: ${croppedBubbles.size} 个气泡, engine=MangaOcr")
+            val croppedBitmaps = croppedBubbles.map { it.croppedBitmap }
+            val isVertical = rtDirection != TextDirection.HORIZONTAL
+            MangaOcrRecognizer.recognizeBatchStreaming(croppedBitmaps) { i, rawText ->
+                val trimmed = rawText.trim()
+                if (trimmed.isNotBlank() && !isDotOnlyPattern(trimmed)) {
+                    val bubble = croppedBubbles[i]
+                    val block = TextBlockInfo(
+                        text = trimmed,
+                        boundingBox = bubble.rect,
+                        cornerPoints = null,
+                        isVertical = isVertical,
+                        balloonRect = bubble.balloonRect,
+                    )
+                    LogCollector.d(TAG, "recognizeCroppedBubblesStreamingCallback [$i]: rect=${bubble.rect}, text='$trimmed'")
+                    onBlock(i, block)
+                }
+            }
+        } finally {
+            croppedBubbles.forEach { if (!it.croppedBitmap.isRecycled) it.croppedBitmap.recycle() }
+        }
+    }
+
+    /**
      * 流式识别裁剪气泡：decoder 每完成一个就返回结果，不等全部完成。
      *
      * @return Channel<Pair<Int, TextBlockInfo>> (索引, 识别结果)

@@ -2908,11 +2908,11 @@ class ReaderTranslationController(
             val tgtLang = customPrefs.getString("Target_Language", "zh")
             val overlayConfig = cacheManager.getOverlayConfig(appPrefs)
 
-            // 前台手动/自动严格按「单页请求方式」三态执行：仅 SPLIT_TWO 开启页内拆两批，WHOLE_PAGE / PER_BUBBLE 走单次 OCR；
-            // Webtoon 仅对当前可见页开启分批，并使用独立单槽半成品缓存（不挤占 64MB webtoonLru）
+            // 前台手动/自动：SPLIT_TWO（拆两批并行）与 PER_BUBBLE（边 OCR 边并发发请求）均走 OCR↔API 流水线，
+            // WHOLE_PAGE 走完整单次 OCR + 整页合并请求；Webtoon 仅对当前可见页开启流水线
             val pageRequestMode = MangaRequestPolicy.pageRequestMode(appPrefs)
             val batchingOn = translateMode.value != MODE_AHEAD &&
-                pageRequestMode == MangaPageRequestMode.SPLIT_TWO &&
+                (pageRequestMode == MangaPageRequestMode.SPLIT_TWO || pageRequestMode == MangaPageRequestMode.PER_BUBBLE) &&
                 (!isWebtoonActive() || isPageVisibleOnScreen(page))
             LogCollector.d(
                 TAG,
@@ -3092,8 +3092,8 @@ class ReaderTranslationController(
             textDirection = cacheManager.getOverlayConfig(appPrefs).textDirection,
             keepTextFree = appPrefs.getBoolean(MangaModeConfig.KEY_KEEP_TEXT_FREE, true),
             prefs = customPrefs,
-            // 仅 SPLIT_TWO 走页内拆两批；WHOLE_PAGE / PER_BUBBLE 交由 translatePlain 完整 OCR 后按策略请求
-            incrementalEnabled = enabled && pageRequestMode == MangaPageRequestMode.SPLIT_TWO,
+            // SPLIT_TWO（两批交错）与 PER_BUBBLE（边 OCR 边并发发请求）均进入 OCR↔API 流水线；WHOLE_PAGE 走整页单次请求
+            incrementalEnabled = enabled && (pageRequestMode == MangaPageRequestMode.SPLIT_TWO || pageRequestMode == MangaPageRequestMode.PER_BUBBLE),
             isAutoTranslating = false,
             // RT-DETR + manga-ocr 的渲染方向（两态，默认竖排右→左；该路径不判横竖）
             rtTextDirection = RtTextDirection.load(appPrefs),

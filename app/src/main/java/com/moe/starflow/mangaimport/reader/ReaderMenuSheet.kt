@@ -393,7 +393,8 @@ class ReaderMenuSheet(
             } else if (key == EraserFactory.KEY_ERASE_ENABLED || key == MangaFontSize.KEY_AUTO || key == MangaFontSize.KEY_SIZE || key == MangaFontSize.KEY_SCALE) {
                 refreshFontSizeRow?.invoke()
             } else if (key == com.moe.starflow.manga.config.MangaRequestPolicy.KEY_PAGE_REQUEST_MODE ||
-                key == com.moe.starflow.manga.config.MangaRequestPolicy.KEY_BATCH_PAGES
+                key == com.moe.starflow.manga.config.MangaRequestPolicy.KEY_BATCH_PAGES ||
+                key == com.moe.starflow.manga.config.MangaRequestPolicy.KEY_STREAM_OUTPUT
             ) {
                 view?.let { refreshRequestPolicyRows(it) }
             }
@@ -480,6 +481,8 @@ class ReaderMenuSheet(
             if (onlyOcr) R.string.reader_ocr_ahead_hint else R.string.reader_translate_ahead_hint
         )
         v.findViewById<View>(R.id.row_page_request_mode).visibility =
+            if (onlyOcr || imageMode) View.GONE else View.VISIBLE
+        v.findViewById<View>(R.id.row_stream_output).visibility =
             if (onlyOcr || imageMode) View.GONE else View.VISIBLE
         v.findViewById<View>(R.id.row_batch_pages).visibility =
             if (onlyOcr || imageMode) View.GONE else View.VISIBLE
@@ -1148,9 +1151,10 @@ class ReaderMenuSheet(
         R.id.tv_debounce_label, R.id.tv_ahead_label,
         // 与「OCR模型 / 翻译模型」两行同为 14sp 正文色
         R.id.tv_font_size_row,
-        // 「同时请求数」与「单页请求方式 / 多页合并」标题和其它标题同色
+        // 「同时请求数」与「单页请求方式 / 流式输出 / 多页合并」标题和其它标题同色
         R.id.tv_concurrency_label,
         R.id.tv_page_request_mode_label,
+        R.id.tv_stream_output_label,
         R.id.tv_batch_pages_label,
     )
     // PANEL_THEME_LABEL_IDS_END
@@ -1168,9 +1172,10 @@ class ReaderMenuSheet(
         //    它必须**同时**从布局与这份清单里去掉：清单留着会在 applyPanelTheme 里
         //    `findViewById(已不存在的 id).setTextColor(...)` → NPE。
         R.id.tv_anime4k_value, R.id.tv_ahead_hint,
-        // 「同时请求数」与「单页请求方式 / 多页合并」说明行走次要色
+        // 「同时请求数」与「单页请求方式 / 流式输出 / 多页合并」说明行走次要色
         R.id.tv_concurrency_hint,
         R.id.tv_page_request_mode_hint,
+        R.id.tv_stream_output_hint,
         R.id.tv_batch_pages_hint,
         // 字号行的值与说明（「自动」胶囊的配色在 refreshFontSizeRow 里按状态给）
         R.id.tv_font_size_value, R.id.tv_font_size_hint,
@@ -1200,6 +1205,7 @@ class ReaderMenuSheet(
         listOf(
             R.id.sw_invert, R.id.sw_grayscale, R.id.sw_book, R.id.sw_auto_turn,
             R.id.sw_reader_sr, R.id.sw_reader_sr_auto, R.id.sw_page_divider,
+            R.id.sw_stream_output,
         ).forEach { id ->
             view.findViewById<Switch>(id).let {
                 it.thumbTintList = ColorStateList.valueOf(0xFF55AEEA.toInt())
@@ -1499,10 +1505,17 @@ class ReaderMenuSheet(
     private fun setupRequestPolicyRows(view: View) {
         val sp = PreferenceManager.getDefaultSharedPreferences(requireContext())
         val rg = view.findViewById<android.widget.RadioGroup>(R.id.rg_page_request_mode)
+        val swStream = view.findViewById<Switch>(R.id.sw_stream_output)
         val sbBatch = view.findViewById<SeekBar>(R.id.sb_batch_pages)
         val tvBatchValue = view.findViewById<TextView>(R.id.tv_batch_pages_value)
 
         refreshRequestPolicyRows(view)
+
+        swStream.setOnCheckedChangeListener { _, isChecked ->
+            if (com.moe.starflow.manga.config.MangaRequestPolicy.isStreamOutputEnabled(sp) != isChecked) {
+                com.moe.starflow.manga.config.MangaRequestPolicy.setStreamOutputEnabled(sp, isChecked)
+            }
+        }
 
         rg.setOnCheckedChangeListener { _, checkedId ->
             val mode = when (checkedId) {
@@ -1537,6 +1550,9 @@ class ReaderMenuSheet(
         }
         if (rg.checkedRadioButtonId != wantId) rg.check(wantId)
         view.findViewById<TextView>(R.id.tv_page_request_mode_hint).text = pageRequestModeSummary(mode)
+        val swStream = view.findViewById<Switch>(R.id.sw_stream_output)
+        val streamOn = com.moe.starflow.manga.config.MangaRequestPolicy.isStreamOutputEnabled(sp)
+        if (swStream.isChecked != streamOn) swStream.isChecked = streamOn
 
         val supports = com.moe.starflow.manga.config.MangaRequestPolicy.supportsMultiPageFromPrefs(sp)
         val pages = com.moe.starflow.manga.config.MangaRequestPolicy.batchPages(sp)
