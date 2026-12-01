@@ -2514,7 +2514,7 @@ class FloatingBallService : LifecycleService() {
                         saveTranslationToCache(
                             sourceText = str,
                             translatedText = finalText,
-                            translatorName = translatorText?.javaClass?.simpleName ?: "Unknown"
+                            translatorName = translatorText?.effectiveEngineName ?: "Unknown"
                         )
 
                         // 更新 AI 上下文：支持上下文的引擎（OpenAI 兼容 / 本地 LlamaCpp）都累积

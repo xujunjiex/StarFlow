@@ -24,9 +24,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
-import com.moe.starflow.llamacpp.LlamaCppTranslation
 import com.moe.starflow.translate.isLocalHeavyEngine
-import translationapi.openaitranslation.OpenAITranslation
 import java.util.LinkedList
 import kotlin.math.abs
 
@@ -66,8 +64,92 @@ object TranslateUtils {
 
     // ========== 对外入口 ==========
 
+    /** 单次气泡翻译中被接口拒绝或报错跳过的统计（不中断其余成功气泡的渲染）。 */
+    data class PartialFailureInfo(
+        val failedCount: Int,
+        val sampleError: String? = null,
+    )
+
+    /** 将底层异常文本归纳为面向用户的简短失败原因，避免浮层直接吐出整段 JSON/URL。 */
+    fun summarizeFailureReason(context: Context, sampleError: String?): String {
+        val msg = sampleError?.lowercase().orEmpty()
+        return when {
+            msg.contains("inappropriate content") ||
+                msg.contains("content_filter") ||
+                msg.contains("data_inspection_failed") ||
+                msg.contains("content management policy") ||
+                msg.contains("safety") ||
+                msg.contains("审核") ||
+                msg.contains("敏感") ->
+                context.getString(R.string.translate_failure_reason_filtered)
+            msg.contains("429") ||
+                msg.contains("rate limit") ||
+                msg.contains("too many requests") ||
+                msg.contains("quota") ||
+                msg.contains("限流") ||
+                msg.contains("配额") ->
+                context.getString(R.string.translate_failure_reason_rate_limit)
+            msg.contains("timeout") ||
+                msg.contains("timed out") ||
+                msg.contains("超时") ->
+                context.getString(R.string.translate_failure_reason_timeout)
+            else ->
+                context.getString(R.string.translate_failure_reason_api_error)
+        }
+    }
+
+    /** 构造「部分气泡失败」的完成提示文案。 */
+    fun formatPartialFailureNotice(context: Context, failedCount: Int, sampleError: String?): String =
+        context.getString(
+            R.string.translate_partial_failed,
+            failedCount,
+            summarizeFailureReason(context, sampleError),
+        )
+
+    /** 构造降级/熔断状态栏提示文案（仅增量与整章批量使用）。 */
+    fun formatDegradeToSinglePageNotice(context: Context?, pageCount: Int, sampleError: String?): String {
+        val ctx = context ?: appContext
+        return if (ctx != null) {
+            ctx.getString(R.string.translate_degrade_to_single_page, pageCount, summarizeFailureReason(ctx, sampleError))
+        } else {
+            "多页合并(${pageCount}页)失败，已拆分为单页重试"
+        }
+    }
+
+    fun formatDegradeToPerBubbleNotice(context: Context?, displayPage: Int, sampleError: String?): String {
+        val ctx = context ?: appContext
+        return if (ctx != null) {
+            ctx.getString(R.string.translate_degrade_to_per_bubble, displayPage, summarizeFailureReason(ctx, sampleError))
+        } else {
+            "P$displayPage 请求受限，已拆分为逐气泡重试"
+        }
+    }
+
+    fun formatCircuitBreakerNotice(context: Context?, sampleError: String?): String {
+        val ctx = context ?: appContext
+        return if (ctx != null) {
+            ctx.getString(R.string.translate_circuit_breaker_tripped, summarizeFailureReason(ctx, sampleError))
+        } else {
+            "连续多次请求失败/超时，已中断重试"
+        }
+    }
+
+    /** 跨页合并请求的单页输入与单页产出（供增量与整章批量复用）。 */
+    data class PageBubbleInput(
+        val pageIndex: Int,
+        val bubbles: List<BubbleRegion>,
+    )
+
+    data class PageBatchOutcome(
+        val pageIndex: Int,
+        val translated: List<TranslatedBubble>,
+        val partialFailure: PartialFailureInfo? = null,
+        val error: Throwable? = null,
+    )
+
     /**
-     * 翻译全部气泡。自动判断使用 AI 批量翻译还是机器逐个翻译。
+     * 翻译全部气泡。按 [requestMode] 与引擎能力 [TranslationTextAPI.supportsNumberedBatch] 决定走批量或逐气泡。
+     * 前台手动/自动/截屏严格按所选模式执行，不做隐式拆批降级；[MangaPageRequestMode.PER_BUBBLE] 下每完成 1 个气泡即回调 [onPartialBubbles] 实时渲染。
      */
     suspend fun translateBubbles(
         translator: TranslationTextAPI,
@@ -80,12 +162,22 @@ object TranslateUtils {
         onPhase: (String) -> Unit = {},
         onPartialBubbles: (List<TranslatedBubble>) -> Unit = {},
         /** 用户停止翻译的检测回调：返回 true 时立即解除等待并中止翻译（修复网络 API cancel 后回调永不触发导致卡死） */
-        isCancelled: (() -> Boolean)? = null
+        isCancelled: (() -> Boolean)? = null,
+        /** 部分气泡单条失败/被接口拦截时的回调（整批全失败仍直接抛异常）。 */
+        onPartialFailure: (PartialFailureInfo) -> Unit = {},
+        /** 单页请求方式（默认从 prefs 读取）。 */
+        requestMode: MangaPageRequestMode = MangaRequestPolicy.pageRequestMode(prefs),
+        /** 可选熔断器（仅增量与整章批量降级路径传入）。 */
+        circuitBreaker: TranslationCircuitBreaker? = null,
     ): List<TranslatedBubble> {
         val local = translator.isLocalHeavyEngine()
         val lease = if (local) LocalTranslationCoordinator.acquire(isCancelled) else null
         try {
-            LogCollector.d(TAG, "translateBubbles: ${bubbles.size} bubbles, translator=${translator.javaClass.simpleName}")
+            LogCollector.d(
+                TAG,
+                "translateBubbles: ${bubbles.size} bubbles, translator=${translator.effectiveEngineName}, " +
+                    "mode=$requestMode, numberedBatch=${translator.supportsNumberedBatch}"
+            )
 
             // 准备气泡数据：清理文本，过滤空的，分离「不需要翻译」的气泡（纯符号 / 纯数字页码）
             val preparedBubbles = mutableListOf<Pair<BubbleRegion, String>>()
@@ -124,17 +216,85 @@ object TranslateUtils {
             }
             if (preparedBubbles.isEmpty()) return passthroughBubbles
 
-            // AI 翻译（OpenAI 兼容 / 本地 Hy-MT2）用批量请求，其余机器翻译用逐个请求
-            // Hy-MT2 走批量：输入 [N] 编号，模型按官方默认模板只输出译文并保持 [N] 编号，管线按编号解析
-            val isAI = translator is OpenAITranslation
-                    || translator.javaClass.simpleName.contains("Custom")
-                    || translator is LlamaCppTranslation
+            // 禁止裸写 `is OpenAITranslation` / `is LlamaCppTranslation`：必须读取接口能力属性，
+            // 避免被 ChineseConversionTranslation 等包装器遮蔽而退化成逐气泡单发请求。
+            val useBatch = requestMode != MangaPageRequestMode.PER_BUBBLE &&
+                translator.supportsNumberedBatch &&
+                (preparedBubbles.size > 1 || translator.prefersSingleBatchStreaming)
 
-            val translatedResults = if (isAI && (preparedBubbles.size > 1 || translator is LlamaCppTranslation)) {
-                // Hy-MT2 即使只有 1 个气泡也走批量编号+流式路径：统一享受「30s 无输出卡死检测」，避免 sequential 的 30s 总时限误杀
-                translateBubblesBatch(translator, preparedBubbles, sourceLang, targetLang, prefs, contextHistory, forceContext, onPhase, onPartialBubbles, isCancelled)
+            val translatedResults = if (useBatch) {
+                if (requestMode == MangaPageRequestMode.SPLIT_TWO &&
+                    !translator.prefersSingleBatchStreaming &&
+                    preparedBubbles.size >= 2
+                ) {
+                    // 未走 OCR 分批管线（如 MLKit 或 <=6 气泡）时的分两次请求：前半页翻完即回调渲染，再翻后半页
+                    val mid = (preparedBubbles.size + 1) / 2
+                    val firstHalf = preparedBubbles.subList(0, mid)
+                    val secondHalf = preparedBubbles.subList(mid, preparedBubbles.size)
+                    val splitContext = LinkedList<Pair<String, String>>(synchronized(contextHistory) { contextHistory.toList() })
+                    val firstResults = translateBubblesBatch(
+                        translator = translator,
+                        bubbles = firstHalf,
+                        sourceLang = sourceLang,
+                        targetLang = targetLang,
+                        prefs = prefs,
+                        contextHistory = splitContext,
+                        forceContext = forceContext,
+                        onPhase = onPhase,
+                        onPartialBubbles = { partial ->
+                            if (partial.isNotEmpty()) onPartialBubbles(passthroughBubbles + partial)
+                        },
+                        isCancelled = isCancelled,
+                    )
+                    if (firstResults.isNotEmpty()) {
+                        onPartialBubbles(passthroughBubbles + firstResults)
+                    }
+                    if (isCancelled?.invoke() == true) throw TranslationCancelledException()
+                    val secondResults = translateBubblesBatch(
+                        translator = translator,
+                        bubbles = secondHalf,
+                        sourceLang = sourceLang,
+                        targetLang = targetLang,
+                        prefs = prefs,
+                        contextHistory = splitContext,
+                        forceContext = true,
+                        onPhase = onPhase,
+                        onPartialBubbles = { partial ->
+                            if (partial.isNotEmpty()) onPartialBubbles(passthroughBubbles + firstResults + partial)
+                        },
+                        isCancelled = isCancelled,
+                    )
+                    firstResults + secondResults
+                } else {
+                    // 本地流式引擎（Hy-MT2）即使只有 1 个气泡也走批量+流式路径，享受 30s 无输出卡死看门狗
+                    translateBubblesBatch(
+                        translator = translator,
+                        bubbles = preparedBubbles,
+                        sourceLang = sourceLang,
+                        targetLang = targetLang,
+                        prefs = prefs,
+                        contextHistory = contextHistory,
+                        forceContext = forceContext,
+                        onPhase = onPhase,
+                        onPartialBubbles = { partial ->
+                            if (partial.isNotEmpty()) onPartialBubbles(passthroughBubbles + partial)
+                        },
+                        isCancelled = isCancelled,
+                    )
+                }
             } else {
-                translateBubblesSequential(translator, preparedBubbles, sourceLang, targetLang, isCancelled)
+                translateBubblesSequential(
+                    translator = translator,
+                    bubbles = preparedBubbles,
+                    sourceLang = sourceLang,
+                    targetLang = targetLang,
+                    isCancelled = isCancelled,
+                    onPartialBubbles = { partial ->
+                        if (partial.isNotEmpty()) onPartialBubbles(passthroughBubbles + partial)
+                    },
+                    onPartialFailure = onPartialFailure,
+                    circuitBreaker = circuitBreaker,
+                )
             }
 
             // 译文后处理：只做**点串归一化**（`.\n.\n.` → `...`，硬保证；顺序路径的译文没走
@@ -172,7 +332,8 @@ object TranslateUtils {
         forceContext: Boolean = false,
         onPhase: (String) -> Unit = {},
         onPartialBubbles: (List<TranslatedBubble>) -> Unit = {},
-        isCancelled: (() -> Boolean)? = null
+        isCancelled: (() -> Boolean)? = null,
+        allowAmbiguousAutoRetry: Boolean = true,
     ): List<TranslatedBubble> = withContext(Dispatchers.IO) {
         if (isCancelled?.invoke() == true) throw TranslationCancelledException()
         LogCollector.d(TAG, "translateBubblesBatch: ${bubbles.size} bubbles, forceContext=$forceContext")
@@ -233,6 +394,9 @@ object TranslateUtils {
         // 按编号解析结果（支持 JSON 格式和编号格式）
         val result = resultText.trim()
         if (!result.startsWith("{") && hasAmbiguousNumbering(result, bubbles.size)) {
+            if (!allowAmbiguousAutoRetry) {
+                throw IllegalStateException("Ambiguous numbering in batch response (expected ${bubbles.size})")
+            }
             // 重复编号可能是一个区域的段落列表，不能靠取前 N 段猜位置。
             // 逐区域重试沿用原翻译器/提示词，单区域响应整体归回该区域；不递归重试单区域。
             LogCollector.w(TAG, "Batch numbering is ambiguous: regions=${bubbles.size}; retrying each region separately")
@@ -240,7 +404,9 @@ object TranslateUtils {
             for (bubble in bubbles) {
                 recovered += translateBubblesBatch(
                     translator, listOf(bubble), sourceLang, targetLang, prefs, contextHistory,
-                    forceContext, onPhase, { partial -> onPartialBubbles(recovered.toList() + partial) }, isCancelled)
+                    forceContext, onPhase, { partial -> onPartialBubbles(recovered.toList() + partial) }, isCancelled,
+                    allowAmbiguousAutoRetry = false,
+                )
                 onPartialBubbles(recovered.toList())
             }
             return@withContext recovered
@@ -291,10 +457,11 @@ object TranslateUtils {
         }
     }
 
-    // ========== 机器逐个翻译 ==========
+    // ========== 逐气泡请求（机器翻译 / 一气泡一次请求模式 / 单页审核拦截降级） ==========
 
     /**
-     * 机器翻译：逐个气泡请求
+     * 逐气泡独立请求：每完成 1 个气泡立即通过 [onPartialBubbles] 推送实时渲染快照；
+     * 仅整批全失败时抛异常，部分失败保留成功气泡并回调 [onPartialFailure]。
      */
     private suspend fun translateBubblesSequential(
         translator: TranslationTextAPI,
@@ -302,26 +469,375 @@ object TranslateUtils {
         sourceLang: String,
         targetLang: String,
         isCancelled: (() -> Boolean)?,
+        onPartialBubbles: (List<TranslatedBubble>) -> Unit = {},
+        onPartialFailure: (PartialFailureInfo) -> Unit = {},
+        circuitBreaker: TranslationCircuitBreaker? = null,
     ): List<TranslatedBubble> = coroutineScope {
-        suspend fun one(item: Pair<BubbleRegion, String>): Pair<TranslatedBubble?, String?> {
-            val (bubble, text) = item
-            val response = TranslationAwaiter.await(translator, text, sourceLang, targetLang,
-                isCancelled = isCancelled, timeoutMs = 30_000L)
-            when (response) {
-                is TranslationResult.Success -> return TranslatedBubble(
-                    bubble.rect, text, response.translatedText, Color.TRANSPARENT, bubble.fontSize,
-                    bubble.direction, bubble.angle, bubble.centerX, bubble.centerY,
-                    originalGeometry = bubble.originalGeometry, balloonRect = bubble.balloonRect) to null
-                is TranslationResult.Error -> return null to response.error.message
+        val completed = arrayOfNulls<TranslatedBubble>(bubbles.size)
+        val emitLock = Any()
+        var lastEmitNs = 0L
+        var emittedCount = 0
+
+        fun emitBubble(index: Int, item: TranslatedBubble) {
+            // 快照与回调在同一局部锁内串行执行，避免并发单气泡回调乱序把「3 条」覆写成「1 条」导致画面回退闪烁
+            synchronized(emitLock) {
+                completed[index] = item
+                val ready = completed.filterNotNull()
+                val now = System.nanoTime()
+                val isFirst = emittedCount == 0
+                val isFinal = ready.size == bubbles.size
+                if (isFirst || isFinal || (ready.size > emittedCount && now - lastEmitNs >= 120_000_000L)) {
+                    emittedCount = ready.size
+                    lastEmitNs = now
+                    if (isCancelled?.invoke() != true) {
+                        onPartialBubbles(ready)
+                    }
+                }
             }
         }
-        // NLLB is a local model too; launching one request per bubble concurrently defeats cancellation.
-        val all = if (translator.isLocalHeavyEngine()) bubbles.map { one(it) }
-            else bubbles.map { async(Dispatchers.IO) { one(it) } }.awaitAll()
+
+        fun cleanSingleBubbleReply(raw: String): String {
+            val trimmed = raw.trim()
+            if (!translator.supportsNumberedBatch) return trimmed
+            return trimmed.replaceFirst(Regex("""^\[1]\s*"""), "").trim()
+        }
+
+        suspend fun one(index: Int, item: Pair<BubbleRegion, String>): Pair<TranslatedBubble?, String?> {
+            if (isCancelled?.invoke() == true) throw TranslationCancelledException()
+            if (circuitBreaker?.isTripped == true) {
+                return null to "circuit breaker tripped"
+            }
+            val (bubble, text) = item
+            val response = TranslationAwaiter.await(
+                translator, text, sourceLang, targetLang,
+                isCancelled = isCancelled, timeoutMs = 30_000L
+            )
+            return when (response) {
+                is TranslationResult.Success -> {
+                    circuitBreaker?.recordSuccess()
+                    val tb = TranslatedBubble(
+                        bubble.rect, text, cleanSingleBubbleReply(response.translatedText),
+                        Color.TRANSPARENT, bubble.fontSize,
+                        bubble.direction, bubble.angle, bubble.centerX, bubble.centerY,
+                        originalGeometry = bubble.originalGeometry, balloonRect = bubble.balloonRect
+                    )
+                    emitBubble(index, tb)
+                    tb to null
+                }
+                is TranslationResult.Error -> {
+                    circuitBreaker?.recordFailure(response.error)
+                    null to response.error.message
+                }
+            }
+        }
+
+        // NLLB/本地引擎必须串行；有熔断器降级时也按批内受控顺序/小并发避免瞬间发出 30 个雪崩请求
+        val sequential = translator.isLocalHeavyEngine() || circuitBreaker != null
+        val all = if (sequential) {
+            bubbles.mapIndexed { idx, item ->
+                if (circuitBreaker?.isTripped == true) null to "circuit breaker tripped"
+                else one(idx, item)
+            }
+        } else {
+            bubbles.mapIndexed { idx, item -> async(Dispatchers.IO) { one(idx, item) } }.awaitAll()
+        }
         val translated = all.mapNotNull { it.first }
-        if (translated.isEmpty() && bubbles.isNotEmpty())
-            throw IllegalStateException("All bubbles failed to translate: ${all.mapNotNull { it.second }.distinct().joinToString("; ")}")
+        val errors = all.mapNotNull { it.second }
+        if (translated.isEmpty() && bubbles.isNotEmpty()) {
+            circuitBreaker?.checkOrThrow()
+            throw IllegalStateException("All bubbles failed to translate: ${errors.distinct().joinToString("; ")}")
+        }
+        if (errors.isNotEmpty()) {
+            LogCollector.w(
+                TAG,
+                "translateBubblesSequential: ${errors.size}/${bubbles.size} 个气泡翻译失败，已跳过；示例原因=${errors.first()}"
+            )
+            onPartialFailure(PartialFailureInfo(errors.size, errors.firstOrNull()))
+        }
         translated
+    }
+
+    // ========== 多页合并翻译（仅增量翻译 & 整章翻译使用：含拆批降级与连续失败熔断） ==========
+
+    /**
+     * 将多页漫画气泡打包合并成尽量少的 AI `[1]..[N]` 编号请求：
+     * - 仅对 [TranslationTextAPI.supportsMultiPageBatch] 为 true 的云端 AI 引擎合并多页；
+     * - 合并请求受安全软上限（[MangaRequestPolicy.MAX_MULTI_PAGE_BUBBLES] / [MangaRequestPolicy.MAX_MULTI_PAGE_CHARS]）保护，按页边界切分；
+     * - 任意非致命报错先拆为单页各试 1 次；单页遇内容审核拦截（400）或编号错位再拆为逐气泡各试 1 次；
+     * - 连续多次失败/超时或致命错误（401/402/403）立刻触发 [circuitBreaker] 熔断中止，绝不反复重试；
+     * - 每次降级与熔断均写日志并通过 [onDegradeNotice] 回调状态栏提示。
+     */
+    suspend fun translateMultiPageBatch(
+        translator: TranslationTextAPI,
+        pages: List<PageBubbleInput>,
+        sourceLang: String,
+        targetLang: String,
+        prefs: CustomPreference,
+        contextHistory: LinkedList<Pair<String, String>> = LinkedList(),
+        forceContext: Boolean = false,
+        isCancelled: (() -> Boolean)? = null,
+        circuitBreaker: TranslationCircuitBreaker = TranslationCircuitBreaker(),
+        onDegradeNotice: (String) -> Unit = {},
+    ): List<PageBatchOutcome> {
+        if (pages.isEmpty()) return emptyList()
+        val local = translator.isLocalHeavyEngine()
+        val lease = if (local) LocalTranslationCoordinator.acquire(isCancelled) else null
+        try {
+            data class PreparedPageData(
+                val pageIndex: Int,
+                val passthrough: List<TranslatedBubble>,
+                val prepared: List<Pair<BubbleRegion, String>>,
+                val totalChars: Int,
+            )
+
+            val preparedPages = pages.map { page ->
+                val passthrough = mutableListOf<TranslatedBubble>()
+                val prepared = mutableListOf<Pair<BubbleRegion, String>>()
+                var chars = 0
+                for (bubble in page.bubbles) {
+                    val cleaned = bubble.texts.map { cleanOcrText(it) }.filter { it.isNotBlank() }
+                    if (cleaned.isEmpty()) continue
+                    val combined = cleaned.joinToString("")
+                    if (isSymbolOnlyText(combined) || isNumericOnlyText(combined)) {
+                        passthrough += TranslatedBubble(
+                            rect = bubble.rect,
+                            originalText = combined,
+                            translatedText = combined,
+                            backgroundColor = Color.TRANSPARENT,
+                            fontSize = bubble.fontSize,
+                            direction = bubble.direction,
+                            angle = bubble.angle,
+                            centerX = bubble.centerX,
+                            centerY = bubble.centerY,
+                            originalGeometry = bubble.originalGeometry,
+                            balloonRect = bubble.balloonRect,
+                        )
+                    } else {
+                        prepared += bubble to combined
+                        chars += combined.length
+                    }
+                }
+                PreparedPageData(page.pageIndex, passthrough, prepared, chars)
+            }
+
+            fun finalizeBubbles(passthrough: List<TranslatedBubble>, translated: List<TranslatedBubble>): List<TranslatedBubble> =
+                (passthrough + translated).map { bubble ->
+                    val normalized = TranslationTextRules.normalizeEllipsis(bubble.translatedText)
+                    val out = normalized.ifBlank { bubble.originalText }
+                    if (out == bubble.translatedText) bubble else bubble.copy(translatedText = out)
+                }
+
+            val outcomesByPage = LinkedHashMap<Int, PageBatchOutcome>(pages.size)
+            val needApiPages = mutableListOf<PreparedPageData>()
+            for (p in preparedPages) {
+                if (p.prepared.isEmpty()) {
+                    outcomesByPage[p.pageIndex] = PageBatchOutcome(p.pageIndex, p.passthrough)
+                } else {
+                    needApiPages += p
+                }
+            }
+            if (needApiPages.isEmpty()) {
+                return pages.map { outcomesByPage[it.pageIndex] ?: PageBatchOutcome(it.pageIndex, emptyList()) }
+            }
+
+            // 按页边界切分满足单次安全软上限的合批 chunk
+            val chunks = mutableListOf<List<PreparedPageData>>()
+            if (!translator.supportsMultiPageBatch) {
+                needApiPages.forEach { chunks += listOf(it) }
+            } else {
+                var cur = mutableListOf<PreparedPageData>()
+                var curBubbles = 0
+                var curChars = 0
+                for (p in needApiPages) {
+                    val wouldOverflow = cur.isNotEmpty() && (
+                        curBubbles + p.prepared.size > MangaRequestPolicy.MAX_MULTI_PAGE_BUBBLES ||
+                            curChars + p.totalChars > MangaRequestPolicy.MAX_MULTI_PAGE_CHARS
+                        )
+                    if (wouldOverflow) {
+                        chunks += cur
+                        cur = mutableListOf()
+                        curBubbles = 0
+                        curChars = 0
+                    }
+                    cur += p
+                    curBubbles += p.prepared.size
+                    curChars += p.totalChars
+                }
+                if (cur.isNotEmpty()) chunks += cur
+            }
+
+            var breakerNoticeSent = false
+            fun notifyBreakerOnce(sampleError: String?) {
+                if (!breakerNoticeSent) {
+                    breakerNoticeSent = true
+                    val msg = formatCircuitBreakerNotice(appContext, sampleError)
+                    LogCollector.e(TAG, "熔断中断：$msg（sample=$sampleError）")
+                    onDegradeNotice(msg)
+                }
+            }
+
+            suspend fun runSinglePageWithFallback(p: PreparedPageData): PageBatchOutcome {
+                if (isCancelled?.invoke() == true) throw TranslationCancelledException()
+                if (circuitBreaker.isTripped) {
+                    val err = runCatching { circuitBreaker.checkOrThrow() }.exceptionOrNull()
+                        ?: IllegalStateException("Circuit breaker tripped")
+                    return PageBatchOutcome(p.pageIndex, emptyList(), error = err)
+                }
+                if (!translator.supportsNumberedBatch || (p.prepared.size == 1 && !translator.prefersSingleBatchStreaming)) {
+                    var partialInfo: PartialFailureInfo? = null
+                    return try {
+                        val res = translateBubblesSequential(
+                            translator = translator,
+                            bubbles = p.prepared,
+                            sourceLang = sourceLang,
+                            targetLang = targetLang,
+                            isCancelled = isCancelled,
+                            onPartialFailure = { partialInfo = it },
+                            circuitBreaker = circuitBreaker,
+                        )
+                        PageBatchOutcome(p.pageIndex, finalizeBubbles(p.passthrough, res), partialFailure = partialInfo)
+                    } catch (e: TranslationCancelledException) {
+                        throw e
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (circuitBreaker.isTripped) notifyBreakerOnce(e.message)
+                        PageBatchOutcome(p.pageIndex, emptyList(), error = e)
+                    }
+                }
+                return try {
+                    val res = translateBubblesBatch(
+                        translator = translator,
+                        bubbles = p.prepared,
+                        sourceLang = sourceLang,
+                        targetLang = targetLang,
+                        prefs = prefs,
+                        contextHistory = contextHistory,
+                        forceContext = forceContext,
+                        isCancelled = isCancelled,
+                        allowAmbiguousAutoRetry = false,
+                    )
+                    circuitBreaker.recordSuccess()
+                    PageBatchOutcome(p.pageIndex, finalizeBubbles(p.passthrough, res))
+                } catch (e: TranslationCancelledException) {
+                    throw e
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    val kind = circuitBreaker.recordFailure(e)
+                    if (circuitBreaker.isTripped) {
+                        notifyBreakerOnce(e.message)
+                        return PageBatchOutcome(p.pageIndex, emptyList(), error = e)
+                    }
+                    // 仅内容审核拦截 / 编号错位在单页级拆为逐气泡各试 1 次；超时/5xx 不拆气泡防雪崩
+                    if ((kind == TranslationCircuitBreaker.ErrorKind.CONTENT_FILTER ||
+                            kind == TranslationCircuitBreaker.ErrorKind.FORMAT_OR_NUMBERING) &&
+                        p.prepared.size > 1
+                    ) {
+                        val notice = formatDegradeToPerBubbleNotice(appContext, p.pageIndex + 1, e.message)
+                        LogCollector.w(TAG, "单页降级拆气泡：page=${p.pageIndex + 1}, kind=$kind, reason=${e.message}")
+                        onDegradeNotice(notice)
+                        var partialInfo: PartialFailureInfo? = null
+                        try {
+                            val seq = translateBubblesSequential(
+                                translator = translator,
+                                bubbles = p.prepared,
+                                sourceLang = sourceLang,
+                                targetLang = targetLang,
+                                isCancelled = isCancelled,
+                                onPartialFailure = { partialInfo = it },
+                                circuitBreaker = circuitBreaker,
+                            )
+                            if (circuitBreaker.isTripped) notifyBreakerOnce(partialInfo?.sampleError ?: e.message)
+                            PageBatchOutcome(p.pageIndex, finalizeBubbles(p.passthrough, seq), partialFailure = partialInfo)
+                        } catch (seqErr: TranslationCancelledException) {
+                            throw seqErr
+                        } catch (seqErr: kotlinx.coroutines.CancellationException) {
+                            throw seqErr
+                        } catch (seqErr: Exception) {
+                            if (circuitBreaker.isTripped) notifyBreakerOnce(seqErr.message)
+                            PageBatchOutcome(p.pageIndex, emptyList(), error = seqErr)
+                        }
+                    } else {
+                        LogCollector.w(TAG, "单页翻译失败(不拆气泡)：page=${p.pageIndex + 1}, kind=$kind, reason=${e.message}")
+                        PageBatchOutcome(p.pageIndex, emptyList(), error = e)
+                    }
+                }
+            }
+
+            for (chunk in chunks) {
+                if (isCancelled?.invoke() == true) throw TranslationCancelledException()
+                if (circuitBreaker.isTripped) {
+                    val err = runCatching { circuitBreaker.checkOrThrow() }.exceptionOrNull()
+                        ?: IllegalStateException("Circuit breaker tripped")
+                    for (p in chunk) outcomesByPage[p.pageIndex] = PageBatchOutcome(p.pageIndex, emptyList(), error = err)
+                    continue
+                }
+                if (chunk.size >= 2 && translator.supportsMultiPageBatch) {
+                    val flat = ArrayList<Pair<BubbleRegion, String>>()
+                    val ranges = ArrayList<Pair<PreparedPageData, IntRange>>(chunk.size)
+                    for (p in chunk) {
+                        val start = flat.size
+                        flat.addAll(p.prepared)
+                        ranges += p to (start until flat.size)
+                    }
+                    LogCollector.d(
+                        TAG,
+                        "translateMultiPageBatch: 合并 ${chunk.size} 页 [${chunk.joinToString(",") { "P${it.pageIndex + 1}" }}] " +
+                            "共 ${flat.size} 气泡为 1 次 AI 请求 (engine=${translator.effectiveEngineName})"
+                    )
+                    val mergedResult = try {
+                        val res = translateBubblesBatch(
+                            translator = translator,
+                            bubbles = flat,
+                            sourceLang = sourceLang,
+                            targetLang = targetLang,
+                            prefs = prefs,
+                            contextHistory = contextHistory,
+                            forceContext = forceContext,
+                            isCancelled = isCancelled,
+                            allowAmbiguousAutoRetry = false,
+                        )
+                        circuitBreaker.recordSuccess()
+                        res
+                    } catch (e: TranslationCancelledException) {
+                        throw e
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        val kind = circuitBreaker.recordFailure(e)
+                        if (kind == TranslationCircuitBreaker.ErrorKind.FATAL || circuitBreaker.isTripped) {
+                            notifyBreakerOnce(e.message)
+                            for (p in chunk) outcomesByPage[p.pageIndex] = PageBatchOutcome(p.pageIndex, emptyList(), error = e)
+                            continue
+                        }
+                        // 多页合批遇任何非致命返回报错：先拆成单页各尝试 1 次，并写日志 + 状态栏提示
+                        val notice = formatDegradeToSinglePageNotice(appContext, chunk.size, e.message)
+                        LogCollector.w(
+                            TAG,
+                            "多页合并(${chunk.size}页)请求失败(kind=$kind, reason=${e.message}) → 拆分为单页各重试 1 次"
+                        )
+                        onDegradeNotice(notice)
+                        for (p in chunk) {
+                            outcomesByPage[p.pageIndex] = runSinglePageWithFallback(p)
+                        }
+                        continue
+                    }
+                    for ((p, range) in ranges) {
+                        val pageTranslated = mergedResult.subList(range.first, range.last + 1)
+                        outcomesByPage[p.pageIndex] = PageBatchOutcome(p.pageIndex, finalizeBubbles(p.passthrough, pageTranslated))
+                    }
+                } else {
+                    for (p in chunk) {
+                        outcomesByPage[p.pageIndex] = runSinglePageWithFallback(p)
+                    }
+                }
+            }
+
+            return pages.map { outcomesByPage[it.pageIndex] ?: PageBatchOutcome(it.pageIndex, emptyList()) }
+        } finally {
+            lease?.close()
+        }
     }
 
     // ========== 结果解析 ==========
@@ -565,7 +1081,7 @@ object TranslateUtils {
         ocrEngine: OcrEngine,
         prefs: android.content.SharedPreferences
     ): String {
-        val apiName = translator?.javaClass?.simpleName ?: "Unknown"
+        val apiName = translator?.effectiveEngineName ?: "Unknown"
         val model = translator?.modelName ?: ""
         val apiStr = if (model.isNotEmpty()) "$apiName($model)" else apiName
 

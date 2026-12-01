@@ -925,7 +925,7 @@
     <string name="pixel_check_interval_title">Check Interval</string>
     <string name="pixel_check_interval_summary">Current: %s. Pixel check interval</string>
     <string name="game_context_title">AI Context</string>
-    <string name="game_context_summary">Carry translation history as context for better coherence (Game mode; OpenAI-compatible APIs and local LlamaCpp models)</string>
+    <string name="game_context_summary">Carries history for coherent names and tone, but increases input tokens, adds latency, and may carry content-filter risk; does not reduce API requests (Game &amp; Manga batch modes).</string>
     <string name="game_context_budget_title">Context Length</string>
     <string name="game_context_budget_summary">Keep the most recent %s of history as context. Larger = slower and more expensive (token usage); local LlamaCpp models always use the model\'s own context size instead.</string>
 
@@ -1431,6 +1431,30 @@
          全部命中时不说 API 数（0 条），partial 时同时给出两个口径的分母。 -->
     <string name="reader_translate_all_cached">Translated (%1$d, all from cache)</string>
     <string name="reader_translate_partial_cached">Translated (%1$d/%2$d cached, %3$d via API)</string>
+    <string name="translate_partial_failed">Translated (%1$d bubbles failed: %2$s)</string>
+    <string name="translate_degrade_to_single_page">Multi-page batch (%1$d pages) failed (%2$s); retrying per page</string>
+    <string name="translate_degrade_to_per_bubble">P%1$d hit %2$s; retrying per bubble</string>
+    <string name="translate_circuit_breaker_tripped">Repeated request failures/timeouts (%1$s); aborted remaining retries</string>
+    <string name="translate_failure_reason_filtered">blocked by content filter</string>
+    <string name="translate_failure_reason_rate_limit">rate limited</string>
+    <string name="translate_failure_reason_timeout">request timed out</string>
+    <string name="translate_failure_reason_api_error">API error</string>
+    <string name="manga_page_request_mode_title">Page request mode (Manual / Auto)</string>
+    <string name="manga_page_request_mode_split_2">Split page into 2 requests</string>
+    <string name="manga_page_request_mode_whole_page">Whole page in 1 request</string>
+    <string name="manga_page_request_mode_per_bubble">1 request per bubble</string>
+    <string name="manga_page_request_mode_split_2_short">Split ×2</string>
+    <string name="manga_page_request_mode_whole_page_short">Whole page</string>
+    <string name="manga_page_request_mode_per_bubble_short">Per bubble</string>
+    <string name="manga_page_request_mode_summary_split_2">Fastest first display (first half appears early); costs ~1 extra system prompt; content filter affects only half a page.</string>
+    <string name="manga_page_request_mode_summary_whole_page">Saves the most calls and prompt tokens; waits for whole page; a content-filter hit affects the whole page.</string>
+    <string name="manga_page_request_mode_summary_per_bubble">Renders each bubble live as it arrives and isolates filter hits, but uses the most calls/tokens and may hit rate limits.</string>
+    <string name="manga_batch_pages_title">Multi-page batch size (Incremental / Chapter)</string>
+    <string name="manga_batch_pages_value">%1$d page(s)</string>
+    <string name="manga_batch_pages_summary">Combine %1$d page(s) per request to save calls &amp; prompt tokens (longer wait; auto-splits on error). 1–2 pages recommended for incremental mode (cloud AI only; local models stay at 1 page).</string>
+    <string name="manga_batch_pages_hint">Merge pages in incremental/chapter mode to save requests (longer wait; 1–2 recommended for incremental; cloud AI only, local models locked to 1).</string>
+    <string name="manga_batch_pages_locked_local">Local model active: locked to 1 page due to context limit (multi-page batch is cloud AI only).</string>
+    <string name="manga_batch_pages_locked_mt">Machine translation active: locked to 1 page (multi-page batch is cloud AI only).</string>
     <string name="reader_translate_force_stopped">Translation was force-stopped.</string>
     <string name="reader_translate_force_stopped_to_manual">Translation was force-stopped, switched to manual mode.</string>
     <string name="reader_ocr_force_stopped_to_manual">OCR was force-stopped, switched to manual mode.</string>

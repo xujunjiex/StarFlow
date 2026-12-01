@@ -139,4 +139,56 @@ class TranslateUtilsPassthroughTest {
         assertTrue(translator.received.isEmpty())
         assertEquals(listOf("330", "..."), out.map { it.translatedText })
     }
+
+    @Test
+    fun partialSequentialFailures_reportCountAndSummarizedReasonWithoutDroppingSuccesses() = runBlocking {
+        val failingTranslator = object : TranslationTextAPI {
+            override fun getTranslation(
+                text: String,
+                sourceLanguage: String,
+                targetLanguage: String,
+                callback: (TranslationResult) -> Unit,
+            ) {
+                if (text.contains("BLOCKED")) {
+                    callback(
+                        TranslationResult.Error(
+                            java.io.IOException("HTTP 400：Output data may contain inappropriate content.")
+                        )
+                    )
+                } else {
+                    callback(TranslationResult.Success("译:$text"))
+                }
+            }
+
+            override fun cancelTranslation() {}
+            override fun release() {}
+        }
+        val reported = mutableListOf<TranslateUtils.PartialFailureInfo>()
+        val out = TranslateUtils.translateBubbles(
+            translator = failingTranslator,
+            bubbles = listOf(
+                bubble("OK_1", top = 0),
+                bubble("BLOCKED_1", top = 60),
+                bubble("OK_2", top = 120),
+                bubble("BLOCKED_2", top = 180),
+            ),
+            sourceLang = "en",
+            targetLang = "zh",
+            prefs = CustomPreference.getInstance(RuntimeEnvironment.getApplication()),
+            onPartialFailure = { reported += it },
+        )
+
+        assertEquals(listOf("译:OK_1", "译:OK_2"), out.map { it.translatedText })
+        assertEquals(1, reported.size)
+        assertEquals(2, reported[0].failedCount)
+        assertTrue(reported[0].sampleError.orEmpty().contains("inappropriate content"))
+
+        val app = RuntimeEnvironment.getApplication()
+        val notice = TranslateUtils.formatPartialFailureNotice(app, reported[0].failedCount, reported[0].sampleError)
+        assertTrue("提示必须包含失败条数：$notice", notice.contains("2"))
+        assertTrue(
+            "提示必须点明审核拦截原因：$notice",
+            notice.contains(app.getString(com.moe.starflow.R.string.translate_failure_reason_filtered))
+        )
+    }
 }

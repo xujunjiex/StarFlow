@@ -120,6 +120,16 @@ class ChapterJobRunner<T>(
      * 就是一段可观的峰值内存）。宿主应当在这里 `recycle()` 自己那份资源。
      */
     private val discard: ((page: Int, product: T) -> Unit)? = null,
+    /**
+     * 跨页合并请求页数（默认 1 = 单页模式，兼容小说与旧调用方；漫画增量/整章可设为 1~5）。
+     * 仅在同时提供 [translateBatch] 时生效。
+     */
+    private val batchSize: () -> Int = { 1 },
+    /**
+     * 可选多页合批翻译回调：收到同章 1..K 页的 `(page, product)`，返回 `page -> 是否成功`。
+     * 为 null 时走单页 [translate]。
+     */
+    private val translateBatch: (suspend (items: List<Pair<Int, T>>) -> Map<Int, Boolean>)? = null,
 ) {
 
     private companion object {
@@ -241,7 +251,7 @@ class ChapterJobRunner<T>(
      * 「等待」页数看着对不上、暂停拦不住已预取的页（2026-09-28 复查发现）。
      * 重建通道**必须**调同一个工厂函数。
      */
-    private fun newPreparedChannel() = Channel<Prepared<T>>(capacity = 0)
+    private fun newPreparedChannel() = Channel<List<Prepared<T>>>(capacity = 0)
 
     /** OCR 待办通道（容量 1：泵一次只把下一页交给 OCR 工人）。 */
     private fun newOcrChannel() = Channel<Task>(capacity = 1)
@@ -401,8 +411,8 @@ class ChapterJobRunner<T>(
         // ⚠️ 通道关掉后，**还躺在里面**的已备好项不会再被任何工人取走 → 在这里把它们带的资源还回去
         // （漫画每项一张全尺寸页图；不还就是几张大图堆在 native 堆上等 GC）
         while (true) {
-            val item = preparedChannel.tryReceive().getOrNull() ?: break
-            discardProduct(item.task, item.product)
+            val batch = preparedChannel.tryReceive().getOrNull() ?: break
+            batch.forEach { item -> discardProduct(item.task, item.product) }
         }
         // 收尾事件放在最后发：宿主收到时通道/工人已经停干净，可以安全地清「翻译中」状态
         aborted.first.forEach { rt ->
@@ -545,58 +555,148 @@ class ChapterJobRunner<T>(
         }
     }
 
+    private suspend fun <R> runTasks(
+        tasks: List<Task>,
+        block: suspend () -> R,
+    ): TaskOutcome<R> {
+        if (tasks.all { it.cancelled }) return TaskOutcome.Aborted
+        val job = scope.async { block() }
+        synchronized(lock) {
+            if (tasks.all { it.cancelled }) {
+                job.cancel()
+            } else {
+                tasks.forEach { taskJobs[it.id] = job }
+            }
+        }
+        return try {
+            TaskOutcome.Done(job.await())
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            if (!currentCoroutineContext().isActive) throw e
+            TaskOutcome.Aborted
+        } catch (e: Exception) {
+            TaskOutcome.Failed(e)
+        } finally {
+            synchronized(lock) { tasks.forEach { taskJobs.remove(it.id) } }
+        }
+    }
+
+    private fun hasMorePendingForRuntime(rt: Runtime): Boolean = synchronized(lock) {
+        rt in runtimes &&
+            rt.state == ChapterJobState.RUNNING &&
+            (rt.queue.isNotEmpty() || inFlight.values.any { it.runtime === rt && it.stage == ChapterTaskStage.QUEUED })
+    }
+
     private suspend fun ocrLoop() {
-        for (task in ocrChannel) {
-            // 取消后再轮到它 → 直接结算，不做无用的识别（native 那一跑要好几秒）
-            if (task.cancelled) {
-                onPageSettled(task, ok = false)
-                continue
-            }
-            // ⚠️ **现在**才是「识别中」（用户口径：同一时刻只该有 1 个识别中）：
-            // 取到任务 ≠ 开始识别之外的任何阶段都算「等待」，见 [ChapterTaskStage.QUEUED]。
-            updateStage(task, ChapterTaskStage.OCR)
-            LogCollector.d(TAG, "第 ${task.chapterIndex} 章 page=${task.page} → 识别中")
-            val outcome = runTask(task, onAbort = { p -> p?.let { discardProduct(task, it) } }) {
-                ocr(task.page)
-            }
-            val product: T? = when (outcome) {
-                is TaskOutcome.Done -> outcome.value
-                TaskOutcome.Aborted -> {
-                    // 这一项被强制结束：结算掉，**工人继续**处理别的章
-                    LogCollector.d(TAG, "第 ${task.chapterIndex} 章 page=${task.page} 识别阶段被取消（结果丢弃）")
-                    onPageSettled(task, ok = false)
-                    continue
-                }
-                is TaskOutcome.Failed -> {
-                    LogCollector.e(TAG, "OCR 阶段异常 page=${task.page}", outcome.error)
-                    null
+        val pending = ArrayList<Prepared<T>>()
+
+        suspend fun flushPending() {
+            if (pending.isEmpty()) return
+            val batch = pending.toList()
+            pending.clear()
+            val alive = ArrayList<Prepared<T>>(batch.size)
+            for (item in batch) {
+                if (item.task.cancelled) {
+                    discardProduct(item.task, item.product)
+                    onPageSettled(item.task, ok = false)
+                } else {
+                    alive += item
                 }
             }
-            // 识别结束 → **立刻归翻译段**（用户口径：OCR 一结束就该显示「翻译中」）。
-            // product 为 null（识别失败/等锁超时）时不动阶段：这一项马上会按失败结算。
-            if (product != null) {
-                updateStage(task, ChapterTaskStage.TRANSLATE)
-                LogCollector.d(TAG, "第 ${task.chapterIndex} 章 page=${task.page} 识别完成 → 翻译中")
-            }
-            // 取消竞态：识别跑完的瞬间用户点了取消 → 产物不交出去（翻译阶段不会跑）
-            if (task.cancelled) {
-                discardProduct(task, product)
-                onPageSettled(task, ok = false)
-                continue
-            }
+            if (alive.isEmpty()) return
             try {
-                preparedChannel.send(Prepared(task, product))
+                preparedChannel.send(alive)
             } catch (e: kotlinx.coroutines.CancellationException) {
-                // 同上：交接过程中被取消也要结算，否则这一项就丢在表里了
-                discardProduct(task, product)
-                onPageSettled(task, ok = false)
+                alive.forEach { item ->
+                    discardProduct(item.task, item.product)
+                    onPageSettled(item.task, ok = false)
+                }
                 throw e
             } catch (e: Exception) {
-                // ⚠️ 通道已被 shutdown()/收尾关掉时 send 抛的是 IllegalStateException（不是取消）。
-                // 这里不接住的话，异常会从应用级 scope 的根协程逃出去（无异常处理器）= 崩进程。
-                LogCollector.w(TAG, "交接失败 page=${task.page}（通道已关？）→ 记为未成功", e)
-                discardProduct(task, product)
-                onPageSettled(task, ok = false)
+                LogCollector.w(TAG, "交接失败 pages=${alive.map { it.task.page }}（通道已关？）→ 记为未成功", e)
+                alive.forEach { item ->
+                    discardProduct(item.task, item.product)
+                    onPageSettled(item.task, ok = false)
+                }
+            }
+        }
+
+        try {
+            for (task in ocrChannel) {
+                // 换章前先把上一章已攒好的半批送出，不跨章混批
+                if (pending.isNotEmpty() && pending[0].task.runtime !== task.runtime) {
+                    flushPending()
+                }
+                // 取消后再轮到它 → 直接结算，不做无用的识别（native 那一跑要好几秒）
+                if (task.cancelled) {
+                    onPageSettled(task, ok = false)
+                    if (pending.isNotEmpty() && !hasMorePendingForRuntime(pending[0].task.runtime)) {
+                        flushPending()
+                    }
+                    continue
+                }
+                // ⚠️ **现在**才是「识别中」（用户口径：同一时刻只该有 1 个识别中）：
+                // 取到任务 ≠ 开始识别之外的任何阶段都算「等待」，见 [ChapterTaskStage.QUEUED]。
+                updateStage(task, ChapterTaskStage.OCR)
+                LogCollector.d(TAG, "第 ${task.chapterIndex} 章 page=${task.page} → 识别中")
+                val outcome = runTask(task, onAbort = { p -> p?.let { discardProduct(task, it) } }) {
+                    ocr(task.page)
+                }
+                val product: T? = when (outcome) {
+                    is TaskOutcome.Done -> outcome.value
+                    TaskOutcome.Aborted -> {
+                        // 这一项被强制结束：结算掉，**工人继续**处理别的章
+                        LogCollector.d(TAG, "第 ${task.chapterIndex} 章 page=${task.page} 识别阶段被取消（结果丢弃）")
+                        onPageSettled(task, ok = false)
+                        if (pending.isNotEmpty() && !hasMorePendingForRuntime(pending[0].task.runtime)) {
+                            flushPending()
+                        }
+                        continue
+                    }
+                    is TaskOutcome.Failed -> {
+                        LogCollector.e(TAG, "OCR 阶段异常 page=${task.page}", outcome.error)
+                        null
+                    }
+                }
+                // 取消竞态：识别跑完的瞬间用户点了取消 → 产物不交出去（翻译阶段不会跑）
+                if (task.cancelled) {
+                    discardProduct(task, product)
+                    onPageSettled(task, ok = false)
+                    if (pending.isNotEmpty() && !hasMorePendingForRuntime(pending[0].task.runtime)) {
+                        flushPending()
+                    }
+                    continue
+                }
+                if (product == null) {
+                    // OCR 没产出：立刻按单页失败结算，不阻塞正在攒批的其余页
+                    LogCollector.w(
+                        TAG,
+                        "第 ${task.chapterIndex} 章 page=${task.page} 未产出（OCR 阶段未完成/等锁超时）→ 记为未成功",
+                    )
+                    onPageSettled(task, ok = false)
+                    if (pending.isNotEmpty() && !hasMorePendingForRuntime(pending[0].task.runtime)) {
+                        flushPending()
+                    }
+                    continue
+                }
+                // 识别结束 → **立刻归翻译段**（用户口径：OCR 一结束就该显示「翻译中」）。
+                updateStage(task, ChapterTaskStage.TRANSLATE)
+                LogCollector.d(TAG, "第 ${task.chapterIndex} 章 page=${task.page} 识别完成 → 翻译中")
+
+                val targetBatch = if (translateBatch != null) batchSize().coerceAtLeast(1) else 1
+                pending += Prepared(task, product)
+                if (pending.size >= targetBatch || !hasMorePendingForRuntime(task.runtime)) {
+                    flushPending()
+                }
+            }
+            flushPending()
+        } finally {
+            if (pending.isNotEmpty()) {
+                val leftover = pending.toList()
+                pending.clear()
+                leftover.forEach { item ->
+                    discardProduct(item.task, item.product)
+                    onPageSettled(item.task, ok = false)
+                }
             }
         }
     }
@@ -622,62 +722,90 @@ class ChapterJobRunner<T>(
     }
 
     private suspend fun translateLoop() {
-        for (item in preparedChannel) {
-            // ⚠️ 取到之后**再确认一次这一章还要不要翻**：OCR 与发送请求之间用户完全可能点了暂停/取消，
-            // 而这一页是「预取」进来的（已不在队列里）。
-            // - 暂停 → **退回队列**（重新成为「等待」），不计 done、不丢失
-            // - 取消 → 直接丢（用户口径：取消就把还没开始翻的丢掉），不计 done
-            // 不这么做的话，这两页会照旧翻完 —— 用户看到的「暂停/取消没反应」正是这么来的。
-            val runnable = synchronized(lock) {
-                val rt = item.task.runtime
-                val registered = rt in runtimes
-                val shouldRun = registered && !item.task.cancelled && rt.state == ChapterJobState.RUNNING
-                if (shouldRun) {
-                    // 这一项归 **翻译中**（正常情况下 OCR 结束时已经标过，这里是兜底：
-                    // 万一通道实现变了导致阶段没来得及更新，至少工人接手时一定是对的）
-                    item.task.stage = ChapterTaskStage.TRANSLATE
-                    publish()
+        for (rawBatch in preparedChannel) {
+            val runnableItems = ArrayList<Prepared<T>>(rawBatch.size)
+            val discardedItems = ArrayList<Prepared<T>>()
+            val finishedChapters = LinkedHashSet<Int>()
+            synchronized(lock) {
+                // 倒序退回暂停章，确保重新入队时保持原页顺序
+                for (item in rawBatch) {
+                    val rt = item.task.runtime
+                    val registered = rt in runtimes
+                    val shouldRun = registered && !item.task.cancelled && rt.state == ChapterJobState.RUNNING
+                    if (shouldRun) {
+                        item.task.stage = ChapterTaskStage.TRANSLATE
+                        runnableItems += item
+                    } else {
+                        inFlight.remove(item.task.id)
+                        discardedItems += item
+                        finishedChapters += item.task.chapterIndex
+                    }
+                }
+                for (item in discardedItems.asReversed()) {
+                    val rt = item.task.runtime
+                    if (rt in runtimes && rt.state == ChapterJobState.PAUSED) {
+                        rt.queue.addFirst(item.task.page)
+                    }
+                }
+                publish()
+            }
+            for (item in discardedItems) {
+                discardProduct(item.task, item.product)
+            }
+            for (ch in finishedChapters) {
+                maybeFinish(ch)
+            }
+            if (runnableItems.isEmpty()) continue
+
+            // 剔除空产物 / 已取消项
+            val activeItems = ArrayList<Prepared<T>>(runnableItems.size)
+            for (item in runnableItems) {
+                if (item.task.cancelled) {
+                    discardProduct(item.task, item.product)
+                    onPageSettled(item.task, ok = false)
+                } else if (item.product == null) {
+                    LogCollector.w(TAG, "第 ${item.task.chapterIndex} 章 page=${item.task.page} 未产出 → 记为未成功")
+                    onPageSettled(item.task, ok = false)
                 } else {
-                    inFlight.remove(item.task.id)
-                    if (registered && rt.state == ChapterJobState.PAUSED) rt.queue.addFirst(item.task.page)
-                    publish()
+                    activeItems += item
                 }
-                shouldRun
             }
-            if (!runnable) {
-                // 这一项不会进翻译阶段 → 它带的资源（漫画是一张全尺寸页图）必须在这里还回去
-                discardProduct(item.task, item.product)
-                maybeFinish(item.task.chapterIndex)
-                continue
-            }
-            LogCollector.d(TAG, "第 ${item.task.chapterIndex} 章 page=${item.task.page} → 翻译中")
-            var ok = false
-            if (item.task.cancelled) {
-                // 已在交接前被取消：产物直接丢弃、**不进翻译阶段**（用户口径：不入库、不等待）
-                discardProduct(item.task, item.product)
-                onPageSettled(item.task, ok = false)
-                continue
-            }
-            if (item.product == null) {
-                // ⚠️ **绝不静默**：OCR 没产出（等锁超时/引擎未就绪）时以前什么都不记，
-                // 结果"进度在涨、什么都没翻、面板卡片消失、日志空白"（用户 2026-09-28 报的）。
-                LogCollector.w(
-                    TAG,
-                    "第 ${item.task.chapterIndex} 章 page=${item.task.page} 未产出（OCR 阶段未完成/等锁超时）→ 记为未成功",
-                )
-                onPageSettled(item.task, ok = false)
-                continue
-            }
-            when (val outcome = runTask(item.task) { translate(item.task.page, item.product) }) {
-                is TaskOutcome.Done -> ok = outcome.value
-                TaskOutcome.Aborted -> {
-                    // 这一项被强制结束（取消）：翻译阶段自己已经退回「未翻译」、**不写库**；
-                    // **工人继续**处理别的章（整条流水线的取消不在这里，见 [runTask]）
-                    LogCollector.d(TAG, "第 ${item.task.chapterIndex} 章 page=${item.task.page} 翻译阶段被取消（不入库）")
+            if (activeItems.isEmpty()) continue
+
+            val batchHandler = translateBatch
+            if (batchHandler != null && activeItems.size > 1) {
+                val pagesDesc = activeItems.joinToString(",") { it.task.page.toString() }
+                LogCollector.d(TAG, "第 ${activeItems[0].task.chapterIndex} 章 pages=[$pagesDesc] → 多页合并翻译中")
+                val tasks = activeItems.map { it.task }
+                val payload = activeItems.map { it.task.page to it.product!! }
+                val results: Map<Int, Boolean> = when (val outcome = runTasks(tasks) { batchHandler(payload) }) {
+                    is TaskOutcome.Done -> outcome.value
+                    TaskOutcome.Aborted -> {
+                        LogCollector.d(TAG, "第 ${activeItems[0].task.chapterIndex} 章 pages=[$pagesDesc] 翻译阶段被取消（不入库）")
+                        emptyMap()
+                    }
+                    is TaskOutcome.Failed -> {
+                        LogCollector.e(TAG, "多页翻译阶段异常 pages=[$pagesDesc]", outcome.error)
+                        emptyMap()
+                    }
                 }
-                is TaskOutcome.Failed -> LogCollector.e(TAG, "翻译阶段异常 page=${item.task.page}", outcome.error)
+                for (item in activeItems) {
+                    onPageSettled(item.task, ok = results[item.task.page] == true)
+                }
+            } else {
+                for (item in activeItems) {
+                    LogCollector.d(TAG, "第 ${item.task.chapterIndex} 章 page=${item.task.page} → 翻译中")
+                    var ok = false
+                    when (val outcome = runTask(item.task) { translate(item.task.page, item.product!!) }) {
+                        is TaskOutcome.Done -> ok = outcome.value
+                        TaskOutcome.Aborted -> {
+                            LogCollector.d(TAG, "第 ${item.task.chapterIndex} 章 page=${item.task.page} 翻译阶段被取消（不入库）")
+                        }
+                        is TaskOutcome.Failed -> LogCollector.e(TAG, "翻译阶段异常 page=${item.task.page}", outcome.error)
+                    }
+                    onPageSettled(item.task, ok = ok)
+                }
             }
-            onPageSettled(item.task, ok = ok)
         }
     }
 

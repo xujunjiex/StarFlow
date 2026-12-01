@@ -66,6 +66,8 @@ class OpenAITranslation(
 ) : TranslationTextAPI, ContextAwareTranslation {
 
     override val modelName: String get() = model
+    override val supportsNumberedBatch: Boolean get() = true
+    override val supportsMultiPageBatch: Boolean get() = true
 
     companion object {
         private const val TAG = "OpenAITranslation"
@@ -297,10 +299,14 @@ class OpenAITranslation(
             }
         }
 
+        val effectiveMaxTokens = maxOf(
+            maxTokens,
+            (com.moe.starflow.utils.TokenEstimator.estimate(userPrompt) * 2.2f).toInt().coerceIn(1000, 8192)
+        )
         return JSONObject().apply {
             put("model", model)
             put("messages", messages)
-            put("max_tokens", maxTokens)
+            put("max_tokens", effectiveMaxTokens)
             put("temperature", temperature)
             put("stream", false)
             // 思考模式三态：0=跟随模型默认（不发送参数，兼容不支持的模型如硅基流动 Hunyuan）；

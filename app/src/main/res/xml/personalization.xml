@@ -252,11 +252,22 @@
             android:summary="@string/manga_bg_color_summary"
             app:cpv_showAlphaSlider="true" />
 
-        <SwitchPreference
-            android:key="Incremental_Render"
-            android:title="@string/incremental_render_title"
-            android:summary="@string/incremental_render_summary"
-            android:defaultValue="true"
+        <ListPreference
+            android:key="Manga_Page_Request_Mode"
+            android:title="@string/manga_page_request_mode_title"
+            android:entries="@array/manga_page_request_mode_entries"
+            android:entryValues="@array/manga_page_request_mode_values"
+            android:defaultValue="split_2"
+            app:iconSpaceReserved="false" />
+
+        <androidx.preference.SeekBarPreference
+            android:key="Manga_Batch_Pages"
+            android:title="@string/manga_batch_pages_title"
+            android:defaultValue="1"
+            app:min="1"
+            android:max="5"
+            app:showSeekBarValue="true"
+            app:updatesContinuously="true"
             app:iconSpaceReserved="false" />
 
     </PreferenceCategory>

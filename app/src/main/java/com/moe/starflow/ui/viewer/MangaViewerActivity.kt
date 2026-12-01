@@ -461,7 +461,7 @@ class MangaViewerActivity : AppCompatActivity() {
 
     private fun buildRetranslateName(translator: TranslationTextAPI, det: DetEngine, ocr: OcrEngine, prefs: CustomPreference): String {
         val model = translator.modelName
-        val apiStr = if (model.isNotEmpty()) model else translator.javaClass.simpleName
+        val apiStr = if (model.isNotEmpty()) model else translator.effectiveEngineName
         val detStr = when (det) {
             DetEngine.MLKIT -> "MLKit"
             DetEngine.RT_DETR_V2 -> "RT-DETR"

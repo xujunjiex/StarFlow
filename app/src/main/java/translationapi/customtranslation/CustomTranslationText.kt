@@ -42,6 +42,8 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 class CustomTranslationText(private val config: CustomTextAPIConfig): TranslationTextAPI {
+    override val supportsNumberedBatch: Boolean get() = true
+    override val supportsMultiPageBatch: Boolean get() = true
     // 创建协程作用域
     private val coroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val inFlight = InFlightRequests()

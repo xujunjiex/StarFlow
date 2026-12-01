@@ -375,18 +375,27 @@ class ReaderMenuSheet(
         refreshDividerRow?.invoke()
         // 插件初始化期间可能没走到下面 onStart 的赋值，这里再补一次（幂等）
         setTranslateMode(cb.currentTranslateMode())
-        view?.let { refreshLangRow(it) }
+        view?.let {
+            refreshLangRow(it)
+            refreshRequestPolicyRows(it)
+        }
         val sp = PreferenceManager.getDefaultSharedPreferences(requireContext())
         appPrefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
             if (key == "Text_API" || key == "Text_AI" || key == "OpenAI_Selected_Provider" || key == OcrEngineManager.PREF_KEY) {
                 refreshModelRows()
+                view?.let { refreshRequestPolicyRows(it) }
             } else if (key == TranslationExecutionMode.KEY) {
                 refreshModelRows()
+                view?.let { refreshRequestPolicyRows(it) }
                 notifyTranslateChanged()
             } else if (key == "Source_Language" || key == "Target_Language") {
                 view?.let { refreshLangRow(it) }
             } else if (key == EraserFactory.KEY_ERASE_ENABLED || key == MangaFontSize.KEY_AUTO || key == MangaFontSize.KEY_SIZE || key == MangaFontSize.KEY_SCALE) {
                 refreshFontSizeRow?.invoke()
+            } else if (key == com.moe.starflow.manga.config.MangaRequestPolicy.KEY_PAGE_REQUEST_MODE ||
+                key == com.moe.starflow.manga.config.MangaRequestPolicy.KEY_BATCH_PAGES
+            ) {
+                view?.let { refreshRequestPolicyRows(it) }
             }
         }
         sp.registerOnSharedPreferenceChangeListener(appPrefsListener)
@@ -470,6 +479,10 @@ class ReaderMenuSheet(
         v.findViewById<TextView>(R.id.tv_ahead_hint).setText(
             if (onlyOcr) R.string.reader_ocr_ahead_hint else R.string.reader_translate_ahead_hint
         )
+        v.findViewById<View>(R.id.row_page_request_mode).visibility =
+            if (onlyOcr || imageMode) View.GONE else View.VISIBLE
+        v.findViewById<View>(R.id.row_batch_pages).visibility =
+            if (onlyOcr || imageMode) View.GONE else View.VISIBLE
         v.findViewById<View>(R.id.row_concurrency).visibility =
             if (onlyOcr || imageMode) View.GONE else View.VISIBLE
         v.findViewById<View>(R.id.btn_model_translate).visibility =
@@ -788,6 +801,7 @@ class ReaderMenuSheet(
         setupTranslateFilter(view)
         // 超分记录列表（在**调色面板**的超分区里，不是这一页）
         setupSrRecords(view)
+        setupRequestPolicyRows(view)
         setupConcurrency(view)
         refreshExecutionModeRows(view)
 
@@ -1134,8 +1148,10 @@ class ReaderMenuSheet(
         R.id.tv_debounce_label, R.id.tv_ahead_label,
         // 与「OCR模型 / 翻译模型」两行同为 14sp 正文色
         R.id.tv_font_size_row,
-        // 「同时请求数」的**标题**和其它标题同色（用户口径 2026-09-28：改成和其他标题一样的纯黑）
+        // 「同时请求数」与「单页请求方式 / 多页合并」标题和其它标题同色
         R.id.tv_concurrency_label,
+        R.id.tv_page_request_mode_label,
+        R.id.tv_batch_pages_label,
     )
     // PANEL_THEME_LABEL_IDS_END
 
@@ -1152,8 +1168,10 @@ class ReaderMenuSheet(
         //    它必须**同时**从布局与这份清单里去掉：清单留着会在 applyPanelTheme 里
         //    `findViewById(已不存在的 id).setTextColor(...)` → NPE。
         R.id.tv_anime4k_value, R.id.tv_ahead_hint,
-        // 「同时请求数」只剩**值/说明**走次要色
+        // 「同时请求数」与「单页请求方式 / 多页合并」说明行走次要色
         R.id.tv_concurrency_hint,
+        R.id.tv_page_request_mode_hint,
+        R.id.tv_batch_pages_hint,
         // 字号行的值与说明（「自动」胶囊的配色在 refreshFontSizeRow 里按状态给）
         R.id.tv_font_size_value, R.id.tv_font_size_hint,
         // 启动延迟的说明行
@@ -1207,8 +1225,9 @@ class ReaderMenuSheet(
         listOf(R.id.btn_source_lang, R.id.btn_target_lang).forEach { id ->
             view.findViewById<View>(id).background = langCellBg
         }
-        // 「同时请求数」行文字随面板深浅（标签在 subColor 组、数值固定强调色）
+        // 「同时请求数」与「多页合并」数值固定强调色
         view.findViewById<TextView>(R.id.tv_concurrency_value).setTextColor(0xFF55AEEA.toInt())
+        view.findViewById<TextView>(R.id.tv_batch_pages_value).setTextColor(0xFF55AEEA.toInt())
     }
 
     /**
@@ -1225,7 +1244,10 @@ class ReaderMenuSheet(
         // 按钮圆圈沿用分段选中色的蓝，未选中用与其它图标一致的灰
         val onColor = 0xFF55AEEA.toInt()
         val offColor = if (dark) 0xFFB8BCC2.toInt() else 0xFF777777.toInt()
-        for (id in listOf(R.id.translate_mode_manual, R.id.translate_mode_auto, R.id.translate_mode_incremental)) {
+        for (id in listOf(
+            R.id.translate_mode_manual, R.id.translate_mode_auto, R.id.translate_mode_incremental,
+            R.id.rb_req_split_2, R.id.rb_req_whole_page, R.id.rb_req_per_bubble,
+        )) {
             val rb = view.findViewById<RadioButton>(id) ?: continue
             rb.setTextColor(text)
             rb.buttonTintList = ColorStateList(
@@ -1471,6 +1493,76 @@ class ReaderMenuSheet(
             selectedChapter = selectedChapter,
             jobs = currentSrJobs,
         )
+    }
+
+    /** 「单页请求方式（3 态）」与「多页合并请求数（1~5 页）」双入口同步控件。 */
+    private fun setupRequestPolicyRows(view: View) {
+        val sp = PreferenceManager.getDefaultSharedPreferences(requireContext())
+        val rg = view.findViewById<android.widget.RadioGroup>(R.id.rg_page_request_mode)
+        val sbBatch = view.findViewById<SeekBar>(R.id.sb_batch_pages)
+        val tvBatchValue = view.findViewById<TextView>(R.id.tv_batch_pages_value)
+
+        refreshRequestPolicyRows(view)
+
+        rg.setOnCheckedChangeListener { _, checkedId ->
+            val mode = when (checkedId) {
+                R.id.rb_req_whole_page -> com.moe.starflow.manga.config.MangaPageRequestMode.WHOLE_PAGE
+                R.id.rb_req_per_bubble -> com.moe.starflow.manga.config.MangaPageRequestMode.PER_BUBBLE
+                else -> com.moe.starflow.manga.config.MangaPageRequestMode.SPLIT_TWO
+            }
+            if (com.moe.starflow.manga.config.MangaRequestPolicy.pageRequestMode(sp) != mode) {
+                com.moe.starflow.manga.config.MangaRequestPolicy.setPageRequestMode(sp, mode)
+            }
+            view.findViewById<TextView>(R.id.tv_page_request_mode_hint).text = pageRequestModeSummary(mode)
+        }
+
+        sbBatch.setOnSeekBarChangeListener(slider {
+            val n = sbBatch.progress.coerceIn(
+                com.moe.starflow.manga.config.MangaRequestPolicy.MIN_BATCH_PAGES,
+                com.moe.starflow.manga.config.MangaRequestPolicy.MAX_BATCH_PAGES,
+            )
+            tvBatchValue.text = getString(R.string.manga_batch_pages_value, n)
+            com.moe.starflow.manga.config.MangaRequestPolicy.setBatchPages(sp, n)
+        })
+    }
+
+    private fun refreshRequestPolicyRows(view: View) {
+        val sp = PreferenceManager.getDefaultSharedPreferences(requireContext())
+        val mode = com.moe.starflow.manga.config.MangaRequestPolicy.pageRequestMode(sp)
+        val rg = view.findViewById<android.widget.RadioGroup>(R.id.rg_page_request_mode)
+        val wantId = when (mode) {
+            com.moe.starflow.manga.config.MangaPageRequestMode.SPLIT_TWO -> R.id.rb_req_split_2
+            com.moe.starflow.manga.config.MangaPageRequestMode.WHOLE_PAGE -> R.id.rb_req_whole_page
+            com.moe.starflow.manga.config.MangaPageRequestMode.PER_BUBBLE -> R.id.rb_req_per_bubble
+        }
+        if (rg.checkedRadioButtonId != wantId) rg.check(wantId)
+        view.findViewById<TextView>(R.id.tv_page_request_mode_hint).text = pageRequestModeSummary(mode)
+
+        val supports = com.moe.starflow.manga.config.MangaRequestPolicy.supportsMultiPageFromPrefs(sp)
+        val pages = com.moe.starflow.manga.config.MangaRequestPolicy.batchPages(sp)
+        val effective = if (supports) pages else com.moe.starflow.manga.config.MangaRequestPolicy.MIN_BATCH_PAGES
+        val sbBatch = view.findViewById<SeekBar>(R.id.sb_batch_pages)
+        val tvBatchValue = view.findViewById<TextView>(R.id.tv_batch_pages_value)
+        val tvBatchHint = view.findViewById<TextView>(R.id.tv_batch_pages_hint)
+        sbBatch.progress = effective
+        sbBatch.isEnabled = supports
+        sbBatch.alpha = if (supports) 1f else 0.4f
+        tvBatchValue.text = getString(R.string.manga_batch_pages_value, effective)
+        tvBatchHint.text = when {
+            supports -> getString(R.string.manga_batch_pages_hint)
+            com.moe.starflow.manga.config.MangaRequestPolicy.isLocalEngineFromPrefs(sp) ->
+                getString(R.string.manga_batch_pages_locked_local)
+            else -> getString(R.string.manga_batch_pages_locked_mt)
+        }
+    }
+
+    private fun pageRequestModeSummary(mode: com.moe.starflow.manga.config.MangaPageRequestMode): String = when (mode) {
+        com.moe.starflow.manga.config.MangaPageRequestMode.SPLIT_TWO ->
+            getString(R.string.manga_page_request_mode_summary_split_2)
+        com.moe.starflow.manga.config.MangaPageRequestMode.WHOLE_PAGE ->
+            getString(R.string.manga_page_request_mode_summary_whole_page)
+        com.moe.starflow.manga.config.MangaPageRequestMode.PER_BUBBLE ->
+            getString(R.string.manga_page_request_mode_summary_per_bubble)
     }
 
     /** 「同时请求数」滑块（漫画批量任务用；与文本那个设置互相独立）。 */

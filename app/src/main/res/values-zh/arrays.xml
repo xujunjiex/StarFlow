@@ -210,6 +210,17 @@
         <item>1</item>
     </string-array>
 
+    <string-array name="manga_page_request_mode_entries">
+        <item>@string/manga_page_request_mode_split_2</item>
+        <item>@string/manga_page_request_mode_whole_page</item>
+        <item>@string/manga_page_request_mode_per_bubble</item>
+    </string-array>
+    <string-array name="manga_page_request_mode_values">
+        <item>split_2</item>
+        <item>whole_page</item>
+        <item>per_bubble</item>
+    </string-array>
+
     <!-- ===== 此前仅存在于 values/，中文环境回退英文 → 补全 ===== -->
     <!-- AI 上下文长度（token 预算）：值 = token 数，与 ctx_token_budget（ListPreference）一一对应 -->
     <string-array name="ctx_token_budget_entries">

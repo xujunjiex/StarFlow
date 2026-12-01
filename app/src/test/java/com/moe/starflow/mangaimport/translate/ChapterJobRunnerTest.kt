@@ -868,4 +868,38 @@ class ChapterJobRunnerTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun multiPageBatchSize_groupsConsecutivePagesAndFlushesTailCleanly() = runBlocking {
+        val scope = newScope()
+        try {
+            val batches = Collections.synchronizedList(mutableListOf<List<Int>>())
+            val singleCalls = Collections.synchronizedList(mutableListOf<Int>())
+            val runner = ChapterJobRunner(
+                scope = scope,
+                concurrency = { 1 },
+                ocr = { page -> delay(5); page },
+                translate = { page, _ ->
+                    singleCalls += page
+                    true
+                },
+                batchSize = { 2 },
+                translateBatch = { items ->
+                    batches += items.map { it.first }
+                    delay(10)
+                    items.associate { it.first to true }
+                },
+            )
+            runner.submit(0, listOf(1, 2, 3, 4, 5))
+            awaitIdle(runner)
+
+            assertEquals(ChapterJobState.DONE, runner.stateOf(0))
+            assertEquals(5, runner.jobOf(0)?.done)
+            assertEquals(5, runner.jobOf(0)?.ok)
+            assertEquals("前 4 页应按 2 页合批发送", listOf(listOf(1, 2), listOf(3, 4)), batches)
+            assertEquals("尾部剩余 1 页应正常单页结算", listOf(5), singleCalls)
+        } finally {
+            scope.cancel()
+        }
+    }
 }

@@ -13,4 +13,12 @@ package com.moe.starflow.mangaimport.translate
  * 分母口径（沿用既有约定，别改）：**有文字可判定的气泡数**，不是"气泡数" ——
  * 只含符号的气泡不走翻译、但也没调 API，漏掉它们分母会比用户数出来的少。
  */
-internal class CacheOutcome(val candidates: Int, val hits: Int)
+internal class CacheOutcome(
+    val candidates: Int,
+    val hits: Int,
+    val failedCount: Int = 0,
+    val sampleError: String? = null,
+) {
+    fun withPartialFailure(failedCount: Int, sampleError: String?): CacheOutcome =
+        if (failedCount <= 0) this else CacheOutcome(candidates, hits, failedCount, sampleError)
+}

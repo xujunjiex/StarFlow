@@ -38,7 +38,10 @@ import androidx.localbroadcastmanager.content.LocalBroadcastManager
 import androidx.preference.ListPreference
 import androidx.preference.Preference
 import androidx.preference.PreferenceFragmentCompat
+import androidx.preference.SeekBarPreference
 import androidx.preference.SwitchPreference
+import com.moe.starflow.manga.config.MangaPageRequestMode
+import com.moe.starflow.manga.config.MangaRequestPolicy
 import com.jaredrummler.android.colorpicker.ColorPreferenceCompat
 import com.google.android.material.tabs.TabLayout
 import com.moe.starflow.R
@@ -443,6 +446,8 @@ class PersonalizationConfig : PreferenceFragmentCompat() {
             true
         }
 
+        setupMangaRequestPolicyPreferences()
+
         ballIconGame.refreshPreview()
         ballIconComic.refreshPreview()
         updatePressSummary()
@@ -450,6 +455,48 @@ class PersonalizationConfig : PreferenceFragmentCompat() {
         updateFontSizeSummary()
         setupLanguagePreference()
         restoreSection(savedInstanceState)
+    }
+
+    /** 漫画请求策略两项设置：单页 3 态（手动/自动）与多页合并 1~5 页滑块（增量/整章）。 */
+    private fun setupMangaRequestPolicyPreferences() {
+        val sp = prefs.getSharedPreferences()
+        fun pageModeSummary(mode: MangaPageRequestMode): String = when (mode) {
+            MangaPageRequestMode.SPLIT_TWO -> getString(R.string.manga_page_request_mode_summary_split_2)
+            MangaPageRequestMode.WHOLE_PAGE -> getString(R.string.manga_page_request_mode_summary_whole_page)
+            MangaPageRequestMode.PER_BUBBLE -> getString(R.string.manga_page_request_mode_summary_per_bubble)
+        }
+        findPreference<ListPreference>(MangaRequestPolicy.KEY_PAGE_REQUEST_MODE)?.apply {
+            val current = MangaRequestPolicy.pageRequestMode(sp)
+            value = current.prefValue
+            summary = pageModeSummary(current)
+            setOnPreferenceChangeListener { _, newValue ->
+                val mode = MangaPageRequestMode.fromPrefValue(newValue?.toString())
+                    ?: MangaPageRequestMode.SPLIT_TWO
+                MangaRequestPolicy.setPageRequestMode(sp, mode)
+                summary = pageModeSummary(mode)
+                true
+            }
+        }
+        findPreference<SeekBarPreference>(MangaRequestPolicy.KEY_BATCH_PAGES)?.apply {
+            min = MangaRequestPolicy.MIN_BATCH_PAGES
+            max = MangaRequestPolicy.MAX_BATCH_PAGES
+            val supports = MangaRequestPolicy.supportsMultiPageFromPrefs(sp)
+            val pages = MangaRequestPolicy.batchPages(sp)
+            value = if (supports) pages else MangaRequestPolicy.MIN_BATCH_PAGES
+            isEnabled = supports
+            summary = when {
+                supports -> getString(R.string.manga_batch_pages_summary, pages)
+                MangaRequestPolicy.isLocalEngineFromPrefs(sp) -> getString(R.string.manga_batch_pages_locked_local)
+                else -> getString(R.string.manga_batch_pages_locked_mt)
+            }
+            setOnPreferenceChangeListener { _, newValue ->
+                val n = (newValue as? Int ?: MangaRequestPolicy.DEFAULT_BATCH_PAGES)
+                    .coerceIn(MangaRequestPolicy.MIN_BATCH_PAGES, MangaRequestPolicy.MAX_BATCH_PAGES)
+                MangaRequestPolicy.setBatchPages(sp, n)
+                summary = getString(R.string.manga_batch_pages_summary, n)
+                true
+            }
+        }
     }
 
     /**

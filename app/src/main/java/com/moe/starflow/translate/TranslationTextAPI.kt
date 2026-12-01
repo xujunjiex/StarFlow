@@ -39,6 +39,22 @@ interface TranslationTextAPI {
     // 模型名称（用于历史记录显示，如 "gpt-4o"、"deepseek-chat"）
     val modelName: String get() = ""
 
+    /**
+     * 语义能力声明（禁止业务层对 [TranslationTextAPI] 裸写 `is 具体实现类` 或 `javaClass.simpleName`，
+     * 否则被 [com.moe.starflow.translate.cc.ChineseConversionTranslation] 等路由包装器包裹后会静默失效）。
+     */
+    /** 是否支持 AI `[1]..[N]` 编号批量翻译协议。 */
+    val supportsNumberedBatch: Boolean get() = false
+
+    /** 是否偏好单批流式（禁用页内拆两批并启用本地 30s 卡死看门狗，如 LlamaCpp / Hy-MT2）。 */
+    val prefersSingleBatchStreaming: Boolean get() = false
+
+    /** 是否支持跨页（2~5 页）合并为单次 AI 请求；本地重计算引擎与纯机器翻译恒为 false。 */
+    val supportsMultiPageBatch: Boolean get() = supportsNumberedBatch && !isLocalHeavyEngine()
+
+    /** 面向日志、历史记录与调试面板的真实底层引擎名（包装器必须穿透转发）。 */
+    val effectiveEngineName: String get() = javaClass.simpleName
+
     // 异步翻译方法
     fun getTranslation(
         text: String,

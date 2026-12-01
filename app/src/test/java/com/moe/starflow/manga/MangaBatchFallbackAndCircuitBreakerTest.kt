@@ -1,0 +1,205 @@
+package com.moe.starflow.manga
+
+import android.graphics.Rect
+import com.moe.starflow.manga.config.MangaPageRequestMode
+import com.moe.starflow.manga.types.BubbleRegion
+import com.moe.starflow.manga.types.TextDirection
+import com.moe.starflow.translate.TranslationResult
+import com.moe.starflow.translate.TranslationTextAPI
+import com.moe.starflow.utils.CustomPreference
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import java.io.IOException
+
+/**
+ * 验证：
+ * 1) 单页 PER_BUBBLE 模式逐气泡实时推送 onPartialBubbles，且能正确剥离模型带回的 `[1] `；
+ * 2) 多页合批（translateMultiPageBatch）正常时合并为 1 次请求并准确拆回各页；
+ * 3) 多页合批遇 HTTP 400 内容审核拦截 → 触发降级通知 → 拆单页各试 1 次 → 违规页再拆逐气泡救回正常气泡并记录 PartialFailureInfo；
+ * 4) 连续 3 次超时/5xx 或 1 次 401 致命鉴权错误立即熔断，不再继续无意义重试。
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class MangaBatchFallbackAndCircuitBreakerTest {
+
+    private fun bubble(text: String, top: Int) = BubbleRegion(
+        rect = Rect(0, top, 120, top + 40),
+        texts = listOf(text),
+        fontSize = 22f,
+        direction = TextDirection.HORIZONTAL,
+    )
+
+    private class ScriptedAiTranslator(
+        private val handler: (String) -> TranslationResult,
+    ) : TranslationTextAPI {
+        val calls = java.util.Collections.synchronizedList(mutableListOf<String>())
+        override val supportsNumberedBatch: Boolean get() = true
+        override val supportsMultiPageBatch: Boolean get() = true
+        override val effectiveEngineName: String get() = "OpenAITranslation"
+
+        override fun getTranslation(
+            text: String,
+            sourceLanguage: String,
+            targetLanguage: String,
+            callback: (TranslationResult) -> Unit,
+        ) {
+            calls += text
+            callback(handler(text))
+        }
+
+        override fun cancelTranslation() {}
+        override fun release() {}
+    }
+
+    private fun echoNumbered(text: String): TranslationResult.Success {
+        val lines = text.lines().filter { it.isNotBlank() }
+        val reply = lines.mapIndexed { idx, line ->
+            val clean = line.replaceFirst(Regex("""^\[\d+]\s*"""), "")
+            "[${idx + 1}] 译:$clean"
+        }.joinToString("\n")
+        return TranslationResult.Success(reply)
+    }
+
+    @Test
+    fun perBubbleMode_emitsLivePartialBubblesAndSendsOneRequestPerBubble() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val translator = ScriptedAiTranslator { text ->
+            // 模拟 OpenAI MANGA 续写模式在单气泡响应里带回前导 `[1] `
+            TranslationResult.Success("[1] 译:$text")
+        }
+        val partialCounts = java.util.Collections.synchronizedList(mutableListOf<Int>())
+
+        val out = TranslateUtils.translateBubbles(
+            translator = translator,
+            bubbles = (1..4).map { bubble("B$it", it * 40) },
+            sourceLang = "en",
+            targetLang = "zh",
+            prefs = CustomPreference.getInstance(app),
+            onPartialBubbles = { list -> partialCounts += list.size },
+            requestMode = MangaPageRequestMode.PER_BUBBLE,
+        )
+
+        assertEquals("逐气泡模式应对 4 个气泡发出 4 次独立请求", 4, translator.calls.size)
+        assertEquals(listOf("译:B1", "译:B2", "译:B3", "译:B4"), out.map { it.translatedText })
+        assertTrue("逐气泡模式必须实时回调 onPartialBubbles，至少包含首次与末次：$partialCounts", partialCounts.isNotEmpty() && partialCounts.last() == 4)
+    }
+
+    @Test
+    fun multiPageBatch_mergesThreePagesIntoSingleRequest() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val translator = ScriptedAiTranslator { text -> echoNumbered(text) }
+
+        val pages = listOf(
+            TranslateUtils.PageBubbleInput(0, listOf(bubble("P0_A", 0), bubble("P0_B", 50))),
+            TranslateUtils.PageBubbleInput(1, listOf(bubble("P1_A", 0), bubble("P1_B", 50), bubble("P1_C", 100))),
+            TranslateUtils.PageBubbleInput(2, listOf(bubble("P2_A", 0))),
+        )
+        val outcomes = TranslateUtils.translateMultiPageBatch(
+            translator = translator,
+            pages = pages,
+            sourceLang = "en",
+            targetLang = "zh",
+            prefs = CustomPreference.getInstance(app),
+        )
+
+        assertEquals("3 页合批应只发 1 次 AI 请求", 1, translator.calls.size)
+        assertEquals(listOf("译:P0_A", "译:P0_B"), outcomes[0].translated.map { it.translatedText })
+        assertEquals(listOf("译:P1_A", "译:P1_B", "译:P1_C"), outcomes[1].translated.map { it.translatedText })
+        assertEquals(listOf("译:P2_A"), outcomes[2].translated.map { it.translatedText })
+    }
+
+    @Test
+    fun multiPageBatch_onContentFilter_degradesToSinglePageThenPerBubbleAndNotifies() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val translator = ScriptedAiTranslator { text ->
+            if (text.contains("SENSITIVE")) {
+                TranslationResult.Error(IOException("HTTP 400：Output data may contain inappropriate content."))
+            } else {
+                echoNumbered(text)
+            }
+        }
+        val notices = mutableListOf<String>()
+        val pages = listOf(
+            TranslateUtils.PageBubbleInput(0, listOf(bubble("CLEAN_0A", 0), bubble("CLEAN_0B", 50))),
+            TranslateUtils.PageBubbleInput(1, listOf(bubble("CLEAN_1A", 0), bubble("SENSITIVE_1B", 50), bubble("CLEAN_1C", 100))),
+        )
+
+        val outcomes = TranslateUtils.translateMultiPageBatch(
+            translator = translator,
+            pages = pages,
+            sourceLang = "en",
+            targetLang = "zh",
+            prefs = CustomPreference.getInstance(app),
+            onDegradeNotice = { notices += it },
+        )
+
+        // 请求序列：1 次合批(400) + 1 次 P0 单页(成功) + 1 次 P1 单页(400) + 3 次 P1 逐气泡(2成1败) = 6 次
+        assertEquals(6, translator.calls.size)
+        assertEquals(listOf("译:CLEAN_0A", "译:CLEAN_0B"), outcomes[0].translated.map { it.translatedText })
+        assertNull(outcomes[0].partialFailure)
+        assertEquals(listOf("译:CLEAN_1A", "译:CLEAN_1C"), outcomes[1].translated.map { it.translatedText })
+        assertNotNull("P1 应记录 1 条被拦截的气泡统计", outcomes[1].partialFailure)
+        assertEquals(1, outcomes[1].partialFailure!!.failedCount)
+        assertEquals("应产生 2 条降级状态栏提示（多页→单页、单页→逐气泡）", 2, notices.size)
+    }
+
+    @Test
+    fun multiPageBatch_tripsCircuitBreakerAfterThreeConsecutiveTimeouts() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val translator = ScriptedAiTranslator {
+            TranslationResult.Error(IOException("HTTP 504 request timed out"))
+        }
+        val notices = mutableListOf<String>()
+        val pages = (0..4).map { idx ->
+            TranslateUtils.PageBubbleInput(idx, listOf(bubble("P${idx}_A", 0), bubble("P${idx}_B", 50)))
+        }
+
+        val outcomes = TranslateUtils.translateMultiPageBatch(
+            translator = translator,
+            pages = pages,
+            sourceLang = "en",
+            targetLang = "zh",
+            prefs = CustomPreference.getInstance(app),
+            circuitBreaker = TranslationCircuitBreaker(maxConsecutiveFailures = 3),
+            onDegradeNotice = { notices += it },
+        )
+
+        // 1 次 5 页合批失败(streak=1) → 拆单页：P0 失败(streak=2) → P1 失败(streak=3，触发熔断!) → P2/P3/P4 直接中断不再发请求！
+        assertEquals("达到连续 3 次超时后必须立刻熔断，总请求数应恒为 3 次", 3, translator.calls.size)
+        assertTrue("全部 5 页应标记失败而非卡住", outcomes.all { it.error != null })
+        assertTrue("熔断时必须触发状态栏提示：$notices", notices.size >= 2)
+    }
+
+    @Test
+    fun multiPageBatch_tripsImmediatelyOnFatalAuthErrorWithoutSplitting() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val translator = ScriptedAiTranslator {
+            TranslationResult.Error(IOException("HTTP 401 unauthorized invalid_api_key"))
+        }
+        val notices = mutableListOf<String>()
+        val pages = (0..2).map { idx ->
+            TranslateUtils.PageBubbleInput(idx, listOf(bubble("P${idx}_A", 0)))
+        }
+
+        val outcomes = TranslateUtils.translateMultiPageBatch(
+            translator = translator,
+            pages = pages,
+            sourceLang = "en",
+            targetLang = "zh",
+            prefs = CustomPreference.getInstance(app),
+            onDegradeNotice = { notices += it },
+        )
+
+        assertEquals("401 致命鉴权错误应 1 次即熔断，绝不拆批重试", 1, translator.calls.size)
+        assertTrue(outcomes.all { it.error != null })
+        assertEquals(1, notices.size)
+    }
+}

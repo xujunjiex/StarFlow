@@ -1,0 +1,93 @@
+package com.moe.starflow.manga.config
+
+import android.content.SharedPreferences
+import com.moe.starflow.translate.TranslationTextAPI
+import com.moe.starflow.utils.Constants
+import com.moe.starflow.utils.CustomPreference
+
+/**
+ * 漫画前台单页翻译（手动 / 自动 / 截屏）的请求方式三态：
+ * - [SPLIT_TWO]：气泡超 6 个时一页拆两次请求，首屏最快，多耗约 1 份系统提示词，审核拦截只波及半页；
+ * - [WHOLE_PAGE]：整页合并为 1 次请求，请求次数和 token 最省，需等整页译完才显示；
+ * - [PER_BUBBLE]：每个气泡独立发请求，译出一个实时渲染一个，单句拦截互不影响，但请求最多、最耗 token。
+ */
+enum class MangaPageRequestMode(val prefValue: String) {
+    SPLIT_TWO("split_2"),
+    WHOLE_PAGE("whole_page"),
+    PER_BUBBLE("per_bubble");
+
+    companion object {
+        fun fromPrefValue(raw: String?): MangaPageRequestMode? = when (raw?.trim()?.lowercase()) {
+            SPLIT_TWO.prefValue -> SPLIT_TWO
+            WHOLE_PAGE.prefValue -> WHOLE_PAGE
+            PER_BUBBLE.prefValue -> PER_BUBBLE
+            else -> null
+        }
+    }
+}
+
+/**
+ * 漫画翻译请求策略的单一读写入口（与阅读器面板、个性化漫画配置页共用默认 SharedPreferences）。
+ */
+object MangaRequestPolicy {
+    const val KEY_PAGE_REQUEST_MODE = "Manga_Page_Request_Mode"
+    const val KEY_LEGACY_INCREMENTAL_RENDER = "Incremental_Render"
+    const val KEY_BATCH_PAGES = "Manga_Batch_Pages"
+
+    const val MIN_BATCH_PAGES = 1
+    const val MAX_BATCH_PAGES = 5
+    const val DEFAULT_BATCH_PAGES = 1
+
+    /** 跨页合并请求的单次安全软上限，避免超密多页撑爆模型输出或导致编号漂移。 */
+    const val MAX_MULTI_PAGE_BUBBLES = 80
+    const val MAX_MULTI_PAGE_CHARS = 3500
+
+    fun pageRequestMode(prefs: SharedPreferences): MangaPageRequestMode {
+        val explicit = MangaPageRequestMode.fromPrefValue(prefs.getString(KEY_PAGE_REQUEST_MODE, null))
+        if (explicit != null) return explicit
+        val legacySplit = prefs.getBoolean(KEY_LEGACY_INCREMENTAL_RENDER, true)
+        return if (legacySplit) MangaPageRequestMode.SPLIT_TWO else MangaPageRequestMode.WHOLE_PAGE
+    }
+
+    fun pageRequestMode(prefs: CustomPreference): MangaPageRequestMode =
+        pageRequestMode(prefs.getSharedPreferences())
+
+    fun setPageRequestMode(prefs: SharedPreferences, mode: MangaPageRequestMode) {
+        prefs.edit()
+            .putString(KEY_PAGE_REQUEST_MODE, mode.prefValue)
+            .putBoolean(KEY_LEGACY_INCREMENTAL_RENDER, mode == MangaPageRequestMode.SPLIT_TWO)
+            .apply()
+    }
+
+    fun batchPages(prefs: SharedPreferences): Int =
+        prefs.getInt(KEY_BATCH_PAGES, DEFAULT_BATCH_PAGES).coerceIn(MIN_BATCH_PAGES, MAX_BATCH_PAGES)
+
+    fun setBatchPages(prefs: SharedPreferences, pages: Int) {
+        prefs.edit()
+            .putInt(KEY_BATCH_PAGES, pages.coerceIn(MIN_BATCH_PAGES, MAX_BATCH_PAGES))
+            .apply()
+    }
+
+    /**
+     * 实际生效的多页合并页数：
+     * - 仅云端 AI 批量引擎（`translator.supportsMultiPageBatch == true`）可合并 2~5 页；
+     * - 本地离线模型（如 Hy-MT2）受小上下文窗口限制、纯机器翻译无编号批量能力，恒锁定为 1 页。
+     */
+    fun effectiveBatchPages(prefs: SharedPreferences, translator: TranslationTextAPI?): Int {
+        if (translator == null || !translator.supportsMultiPageBatch) return MIN_BATCH_PAGES
+        return batchPages(prefs)
+    }
+
+    /**
+     * UI 层轻量判定当前选中的文本引擎是否支持多页合并（不触发引擎实例化）。
+     * 与 [TranslationTextAPI.supportsMultiPageBatch] 保持同源口径：仅 OpenAI 兼容 / 自定义文本 API 支持。
+     */
+    fun supportsMultiPageFromPrefs(prefs: SharedPreferences): Boolean {
+        val textApi = prefs.getInt("Text_API", Constants.TextApi.BING.id)
+        return textApi == Constants.TextApi.OPENAI.id || textApi == Constants.TextApi.CUSTOM_TEXT.id
+    }
+
+    /** UI 层判定当前是否选中了本地离线 AI 模型（如 Hy-MT2 / NLLB），用于明确区分提示文案。 */
+    fun isLocalEngineFromPrefs(prefs: SharedPreferences): Boolean =
+        prefs.getInt("Text_API", Constants.TextApi.BING.id) == Constants.TextApi.AI.id
+}

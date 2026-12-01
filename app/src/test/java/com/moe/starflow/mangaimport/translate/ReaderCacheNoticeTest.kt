@@ -103,4 +103,24 @@ class ReaderCacheNoticeTest {
             text.contains("cacheCandidates +=") || text.contains("cacheCandidates = 0"),
         )
     }
+
+    @Test
+    fun partialFailure_reportsFailedCountAndContentFilterReason() {
+        val text = controller().cacheNotice(
+            page = 20,
+            total = 6,
+            cache = CacheOutcome(
+                candidates = 8,
+                hits = 0,
+                failedCount = 2,
+                sampleError = "HTTP 400：Output data may contain inappropriate content.",
+            ),
+        )
+        assertNotNull("部分气泡失败时必须返回可见提示，不能回落为普通「翻译完成」", text)
+        assertTrue("提示应包含失败气泡数：$text", text!!.contains("2"))
+        assertTrue(
+            "提示应包含审核拦截说明：$text",
+            text.contains(ctx.getString(com.moe.starflow.R.string.translate_failure_reason_filtered)),
+        )
+    }
 }

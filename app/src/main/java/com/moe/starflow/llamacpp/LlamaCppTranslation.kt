@@ -39,6 +39,9 @@ class LlamaCppTranslation(
 ) : TranslationTextAPI, ContextAwareTranslation {
 
     override val modelName: String get() = model.displayName
+    override val supportsNumberedBatch: Boolean get() = true
+    override val prefersSingleBatchStreaming: Boolean get() = true
+    override val supportsMultiPageBatch: Boolean get() = false
 
     private val ctx = context.applicationContext
     private val statusOverlay = TranslationStatusOverlay.getInstance(ctx)

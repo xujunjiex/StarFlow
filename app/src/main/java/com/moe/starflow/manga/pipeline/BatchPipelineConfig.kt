@@ -1,6 +1,7 @@
 package com.moe.starflow.manga.pipeline
 
 import android.content.Context
+import com.moe.starflow.manga.config.MangaPageRequestMode
 import com.moe.starflow.manga.types.DetEngine
 import com.moe.starflow.manga.types.OcrEngine
 import com.moe.starflow.manga.types.TextDirection
@@ -41,6 +42,9 @@ data class BatchPipelineConfig(
      * 两态、默认竖排右→左，**不做横竖几何判断**。仅该引擎组合使用（[renderTextDirection]）。
      */
     val rtTextDirection: TextDirection = TextDirection.VERTICAL_RL,
+    /** 单页请求方式（拆2次 / 整页1次 / 逐气泡）；默认按旧 incrementalEnabled 推导，保持测试兼容。 */
+    val pageRequestMode: MangaPageRequestMode =
+        if (incrementalEnabled) MangaPageRequestMode.SPLIT_TWO else MangaPageRequestMode.WHOLE_PAGE,
 )
 
 /**

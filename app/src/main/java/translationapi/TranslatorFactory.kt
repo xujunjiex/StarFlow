@@ -216,15 +216,11 @@ object TranslatorFactory {
     }
 
     /**
-     * 文本翻译页专用：LlamaCpp 走进程级共享实例（跨页面切换不释放、不重载整个模型），
-     * 其余引擎同 create(TEXT)。
+     * 文本翻译页专用：createDelegate 内部已通过 LlamaCppSharedHolder 复用进程级热实例，
+     * 这里直接委托 create(TEXT)（不再对包装后的实例裸判 `is LlamaCppTranslation`）。
      */
-    fun createForText(context: Context, prefs: CustomPreference): TranslationTextAPI? {
-        val t = create(context, prefs, Mode.TEXT) ?: return null
-        return if (t is LlamaCppTranslation) {
-            LlamaCppModelStore.active()?.let { LlamaCppSharedHolder.get(context, it) } ?: t
-        } else t
-    }
+    fun createForText(context: Context, prefs: CustomPreference): TranslationTextAPI? =
+        create(context, prefs, Mode.TEXT)
 
     /**
      * 引擎展示名：OpenAI 兼容显示实际模型名，本地 GGUF 显示当前模型名。用于页面引擎指示条。

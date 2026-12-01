@@ -709,7 +709,7 @@ class MangaFloatingService : LifecycleService() {
                     LogCollector.e(TAG, "initTranslator: 引擎创建失败")
                     showToast(getString(R.string.toast_engine_init_failed))
                 } else {
-                    val apiName = translatorText!!::class.simpleName ?: "Translation API"
+                    val apiName = translatorText!!.effectiveEngineName
                     showToast(getString(R.string.toast_engine_init_ok, apiName))
                 }
             }
@@ -720,7 +720,7 @@ class MangaFloatingService : LifecycleService() {
 
         LogCollector.d(
             TAG,
-            "initTranslator: result text=${translatorText?.javaClass?.simpleName}, pic=${translatorPic?.javaClass?.simpleName}",
+            "initTranslator: result text=${translatorText?.effectiveEngineName}, pic=${translatorPic?.javaClass?.simpleName}",
         )
     }
 
@@ -2320,7 +2320,8 @@ class MangaFloatingService : LifecycleService() {
      * @return true 如果执行了分批流程，false 如果不满足条件（应回退到原有流程）
      */
     private suspend fun incrementalTranslateFlow(bitmap: Bitmap): Boolean {
-        return when (val outcome = batchPipeline(bitmap).run(bitmap)) {
+        val pipeline = batchPipeline(bitmap)
+        return when (val outcome = pipeline.run(bitmap)) {
             is BatchOutcome.NotApplicable -> false
 
             // 检测跑了但气泡太少不值得分批：管线把裁剪结果交回来了，**必须**由这里回收
@@ -2345,7 +2346,7 @@ class MangaFloatingService : LifecycleService() {
                 // 收尾必须留在 try 内：旧实现里 finalizeIncremental 位于三条路线各自的 try 中，
                 // 抛异常 → 被 catch 吞掉 → return false → 回退走普通流程。此处复刻该语义。
                 try {
-                    finalizeIncremental(bitmap, outcome.translated)
+                    finalizeIncremental(bitmap, outcome.translated, pipeline.partialFailureStats)
                     true
                 } catch (e: TranslationCancelledException) {
                     throw e
@@ -2362,18 +2363,22 @@ class MangaFloatingService : LifecycleService() {
         IncrementalBatchPipeline(ServiceBatchHost(bitmap), lifecycleScope, currentBatchConfig())
 
     /** 本次翻译的不变入参。 */
-    private fun currentBatchConfig() = BatchPipelineConfig(
-        detEngine = config.detEngine,
-        ocrEngine = config.ocrEngine,
-        sourceLang = config.sourceLang,
-        targetLang = config.targetLang,
-        textDirection = config.textDirection,
-        keepTextFree = config.keepTextFree,
-        prefs = prefs,
-        incrementalEnabled = prefs.getBoolean("Incremental_Render", true),
-        isAutoTranslating = autoTranslateEngine.isAutoTranslating,
-        rtTextDirection = config.rtTextDirection,
-    )
+    private fun currentBatchConfig(): BatchPipelineConfig {
+        val pageRequestMode = MangaRequestPolicy.pageRequestMode(prefs)
+        return BatchPipelineConfig(
+            detEngine = config.detEngine,
+            ocrEngine = config.ocrEngine,
+            sourceLang = config.sourceLang,
+            targetLang = config.targetLang,
+            textDirection = config.textDirection,
+            keepTextFree = config.keepTextFree,
+            prefs = prefs,
+            incrementalEnabled = pageRequestMode == MangaPageRequestMode.SPLIT_TWO,
+            isAutoTranslating = autoTranslateEngine.isAutoTranslating,
+            rtTextDirection = config.rtTextDirection,
+            pageRequestMode = pageRequestMode,
+        )
+    }
 
     /**
      * 分批管线的宿主钩子实现：把管线的"喊话"接回 Service 的既有行为。
@@ -2426,7 +2431,11 @@ class MangaFloatingService : LifecycleService() {
 
     /**
      */
-    private suspend fun finalizeIncremental(bitmap: Bitmap, allTranslated: List<TranslatedBubble>) {
+    private suspend fun finalizeIncremental(
+        bitmap: Bitmap,
+        allTranslated: List<TranslatedBubble>,
+        partialFailures: IncrementalBatchPipeline.PartialFailureStats = IncrementalBatchPipeline.PartialFailureStats(),
+    ) {
         if (translationCancelled) {
             LogCollector.d(TAG, "finalizeIncremental: 翻译已取消，跳过保存")
             return
@@ -2442,7 +2451,13 @@ class MangaFloatingService : LifecycleService() {
             saveCacheEntry(allTranslated, eraseSnapshot = snapshot)
             ballStateManager?.setState(BallStateManager.State.Completed)
         }
-        statusOverlay.showImmediate(getString(R.string.translating_done))
+        if (partialFailures.failedCount > 0) {
+            statusOverlay.showError(
+                TranslateUtils.formatPartialFailureNotice(this, partialFailures.failedCount, partialFailures.sampleError)
+            )
+        } else {
+            statusOverlay.showImmediate(getString(R.string.translating_done))
+        }
         ballStateManager?.setState(BallStateManager.State.Completed)
         autoTranslateEngine.lastTranslatedHash = currentPHash
         autoTranslateEngine.lastTranslatedTime = System.currentTimeMillis()
@@ -2950,12 +2965,14 @@ class MangaFloatingService : LifecycleService() {
             // 流式局部结果仅在「分批渲染」开关开启时上屏。
             // 该开关同时管辖两种增量显示：PP 系列/RT+manga 的分两批、Hy-MT2 的逐句流式。
             // 关闭时 Hy-MT2 不再逐句冒出，而是一次性返回全部译文（与分批关闭时的行为一致）。
-            val incrementalEnabled = prefs.getBoolean("Incremental_Render", true)
-            val newTranslatedBubbles = run {
-                batchPipeline(bitmap).translateWithCache(allBubbles) { partialBubbles ->
-                    if (incrementalEnabled && partialBubbles.isNotEmpty()) {
-                        launchPartialRender { renderAndShowMergedOverlay(bitmap, partialBubbles, saveCache = false, showCopyButton = false) }
-                    }
+            val pageRequestMode = MangaRequestPolicy.pageRequestMode(prefs)
+            val streamingOn = pageRequestMode == MangaPageRequestMode.PER_BUBBLE ||
+                pageRequestMode == MangaPageRequestMode.SPLIT_TWO ||
+                translatorText?.prefersSingleBatchStreaming == true
+            val fallbackPipeline = batchPipeline(bitmap)
+            val newTranslatedBubbles = fallbackPipeline.translateWithCache(allBubbles) { partialBubbles ->
+                if (streamingOn && partialBubbles.isNotEmpty()) {
+                    launchPartialRender { renderAndShowMergedOverlay(bitmap, partialBubbles, saveCache = false, showCopyButton = false) }
                 }
             }
             LogCollector.d(TAG, "processMangaScreenshot: Step 3 - done, got ${newTranslatedBubbles.size} results")
@@ -2964,7 +2981,14 @@ class MangaFloatingService : LifecycleService() {
             LogCollector.d(TAG, "processMangaScreenshot: Step 4 - Rendering merged overlay")
             renderAndShowMergedOverlay(bitmap, newTranslatedBubbles)
             LogCollector.d(TAG, "processMangaScreenshot: Step 4 - DONE")
-            statusOverlay.showImmediate(getString(R.string.translating_done))
+            val partialFailures = fallbackPipeline.partialFailureStats
+            if (partialFailures.failedCount > 0) {
+                statusOverlay.showError(
+                    TranslateUtils.formatPartialFailureNotice(this, partialFailures.failedCount, partialFailures.sampleError)
+                )
+            } else {
+                statusOverlay.showImmediate(getString(R.string.translating_done))
+            }
             ballStateManager?.setState(BallStateManager.State.Completed)
 
             // 更新区域缓存和 pHash

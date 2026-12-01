@@ -99,6 +99,47 @@ class ChineseConversionTranslation(
             delegate?.modelName ?: ""
         }
 
+    override val supportsNumberedBatch: Boolean
+        get() {
+            if (prefsPairIsConvertible() && convertibleNow()) return false
+            delegate?.let { return it.supportsNumberedBatch }
+            val textApi = prefs.getInt("Text_API", com.moe.starflow.utils.Constants.TextApi.BING.id)
+            return when (textApi) {
+                com.moe.starflow.utils.Constants.TextApi.OPENAI.id,
+                com.moe.starflow.utils.Constants.TextApi.CUSTOM_TEXT.id -> true
+                com.moe.starflow.utils.Constants.TextApi.AI.id ->
+                    prefs.getInt("Text_AI", com.moe.starflow.utils.Constants.TextAI.NLLB.id) ==
+                        com.moe.starflow.utils.Constants.TextAI.HYMT2.id
+                else -> false
+            }
+        }
+
+    override val prefersSingleBatchStreaming: Boolean
+        get() {
+            if (prefsPairIsConvertible() && convertibleNow()) return false
+            delegate?.let { return it.prefersSingleBatchStreaming }
+            return prefs.getInt("Text_API", com.moe.starflow.utils.Constants.TextApi.BING.id) ==
+                com.moe.starflow.utils.Constants.TextApi.AI.id &&
+                prefs.getInt("Text_AI", com.moe.starflow.utils.Constants.TextAI.NLLB.id) ==
+                com.moe.starflow.utils.Constants.TextAI.HYMT2.id
+        }
+
+    override val supportsMultiPageBatch: Boolean
+        get() {
+            if (prefsPairIsConvertible() && convertibleNow()) return false
+            delegate?.let { return it.supportsMultiPageBatch }
+            val textApi = prefs.getInt("Text_API", com.moe.starflow.utils.Constants.TextApi.BING.id)
+            return textApi == com.moe.starflow.utils.Constants.TextApi.OPENAI.id ||
+                textApi == com.moe.starflow.utils.Constants.TextApi.CUSTOM_TEXT.id
+        }
+
+    override val effectiveEngineName: String
+        get() = if (prefsPairIsConvertible() && convertibleNow()) {
+            "ChineseConversion"
+        } else {
+            delegate?.effectiveEngineName ?: javaClass.simpleName
+        }
+
     override fun getTranslation(
         text: String,
         sourceLanguage: String,

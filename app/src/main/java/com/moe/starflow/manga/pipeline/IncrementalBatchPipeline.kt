@@ -33,7 +33,6 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.withContext
-import com.moe.starflow.llamacpp.LlamaCppTranslation
 
 /**
  * 分批翻译管线（从 `MangaFloatingService` 抽出，行为保持不变）。
@@ -76,12 +75,14 @@ class IncrementalBatchPipeline(
     }
 
     private suspend fun runCancellable(bitmap: Bitmap): BatchOutcome {
-        // Hy-MT2 本地引擎：不走分批渲染（合并一次翻译 + 流式逐个显示，避免多次 prefill 拖慢）
-        if (host.translator is LlamaCppTranslation) {
-            LogCollector.d(TAG, "run: Hy-MT2 禁用分批渲染，走普通一次翻译+流式")
+        // 本地流式引擎（Hy-MT2 / LlamaCpp）：走能力属性判定（防包装器遮蔽），不拆两批而走单批流式
+        if (host.translator?.prefersSingleBatchStreaming == true) {
+            LogCollector.d(TAG, "run: 本地流式引擎禁用分批渲染，走普通一次翻译+流式")
             return BatchOutcome.NotApplicable
         }
-        if (!config.incrementalEnabled) return BatchOutcome.NotApplicable
+        if (!config.incrementalEnabled || config.pageRequestMode != com.moe.starflow.manga.config.MangaPageRequestMode.SPLIT_TWO) {
+            return BatchOutcome.NotApplicable
+        }
 
         val isRTDetrMangaOcr = config.detEngine == DetEngine.RT_DETR_V2 && config.ocrEngine == OcrEngine.MangaOcr
         val isPPOcrV5Standalone = config.detEngine == DetEngine.PP_OCR_V5 && config.ocrEngine == OcrEngine.PPOcrV5
@@ -116,6 +117,22 @@ class IncrementalBatchPipeline(
             internal set
     }
 
+    /** 单次管线运行中被接口拦截或报错跳过的气泡统计（按次实例持有，不跨页串号）。 */
+    class PartialFailureStats {
+        var failedCount: Int = 0
+            internal set
+        var sampleError: String? = null
+            internal set
+
+        fun record(info: TranslateUtils.PartialFailureInfo) {
+            if (info.failedCount <= 0) return
+            failedCount += info.failedCount
+            if (sampleError.isNullOrBlank() && !info.sampleError.isNullOrBlank()) {
+                sampleError = info.sampleError
+            }
+        }
+    }
+
     /** 分批翻译结果：译文 + 「有没有识别出任何文字块」（决定空结果算"未检测到文字"还是"翻译没产出"）。 */
     private data class BatchTranslationResult(
         val bubbles: List<TranslatedBubble>,
@@ -138,7 +155,12 @@ class IncrementalBatchPipeline(
             emptyList()
         } else {
             markTranslating()
-            val result = translateWithCache(firstBubbleRegions, forceContext = true) { partialBubbles ->
+            // 管线自身已把整页拆成前后两批，批内按 WHOLE_PAGE 一次性发完，避免被再次对半拆分
+            val result = translateWithCache(
+                firstBubbleRegions,
+                forceContext = true,
+                requestModeOverride = com.moe.starflow.manga.config.MangaPageRequestMode.WHOLE_PAGE,
+            ) { partialBubbles ->
                 if (partialBubbles.isNotEmpty()) {
                     host.onPartialRender(partialBubbles)
                 }
@@ -161,7 +183,11 @@ class IncrementalBatchPipeline(
             val secondBubbleRegions = MangaSpatialGrouping.textBlocksToBubbleRegions(
                 secondTextBlocks, config.renderTextDirection
             )
-            translateWithCache(secondBubbleRegions, forceContext = true) { partialBubbles ->
+            translateWithCache(
+                secondBubbleRegions,
+                forceContext = true,
+                requestModeOverride = com.moe.starflow.manga.config.MangaPageRequestMode.WHOLE_PAGE,
+            ) { partialBubbles ->
                 if (partialBubbles.isNotEmpty()) {
                     host.onPartialRender(partialBubbles)
                 }
@@ -566,6 +592,9 @@ class IncrementalBatchPipeline(
     /** 本次 [run] 的文本缓存累计统计（两条路线各自持有实例，由面板相加）。 */
     val cacheStats = TextCacheStats()
 
+    /** 本次 [run] 的部分气泡失败统计（例如接口内容审核拦截、单条超时/限流）。 */
+    val partialFailureStats = PartialFailureStats()
+
     // ========== 批次内翻译（含文本级缓存）==========
 
     /**
@@ -577,6 +606,7 @@ class IncrementalBatchPipeline(
     suspend fun translateWithCache(
         bubbles: List<BubbleRegion>,
         forceContext: Boolean = false,
+        requestModeOverride: com.moe.starflow.manga.config.MangaPageRequestMode? = null,
         onPartialBubbles: (List<TranslatedBubble>) -> Unit = {},
     ): List<TranslatedBubble> {
         if (bubbles.isEmpty()) return emptyList()
@@ -653,7 +683,7 @@ class IncrementalBatchPipeline(
         host.onProgress(R.string.manga_translating)
 
         // 用 translateBubbles 走和手动翻译完全相同的路径
-        val results = translateBubbles(needTranslation, forceContext, onPartialBubbles)
+        val results = translateBubbles(needTranslation, forceContext, requestModeOverride, onPartialBubbles)
 
         // 缓存翻译结果
         for (result in results) {
@@ -686,6 +716,7 @@ class IncrementalBatchPipeline(
     private suspend fun translateBubbles(
         bubbles: List<BubbleRegion>,
         forceContext: Boolean = false,
+        requestModeOverride: com.moe.starflow.manga.config.MangaPageRequestMode? = null,
         onPartialBubbles: (List<TranslatedBubble>) -> Unit = {},
     ): List<TranslatedBubble> {
         val translator = host.translator ?: throw RuntimeException("Translation API not initialized")
@@ -699,7 +730,9 @@ class IncrementalBatchPipeline(
                 }
             },
             onPartialBubbles = onPartialBubbles,
-            isCancelled = { host.isCancelled() }  // 用户停止翻译 → waitForResult 立即解除等待，不再卡 35s
+            isCancelled = { host.isCancelled() },  // 用户停止翻译 → waitForResult 立即解除等待，不再卡 35s
+            onPartialFailure = { partialFailureStats.record(it) },
+            requestMode = requestModeOverride ?: config.pageRequestMode,
         )
     }
 
