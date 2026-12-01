@@ -339,4 +339,43 @@ class MangaChapterManagerTest {
             controller.pause().stop().destroy()
         }
     }
+
+    @Test
+    fun deleteMixedAndMultiContainerChaptersRemoveWholeChapterDirectories() = runBlocking {
+        png("MixedDir/ch1/001.png")
+        LibraryScanFixtures.zip(
+            File(root, "manga_import/MixedDir/ch1/002.cbz"),
+            "001.png" to LibraryScanFixtures.png(),
+        )
+        File(root, "manga_import/MixedDir/ch1/ComicInfo.xml").writeText("<ComicInfo><Title>Ch1</Title></ComicInfo>")
+        png("MixedDir/ch2/001.png")
+
+        LibraryScanFixtures.zip(
+            File(root, "manga_import/MultiZip/ch1/part1.cbz"),
+            "001.png" to LibraryScanFixtures.png(),
+        )
+        LibraryScanFixtures.zip(
+            File(root, "manga_import/MultiZip/ch1/part2.cbz"),
+            "001.png" to LibraryScanFixtures.png(),
+        )
+        File(root, "manga_import/MultiZip/ch1/ComicInfo.xml").writeText("<ComicInfo><Title>Ch1</Title></ComicInfo>")
+        png("MultiZip/ch2/001.png")
+
+        LibraryScanner.scan(app, "manga")
+        val books = ImportedMangaStore.load(app).associateBy { it.title }
+        val mixed = books.getValue("MixedDir")
+        val multi = books.getValue("MultiZip")
+
+        val mixedIndex = MangaSourceIndex.load(session, mixed.sourceIndexPath)!!
+        MangaChapterManager.deleteOrCleanChapter(app, BookRef(session.locationId, "manga", mixed.bookUuid), mixedIndex.chapters[0])
+        assertFalse(File(root, "manga_import/MixedDir/ch1").exists())
+        assertTrue(File(root, "manga_import/MixedDir/ch2/001.png").isFile)
+        assertEquals(listOf("ch2"), ImportedMangaStore.load(app).first { it.bookUuid == mixed.bookUuid }.chapters.map { it.title })
+
+        val multiIndex = MangaSourceIndex.load(session, multi.sourceIndexPath)!!
+        MangaChapterManager.deleteOrCleanChapter(app, BookRef(session.locationId, "manga", multi.bookUuid), multiIndex.chapters[0])
+        assertFalse(File(root, "manga_import/MultiZip/ch1").exists())
+        assertTrue(File(root, "manga_import/MultiZip/ch2/001.png").isFile)
+        assertEquals(listOf("ch2"), ImportedMangaStore.load(app).first { it.bookUuid == multi.bookUuid }.chapters.map { it.title })
+    }
 }

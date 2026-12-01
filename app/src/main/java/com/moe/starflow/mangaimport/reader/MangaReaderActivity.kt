@@ -1054,7 +1054,12 @@ class MangaReaderActivity : AppCompatActivity() {
             translationController?.onCurrentPageChanged()
             return
         }
-        binding.viewPager.setCurrentItem(p, false)
+        if (binding.viewPager.currentItem != p) {
+            binding.viewPager.setCurrentItem(p, false)
+        } else {
+            currentPage = p
+            refreshOverlay()
+        }
     }
 
     // ===== 覆盖层 =====

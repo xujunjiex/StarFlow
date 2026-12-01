@@ -102,21 +102,27 @@ object BookMetadataReader {
         }.toList()
     }
 
+    private fun directDirectoryTexts(directory: File, throwIfUnreadable: Boolean): List<Pair<String, String>> {
+        val located = LibrarySessions.findFile(directory)
+        if (located != null && located.first.storage !is FileLibraryStorage && located.first.storage.exists(located.second)) {
+            val (session, root) = located
+            return session.storage.list(root).filter {
+                !it.directory && ComicMetadataParser.isMetadataEntry(it.path)
+            }.mapNotNull { node ->
+                node.path.substringAfterLast('/') to session.storage.read(node.path).use { readText(it, node.size).orEmpty() }
+            }
+        }
+        val children = directory.listFiles()
+            ?: if (throwIfUnreadable) throw java.io.IOException("Cannot list metadata source: $directory") else return emptyList()
+        return children
+            .filter { it.isFile && ComicMetadataParser.isMetadataEntry(it.name) }
+            .map { file -> file.name to file.inputStream().use { readText(it, file.length()).orEmpty() } }
+    }
+
     /** Direct work metadata, after removing common archive wrapper directories. */
     fun bookRootTexts(source: File): List<Pair<String, String>> {
         if (isDirectory(source)) {
-            val located = LibrarySessions.findFile(source)
-            if (located != null && located.first.storage !is FileLibraryStorage && located.first.storage.exists(located.second)) {
-                val (session, root) = located
-                return session.storage.list(root).filter {
-                    !it.directory && ComicMetadataParser.isMetadataEntry(it.path)
-                }.mapNotNull { node ->
-                    node.path.substringAfterLast('/') to session.storage.read(node.path).use { readText(it, node.size).orEmpty() }
-                }
-            }
-            return (source.listFiles() ?: throw java.io.IOException("Cannot list metadata source: $source"))
-                .filter { it.isFile && ComicMetadataParser.isMetadataEntry(it.name) }
-                .map { file -> file.name to file.inputStream().use { readText(it, file.length()).orEmpty() } }
+            return directDirectoryTexts(source, throwIfUnreadable = true)
         }
         val local = LibrarySources.file(source)
         if (!local.isFile) throw java.io.IOException("Metadata source is unavailable: $source")
@@ -133,7 +139,18 @@ object BookMetadataReader {
     fun bookMetadata(source: File, chapters: List<MangaChapter>, index: MangaSourceIndex? = null): ComicMetadata? {
         val ownedChapters = index?.chapters ?: chapters
         val root = ComicMetadataParser.parse(bookRootTexts(source) + sidecarTexts(source))
-        if (ownedChapters.size > 1) return root
+        if (ownedChapters.size > 1) {
+            if (index == null || index.standalone || !isDirectory(source)) return root
+            val wrapper = MangaSourceIndex.directoryWrapperPrefix(index.pages).trimEnd('/')
+            if (wrapper.isEmpty()) return root
+            val wrapperMeta = ComicMetadataParser.parse(
+                directDirectoryTexts(File(source, safeLibraryPath(wrapper)), throwIfUnreadable = false)
+            )
+            return when {
+                root != null && wrapperMeta != null -> ComicMetadataParser.merge(root, wrapperMeta)
+                else -> root ?: wrapperMeta
+            }
+        }
         val singleChapter = ownedChapters.singleOrNull()
         val inner = if (!isDirectory(source)) {
             if (singleChapter != null && index?.pages?.getOrNull(singleChapter.startPage)
@@ -153,13 +170,13 @@ object BookMetadataReader {
     fun chapterSource(source: File, chapter: MangaChapter, index: MangaSourceIndex?): File {
         if (index != null) {
             if (index.standalone) return source
-            val page = index.pages.getOrNull(chapter.startPage)
-                ?: throw java.io.IOException("Chapter has no source page: ${chapter.number}")
-            // 容器章 = 容器文件本身（嵌套章由 chapterMetadata 先抽取，不会走到这里）。
-            if (page.kind != "IMAGE") return File(source, safeLibraryPath(page.path))
-            // 图片章 = 本章所有页共有的目录。⚠️ 不能用 `page.chapter` 当路径：
-            // 目录书的章键已剥掉公共外层目录（`Book/Series/ch1` 的键是 `ch1`，真实目录是 `Series/ch1`）。
             val pages = index.pages.drop(chapter.startPage).take(chapter.pageCount)
+            if (pages.isEmpty()) throw java.io.IOException("Chapter has no source page: ${chapter.number}")
+            // 仅当整章就是一个单容器文件时返回该文件；若同章里混有散图或多个容器，返回它们共有的章目录。
+            val singleContainer = if (pages.all { it.kind != "IMAGE" }) {
+                pages.map { it.path }.distinct().singleOrNull()
+            } else null
+            if (singleContainer != null) return File(source, safeLibraryPath(singleContainer))
             val dir = MangaSourceIndex.commonDirPrefix(
                 pages.map { it.path.replace('\\', '/').substringBeforeLast('/', "") }
             )
@@ -206,8 +223,8 @@ object BookMetadataReader {
         }
         val target = chapterSource(source, chapter, index)
         if (isDirectory(target)) {
-            if (target == source && index != null && index.chapters.size > 1)
-                return ComicMetadataParser.parse(bookRootTexts(target))
+            if ((target == source || chapter.title.isEmpty()) && index != null && index.chapters.size > 1)
+                return ComicMetadataParser.parse(directDirectoryTexts(target, throwIfUnreadable = false))
             val metadata = shallowMetadata(directoryTexts(target))
             if (metadata != null) return metadata
             val pages = index?.pages?.drop(chapter.startPage)?.take(chapter.pageCount).orEmpty()

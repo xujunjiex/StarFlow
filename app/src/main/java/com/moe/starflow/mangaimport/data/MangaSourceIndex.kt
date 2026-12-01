@@ -36,10 +36,13 @@ data class MangaSourceIndex(val pages: List<MangaPageRef>, val problems: List<St
                     val inner = NestedArchiveSupport.displayTitleForNestedKey(key.substringAfter(NestedArchiveSupport.SEPARATOR))
                     if (inner.isEmpty()) outer else "$outer · $inner"
                 }
-                // 章单位是**容器文件**时去掉扩展名。⚠️ 不能再用 `it.path == key` 判定：
-                // 目录书的章键已剥掉公共外层目录（见 [applyDirectoryChapterKeys]），
-                // 容器页的 path 仍带那层目录，键与 path 不再逐字相等。
-                refs.any { it.kind != "IMAGE" } -> File(key).nameWithoutExtension
+                // 章单位是**容器文件本身**时去掉扩展名（不能仅凭 `refs.any { kind != "IMAGE" }`：
+                // 像 `Vol.1/part1.cbz` 这种带点的章目录也会因此被当成容器而截掉 `.1`）。
+                refs.any {
+                    it.kind != "IMAGE" &&
+                        it.path.replace('\\', '/').substringAfterLast('/') == key &&
+                        supported(key)
+                } -> File(key).nameWithoutExtension
                 else -> File(key).name
             }
             MangaChapter(if (groups.containsKey("") && groups.size > 1) i else i + 1,
@@ -191,9 +194,40 @@ data class MangaSourceIndex(val pages: List<MangaPageRef>, val problems: List<St
          *
          * 必须在排序前调用：章分组同时决定页序与章区间。
          */
+        internal fun directoryWrapperPrefix(pages: List<MangaPageRef>): String {
+            if (pages.isEmpty()) return ""
+            var current = pages.map { it.path.replace('\\', '/') }
+            var prefix = ""
+            while (true) {
+                val dirIndices = current.indices.filter { '/' in current[it] }
+                if (dirIndices.isEmpty()) break
+                val top = current[dirIndices[0]].substringBefore('/')
+                if (dirIndices.any { current[it].substringBefore('/') != top }) break
+                val hasRoot = dirIndices.size < current.size
+                if (hasRoot) {
+                    // 根页已存在时（例如 `cover.png`），仅当该目录明显是「多个子章」的外壳时剥掉它：
+                    // · 目录内的散图不能剥进根 ""（会和封面并进第0章）
+                    // · 唯一章/单容器包装（如 `cover.png + Series/vol1.cbz`）保持目录名，避免覆写章标题
+                    val dropsImageToRoot = dirIndices.any { i ->
+                        val next = current[i].removePrefix("$top/")
+                        pages[i].kind == "IMAGE" && '/' !in next
+                    }
+                    if (dropsImageToRoot) break
+                    val innerChapters = dirIndices.mapTo(LinkedHashSet()) { i ->
+                        val next = current[i].removePrefix("$top/")
+                        if ('/' in next) next.substringBefore('/') else next
+                    }
+                    if (innerChapters.size < 2) break
+                }
+                prefix += "$top/"
+                current = current.map { if ('/' in it) it.removePrefix("$top/") else it }
+            }
+            return prefix
+        }
+
         private fun applyDirectoryChapterKeys(pages: MutableList<MangaPageRef>) {
             val normalized = pages.map { it.path.replace('\\', '/') }
-            val prefix = MangaChapterSplitter.commonWrapperPrefix(normalized)
+            val prefix = directoryWrapperPrefix(pages)
             val singleImageFolder = prefix.isNotEmpty() && pages.indices.all { i ->
                 pages[i].kind == "IMAGE" && '/' !in normalized[i].removePrefix(prefix)
             }

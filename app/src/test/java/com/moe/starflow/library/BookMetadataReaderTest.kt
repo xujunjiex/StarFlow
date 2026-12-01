@@ -255,4 +255,42 @@ class BookMetadataReaderTest {
         zip.writeText("corrupt archive")
         assertThrows(java.io.IOException::class.java) { BookMetadataReader.bookMetadata(zip, emptyList()) }
     }
+
+    @Test fun wrappedMultiChapterDirectoryReadsWrapperWorkMetadataAndMixedChapterFolders() {
+        val dir = temp.newFolder("wrapped-work")
+        val png = com.moe.starflow.utils.LibraryScanFixtures.png()
+        File(dir, "meta.json").writeText("""{"author":"Root author"}""")
+        File(dir, "Series/ch1").mkdirs()
+        File(dir, "Series/ch2").mkdirs()
+        File(dir, "Series/ComicInfo.xml").writeText("<ComicInfo><Title>Wrapped Series</Title><Summary>Series summary</Summary></ComicInfo>")
+        File(dir, "Series/ch1/001.png").writeBytes(png)
+        com.moe.starflow.utils.LibraryScanFixtures.zip(File(dir, "Series/ch1/002.cbz"), "001.png" to png)
+        File(dir, "Series/ch1/meta.json").writeText("""{"summary":"Mixed ch1"}""")
+        com.moe.starflow.utils.LibraryScanFixtures.zip(File(dir, "Series/ch2/part1.cbz"), "001.png" to png)
+        com.moe.starflow.utils.LibraryScanFixtures.zip(File(dir, "Series/ch2/part2.cbz"), "001.png" to png)
+        File(dir, "Series/ch2/meta.json").writeText("""{"summary":"Multi-zip ch2"}""")
+
+        val index = MangaSourceIndex.build(dir)
+        val bookMeta = BookMetadataReader.bookMetadata(dir, index.chapters, index)!!
+        assertEquals("Wrapped Series", bookMeta.title)
+        assertEquals("Root author", bookMeta.writer)
+        assertEquals(File(dir, "Series/ch1").absolutePath, BookMetadataReader.chapterSource(dir, index.chapters[0], index).absolutePath)
+        assertEquals("Mixed ch1", BookMetadataReader.chapterMetadata(dir, index.chapters[0], index)?.summary)
+        assertEquals(File(dir, "Series/ch2").absolutePath, BookMetadataReader.chapterSource(dir, index.chapters[1], index).absolutePath)
+        assertEquals("Multi-zip ch2", BookMetadataReader.chapterMetadata(dir, index.chapters[1], index)?.summary)
+    }
+
+    @Test fun looseImagesInsideWrapperDoNotStealSubchapterMetadata() {
+        val dir = temp.newFolder("wrapped-loose")
+        val png = com.moe.starflow.utils.LibraryScanFixtures.png()
+        File(dir, "Series/ch1").mkdirs()
+        File(dir, "Series/ch2").mkdirs()
+        File(dir, "Series/cover.png").writeBytes(png)
+        File(dir, "Series/ch1/001.png").writeBytes(png)
+        File(dir, "Series/ch1/meta.json").writeText("""{"summary":"Ch1 only"}""")
+        File(dir, "Series/ch2/001.png").writeBytes(png)
+
+        val index = MangaSourceIndex.build(dir)
+        assertNull(BookMetadataReader.chapterMetadata(dir, index.chapters.first(), index))
+    }
 }

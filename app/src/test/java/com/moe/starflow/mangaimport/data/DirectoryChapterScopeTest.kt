@@ -240,6 +240,43 @@ class DirectoryChapterScopeTest {
         )
     }
 
+    @Test
+    fun dottedFolderContainingArchiveKeepsFullFolderTitle() {
+        val dir = book()
+        zip(File(dir, "Vol.1/part1.cbz"), "001.png" to pngBytes())
+        zip(File(dir, "Vol.2/part1.cbz"), "001.png" to pngBytes())
+
+        val index = MangaSourceIndex.build(dir)
+
+        assertEquals(listOf("1:Vol.1:0+1", "2:Vol.2:1+1"), index.describe())
+        assertCoversAllPages(index)
+    }
+
+    @Test
+    fun rootCoverPlusMultipleWrapperArchivesSplitsPerArchive() {
+        val dir = book()
+        png(File(dir, "cover.png"))
+        zip(File(dir, "Series/ch1.cbz"), "001.png" to pngBytes())
+        zip(File(dir, "Series/ch2.cbz"), "001.png" to pngBytes())
+
+        val index = MangaSourceIndex.build(dir)
+
+        assertEquals(listOf("0::0+1", "1:ch1:1+1", "2:ch2:2+1"), index.describe())
+        assertCoversAllPages(index)
+    }
+
+    @Test
+    fun rootCoverPlusSingleWrapperArchiveKeepsWrapperName() {
+        val dir = book()
+        png(File(dir, "cover.png"))
+        zip(File(dir, "Series/vol1.cbz"), "001.png" to pngBytes(), "002.png" to pngBytes())
+
+        val index = MangaSourceIndex.build(dir)
+
+        assertEquals(listOf("0::0+1", "1:Series:1+2"), index.describe())
+        assertCoversAllPages(index)
+    }
+
     private fun zipBytes(vararg entries: Pair<String, ByteArray>): ByteArray {
         val out = java.io.ByteArrayOutputStream()
         java.util.zip.ZipOutputStream(out).use { zip ->

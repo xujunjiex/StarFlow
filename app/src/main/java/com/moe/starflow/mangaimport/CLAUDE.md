@@ -190,14 +190,16 @@ Activity 配置重建通过 `ReaderTranslationHub` 保留控制器；真正退�
   章号 **0** —— ⚠️ 仅当它与子文件夹章**并存**时才叫「第0章」，整本只有一层时是「第1章」；
   ④章标题 = 文件夹名，**有标题就只显示标题**（`mangaChapterLabel`，与小说 `chapterDisplayTitle`
   同一约定），没标题才用「第N章」兜底。
-- **目录书（文件夹导入/扫描）必须走同一条剥壳规则**：`MangaSourceIndex.applyDirectoryChapterKeys` 在
-  `build` 里用 `MangaChapterSplitter.commonWrapperPrefix` 重推章键，**不是** `path.substringBefore('/')`。
+- **目录书（文件夹导入/扫描）必须走对称的剥壳规则**：`MangaSourceIndex.applyDirectoryChapterKeys` 在
+  `build` 里用 `MangaSourceIndex.directoryWrapperPrefix` 重推章键，**不是** `path.substringBefore('/')`。
   否则书多包一层目录（下载站常见的 `书名/书名/ch1/…`、`书名/书名/ch1.cbz`）时整本并成一章 ——
   顶部胶囊、进度条、章目录都只剩一章，翻页时显示的是**整本页数**（用户报的 bug）。
-  根散图 + 一层包装目录 + 多个子章也剥包装层（封面留作第0章）；「根散图 + 唯一章目录」不剥，
-  避免把封面和唯一章并进第0章。单章书保留目录名（不因为剥壳变成无标题章）。
+  根散图 + 包装目录且内含多个子章/容器时也剥包装层（封面留作第0章）；唯一章或单容器包装目录不剥，
+  避免把封面和唯一章并进第0章或覆写章目录名；单章书保留目录名（不因为剥壳变成无标题章）。
+  章标题仅当章单位本身是**单容器文件**时才去扩展名（避免 `Vol.1/part1.cbz` 这类带点文件夹名被截断）。
   章键是**标签**（剥过壳），真实路径一律从 `MangaPageRef.path` 推导：章删除
-  （`MangaChapterManager.deleteChapterFilesOnDisk`）与章元数据（`BookMetadataReader.chapterSource`）
+  （`MangaChapterManager.deleteChapterFilesOnDisk`）、章元数据（`BookMetadataReader.chapterSource`，
+  整章混排散图/多容器时返回共有章目录）与多章包装层整书元数据（`BookMetadataReader.bookMetadata`）
   都不能把章键当路径用。守卫：`DirectoryChapterScopeTest`、`MangaChapterSplitterTest`、
   `MangaReaderPillResizeTest.pillShowsCurrentChapterPageCountNotWholeBook`。
 - **封面 = 阅读顺序的第一页**：有第0章就是第0章的第一张，否则第1章的第一张（用户口径）。
