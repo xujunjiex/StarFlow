@@ -252,6 +252,13 @@
             android:summary="@string/manga_bg_color_summary"
             app:cpv_showAlphaSlider="true" />
 
+    </PreferenceCategory>
+
+    <PreferenceCategory
+        android:key="personalization_manga_request"
+        android:title="@string/manga_request_category_title"
+        app:iconSpaceReserved="false">
+
         <ListPreference
             android:key="Manga_Page_Request_Mode"
             android:title="@string/manga_page_request_mode_title"
@@ -275,6 +282,14 @@
             android:max="5"
             app:showSeekBarValue="true"
             app:updatesContinuously="true"
+            app:iconSpaceReserved="false" />
+
+        <ListPreference
+            android:key="Manga_Batch_Fallback_Mode"
+            android:title="@string/manga_batch_fallback_title"
+            android:entries="@array/manga_batch_fallback_entries"
+            android:entryValues="@array/manga_batch_fallback_values"
+            android:defaultValue="per_bubble"
             app:iconSpaceReserved="false" />
 
     </PreferenceCategory>

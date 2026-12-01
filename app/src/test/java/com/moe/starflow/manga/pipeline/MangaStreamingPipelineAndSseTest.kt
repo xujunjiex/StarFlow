@@ -78,12 +78,17 @@ class MangaStreamingPipelineAndSseTest {
         private val history = LinkedList<Pair<String, String>>()
         val partialRenders = CopyOnWriteArrayList<List<TranslatedBubble>>()
         val batchResults = CopyOnWriteArrayList<List<TranslatedBubble>>()
+        val progressResIds = CopyOnWriteArrayList<Int>()
+        val parallelUpdates = CopyOnWriteArrayList<Pair<String?, String?>>()
 
         override suspend fun ensureEnginesReady(det: DetEngine, ocr: OcrEngine) {}
         override fun textCache(): RegionCacheManager = cache
         override fun contextHistory(): LinkedList<Pair<String, String>> = history
         override fun isCancelled(): Boolean = false
-        override fun onProgress(textRes: Int) {}
+        override fun onProgress(textRes: Int) { progressResIds += textRes }
+        override fun onParallelProgress(ocrText: String?, translateText: String?) {
+            parallelUpdates += ocrText to translateText
+        }
         override fun onBallState(state: BallStateManager.State) {}
         override fun onToast(text: String, long: Boolean) {}
         override fun onError(text: String) {}
@@ -398,6 +403,14 @@ class MangaStreamingPipelineAndSseTest {
             assertEquals(listOf("译:B0_FIRST", "译:B2_THIRD"), texts)
             assertEquals("敏感气泡 400 应只记局部失败 1 条而不影响其他气泡", 1, pipeline.partialFailureStats.failedCount)
             assertTrue("全部裁剪图必须释放", cropsCreated.all { it.isRecycled })
+            assertTrue(
+                "单气泡模式不得再显示「识别中（1/2）」旧提示",
+                host.progressResIds.none { it == com.moe.starflow.R.string.recognizing_half },
+            )
+            assertTrue(
+                "单气泡模式必须在并行阶段同时推送 OCR 与翻译两行进度：${host.parallelUpdates}",
+                host.parallelUpdates.any { (ocrLine, transLine) -> ocrLine != null && transLine != null },
+            )
         }
 
     @Test

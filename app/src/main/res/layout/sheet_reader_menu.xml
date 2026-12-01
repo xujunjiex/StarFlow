@@ -403,6 +403,29 @@
                         android:text="@string/manga_batch_pages_hint"/>
                 </LinearLayout>
 
+                <!-- 多页失败自动降级（仅多页合并 > 1 页时启用） -->
+                <LinearLayout android:id="@+id/row_batch_fallback" android:layout_width="match_parent"
+                    android:layout_height="wrap_content" android:orientation="vertical" android:layout_marginTop="2dp">
+                    <TextView android:id="@+id/tv_batch_fallback_label" android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="@string/manga_batch_fallback_title" android:textSize="14sp" android:textColor="#333333"/>
+                    <RadioGroup android:id="@+id/rg_batch_fallback" android:layout_width="match_parent"
+                        android:layout_height="wrap_content" android:orientation="horizontal" android:layout_marginTop="2dp">
+                        <RadioButton android:id="@+id/rb_fallback_off" android:layout_width="0dp" android:layout_weight="1"
+                            android:layout_height="wrap_content" android:text="@string/manga_batch_fallback_off_short"
+                            android:textSize="12sp" android:minHeight="36dp"/>
+                        <RadioButton android:id="@+id/rb_fallback_single" android:layout_width="0dp" android:layout_weight="1"
+                            android:layout_height="wrap_content" android:text="@string/manga_batch_fallback_single_page_short"
+                            android:textSize="12sp" android:minHeight="36dp"/>
+                        <RadioButton android:id="@+id/rb_fallback_per_bubble" android:layout_width="0dp" android:layout_weight="1.35"
+                            android:layout_height="wrap_content" android:text="@string/manga_batch_fallback_per_bubble_short"
+                            android:textSize="12sp" android:minHeight="36dp"/>
+                    </RadioGroup>
+                    <TextView android:id="@+id/tv_batch_fallback_hint" android:layout_width="match_parent"
+                        android:layout_height="wrap_content" android:textSize="11sp" android:textColor="#888888"
+                        android:layout_marginBottom="4dp"/>
+                </LinearLayout>
+
                 <!-- 同时请求数（并发翻译）：漫画批量任务用。
                      ⚠️ 与文本的「同时 API 请求数」**互相独立**：漫画受本地 OCR 串行制约，
                      拉到 5 也就那样；文本没有 OCR，可以更激进。 -->

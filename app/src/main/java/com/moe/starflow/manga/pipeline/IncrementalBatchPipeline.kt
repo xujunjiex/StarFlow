@@ -158,9 +158,54 @@ class IncrementalBatchPipeline(
         val recognizedAny: Boolean,
     )
 
+    /**
+     * 双行并行进度跟踪器：
+     * - 检测完成后即可知道本页气泡总数 [total]；
+     * - OCR 进行中在第 1 行实时展示「正在识别 x/n 气泡」，识别完后收起第 1 行；
+     * - 翻译请求一发出即在第 2 行同时展示「正在翻译 x/n 气泡」，两行并行递增。
+     */
+    private inner class ParallelProgressTracker(private val total: Int) {
+        private val lock = Any()
+        private var ocrCurrent = 0
+        private var ocrDone = false
+        private var translateSent = 0
+
+        private fun emitLocked() {
+            if (total <= 0 || host.isCancelled()) return
+            val ocrLine = if (!ocrDone && ocrCurrent > 0) {
+                host.context.getString(R.string.progress_recognizing_bubbles, ocrCurrent.coerceAtMost(total), total)
+            } else null
+            val transLine = if (translateSent > 0) {
+                host.context.getString(R.string.progress_translating_bubbles, translateSent.coerceAtMost(total), total)
+            } else null
+            if (ocrLine != null || transLine != null) {
+                host.onParallelProgress(ocrLine, transLine)
+            }
+        }
+
+        fun onOcrProgress(current: Int) = synchronized(lock) {
+            ocrCurrent = maxOf(ocrCurrent, current.coerceIn(1, total))
+            emitLocked()
+        }
+
+        fun onOcrFinished() = synchronized(lock) {
+            ocrDone = true
+            emitLocked()
+        }
+
+        fun onTranslateDispatched(delta: Int = 1) = synchronized(lock) {
+            if (delta <= 0) return@synchronized
+            translateSent = (translateSent + delta).coerceAtMost(total)
+            emitLocked()
+        }
+    }
+
     private suspend fun translateFirstThenSecondBatch(
         firstBubbleRegions: List<BubbleRegion>,
         secondOcrJob: Deferred<List<TextBlockInfo>>,
+        tracker: ParallelProgressTracker? = null,
+        firstGroupCount: Int = firstBubbleRegions.size,
+        secondGroupCount: Int = 0,
     ): BatchTranslationResult {
         val useInterBatchContext = config.prefs.getBoolean("game_context_enabled", false)
         // 开启上下文时保留批间上下文并事后回滚；关闭上下文时两批 API 直接并发飞行（第二批 OCR 完立刻发网，不等第一批返回）
@@ -170,7 +215,9 @@ class IncrementalBatchPipeline(
         suspend fun markTranslating() {
             if (translatingMarked.compareAndSet(false, true)) {
                 withContext(Dispatchers.Main) {
-                    host.onProgress(R.string.translating_do_not_tap)
+                    if (tracker == null) {
+                        host.onProgress(R.string.translating_do_not_tap)
+                    }
                     host.onBallState(BallStateManager.State.Translating)
                 }
             }
@@ -195,11 +242,13 @@ class IncrementalBatchPipeline(
                     async { emptyList() }
                 } else {
                     markTranslating()
+                    tracker?.onTranslateDispatched(firstGroupCount.coerceAtLeast(1))
                     async(Dispatchers.IO) {
                         val result = translateWithCache(
                             firstBubbleRegions,
                             forceContext = false,
                             requestModeOverride = MangaPageRequestMode.WHOLE_PAGE,
+                            suppressProgress = tracker != null,
                         ) { partialBubbles ->
                             if (partialBubbles.isNotEmpty()) emitMerged(first = partialBubbles)
                         }
@@ -221,6 +270,7 @@ class IncrementalBatchPipeline(
 
                 // 不等第一批 API 返回：第二批 OCR 一结束立刻并发发起第二批 API
                 val secondTextBlocks = secondOcrJob.await()
+                tracker?.onOcrFinished()
                 LogCollector.d(TAG, "第二批 OCR ${secondTextBlocks.size} 个文字块（并行 API 模式，直接发网）")
                 val secondApiJob: Deferred<List<TranslatedBubble>> = if (secondTextBlocks.isEmpty()) {
                     async { emptyList() }
@@ -229,11 +279,13 @@ class IncrementalBatchPipeline(
                     val secondBubbleRegions = MangaSpatialGrouping.textBlocksToBubbleRegions(
                         secondTextBlocks, config.renderTextDirection
                     )
+                    tracker?.onTranslateDispatched(secondGroupCount.coerceAtLeast(secondBubbleRegions.size))
                     async(Dispatchers.IO) {
                         val result = translateWithCache(
                             secondBubbleRegions,
                             forceContext = false,
                             requestModeOverride = MangaPageRequestMode.WHOLE_PAGE,
+                            suppressProgress = tracker != null,
                         ) { partialBubbles ->
                             if (partialBubbles.isNotEmpty()) emitMerged(second = partialBubbles)
                         }
@@ -266,10 +318,12 @@ class IncrementalBatchPipeline(
             emptyList()
         } else {
             markTranslating()
+            tracker?.onTranslateDispatched(firstGroupCount.coerceAtLeast(1))
             val result = translateWithCache(
                 firstBubbleRegions,
                 forceContext = true,
                 requestModeOverride = MangaPageRequestMode.WHOLE_PAGE,
+                suppressProgress = tracker != null,
             ) { partialBubbles ->
                 if (partialBubbles.isNotEmpty()) {
                     host.onPartialRender(partialBubbles)
@@ -285,6 +339,7 @@ class IncrementalBatchPipeline(
         // 第二批既不 OCR 也不翻译、裁剪图也不回收，而服务侧照样按「翻译完成」收尾
         // （盖 lastTranslatedHash）→ 这半页永远翻不回来，自动翻译下更是从此跳过该页
         val secondTextBlocks = secondOcrJob.await()
+        tracker?.onOcrFinished()
         LogCollector.d(TAG, "第二批 OCR ${secondTextBlocks.size} 个文字块（已开启上下文，注入第一批前文后发网）")
         val secondTranslated = if (secondTextBlocks.isEmpty()) {
             emptyList()
@@ -293,10 +348,12 @@ class IncrementalBatchPipeline(
             val secondBubbleRegions = MangaSpatialGrouping.textBlocksToBubbleRegions(
                 secondTextBlocks, config.renderTextDirection
             )
+            tracker?.onTranslateDispatched(secondGroupCount.coerceAtLeast(secondBubbleRegions.size))
             translateWithCache(
                 secondBubbleRegions,
                 forceContext = true,
                 requestModeOverride = MangaPageRequestMode.WHOLE_PAGE,
+                suppressProgress = tracker != null,
             ) { partialBubbles ->
                 if (partialBubbles.isNotEmpty()) {
                     host.onPartialRender(firstTranslated + partialBubbles)
@@ -320,7 +377,9 @@ class IncrementalBatchPipeline(
      * `PER_BUBBLE` 真流水线调度器：OCR 每吐出 1 个气泡（或 1 个气泡组）就立刻异步发出单气泡请求，
      * 不阻塞后续 OCR 识别；任一气泡返回即按阅读顺序增量上屏，单个气泡被审核拦截不拖垮整页。
      */
-    private inner class PerBubbleStreamingDispatcher {
+    private inner class PerBubbleStreamingDispatcher(
+        private val tracker: ParallelProgressTracker? = null,
+    ) {
         private val nextSlot = AtomicInteger(0)
         private val recognizedCount = AtomicInteger(0)
         private val markedTranslating = AtomicBoolean(false)
@@ -335,7 +394,9 @@ class IncrementalBatchPipeline(
         private suspend fun ensureTranslatingMarked() {
             if (markedTranslating.compareAndSet(false, true)) {
                 withContext(Dispatchers.Main) {
-                    host.onProgress(R.string.translating_do_not_tap)
+                    if (tracker == null) {
+                        host.onProgress(R.string.translating_do_not_tap)
+                    }
                     host.onBallState(BallStateManager.State.Translating)
                 }
             }
@@ -388,11 +449,13 @@ class IncrementalBatchPipeline(
                 }
 
                 if (cachedHit != null) {
+                    tracker?.onTranslateDispatched(1)
                     recordAndEmit(slotId, cachedHit)
                     continue
                 }
 
                 ensureTranslatingMarked()
+                tracker?.onTranslateDispatched(1)
                 val job = dispatchScope.async(Dispatchers.IO) {
                     if (host.isCancelled()) throw TranslationCancelledException()
                     try {
@@ -499,8 +562,9 @@ class IncrementalBatchPipeline(
         LogCollector.d(TAG, "rtDetrMangaOcr: 第一批 ${firstBatch.size}，第二批 ${secondBatch.size}")
 
         var ocrJob: Deferred<List<TextBlockInfo>>? = null
+        val tracker = ParallelProgressTracker(sorted.size)
         try {
-            host.onProgress(R.string.recognizing_half)
+            tracker.onOcrProgress(firstBatch.size)
             val firstTextBlocks = ops.recognizeCroppedBubbles(firstBatch, config.sourceLang, config.rtTextDirection)
             LogCollector.d(TAG, "rtDetrMangaOcr: 第一批 OCR ${firstTextBlocks.size} 个文字块")
 
@@ -509,11 +573,15 @@ class IncrementalBatchPipeline(
             } else {
                 MangaSpatialGrouping.textBlocksToBubbleRegions(firstTextBlocks, config.renderTextDirection)
             }
+            tracker.onOcrProgress(sorted.size)
             val ocr = scope.async(Dispatchers.IO + com.moe.starflow.manga.engine.OcrExecution.context()) {
                 ops.recognizeCroppedBubbles(secondBatch, config.sourceLang, config.rtTextDirection)
             }
             ocrJob = ocr
-            val batch = translateFirstThenSecondBatch(firstBubbleRegions, ocr)
+            val batch = translateFirstThenSecondBatch(
+                firstBubbleRegions, ocr, tracker,
+                firstGroupCount = firstBatch.size, secondGroupCount = secondBatch.size,
+            )
 
             // 两批都没识别出文字 → 与「未检测到文字」同义：走 HandledEmpty（不盖 lastTranslatedHash）。
             // 只翻不出东西（识别到了但翻译没产出）仍按 Handled 收尾，避免失败页被无脑重试
@@ -599,8 +667,11 @@ class IncrementalBatchPipeline(
         LogCollector.d(TAG, "ppOcrV5: 第一批 ${firstBatch.size} 行，第二批 ${secondBatch.size} 行")
 
         var ocrJob: Deferred<List<TextBlockInfo>>? = null
+        val firstGroups = groups.count { g -> g.firstOrNull()?.let { it in firstBatch } == true }.coerceAtLeast(1)
+        val secondGroups = (groups.size - firstGroups).coerceAtLeast(1)
+        val tracker = ParallelProgressTracker(groups.size)
         try {
-            host.onProgress(R.string.recognizing_half)
+            tracker.onOcrProgress(firstGroups)
             val firstTextBlocks = recognizePpBatchV5(firstBatch, ppRecLang, bitmap, bubbleMask, bubbleMaskResolved = true)
             LogCollector.d(TAG, "ppOcrV5: 第一批 OCR ${firstTextBlocks.size} 个文字块")
 
@@ -609,11 +680,15 @@ class IncrementalBatchPipeline(
             } else {
                 MangaSpatialGrouping.textBlocksToBubbleRegions(firstTextBlocks, config.textDirection)
             }
+            tracker.onOcrProgress(groups.size)
             val ocr = scope.async(Dispatchers.IO + com.moe.starflow.manga.engine.OcrExecution.context()) {
                 recognizePpBatchV5(secondBatch, ppRecLang, bitmap, bubbleMask, bubbleMaskResolved = true)
             }
             ocrJob = ocr
-            val batch = translateFirstThenSecondBatch(firstBubbleRegions, ocr)
+            val batch = translateFirstThenSecondBatch(
+                firstBubbleRegions, ocr, tracker,
+                firstGroupCount = firstGroups, secondGroupCount = secondGroups,
+            )
 
             if (batch.bubbles.isEmpty() && !batch.recognizedAny) {
                 LogCollector.d(TAG, "ppOcrV5: 两批均无文字块")
@@ -685,8 +760,11 @@ class IncrementalBatchPipeline(
         LogCollector.d(TAG, "ppOcrV6: 第一批 ${firstBatch.size} 行，第二批 ${secondBatch.size} 行")
 
         var ocrJob: Deferred<List<TextBlockInfo>>? = null
+        val firstGroups = groups.count { g -> g.firstOrNull()?.let { it in firstBatch } == true }.coerceAtLeast(1)
+        val secondGroups = (groups.size - firstGroups).coerceAtLeast(1)
+        val tracker = ParallelProgressTracker(groups.size)
         try {
-            host.onProgress(R.string.recognizing_half)
+            tracker.onOcrProgress(firstGroups)
             val firstTextBlocks = recognizePpBatchV6(firstBatch, bitmap, bubbleMask, bubbleMaskResolved = true)
             LogCollector.d(TAG, "ppOcrV6: 第一批 OCR ${firstTextBlocks.size} 个文字块")
 
@@ -695,11 +773,15 @@ class IncrementalBatchPipeline(
             } else {
                 MangaSpatialGrouping.textBlocksToBubbleRegions(firstTextBlocks, config.textDirection)
             }
+            tracker.onOcrProgress(groups.size)
             val ocr = scope.async(Dispatchers.IO + com.moe.starflow.manga.engine.OcrExecution.context()) {
                 recognizePpBatchV6(secondBatch, bitmap, bubbleMask, bubbleMaskResolved = true)
             }
             ocrJob = ocr
-            val batch = translateFirstThenSecondBatch(firstBubbleRegions, ocr)
+            val batch = translateFirstThenSecondBatch(
+                firstBubbleRegions, ocr, tracker,
+                firstGroupCount = firstGroups, secondGroupCount = secondGroups,
+            )
 
             if (batch.bubbles.isEmpty() && !batch.recognizedAny) {
                 LogCollector.d(TAG, "ppOcrV6: 两批均无文字块")
@@ -751,14 +833,19 @@ class IncrementalBatchPipeline(
         }
 
         val sorted = MangaSpatialGrouping.sortByMangaReadingOrder(croppedBubbles)
-        val dispatcher = PerBubbleStreamingDispatcher()
+        val tracker = ParallelProgressTracker(sorted.size)
+        val dispatcher = PerBubbleStreamingDispatcher(tracker)
+        val decodedCount = AtomicInteger(0)
         try {
-            host.onProgress(R.string.recognizing_half)
+            tracker.onOcrProgress(1)
             val batch = coroutineScope {
                 ops.recognizeCroppedBubblesStreaming(sorted, config.sourceLang, config.rtTextDirection) { _, block ->
+                    val done = decodedCount.incrementAndGet()
+                    if (done < sorted.size) tracker.onOcrProgress(done + 1)
                     val regions = MangaSpatialGrouping.textBlocksToBubbleRegions(listOf(block), config.renderTextDirection)
                     dispatcher.submit(this, regions)
                 }
+                tracker.onOcrFinished()
                 dispatcher.awaitAllAndCollect()
             }
             if (batch.bubbles.isEmpty() && !batch.recognizedAny) {
@@ -834,20 +921,22 @@ class IncrementalBatchPipeline(
         groups: List<List<CroppedTextLine>>,
         recognizeGroup: suspend (List<CroppedTextLine>) -> List<TextBlockInfo>,
     ): BatchOutcome {
-        val dispatcher = PerBubbleStreamingDispatcher()
+        val tracker = ParallelProgressTracker(groups.size)
+        val dispatcher = PerBubbleStreamingDispatcher(tracker)
         var nextGroupIdx = 0
         try {
-            host.onProgress(R.string.recognizing_half)
             val batch = coroutineScope {
                 for (group in groups) {
                     if (host.isCancelled()) throw TranslationCancelledException()
                     nextGroupIdx++
+                    tracker.onOcrProgress(nextGroupIdx)
                     val blocks = recognizeGroup(group)
                     if (blocks.isNotEmpty()) {
                         val regions = MangaSpatialGrouping.textBlocksToBubbleRegions(blocks, config.textDirection)
                         dispatcher.submit(this, regions)
                     }
                 }
+                tracker.onOcrFinished()
                 dispatcher.awaitAllAndCollect()
             }
             if (batch.bubbles.isEmpty() && !batch.recognizedAny) {
@@ -1015,6 +1104,7 @@ class IncrementalBatchPipeline(
         bubbles: List<BubbleRegion>,
         forceContext: Boolean = false,
         requestModeOverride: com.moe.starflow.manga.config.MangaPageRequestMode? = null,
+        suppressProgress: Boolean = false,
         onPartialBubbles: (List<TranslatedBubble>) -> Unit = {},
     ): List<TranslatedBubble> {
         if (bubbles.isEmpty()) return emptyList()
@@ -1088,7 +1178,9 @@ class IncrementalBatchPipeline(
         )
         // 用户已停止翻译：不重新显示「正在翻译」进度（避免取消后进度条残留/跳动）
         if (host.isCancelled()) throw TranslationCancelledException()
-        host.onProgress(R.string.manga_translating)
+        if (!suppressProgress) {
+            host.onProgress(R.string.manga_translating)
+        }
 
         // 用 translateBubbles 走和手动翻译完全相同的路径
         val results = translateBubbles(needTranslation, forceContext, requestModeOverride, onPartialBubbles)

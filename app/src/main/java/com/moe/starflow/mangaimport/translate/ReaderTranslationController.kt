@@ -2025,6 +2025,7 @@ class ReaderTranslationController(
                     forceContext = contextEnabled,
                     isCancelled = { !batchCoroutineContext.isActive },
                     circuitBreaker = TranslationCircuitBreaker(),
+                    fallbackMode = MangaRequestPolicy.effectiveBatchFallbackMode(appPrefs, translator),
                     onDegradeNotice = { notice ->
                         AppNotice.show(context, notice, AppNotice.Style.ERROR)
                     },
@@ -2299,6 +2300,7 @@ class ReaderTranslationController(
                     forceContext = contextEnabled,
                     isCancelled = { !singleCoroutineContext.isActive },
                     circuitBreaker = TranslationCircuitBreaker(),
+                    fallbackMode = MangaRequestPolicy.effectiveBatchFallbackMode(appPrefs, translator),
                     onDegradeNotice = { notice -> AppNotice.show(context, notice, AppNotice.Style.ERROR) },
                 ).firstOrNull()
             } else null
@@ -3316,6 +3318,17 @@ class ReaderTranslationController(
                 else -> ReaderTranslatePhase.DETECTING to context.getString(textRes)
             }
             phase(p, text)
+        }
+
+        override fun onParallelProgress(ocrText: String?, translateText: String?) {
+            if (!uiAttached) return
+            val qp = queuePage.value
+            fun withPage(base: String) =
+                if (qp >= 0) context.getString(R.string.reader_translate_status_page, base, qp + 1) else base
+            com.moe.starflow.translate.TranslationStatusOverlay.getInstance(context).showParallelProgress(
+                ocrText?.let(::withPage),
+                translateText?.let(::withPage),
+            )
         }
 
         override fun onToast(text: String, long: Boolean) = Unit   // 阅读器用状态浮层，不弹 Toast

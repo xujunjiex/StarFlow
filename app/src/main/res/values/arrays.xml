@@ -207,6 +207,16 @@
         <item>whole_page</item>
         <item>per_bubble</item>
     </string-array>
+    <string-array name="manga_batch_fallback_entries">
+        <item>@string/manga_batch_fallback_off</item>
+        <item>@string/manga_batch_fallback_single_page</item>
+        <item>@string/manga_batch_fallback_per_bubble</item>
+    </string-array>
+    <string-array name="manga_batch_fallback_values">
+        <item>off</item>
+        <item>single_page</item>
+        <item>per_bubble</item>
+    </string-array>
 
     <!-- AI 上下文长度（token 预算）：值 = token 数，与 ctx_token_budget（ListPreference）一一对应 -->
     <string-array name="ctx_token_budget_entries">

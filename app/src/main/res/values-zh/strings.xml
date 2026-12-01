@@ -870,7 +870,7 @@
     <string name="pixel_check_interval_title">检测间隔</string>
     <string name="pixel_check_interval_summary">当前: %s。像素快检的间隔时间</string>
     <string name="game_context_title">AI 上下文</string>
-    <string name="game_context_summary">携带前文提升称呼与语气连贯性；会增加输入 token 与审核波及风险、不节省请求次数。单页分两次模式下开启会让第 2 批等待第 1 批返回；整章批量模式下 OCR 与多批并发请求不会阻塞停顿，每批自动携带当时已完成的前文（游戏与漫画批量模式生效）。</string>
+    <string name="game_context_summary">携带前文以提升称呼与语境连贯性，但会增加 token 消耗且不减少请求次数；单页分两次模式下需等待前批完成而降低并发速度，整章模式仅附带已完成前文，不阻塞并发。</string>
     <string name="game_context_budget_title">上下文长度</string>
     <string name="game_context_budget_summary">保留最近 %s 的翻译作为上下文。越大越慢、越费 token；本地 LlamaCpp 模型固定用模型自身的上下文长度，不受此设置影响。</string>
 
@@ -1367,6 +1367,7 @@
     <string name="translate_failure_reason_rate_limit">触发接口限流</string>
     <string name="translate_failure_reason_timeout">接口请求超时</string>
     <string name="translate_failure_reason_api_error">接口返回错误</string>
+    <string name="manga_request_category_title">请求与批量策略</string>
     <string name="manga_page_request_mode_title">单页请求方式（手动/自动）</string>
     <string name="manga_page_request_mode_split_2">一页拆两次请求</string>
     <string name="manga_page_request_mode_whole_page">一页一次请求</string>
@@ -1379,12 +1380,25 @@
     <string name="manga_page_request_mode_summary_per_bubble">边 OCR 边并发发请求，首字极快且单句审核互不波及；请求数与 token 消耗最高，易触发限流。</string>
     <string name="manga_stream_output_title">云端流式输出</string>
     <string name="manga_stream_output_summary">开启后云端 AI 边生成边渲染，缩短首字等待且不增加请求费用；若中转站不兼容 SSE 可关闭。</string>
+    <string name="progress_recognizing_bubbles">正在识别 %1$d/%2$d 气泡</string>
+    <string name="progress_translating_bubbles">正在翻译 %1$d/%2$d 气泡</string>
     <string name="manga_batch_pages_title">多页合并请求数（增量/整章）</string>
     <string name="manga_batch_pages_value">%1$d 页</string>
     <string name="manga_batch_pages_summary">当前合并 %1$d 页为 1 次请求，越省钱但等待更久且遇错需拆页重试；增量模式兼顾实时性与稳定性建议 1~2 页（仅云端 AI 生效，本地模型固定 1 页）。</string>
     <string name="manga_batch_pages_hint">增量与整章合并多页发 1 次请求，越省钱但等待更久；增量建议 1~2 页（仅云端 AI 生效，本地模型固定 1 页）。</string>
     <string name="manga_batch_pages_locked_local">当前为本地模型，受上下文长度限制已自动锁定为 1 页（多页合并仅对云端 AI 生效）。</string>
     <string name="manga_batch_pages_locked_mt">当前为机器翻译引擎，不支持多页编号合并，已自动锁定为 1 页（仅云端 AI 生效）。</string>
+    <string name="manga_batch_fallback_title">多页失败自动降级</string>
+    <string name="manga_batch_fallback_off">关闭自动降级</string>
+    <string name="manga_batch_fallback_single_page">仅拆为单页重试</string>
+    <string name="manga_batch_fallback_per_bubble">先单页再逐气泡重试</string>
+    <string name="manga_batch_fallback_off_short">关闭</string>
+    <string name="manga_batch_fallback_single_page_short">拆单页</string>
+    <string name="manga_batch_fallback_per_bubble_short">单页→逐气泡</string>
+    <string name="manga_batch_fallback_summary_off">合并请求失败时直接报错，不自动拆页重发。</string>
+    <string name="manga_batch_fallback_summary_single_page">多页合并失败时自动拆为单页各重试 1 次；单页失败不再拆逐气泡。</string>
+    <string name="manga_batch_fallback_summary_per_bubble">多页失败先拆为单页各重试 1 次；单页遇审核拦截或编号异常再拆逐气泡各重试 1 次。</string>
+    <string name="manga_batch_fallback_disabled_single">当前合并页数为 1 页，仅在超过 1 页的多页合并时启用自动降级。</string>
     <string name="reader_translate_force_stopped">翻译进程已强制退出</string>
     <string name="reader_translate_force_stopped_to_manual">翻译进程已强制退出，回退到手动模式</string>
     <string name="reader_ocr_force_stopped_to_manual">OCR 进程已强制退出，回退到手动模式</string>

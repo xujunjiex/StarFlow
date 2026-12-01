@@ -29,12 +29,34 @@ enum class MangaPageRequestMode(val prefValue: String) {
 }
 
 /**
+ * 多页合并请求（>1 页）失败时的自动降级策略：
+ * - [OFF]：不自动降级，合并请求失败直接报错；
+ * - [SINGLE_PAGE]：仅拆为单页各重试 1 次；
+ * - [PER_BUBBLE]：先拆为单页，单页遇审核拦截或编号异常再拆为逐气泡各重试 1 次。
+ */
+enum class MangaBatchFallbackMode(val prefValue: String) {
+    OFF("off"),
+    SINGLE_PAGE("single_page"),
+    PER_BUBBLE("per_bubble");
+
+    companion object {
+        fun fromPrefValue(raw: String?): MangaBatchFallbackMode = when (raw?.trim()?.lowercase()) {
+            OFF.prefValue -> OFF
+            SINGLE_PAGE.prefValue -> SINGLE_PAGE
+            PER_BUBBLE.prefValue -> PER_BUBBLE
+            else -> PER_BUBBLE
+        }
+    }
+}
+
+/**
  * 漫画翻译请求策略的单一读写入口（与阅读器面板、个性化漫画配置页共用默认 SharedPreferences）。
  */
 object MangaRequestPolicy {
     const val KEY_PAGE_REQUEST_MODE = "Manga_Page_Request_Mode"
     const val KEY_LEGACY_INCREMENTAL_RENDER = "Incremental_Render"
     const val KEY_BATCH_PAGES = "Manga_Batch_Pages"
+    const val KEY_BATCH_FALLBACK_MODE = "Manga_Batch_Fallback_Mode"
     const val KEY_STREAM_OUTPUT = "OpenAI_Stream_Output"
 
     const val MIN_BATCH_PAGES = 1
@@ -82,6 +104,27 @@ object MangaRequestPolicy {
     fun setStreamOutputEnabled(prefs: SharedPreferences, enabled: Boolean) {
         prefs.edit().putBoolean(KEY_STREAM_OUTPUT, enabled).apply()
     }
+
+    /** 用户配置的多页合并自动降级策略（默认：先单页再逐气泡）。 */
+    fun batchFallbackMode(prefs: SharedPreferences): MangaBatchFallbackMode =
+        MangaBatchFallbackMode.fromPrefValue(prefs.getString(KEY_BATCH_FALLBACK_MODE, null))
+
+    fun setBatchFallbackMode(prefs: SharedPreferences, mode: MangaBatchFallbackMode) {
+        prefs.edit().putString(KEY_BATCH_FALLBACK_MODE, mode.prefValue).apply()
+    }
+
+    /**
+     * 实际生效的降级策略：仅当实际合并页数 > 1 时启用用户所选降级策略；
+     * 合并页数为 1（或本地模型/机翻锁定 1 页）时统一为 [MangaBatchFallbackMode.OFF]，不自动拆逐气泡。
+     */
+    fun effectiveBatchFallbackMode(prefs: SharedPreferences, translator: TranslationTextAPI?): MangaBatchFallbackMode {
+        if (effectiveBatchPages(prefs, translator) <= MIN_BATCH_PAGES) return MangaBatchFallbackMode.OFF
+        return batchFallbackMode(prefs)
+    }
+
+    /** UI 层判定「多页自动降级策略」当前是否可操作（需云端 AI 支持多页且滑块 > 1 页）。 */
+    fun isBatchFallbackConfigurableFromPrefs(prefs: SharedPreferences): Boolean =
+        supportsMultiPageFromPrefs(prefs) && batchPages(prefs) > MIN_BATCH_PAGES
 
     /**
      * 实际生效的多页合并页数：

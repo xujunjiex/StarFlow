@@ -2404,6 +2404,10 @@ class MangaFloatingService : LifecycleService() {
 
         override fun onProgress(textRes: Int) = showProgressOverlay(getString(textRes))
 
+        override fun onParallelProgress(ocrText: String?, translateText: String?) {
+            statusOverlay.showParallelProgress(ocrText, translateText)
+        }
+
         override fun onToast(text: String, long: Boolean) = showToast(text, long)
 
         override fun onError(text: String) {

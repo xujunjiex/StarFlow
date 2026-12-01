@@ -40,6 +40,7 @@ import androidx.preference.Preference
 import androidx.preference.PreferenceFragmentCompat
 import androidx.preference.SeekBarPreference
 import androidx.preference.SwitchPreference
+import com.moe.starflow.manga.config.MangaBatchFallbackMode
 import com.moe.starflow.manga.config.MangaPageRequestMode
 import com.moe.starflow.manga.config.MangaRequestPolicy
 import com.jaredrummler.android.colorpicker.ColorPreferenceCompat
@@ -101,6 +102,7 @@ class PersonalizationConfig : PreferenceFragmentCompat() {
         )),
         MANGA(R.string.personalization_manga_tab, listOf(
             "personalization_manga_result",
+            "personalization_manga_request",
             "personalization_manga_erase",
             "personalization_manga_ocr"
         ))
@@ -484,6 +486,36 @@ class PersonalizationConfig : PreferenceFragmentCompat() {
                 true
             }
         }
+        fun fallbackSummary(mode: MangaBatchFallbackMode): String = when (mode) {
+            MangaBatchFallbackMode.OFF -> getString(R.string.manga_batch_fallback_summary_off)
+            MangaBatchFallbackMode.SINGLE_PAGE -> getString(R.string.manga_batch_fallback_summary_single_page)
+            MangaBatchFallbackMode.PER_BUBBLE -> getString(R.string.manga_batch_fallback_summary_per_bubble)
+        }
+        val fallbackPref = findPreference<ListPreference>(MangaRequestPolicy.KEY_BATCH_FALLBACK_MODE)
+        fun refreshFallbackPref() {
+            fallbackPref?.apply {
+                val configurable = MangaRequestPolicy.isBatchFallbackConfigurableFromPrefs(sp)
+                val current = MangaRequestPolicy.batchFallbackMode(sp)
+                value = current.prefValue
+                isEnabled = configurable
+                summary = if (configurable) {
+                    fallbackSummary(current)
+                } else {
+                    getString(R.string.manga_batch_fallback_disabled_single)
+                }
+            }
+        }
+        fallbackPref?.setOnPreferenceChangeListener { _, newValue ->
+            val mode = MangaBatchFallbackMode.fromPrefValue(newValue?.toString())
+            MangaRequestPolicy.setBatchFallbackMode(sp, mode)
+            fallbackPref.summary = if (MangaRequestPolicy.isBatchFallbackConfigurableFromPrefs(sp)) {
+                fallbackSummary(mode)
+            } else {
+                getString(R.string.manga_batch_fallback_disabled_single)
+            }
+            true
+        }
+
         findPreference<SeekBarPreference>(MangaRequestPolicy.KEY_BATCH_PAGES)?.apply {
             min = MangaRequestPolicy.MIN_BATCH_PAGES
             max = MangaRequestPolicy.MAX_BATCH_PAGES
@@ -501,9 +533,11 @@ class PersonalizationConfig : PreferenceFragmentCompat() {
                     .coerceIn(MangaRequestPolicy.MIN_BATCH_PAGES, MangaRequestPolicy.MAX_BATCH_PAGES)
                 MangaRequestPolicy.setBatchPages(sp, n)
                 summary = getString(R.string.manga_batch_pages_summary, n)
+                refreshFallbackPref()
                 true
             }
         }
+        refreshFallbackPref()
     }
 
     /**

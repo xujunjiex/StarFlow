@@ -129,6 +129,8 @@ class TranslationStatusOverlay private constructor(private val context: Context)
     // 挤掉最旧的那条，HashMap 的迭代序跟插入序无关，挤谁是随机的。
     private val runningChips = LinkedHashMap<TextView, Long>()
     private val nextRunningId = java.util.concurrent.atomic.AtomicLong(0)
+    // 双行并行进度（如 OCR 与翻译并行）使用的专用第二行运行槽位 id（0 = 未展示）
+    private var parallelSecondId: Long = 0L
     // 待显示队列（超过 MAX_SLOTS 时排队）
     private val messageQueue = LinkedList<QueuedMessage>()
 
@@ -162,6 +164,7 @@ class TranslationStatusOverlay private constructor(private val context: Context)
         if (!isEnabled()) return
         LogCollector.d(TAG, message)
         runOnMainThread {
+            clearParallelSecondOnMain()
             val top = topChip()
             if (top != null) {
                 top.text = message
@@ -274,10 +277,78 @@ class TranslationStatusOverlay private constructor(private val context: Context)
     fun removeRunning(id: Long) {
         if (id == 0L) return
         runOnMainThread {
+            if (parallelSecondId == id) parallelSecondId = 0L
             val chip = runningChips.entries.firstOrNull { it.value == id }?.key ?: return@runOnMainThread
             runningChips.remove(chip)
             removeChip(chip)
         }
+    }
+
+    /**
+     * 双行并行进度展示（例如第 1 行「正在识别 x/n 气泡」、第 2 行「正在翻译 x/n 气泡」）：
+     * - [firstLine] 复用顶部槽位（直接接管「检测中…」芯片，不产生多余残影）；
+     * - [secondLine] 使用专用第二行运行槽位 [parallelSecondId]，与第 1 行独立纵向堆叠；
+     * - 仅剩 [secondLine] 时自动收起第二行并上移到顶部槽位，保持单行整洁；
+     * - 随后的 [showImmediate] / [showError] / [dismiss] 会自动收起该第二行。
+     */
+    fun showParallelProgress(firstLine: String?, secondLine: String?) {
+        if (!isEnabled()) return
+        if (firstLine == null && secondLine == null) return
+        runOnMainThread {
+            val topText = firstLine ?: secondLine!!
+            val subText = if (firstLine != null) secondLine else null
+
+            // 更新第 1 行（顶部槽位）
+            val top = topChip()
+            if (top != null) {
+                top.text = topText
+                top.background = createRoundedBackground(Color.argb(150, 0, 0, 0))
+                top.isClickable = false
+                top.setOnClickListener(null)
+                runningChips.remove(top)
+                rescheduleDismiss(top, enabled = false)
+                addToWindowIfNeeded()
+            } else {
+                addChip(topText, isError = false, autoDismiss = false)
+            }
+
+            // 更新或收起第 2 行（并行槽位）
+            if (subText == null) {
+                clearParallelSecondOnMain()
+            } else {
+                val existing = if (parallelSecondId != 0L) {
+                    runningChips.entries.firstOrNull { it.value == parallelSecondId }?.key
+                } else null
+                if (existing != null) {
+                    existing.text = subText
+                    addToWindowIfNeeded()
+                } else {
+                    val layout = ensureContainer()
+                    while (layout.childCount >= MAX_SLOTS) {
+                        val victim = runningChips.keys.firstOrNull()
+                            ?: layout.children().firstOrNull { it !in stickyChips && it !== topChip() }
+                            ?: break
+                        dismissRunnables.remove(victim)?.let { mainHandler.removeCallbacks(it) }
+                        stickyChips.remove(victim)
+                        runningChips.remove(victim)
+                        layout.removeView(victim)
+                    }
+                    val id = nextRunningId.incrementAndGet()
+                    val chip = addChip(subText, isError = false, autoDismiss = false)
+                    runningChips[chip] = id
+                    parallelSecondId = id
+                }
+            }
+        }
+    }
+
+    private fun clearParallelSecondOnMain() {
+        val id = parallelSecondId
+        if (id == 0L) return
+        parallelSecondId = 0L
+        val chip = runningChips.entries.firstOrNull { it.value == id }?.key ?: return
+        runningChips.remove(chip)
+        removeChip(chip)
     }
 
     /**
@@ -294,6 +365,7 @@ class TranslationStatusOverlay private constructor(private val context: Context)
         if (!isEnabled()) return
         LogCollector.e(TAG, message)
         runOnMainThread {
+            clearParallelSecondOnMain()
             val top = topChip()
             val chip = if (top != null) {
                 top.text = message
@@ -361,6 +433,7 @@ class TranslationStatusOverlay private constructor(private val context: Context)
      */
     fun dismiss() {
         runOnMainThread {
+            parallelSecondId = 0L
             // ⚠️ 保留 sticky 提示：进度类消息的收尾清屏（每轮翻译结束都会调）会把
             // 几秒前发的「屏幕方向已变化…」一起抹掉 —— 那条恰恰是用户唯一需要读到的。
             removeAllChips(keepSticky = true)

@@ -628,6 +628,7 @@ object TranslateUtils {
         forceContext: Boolean = false,
         isCancelled: (() -> Boolean)? = null,
         circuitBreaker: TranslationCircuitBreaker = TranslationCircuitBreaker(),
+        fallbackMode: MangaBatchFallbackMode = MangaBatchFallbackMode.PER_BUBBLE,
         onDegradeNotice: (String) -> Unit = {},
     ): List<PageBatchOutcome> {
         if (pages.isEmpty()) return emptyList()
@@ -780,8 +781,9 @@ object TranslateUtils {
                         notifyBreakerOnce(e.message)
                         return PageBatchOutcome(p.pageIndex, emptyList(), error = e)
                     }
-                    // 仅内容审核拦截 / 编号错位在单页级拆为逐气泡各试 1 次；超时/5xx 不拆气泡防雪崩
-                    if ((kind == TranslationCircuitBreaker.ErrorKind.CONTENT_FILTER ||
+                    // 仅在启用「先单页再逐气泡」降级且为审核拦截/编号错位时拆逐气泡各试 1 次；超时/5xx 不拆防雪崩
+                    if (fallbackMode == MangaBatchFallbackMode.PER_BUBBLE &&
+                        (kind == TranslationCircuitBreaker.ErrorKind.CONTENT_FILTER ||
                             kind == TranslationCircuitBreaker.ErrorKind.FORMAT_OR_NUMBERING) &&
                         p.prepared.size > 1
                     ) {
@@ -859,6 +861,14 @@ object TranslateUtils {
                         val kind = circuitBreaker.recordFailure(e)
                         if (kind == TranslationCircuitBreaker.ErrorKind.FATAL || circuitBreaker.isTripped) {
                             notifyBreakerOnce(e.message)
+                            for (p in chunk) outcomesByPage[p.pageIndex] = PageBatchOutcome(p.pageIndex, emptyList(), error = e)
+                            continue
+                        }
+                        if (fallbackMode == MangaBatchFallbackMode.OFF) {
+                            LogCollector.w(
+                                TAG,
+                                "多页合并(${chunk.size}页)请求失败且自动降级已关闭(kind=$kind, reason=${e.message}) → 直接返回失败"
+                            )
                             for (p in chunk) outcomesByPage[p.pageIndex] = PageBatchOutcome(p.pageIndex, emptyList(), error = e)
                             continue
                         }

@@ -394,6 +394,7 @@ class ReaderMenuSheet(
                 refreshFontSizeRow?.invoke()
             } else if (key == com.moe.starflow.manga.config.MangaRequestPolicy.KEY_PAGE_REQUEST_MODE ||
                 key == com.moe.starflow.manga.config.MangaRequestPolicy.KEY_BATCH_PAGES ||
+                key == com.moe.starflow.manga.config.MangaRequestPolicy.KEY_BATCH_FALLBACK_MODE ||
                 key == com.moe.starflow.manga.config.MangaRequestPolicy.KEY_STREAM_OUTPUT
             ) {
                 view?.let { refreshRequestPolicyRows(it) }
@@ -485,6 +486,8 @@ class ReaderMenuSheet(
         v.findViewById<View>(R.id.row_stream_output).visibility =
             if (onlyOcr || imageMode) View.GONE else View.VISIBLE
         v.findViewById<View>(R.id.row_batch_pages).visibility =
+            if (onlyOcr || imageMode) View.GONE else View.VISIBLE
+        v.findViewById<View>(R.id.row_batch_fallback).visibility =
             if (onlyOcr || imageMode) View.GONE else View.VISIBLE
         v.findViewById<View>(R.id.row_concurrency).visibility =
             if (onlyOcr || imageMode) View.GONE else View.VISIBLE
@@ -1156,6 +1159,7 @@ class ReaderMenuSheet(
         R.id.tv_page_request_mode_label,
         R.id.tv_stream_output_label,
         R.id.tv_batch_pages_label,
+        R.id.tv_batch_fallback_label,
     )
     // PANEL_THEME_LABEL_IDS_END
 
@@ -1177,6 +1181,7 @@ class ReaderMenuSheet(
         R.id.tv_page_request_mode_hint,
         R.id.tv_stream_output_hint,
         R.id.tv_batch_pages_hint,
+        R.id.tv_batch_fallback_hint,
         // 字号行的值与说明（「自动」胶囊的配色在 refreshFontSizeRow 里按状态给）
         R.id.tv_font_size_value, R.id.tv_font_size_hint,
         // 启动延迟的说明行
@@ -1253,6 +1258,7 @@ class ReaderMenuSheet(
         for (id in listOf(
             R.id.translate_mode_manual, R.id.translate_mode_auto, R.id.translate_mode_incremental,
             R.id.rb_req_split_2, R.id.rb_req_whole_page, R.id.rb_req_per_bubble,
+            R.id.rb_fallback_off, R.id.rb_fallback_single, R.id.rb_fallback_per_bubble,
         )) {
             val rb = view.findViewById<RadioButton>(id) ?: continue
             rb.setTextColor(text)
@@ -1508,6 +1514,7 @@ class ReaderMenuSheet(
         val swStream = view.findViewById<Switch>(R.id.sw_stream_output)
         val sbBatch = view.findViewById<SeekBar>(R.id.sb_batch_pages)
         val tvBatchValue = view.findViewById<TextView>(R.id.tv_batch_pages_value)
+        val rgFallback = view.findViewById<android.widget.RadioGroup>(R.id.rg_batch_fallback)
 
         refreshRequestPolicyRows(view)
 
@@ -1536,7 +1543,22 @@ class ReaderMenuSheet(
             )
             tvBatchValue.text = getString(R.string.manga_batch_pages_value, n)
             com.moe.starflow.manga.config.MangaRequestPolicy.setBatchPages(sp, n)
+            refreshRequestPolicyRows(view)
         })
+
+        rgFallback.setOnCheckedChangeListener { _, checkedId ->
+            val mode = when (checkedId) {
+                R.id.rb_fallback_off -> com.moe.starflow.manga.config.MangaBatchFallbackMode.OFF
+                R.id.rb_fallback_single -> com.moe.starflow.manga.config.MangaBatchFallbackMode.SINGLE_PAGE
+                else -> com.moe.starflow.manga.config.MangaBatchFallbackMode.PER_BUBBLE
+            }
+            if (com.moe.starflow.manga.config.MangaRequestPolicy.batchFallbackMode(sp) != mode) {
+                com.moe.starflow.manga.config.MangaRequestPolicy.setBatchFallbackMode(sp, mode)
+            }
+            val configurable = com.moe.starflow.manga.config.MangaRequestPolicy.isBatchFallbackConfigurableFromPrefs(sp)
+            view.findViewById<TextView>(R.id.tv_batch_fallback_hint).text =
+                if (configurable) batchFallbackSummary(mode) else getString(R.string.manga_batch_fallback_disabled_single)
+        }
     }
 
     private fun refreshRequestPolicyRows(view: View) {
@@ -1560,7 +1582,7 @@ class ReaderMenuSheet(
         val sbBatch = view.findViewById<SeekBar>(R.id.sb_batch_pages)
         val tvBatchValue = view.findViewById<TextView>(R.id.tv_batch_pages_value)
         val tvBatchHint = view.findViewById<TextView>(R.id.tv_batch_pages_hint)
-        sbBatch.progress = effective
+        if (sbBatch.progress != effective) sbBatch.progress = effective
         sbBatch.isEnabled = supports
         sbBatch.alpha = if (supports) 1f else 0.4f
         tvBatchValue.text = getString(R.string.manga_batch_pages_value, effective)
@@ -1570,6 +1592,31 @@ class ReaderMenuSheet(
                 getString(R.string.manga_batch_pages_locked_local)
             else -> getString(R.string.manga_batch_pages_locked_mt)
         }
+
+        val fallbackConfigurable = com.moe.starflow.manga.config.MangaRequestPolicy.isBatchFallbackConfigurableFromPrefs(sp)
+        val fallbackMode = com.moe.starflow.manga.config.MangaRequestPolicy.batchFallbackMode(sp)
+        val rgFallback = view.findViewById<android.widget.RadioGroup>(R.id.rg_batch_fallback)
+        val wantFallbackId = when (fallbackMode) {
+            com.moe.starflow.manga.config.MangaBatchFallbackMode.OFF -> R.id.rb_fallback_off
+            com.moe.starflow.manga.config.MangaBatchFallbackMode.SINGLE_PAGE -> R.id.rb_fallback_single
+            com.moe.starflow.manga.config.MangaBatchFallbackMode.PER_BUBBLE -> R.id.rb_fallback_per_bubble
+        }
+        if (rgFallback.checkedRadioButtonId != wantFallbackId) rgFallback.check(wantFallbackId)
+        for (i in 0 until rgFallback.childCount) {
+            rgFallback.getChildAt(i).isEnabled = fallbackConfigurable
+        }
+        rgFallback.alpha = if (fallbackConfigurable) 1f else 0.45f
+        view.findViewById<TextView>(R.id.tv_batch_fallback_hint).text =
+            if (fallbackConfigurable) batchFallbackSummary(fallbackMode) else getString(R.string.manga_batch_fallback_disabled_single)
+    }
+
+    private fun batchFallbackSummary(mode: com.moe.starflow.manga.config.MangaBatchFallbackMode): String = when (mode) {
+        com.moe.starflow.manga.config.MangaBatchFallbackMode.OFF ->
+            getString(R.string.manga_batch_fallback_summary_off)
+        com.moe.starflow.manga.config.MangaBatchFallbackMode.SINGLE_PAGE ->
+            getString(R.string.manga_batch_fallback_summary_single_page)
+        com.moe.starflow.manga.config.MangaBatchFallbackMode.PER_BUBBLE ->
+            getString(R.string.manga_batch_fallback_summary_per_bubble)
     }
 
     private fun pageRequestModeSummary(mode: com.moe.starflow.manga.config.MangaPageRequestMode): String = when (mode) {

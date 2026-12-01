@@ -202,4 +202,72 @@ class MangaBatchFallbackAndCircuitBreakerTest {
         assertTrue(outcomes.all { it.error != null })
         assertEquals(1, notices.size)
     }
+
+    @Test
+    fun batchFallbackModes_respectOffSinglePageAndOnePageLock() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val sp = androidx.preference.PreferenceManager.getDefaultSharedPreferences(app)
+        val prefs = CustomPreference.getInstance(app)
+
+        // 1) fallbackMode = OFF：多页合并遇审核拦截直接失败，不拆单页也不拆气泡
+        val offTranslator = ScriptedAiTranslator { text ->
+            if (text.contains("SENSITIVE")) {
+                TranslationResult.Error(IOException("HTTP 400: Output data may contain inappropriate content"))
+            } else {
+                TranslationResult.Success("[1] 正常")
+            }
+        }
+        val pages = listOf(
+            TranslateUtils.PageBubbleInput(0, listOf(bubble("SAFE_0", 0))),
+            TranslateUtils.PageBubbleInput(1, listOf(bubble("SENSITIVE", 0), bubble("SAFE_1", 60))),
+        )
+        val offOutcomes = TranslateUtils.translateMultiPageBatch(
+            translator = offTranslator,
+            pages = pages,
+            sourceLang = "en",
+            targetLang = "zh",
+            prefs = prefs,
+            fallbackMode = com.moe.starflow.manga.config.MangaBatchFallbackMode.OFF,
+        )
+        assertEquals("关闭自动降级时失败只发 1 次请求，不拆单页", 1, offTranslator.calls.size)
+        assertTrue("关闭自动降级时整批各页均标记失败", offOutcomes.all { it.error != null })
+
+        // 2) fallbackMode = SINGLE_PAGE：多页失败拆单页（P0 成功、P1 单页遇 400 直接失败，不再拆逐气泡）
+        val singleTranslator = ScriptedAiTranslator { text ->
+            if (text.contains("SENSITIVE")) {
+                TranslationResult.Error(IOException("HTTP 400: Output data may contain inappropriate content"))
+            } else {
+                TranslationResult.Success("[1] 正常")
+            }
+        }
+        val singleOutcomes = TranslateUtils.translateMultiPageBatch(
+            translator = singleTranslator,
+            pages = pages,
+            sourceLang = "en",
+            targetLang = "zh",
+            prefs = prefs,
+            fallbackMode = com.moe.starflow.manga.config.MangaBatchFallbackMode.SINGLE_PAGE,
+        )
+        // 1 次 2 页合批失败 + 2 次单页（P0 成功、P1 失败后不拆逐气泡）= 3 次请求
+        assertEquals("仅拆单页策略应发 3 次请求，不对 P1 再拆逐气泡", 3, singleTranslator.calls.size)
+        assertEquals(null, singleOutcomes[0].error)
+        assertEquals(1, singleOutcomes[0].translated.size)
+        assertTrue("仅拆单页策略下 P1 遇 400 应直接失败", singleOutcomes[1].error != null)
+
+        // 3) 策略门控：batchPages = 1 时 effectiveBatchFallbackMode 强制为 OFF；> 1 页时才生效
+        com.moe.starflow.manga.config.MangaRequestPolicy.setBatchFallbackMode(
+            sp,
+            com.moe.starflow.manga.config.MangaBatchFallbackMode.PER_BUBBLE,
+        )
+        com.moe.starflow.manga.config.MangaRequestPolicy.setBatchPages(sp, 1)
+        assertEquals(
+            com.moe.starflow.manga.config.MangaBatchFallbackMode.OFF,
+            com.moe.starflow.manga.config.MangaRequestPolicy.effectiveBatchFallbackMode(sp, singleTranslator),
+        )
+        com.moe.starflow.manga.config.MangaRequestPolicy.setBatchPages(sp, 3)
+        assertEquals(
+            com.moe.starflow.manga.config.MangaBatchFallbackMode.PER_BUBBLE,
+            com.moe.starflow.manga.config.MangaRequestPolicy.effectiveBatchFallbackMode(sp, singleTranslator),
+        )
+    }
 }
