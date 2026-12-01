@@ -752,7 +752,7 @@ class FloatingBallService : LifecycleService() {
         // 显示翻译 API 初始化成功的消息
         if (translatorText != null || translatorPic != null) {
             val apiName = if (translatorText != null) {
-                translatorText!!::class.simpleName ?: "Text API"
+                translatorText!!.effectiveEngineName
             } else {
                 translatorPic!!::class.simpleName ?: "Pic API"
             }

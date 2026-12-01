@@ -82,7 +82,7 @@ class TextTranslateFragment : Fragment() {
         // 本地 GGUF 走进程级共享实例（LlamaCppSharedHolder）：跨页面切换保留模型，避免每次重载整个模型。
         // 共享实例页面销毁不调 release()（keepAlive 模型常驻）→ 不在 Main 线程 join/nativeRelease 阻塞、
         // 也不清掉游戏/漫画服务正在显示的共享状态浮层。
-        if (translator != null && translator !is com.moe.starflow.llamacpp.LlamaCppTranslation) {
+        if (translator != null && translator?.prefersSingleBatchStreaming != true) {
             translator?.release()
         }
         translator = null
@@ -312,7 +312,7 @@ class TextTranslateFragment : Fragment() {
         val tStart = System.currentTimeMillis()
         // 内存诊断：确认是否因可用内存不足导致模型堆页被换出（解码极慢）
         logMemory("translate 前")
-        LogCollector.d(TAG, "translate: 开始 src=$srcCode→$tgtCode 引擎=${translationapi.TranslatorFactory.engineLabel(requireContext(), CustomPreference.getInstance(requireContext()), srcCode, tgtCode)} (${t::class.simpleName}) text='$text'")
+        LogCollector.d(TAG, "translate: 开始 src=$srcCode→$tgtCode 引擎=${translationapi.TranslatorFactory.engineLabel(requireContext(), CustomPreference.getInstance(requireContext()), srcCode, tgtCode)} (${t.effectiveEngineName}) text='$text'")
         b.translateButton.isEnabled = false
         b.outputText.text = getString(R.string.text_translate_translating)
         // 预捕获字符串：回调可能在 fragment 脱离后触发，直接 getString 会抛 not attached

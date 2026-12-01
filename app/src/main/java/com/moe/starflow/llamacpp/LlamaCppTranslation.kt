@@ -70,22 +70,29 @@ class LlamaCppTranslation(
 
     // ───────────────────────── 历史上下文 ─────────────────────────
 
+    private data class ContextState(
+        val enabled: Boolean,
+        val history: List<Pair<String, String>>,
+    )
+
     /**
      * 调用方推来的历史（旧 → 新）。**这里刻意存原样、不裁剪**：
      * 预算要用**模型自己的** `contextSize`/`maxTokens`，那两个值每次推理现读
      * （`currentParams()`，见 `LlamaCppSharedHolder.keyOf`），在更新上下文时读会多一次清单 IO，
      * 而且可能读到即将失效的旧值。真正的裁剪在 [contextAwareText] 里做。
      */
-    @Volatile private var contextHistory: List<Pair<String, String>> = emptyList()
-    @Volatile private var contextEnabled: Boolean = false
+    @Volatile private var contextState: ContextState = ContextState(false, emptyList())
 
     /**
      * 更新历史上下文。**忽略 [budgetTokens]**（那是给网络 API 用的设置值）——
      * 本地模型的预算来自模型自身的 `contextSize`，超了会直接被 native 拒绝甚至闪退。
      */
     override fun updateContext(history: List<Pair<String, String>>, enabled: Boolean, budgetTokens: Int) {
-        contextHistory = if (enabled) history else emptyList()
-        contextEnabled = enabled
+        contextState = if (enabled) {
+            ContextState(true, history.toList())
+        } else {
+            ContextState(false, emptyList())
+        }
     }
 
     /**
@@ -98,10 +105,10 @@ class LlamaCppTranslation(
      * user 段里原文之前的一段文本 —— 也正因为它在 `{source_text}` 位置，前缀 KV 缓存
      * （`buildHyPrefix` / `buildGeneric` 的 prefix）仍然只覆盖固定指令，缓存不会被历史破坏。
      */
-    private fun contextAwareText(text: String, params: LlamaCppParams): String {
-        if (!contextEnabled || contextHistory.isEmpty()) return text
+    private fun contextAwareText(text: String, params: LlamaCppParams, snapshot: ContextState): String {
+        if (!snapshot.enabled || snapshot.history.isEmpty()) return text
         val budget = ContextBudget.localHistoryBudget(params.contextSize, params.maxTokens, text)
-        val kept = ContextBudget.trim(contextHistory, budget)
+        val kept = ContextBudget.trim(snapshot.history, budget)
         if (kept.isEmpty()) {
             LogCollector.d(
                 TAG,
@@ -112,7 +119,7 @@ class LlamaCppTranslation(
         }
         LogCollector.d(
             TAG,
-            "$modelName 上下文：带 ${kept.size}/${contextHistory.size} 轮，预算 $budget tok " +
+            "$modelName 上下文：带 ${kept.size}/${snapshot.history.size} 轮，预算 $budget tok " +
                 "(ctx=${params.contextSize} max=${params.maxTokens})"
         )
         return ContextBudget.localContextBlock(kept, budget) + text
@@ -178,8 +185,10 @@ class LlamaCppTranslation(
     ): TranslationRequest {
         val targetName = LlamaCppLanguages.getTargetName(targetLanguage)
         val params = currentParams()
+        // 在调用线程同步抓拍上下文快照，配合 TranslationAwaiter.beforeStart 避免并发写覆盖
+        val contextSnapshot = contextState
         return startLocalRequest(callback) { h, task ->
-            val promptText = contextAwareText(text, params)
+            val promptText = contextAwareText(text, params, contextSnapshot)
             val prompt: String
             val prefix: String
             if (hyProfile) {

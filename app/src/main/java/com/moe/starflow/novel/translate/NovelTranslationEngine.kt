@@ -77,7 +77,7 @@ fun interface NovelTextTranslator {
 /** 把既有 [TranslationTextAPI] 适配成 [NovelTextTranslator]。 */
 class TranslationTextApiAdapter(private val api: TranslationTextAPI) : NovelTextTranslator {
     private val requests = java.util.concurrent.ConcurrentHashMap.newKeySet<TranslationRequestSlot>()
-    override val name: String get() = api.modelName.ifEmpty { api::class.java.simpleName }
+    override val name: String get() = api.modelName.ifEmpty { api.effectiveEngineName }
     override val isLocal: Boolean get() = TranslatorFactory.isLocal(api)
 
     override fun translate(prompt: String, sourceLang: String, targetLang: String,

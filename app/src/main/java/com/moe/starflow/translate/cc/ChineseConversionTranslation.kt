@@ -140,6 +140,9 @@ class ChineseConversionTranslation(
             delegate?.effectiveEngineName ?: javaClass.simpleName
         }
 
+    override val contextLockTarget: Any
+        get() = delegate?.contextLockTarget ?: this
+
     override fun getTranslation(
         text: String,
         sourceLanguage: String,
@@ -204,9 +207,9 @@ class ChineseConversionTranslation(
     // ───────────────────────── 上下文 ─────────────────────────
 
     override fun updateContext(history: List<Pair<String, String>>, enabled: Boolean, budgetTokens: Int) {
-        val snapshot = Triple(history.toList(), enabled, budgetTokens)
-        pendingContext = snapshot
-        (delegate as? ContextAwareTranslation)?.updateContext(history, enabled, budgetTokens)
+        val copied = history.toList()
+        pendingContext = Triple(copied, enabled, budgetTokens)
+        (delegate as? ContextAwareTranslation)?.updateContext(copied, enabled, budgetTokens)
     }
 
     // ───────────────────────── 本地重计算语义 ─────────────────────────

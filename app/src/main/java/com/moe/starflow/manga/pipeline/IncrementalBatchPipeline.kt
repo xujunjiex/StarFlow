@@ -364,15 +364,24 @@ class IncrementalBatchPipeline(
             }
         }
 
-        suspend fun submit(dispatchScope: CoroutineScope, regions: List<BubbleRegion>) {
+        suspend fun submit(
+            dispatchScope: CoroutineScope,
+            regions: List<BubbleRegion>,
+            orderBase: Int? = null,
+        ) {
             if (regions.isEmpty()) return
             if (host.isCancelled()) throw TranslationCancelledException()
             val cache = host.textCache()
+            var localIdx = 0
             for (bubble in regions) {
                 val combinedText = bubble.texts.map { TranslateUtils.cleanOcrText(it) }
                     .filter { it.isNotBlank() }.joinToString("")
                 if (combinedText.isBlank()) continue
-                val slotId = nextSlot.getAndIncrement()
+                val slotId = if (orderBase != null) {
+                    orderBase + (localIdx++)
+                } else {
+                    nextSlot.getAndIncrement()
+                }
                 recognizedCount.incrementAndGet()
 
                 val cachedHit: TranslatedBubble? = synchronized(cacheLock) {
@@ -409,6 +418,7 @@ class IncrementalBatchPipeline(
                             bubbles = listOf(bubble),
                             forceContext = false,
                             requestModeOverride = MangaPageRequestMode.PER_BUBBLE,
+                            suppressProgress = tracker != null,
                         )
                         val item = res.firstOrNull()
                         if (item != null) {
@@ -772,11 +782,11 @@ class IncrementalBatchPipeline(
         try {
             tracker.onOcrProgress(1)
             val batch = coroutineScope {
-                ops.recognizeCroppedBubblesStreaming(sorted, config.sourceLang, config.rtTextDirection) { _, block ->
+                ops.recognizeCroppedBubblesStreaming(sorted, config.sourceLang, config.rtTextDirection) { index, block ->
                     val done = decodedCount.incrementAndGet()
                     if (done < sorted.size) tracker.onOcrProgress(done + 1)
                     val regions = MangaSpatialGrouping.textBlocksToBubbleRegions(listOf(block), config.renderTextDirection)
-                    dispatcher.submit(this, regions)
+                    dispatcher.submit(this, regions, orderBase = index * 1024)
                 }
                 tracker.onOcrFinished()
                 dispatcher.awaitAllAndCollect()
@@ -823,8 +833,13 @@ class IncrementalBatchPipeline(
             return BatchOutcome.HandledEmpty
         }
 
-        val bubbleMask = PPOcrPostProcessing.resolveBubbleMaskForMerge(host.context, bitmap)
-        val groups = MangaSpatialGrouping.groupByProximity(textLines, { it.rect }, "PP-OCRv5", bubbleMask)
+        val (bubbleMask, groups) = try {
+            val mask = PPOcrPostProcessing.resolveBubbleMaskForMerge(host.context, bitmap)
+            mask to MangaSpatialGrouping.groupByProximity(textLines, { it.rect }, "PP-OCRv5", mask)
+        } catch (t: Throwable) {
+            textLines.forEach { if (!it.croppedBitmap.isRecycled) it.croppedBitmap.recycle() }
+            throw t
+        }
         LogCollector.d(TAG, "ppOcrV5Streaming: ${textLines.size} 行分为 ${groups.size} 个气泡组，开始边识边翻")
         return runPpGroupsStreaming(groups) { group ->
             recognizePpBatchV5(group, ppRecLang, bitmap, bubbleMask, bubbleMaskResolved = true)
@@ -842,8 +857,13 @@ class IncrementalBatchPipeline(
             return BatchOutcome.HandledEmpty
         }
 
-        val bubbleMask = PPOcrPostProcessing.resolveBubbleMaskForMerge(host.context, bitmap)
-        val groups = MangaSpatialGrouping.groupByProximity(textLines, { it.rect }, "PP-OCRv6", bubbleMask)
+        val (bubbleMask, groups) = try {
+            val mask = PPOcrPostProcessing.resolveBubbleMaskForMerge(host.context, bitmap)
+            mask to MangaSpatialGrouping.groupByProximity(textLines, { it.rect }, "PP-OCRv6", mask)
+        } catch (t: Throwable) {
+            textLines.forEach { if (!it.croppedBitmap.isRecycled) it.croppedBitmap.recycle() }
+            throw t
+        }
         LogCollector.d(TAG, "ppOcrV6Streaming: ${textLines.size} 行分为 ${groups.size} 个气泡组，开始边识边翻")
         return runPpGroupsStreaming(groups) { group ->
             recognizePpBatchV6(group, bitmap, bubbleMask, bubbleMaskResolved = true)
@@ -880,9 +900,9 @@ class IncrementalBatchPipeline(
             }
             return BatchOutcome.Handled(batch.bubbles)
         } finally {
-            // 取消或中途异常时，确保尚未进入 recognizeGroup 的剩余裁剪图全部回收
-            for (idx in nextGroupIdx until groups.size) {
-                groups[idx].forEach { if (!it.croppedBitmap.isRecycled) it.croppedBitmap.recycle() }
+            // 取消或中途异常时（含当前正在识别的组内异常），确保所有未回收裁剪图全部释放
+            for (group in groups) {
+                group.forEach { if (!it.croppedBitmap.isRecycled) it.croppedBitmap.recycle() }
             }
         }
     }
@@ -1117,7 +1137,14 @@ class IncrementalBatchPipeline(
         }
 
         // 用 translateBubbles 走和手动翻译完全相同的路径
-        val results = translateBubbles(needTranslation, forceContext, requestModeOverride, contextHistoryOverride, onPartialBubbles)
+        val results = translateBubbles(
+            needTranslation,
+            forceContext,
+            requestModeOverride,
+            contextHistoryOverride,
+            onPartialBubbles,
+            suppressProgress = suppressProgress,
+        )
 
         // 缓存翻译结果
         for (result in results) {
@@ -1153,17 +1180,23 @@ class IncrementalBatchPipeline(
         requestModeOverride: com.moe.starflow.manga.config.MangaPageRequestMode? = null,
         contextHistoryOverride: java.util.LinkedList<Pair<String, String>>? = null,
         onPartialBubbles: (List<TranslatedBubble>) -> Unit = {},
+        suppressProgress: Boolean = false,
     ): List<TranslatedBubble> {
         val translator = host.translator ?: throw RuntimeException("Translation API not initialized")
-        return TranslateUtils.translateBubbles(
-            translator, bubbles, config.sourceLang, config.targetLang, config.prefs,
-            contextHistoryOverride ?: host.contextHistory(), forceContext,
-            onPhase = { phase ->
+        val phaseCb: (String) -> Unit = if (suppressProgress) {
+            {}
+        } else {
+            { phase ->
                 when (phase) {
                     "prefill" -> host.onProgress(R.string.manga_reading)
                     "generate" -> host.onProgress(R.string.manga_translating)
                 }
-            },
+            }
+        }
+        return TranslateUtils.translateBubbles(
+            translator, bubbles, config.sourceLang, config.targetLang, config.prefs,
+            contextHistoryOverride ?: host.contextHistory(), forceContext,
+            onPhase = phaseCb,
             onPartialBubbles = onPartialBubbles,
             isCancelled = { host.isCancelled() },  // 用户停止翻译 → waitForResult 立即解除等待，不再卡 35s
             onPartialFailure = { partialFailureStats.record(it) },

@@ -196,7 +196,7 @@
         <item>5000</item>
     </string-array>
 
-    <!-- AI 上下文长度（token 预算）：值 = token 数，与 ctx_token_budget（ListPreference）一一对应 -->
+    <!-- Manga request policy options -->
     <string-array name="manga_page_request_mode_entries">
         <item>@string/manga_page_request_mode_split_2</item>
         <item>@string/manga_page_request_mode_whole_page</item>

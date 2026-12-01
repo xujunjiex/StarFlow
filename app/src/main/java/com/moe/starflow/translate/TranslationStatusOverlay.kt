@@ -298,17 +298,28 @@ class TranslationStatusOverlay private constructor(private val context: Context)
             val topText = firstLine ?: secondLine!!
             val subText = if (firstLine != null) secondLine else null
 
-            // 更新第 1 行（顶部槽位）
-            val top = topChip()
-            if (top != null) {
+            // 更新第 1 行（顶部非 sticky / 非 running 进度槽位，不篡改已有的 sticky 重要提示）
+            val layout = ensureContainer()
+            val top = layout.children()
+                .firstOrNull { it !in stickyChips && it !in runningChips } as? TextView
+            val firstChip: TextView = if (top != null) {
                 top.text = topText
                 top.background = createRoundedBackground(Color.argb(150, 0, 0, 0))
                 top.isClickable = false
                 top.setOnClickListener(null)
-                runningChips.remove(top)
                 rescheduleDismiss(top, enabled = false)
                 addToWindowIfNeeded()
+                top
             } else {
+                while (layout.childCount >= MAX_SLOTS) {
+                    val victim = runningChips.keys.firstOrNull()
+                        ?: layout.children().firstOrNull { it !in stickyChips }
+                        ?: layout.getChildAt(0)
+                    dismissRunnables.remove(victim)?.let { mainHandler.removeCallbacks(it) }
+                    stickyChips.remove(victim)
+                    runningChips.remove(victim)
+                    layout.removeView(victim)
+                }
                 addChip(topText, isError = false, autoDismiss = false)
             }
 
@@ -323,10 +334,10 @@ class TranslationStatusOverlay private constructor(private val context: Context)
                     existing.text = subText
                     addToWindowIfNeeded()
                 } else {
-                    val layout = ensureContainer()
                     while (layout.childCount >= MAX_SLOTS) {
-                        val victim = runningChips.keys.firstOrNull()
-                            ?: layout.children().firstOrNull { it !in stickyChips && it !== topChip() }
+                        val victim = runningChips.keys.firstOrNull { it !== firstChip }
+                            ?: layout.children().firstOrNull { it !in stickyChips && it !== firstChip }
+                            ?: layout.children().firstOrNull { it !== firstChip }
                             ?: break
                         dismissRunnables.remove(victim)?.let { mainHandler.removeCallbacks(it) }
                         stickyChips.remove(victim)
@@ -446,6 +457,7 @@ class TranslationStatusOverlay private constructor(private val context: Context)
      */
     fun release() {
         runOnMainThread {
+            parallelSecondId = 0L
             removeAllChips()
             messageQueue.clear()
             container = null

@@ -576,6 +576,11 @@ class ReaderTranslationController(
     @Volatile
     private var displayWidthProvider: () -> Int = { 0 }
 
+    @Volatile
+    private var chaptersProvider: () -> List<MangaChapter> = {
+        if (ownSourceCreated) ownSource.chapters else emptyList()
+    }
+
     /** 页图 / 当前页 / 总页数 由 Activity 注入。 */
     fun bind(
         loadFull: (Int) -> Bitmap?,
@@ -583,12 +588,14 @@ class ReaderTranslationController(
         pageCount: () -> Int,
         displayWidth: () -> Int = { 0 },
         pageError: (Int) -> String? = { ownSource.pageError(it) },
+        chapters: () -> List<MangaChapter> = { if (ownSourceCreated) ownSource.chapters else emptyList() },
     ) {
         this.loadFull = loadFull
         this.loadError = pageError
         this.currentPageProvider = currentPage
         this.pageCount = pageCount
         this.displayWidthProvider = displayWidth
+        this.chaptersProvider = chapters
         this.uiAttached = true
         this.everAttached = true
     }
@@ -613,9 +620,11 @@ class ReaderTranslationController(
      * 已销毁 Activity 的页图加载器与状态浮层（泄漏 + 往桌面贴芯片）。
      */
     fun unbindUi() {
+        val lastChapters = runCatching { chaptersProvider() }.getOrDefault(emptyList())
         uiAttached = false
         loadFull = { ownSource.loadFull(it) }
         loadError = { ownSource.pageError(it) }
+        chaptersProvider = { lastChapters.ifEmpty { if (ownSourceCreated) ownSource.chapters else emptyList() } }
         loadWebtoon = null
         originalWidthOf = null
         webtoonTargetWidth = { 0 }
@@ -819,6 +828,7 @@ class ReaderTranslationController(
         picTranslator?.release()
         picTranslator = null
         cancelEverything()
+        chapterContextHistories.clear()
         cancelSrChapterJob()
         chapterRunner.shutdown()
         translateMode.value = MODE_MANUAL
@@ -1010,6 +1020,7 @@ class ReaderTranslationController(
         return MangaRequestPolicy.batchPages(appPrefs)
     }
 
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private suspend fun runWindow(targets: List<Int>): Int {
         val targetBatch = configuredBatchPages()
         val rawConcurrency = TranslationConcurrency.mangaConcurrency(context, appPrefs).coerceAtLeast(1)
@@ -1023,8 +1034,12 @@ class ReaderTranslationController(
                     if (batch.isEmpty()) return
                     dispatched += batch.size
                     batch.forEach { (p, _) -> reportQueuePhase(p, ReaderTranslatePhase.TRANSLATING, null) }
-                    launch {
+                    launch(start = kotlinx.coroutines.CoroutineStart.ATOMIC) {
                         try {
+                            if (!isActive) {
+                                batch.forEach { (_, prep) -> if (!prep.bitmap.isRecycled) prep.bitmap.recycle() }
+                                return@launch
+                            }
                             val outcomes = translatePagesBatch(batch, label = "增量", allowAutoSr = true)
                             for ((p, _) in batch) {
                                 if (outcomes[p] == true) {
@@ -1911,6 +1926,7 @@ class ReaderTranslationController(
 
         val results = LinkedHashMap<Int, Boolean>(items.size)
         val srJobs = LinkedHashMap<Int, Job>()
+        var translator: TranslationTextAPI? = null
         val startedAt = System.currentTimeMillis()
         val pagesLabel = items.joinToString(",") { "P${it.first + 1}" }
         LogCollector.d(
@@ -1939,9 +1955,9 @@ class ReaderTranslationController(
             }
             if (validItems.isEmpty()) return results
 
-            val translator: TranslationTextAPI? =
-                TranslatorFactory.create(context, customPrefs, TranslatorFactory.Mode.MANGA)
-            if (translator == null) {
+            translator = TranslatorFactory.create(context, customPrefs, TranslatorFactory.Mode.MANGA)
+            val activeTranslator = translator
+            if (activeTranslator == null) {
                 val msg = context.getString(R.string.reader_translate_api_not_configured)
                 validItems.forEach { (page, _) ->
                     fail(page, "TRANSLATION_API_NOT_CONFIGURED", msg)
@@ -1949,7 +1965,7 @@ class ReaderTranslationController(
                 }
                 return results
             }
-            if (translator.isLocalHeavyEngine()) {
+            if (activeTranslator.isLocalHeavyEngine()) {
                 srJobs.values.forEach { it.join() }
             }
 
@@ -2023,7 +2039,7 @@ class ReaderTranslationController(
                 for ((chIdx, chInputs) in groupedByChapter) {
                     val chHistory = contextHistoryForChapter(chIdx)
                     val batchOutcomes = TranslateUtils.translateMultiPageBatch(
-                        translator = translator,
+                        translator = activeTranslator,
                         pages = chInputs,
                         sourceLang = firstPrep.srcLang,
                         targetLang = firstPrep.tgtLang,
@@ -2032,9 +2048,10 @@ class ReaderTranslationController(
                         forceContext = contextEnabled,
                         isCancelled = { !batchCoroutineContext.isActive },
                         circuitBreaker = TranslationCircuitBreaker(),
-                        fallbackMode = MangaRequestPolicy.effectiveBatchFallbackMode(appPrefs, translator),
+                        fallbackMode = MangaRequestPolicy.effectiveBatchFallbackMode(appPrefs, activeTranslator),
                         onDegradeNotice = { notice ->
-                            AppNotice.show(context, notice, AppNotice.Style.ERROR)
+                            LogCollector.w(TAG, "$label 降级提示：$notice")
+                            if (uiAttached) AppNotice.show(context, notice, AppNotice.Style.BRIEF_ERROR)
                         },
                     )
                     batchOutcomes.forEach { merged[it.pageIndex] = it }
@@ -2051,6 +2068,12 @@ class ReaderTranslationController(
             for ((page, prep) in validItems) {
                 currentCoroutineContext().ensureActive()
                 val outcome = outcomesByPage[page]
+                if (outcome?.error != null) {
+                    val errMsg = outcome.error.message ?: context.getString(R.string.reader_translate_empty)
+                    fail(page, "PROCESS_EXCEPTION", errMsg)
+                    results[page] = false
+                    continue
+                }
                 val fresh = outcome?.translated.orEmpty()
                 for (tb in fresh) {
                     if (tb.translatedText.isNotBlank()) {
@@ -2065,15 +2088,15 @@ class ReaderTranslationController(
                 }
                 val translated = cachedByPage[page].orEmpty() + fresh
                 if (translated.isEmpty()) {
-                    val errMsg = outcome?.error?.message ?: context.getString(R.string.reader_translate_empty)
-                    fail(page, if (outcome?.error != null) "PROCESS_EXCEPTION" else "TRANSLATE_EMPTY", errMsg)
+                    val errMsg = context.getString(R.string.reader_translate_empty)
+                    fail(page, "TRANSLATE_EMPTY", errMsg)
                     results[page] = false
                     continue
                 }
                 outcome?.partialFailure?.let { pf ->
                     val notice = TranslateUtils.formatPartialFailureNotice(context, pf.failedCount, pf.sampleError)
                     LogCollector.w(TAG, "$label page=${page + 1} $notice")
-                    AppNotice.show(context, "P${page + 1} $notice", AppNotice.Style.ERROR)
+                    if (uiAttached) AppNotice.show(context, "P${page + 1} $notice", AppNotice.Style.BRIEF_ERROR)
                 }
                 prep.eraseEpoch?.let { epoch ->
                     eraseSession.commitTranslation(
@@ -2106,7 +2129,7 @@ class ReaderTranslationController(
                     failMessage = null,
                     updatedAtMs = System.currentTimeMillis(),
                     mangaKey = mangaKey,
-                    translatorName = TranslateUtils.buildTranslatorDisplayName(translator, prep.det, prep.ocr, appPrefs),
+                    translatorName = TranslateUtils.buildTranslatorDisplayName(activeTranslator, prep.det, prep.ocr, appPrefs),
                     sourceLang = prep.srcLang,
                     targetLang = prep.tgtLang,
                     ocrModel = prep.ocr.name,
@@ -2156,6 +2179,7 @@ class ReaderTranslationController(
             }
             return results
         } finally {
+            runCatching { translator?.release() }
             if (!currentCoroutineContext().isActive) srJobs.values.forEach { it.cancel() }
             withContext(NonCancellable) {
                 srJobs.values.forEach { runCatching { it.join() } }
@@ -2192,6 +2216,7 @@ class ReaderTranslationController(
         // ⚠️ 声明在 try 之外：`finally` 里要 `join()` 它再回收 prep.bitmap
         //    （并行超分时那张图还在用）。—— 分支的超分接线，合并时保留
         var srJob: Job? = null
+        var translator: TranslationTextAPI? = null
         val startedAt = System.currentTimeMillis()
         // ⚠️ **进入/离开翻译阶段各留一条日志**：这段以前只有"成功"才打日志，
         // 于是"进没进来、是不是卡住了"完全看不出来（排查 2026-09-28 那个 bug 时吃了大亏）。
@@ -2222,9 +2247,9 @@ class ReaderTranslationController(
             upsertState(page, ImportedPageTranslation.STATE_TRANSLATING)
             renderLru.remove(partialKey(page, baseSig(page)))
 
-            val translator: TranslationTextAPI? =
-                TranslatorFactory.create(context, customPrefs, TranslatorFactory.Mode.MANGA)
-            if (translator == null) {
+            translator = TranslatorFactory.create(context, customPrefs, TranslatorFactory.Mode.MANGA)
+            val activeTranslator = translator
+            if (activeTranslator == null) {
                 fail(page, "TRANSLATION_API_NOT_CONFIGURED", context.getString(R.string.reader_translate_api_not_configured))
                 result = "失败(翻译引擎未配置)"
                 return false
@@ -2233,30 +2258,8 @@ class ReaderTranslationController(
             // • 网络 API：srJob 不 join，超分与翻译请求**并行**
             // • 本地引擎（LlamaCpp/NLLB）：都是 CPU 重活，**必须串行** → 立刻 join
             // ⚠️ 只有**增量**这条路才自动超分（见 [allowAutoSr]）；翻译本章是纯翻译批量。
-            if (translator.isLocalHeavyEngine()) srJob?.join()
+            if (activeTranslator.isLocalHeavyEngine()) srJob?.join()
             val overlayConfig = cacheManager.getOverlayConfig(appPrefs)
-            val cfg = BatchPipelineConfig(
-                detEngine = prep.det,
-                ocrEngine = prep.ocr,
-                sourceLang = prep.srcLang,
-                targetLang = prep.tgtLang,
-                textDirection = overlayConfig.textDirection,
-                keepTextFree = appPrefs.getBoolean(MangaModeConfig.KEY_KEEP_TEXT_FREE, true),
-                prefs = customPrefs,
-                // 批量任务**不做页内分批**：页内分批是"先出一部分给正在看的用户"，
-                // 而这里追求的是**跨页流水线**（OCR 下一页与翻译本页重叠），两者会互相拖慢
-                incrementalEnabled = false,
-                isAutoTranslating = false,
-                rtTextDirection = RtTextDirection.load(appPrefs),
-            )
-            // 阶段回调全部静默：连翻几十页时浮层由宿主按任务进度统一显示
-            //
-            // ⚠️ 取消信号：**每页一个、永不注销的 false 常量**。
-            // 章节批量任务的取消走 `ChapterJobRunner` 的按章取消（用户口径：取消只丢还没
-            // 开始翻的页，**在途页照旧跑完**）；绝不能让它读阅读器前台那套标志 ——
-            // 那正是"点翻译本章前一停队列，整章就被打成已取消"的根因（见 ReaderCancelSignals）。
-            val host = ReaderBatchHost(prep.bitmap, translator, { _, _ -> }, page, prep.det, prep.ocr) { false }
-            val pipeline = IncrementalBatchPipeline(host, scope, cfg)
             // 上下文：**用户开了上下文功能就带**（用户口径「api 调用属于同一个上下文，前提是开启了
             // 设置的上下文功能」）—— 整章一批批翻下来，前几页的译文要能帮到后面的页面。
             // 预算由 `ContextBudget` 按 token 裁（网络 API 用设置档位、本地模型用模型自己的 ctx），
@@ -2301,7 +2304,7 @@ class ReaderTranslationController(
             val singleCoroutineContext = currentCoroutineContext()
             val pageOutcome = if (needApi.isNotEmpty()) {
                 TranslateUtils.translateMultiPageBatch(
-                    translator = translator,
+                    translator = activeTranslator,
                     pages = listOf(TranslateUtils.PageBubbleInput(page, needApi)),
                     sourceLang = prep.srcLang,
                     targetLang = prep.tgtLang,
@@ -2310,10 +2313,19 @@ class ReaderTranslationController(
                     forceContext = contextEnabled,
                     isCancelled = { !singleCoroutineContext.isActive },
                     circuitBreaker = TranslationCircuitBreaker(),
-                    fallbackMode = MangaRequestPolicy.effectiveBatchFallbackMode(appPrefs, translator),
-                    onDegradeNotice = { notice -> AppNotice.show(context, notice, AppNotice.Style.ERROR) },
+                    fallbackMode = MangaRequestPolicy.effectiveBatchFallbackMode(appPrefs, activeTranslator),
+                    onDegradeNotice = { notice ->
+                        LogCollector.w(TAG, "$label 降级提示：$notice")
+                        if (uiAttached) AppNotice.show(context, notice, AppNotice.Style.BRIEF_ERROR)
+                    },
                 ).firstOrNull()
             } else null
+            if (pageOutcome?.error != null) {
+                val errMsg = pageOutcome.error.message ?: context.getString(R.string.reader_translate_empty)
+                fail(page, "PROCESS_EXCEPTION", errMsg)
+                result = "失败($errMsg)"
+                return false
+            }
             val freshTranslated = pageOutcome?.translated.orEmpty()
             for (tb in freshTranslated) {
                 if (tb.translatedText.isNotBlank()) {
@@ -2328,15 +2340,15 @@ class ReaderTranslationController(
             }
             val translated = fromCache + freshTranslated
             if (translated.isEmpty()) {
-                val errMsg = pageOutcome?.error?.message ?: context.getString(R.string.reader_translate_empty)
-                fail(page, if (pageOutcome?.error != null) "PROCESS_EXCEPTION" else "TRANSLATE_EMPTY", errMsg)
-                result = if (pageOutcome?.error != null) "失败($errMsg)" else "失败(译文空)"
+                val errMsg = context.getString(R.string.reader_translate_empty)
+                fail(page, "TRANSLATE_EMPTY", errMsg)
+                result = "失败(译文空)"
                 return false
             }
             pageOutcome?.partialFailure?.let { pf ->
                 val notice = TranslateUtils.formatPartialFailureNotice(context, pf.failedCount, pf.sampleError)
                 LogCollector.w(TAG, "$label page=${page + 1} $notice")
-                AppNotice.show(context, "P${page + 1} $notice", AppNotice.Style.ERROR)
+                if (uiAttached) AppNotice.show(context, "P${page + 1} $notice", AppNotice.Style.BRIEF_ERROR)
             }
             currentCoroutineContext().ensureActive()
             val lockedEraseMode = com.moe.starflow.manga.render.erase.EraserFactory.effectiveModeFromPrefs(appPrefs)
@@ -2371,7 +2383,7 @@ class ReaderTranslationController(
                 failCode = null, failMessage = null,
                 updatedAtMs = System.currentTimeMillis(),
                 mangaKey = mangaKey,
-                translatorName = TranslateUtils.buildTranslatorDisplayName(translator, prep.det, prep.ocr, appPrefs),
+                translatorName = TranslateUtils.buildTranslatorDisplayName(activeTranslator, prep.det, prep.ocr, appPrefs),
                 sourceLang = prep.srcLang,
                 targetLang = prep.tgtLang,
                 ocrModel = prep.ocr.name,
@@ -2413,6 +2425,7 @@ class ReaderTranslationController(
             result = "异常(${e.message})"
             return false
         } finally {
+            runCatching { translator?.release() }
             // ⚠️ 超分任务可能还在用 prep.bitmap（它与翻译请求**并行**跑）——
             //    必须先等它结束再回收，否则就是 use-after-recycle（native 崩溃，Java 层抓不到）。
             //    ⚠️ join 必须在 NonCancellable 里：本 finally 也可能跑在**协程已被取消**的路径上
@@ -3274,6 +3287,7 @@ class ReaderTranslationController(
             (!isWebtoonActive() || isPageVisibleOnScreen(page)) &&
             (pageRequestMode == MangaPageRequestMode.PER_BUBBLE ||
                 pageRequestMode == MangaPageRequestMode.SPLIT_TWO ||
+                (pageRequestMode == MangaPageRequestMode.WHOLE_PAGE && MangaRequestPolicy.isStreamOutputEnabled(appPrefs)) ||
                 translator.prefersSingleBatchStreaming)
         return TranslateUtils.translateBubbles(
             translator, bubbleRegions, srcLang, tgtLang, customPrefs,
@@ -3402,7 +3416,7 @@ class ReaderTranslationController(
     private val chapterContextHistories = ConcurrentHashMap<Int, LinkedList<Pair<String, String>>>()
 
     private fun chapterIndexForPage(page: Int): Int {
-        val chapters = ownSource.chapters
+        val chapters = runCatching { chaptersProvider() }.getOrDefault(emptyList())
         if (chapters.isEmpty()) return 0
         return chapters.indexOfLast { page >= it.startPage }.coerceAtLeast(0)
     }

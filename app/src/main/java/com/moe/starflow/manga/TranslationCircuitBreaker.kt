@@ -112,6 +112,7 @@ class TranslationCircuitBreaker(
                     msg.contains("insufficient balance") ||
                     msg.contains("余额不足") ||
                     msg.contains("未选择模型") ||
+                    msg.contains("no model selected") ||
                     msg.contains("not selected") -> ErrorKind.FATAL
 
                 msg.contains("ambiguous numbering") ||

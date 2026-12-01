@@ -521,4 +521,167 @@ class MangaStreamingPipelineAndSseTest {
         assertEquals(listOf("译:ALPHA_FIRST", "译:BETA_SECOND", "译:GAMMA_THIRD"), (outcome as BatchOutcome.Handled).translated.map { it.translatedText })
         assertTrue("全部裁剪图必须释放", cropsCreated.all { it.isRecycled })
     }
+
+    @Test
+    fun perBubble_rtDetrMangaOcr_preservesReadingOrderWhenDecodersFinishOutOfOrder() =
+        runBlocking(Dispatchers.Default) {
+            val ctx = appContext()
+            val translator = object : TranslationTextAPI {
+                override val supportsNumberedBatch: Boolean get() = true
+                override fun getTranslation(
+                    text: String,
+                    sourceLanguage: String,
+                    targetLanguage: String,
+                    callback: (TranslationResult) -> Unit,
+                ) {
+                    callback(TranslationResult.Success("译:$text"))
+                }
+                override fun cancelTranslation() {}
+                override fun release() {}
+            }
+            val ops = object : BatchOcrOps {
+                override fun resolveRecLangV5(ctx: Context, lang: String) = PPOcrV5Engine.RecLang.JA to null
+                override suspend fun detectLinesV5(ctx: Context, bmp: Bitmap, verticalDirection: TextDirection) = emptyList<CroppedTextLine>()
+                override suspend fun detectLinesV6(ctx: Context, bmp: Bitmap, verticalDirection: TextDirection) = emptyList<CroppedTextLine>()
+                override suspend fun detectBubblesRTDetr(bmp: Bitmap, keepTextFree: Boolean): List<CroppedBubble> =
+                    (0 until 3).map { i ->
+                        val b = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+                        CroppedBubble(b, Rect(10, i * 240, 120, i * 240 + 60), classId = 1, confidence = 0.95f)
+                    }
+                override suspend fun recognizeV5(ctx: Context, crops: List<Bitmap>, lang: PPOcrV5Engine.RecLang) = emptyList<RecResult>()
+                override suspend fun recognizeV6(ctx: Context, crops: List<Bitmap>) = emptyList<RecResult>()
+                override suspend fun recognizeCroppedBubbles(crops: List<CroppedBubble>, lang: String, rtDirection: TextDirection) =
+                    emptyList<TextBlockInfo>()
+                override suspend fun recognizeCroppedBubblesStreaming(
+                    crops: List<CroppedBubble>,
+                    lang: String,
+                    rtDirection: TextDirection,
+                    onBlock: suspend (index: Int, block: TextBlockInfo) -> Unit,
+                ) {
+                    try {
+                        // 故意乱序回调（2 -> 0 -> 1），模拟多线程并行解码器先完成短文本气泡
+                        onBlock(2, TextBlockInfo("THIRD_SLOT", crops[2].rect, null, isVertical = true))
+                        onBlock(0, TextBlockInfo("FIRST_SLOT", crops[0].rect, null, isVertical = true))
+                        onBlock(1, TextBlockInfo("SECOND_SLOT", crops[1].rect, null, isVertical = true))
+                    } finally {
+                        crops.forEach { if (!it.croppedBitmap.isRecycled) it.croppedBitmap.recycle() }
+                    }
+                }
+            }
+            val cfg = BatchPipelineConfig(
+                detEngine = DetEngine.RT_DETR_V2,
+                ocrEngine = OcrEngine.MangaOcr,
+                sourceLang = "ja",
+                targetLang = "zh",
+                textDirection = TextDirection.VERTICAL_RL,
+                keepTextFree = true,
+                prefs = CustomPreference.getInstance(ctx),
+                incrementalEnabled = true,
+                isAutoTranslating = false,
+                pageRequestMode = MangaPageRequestMode.PER_BUBBLE,
+            )
+            val host = makeHost(translator)
+            val outcome = withTimeout(5_000) {
+                IncrementalBatchPipeline(host, this, cfg, ops).run(pageBitmap())
+            }
+            assertTrue(outcome is BatchOutcome.Handled)
+            assertEquals(
+                listOf("译:FIRST_SLOT", "译:SECOND_SLOT", "译:THIRD_SLOT"),
+                (outcome as BatchOutcome.Handled).translated.map { it.translatedText },
+            )
+            assertTrue(
+                "双行并行模式下单气泡 onPhase 不得刷单行进度覆写双行提示：${host.progressResIds}",
+                host.progressResIds.none { it == com.moe.starflow.R.string.manga_translating },
+            )
+        }
+
+    @Test
+    fun splitTwo_suppressesSingleLinePhaseProgressWhileDualLineIsActive() = runBlocking(Dispatchers.Default) {
+        val ctx = appContext()
+        val translator = object : TranslationTextAPI {
+            override val supportsNumberedBatch: Boolean get() = true
+            override fun getTranslation(
+                text: String,
+                sourceLanguage: String,
+                targetLanguage: String,
+                callback: (TranslationResult) -> Unit,
+            ) {
+                val reply = text.lines().filter { it.isNotBlank() }.mapIndexed { i, l ->
+                    "[${i + 1}] 译:${l.replaceFirst(Regex("""^\[\d+]\s*"""), "")}"
+                }.joinToString("\n")
+                callback(TranslationResult.Success(reply))
+            }
+            override fun cancelTranslation() {}
+            override fun release() {}
+        }
+        val ops = object : BatchOcrOps {
+            override fun resolveRecLangV5(ctx: Context, lang: String) = PPOcrV5Engine.RecLang.JA to null
+            override suspend fun detectLinesV5(ctx: Context, bmp: Bitmap, verticalDirection: TextDirection) = emptyList<CroppedTextLine>()
+            override suspend fun detectLinesV6(ctx: Context, bmp: Bitmap, verticalDirection: TextDirection) = emptyList<CroppedTextLine>()
+            override suspend fun detectBubblesRTDetr(bmp: Bitmap, keepTextFree: Boolean): List<CroppedBubble> =
+                (0 until 4).map { i ->
+                    val b = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+                    CroppedBubble(b, Rect(10, i * 200, 120, i * 200 + 60), classId = 1, confidence = 0.95f)
+                }
+            override suspend fun recognizeV5(ctx: Context, crops: List<Bitmap>, lang: PPOcrV5Engine.RecLang) = emptyList<RecResult>()
+            override suspend fun recognizeV6(ctx: Context, crops: List<Bitmap>) = emptyList<RecResult>()
+            override suspend fun recognizeCroppedBubbles(
+                crops: List<CroppedBubble>,
+                lang: String,
+                rtDirection: TextDirection,
+            ): List<TextBlockInfo> = crops.mapIndexed { idx, c ->
+                c.croppedBitmap.recycle()
+                TextBlockInfo("BUBBLE_${idx}_${c.rect.top}", c.rect, null, isVertical = true)
+            }
+        }
+        val host = makeHost(translator)
+        val cfg = BatchPipelineConfig(
+            detEngine = DetEngine.RT_DETR_V2,
+            ocrEngine = OcrEngine.MangaOcr,
+            sourceLang = "ja",
+            targetLang = "zh",
+            textDirection = TextDirection.VERTICAL_RL,
+            keepTextFree = true,
+            prefs = CustomPreference.getInstance(ctx),
+            incrementalEnabled = true,
+            isAutoTranslating = false,
+            pageRequestMode = MangaPageRequestMode.SPLIT_TWO,
+        )
+        val outcome = withTimeout(5_000) {
+            IncrementalBatchPipeline(host, this, cfg, ops).run(pageBitmap())
+        }
+        assertTrue(outcome is BatchOutcome.Handled)
+        assertTrue(
+            "SPLIT_TWO 双行模式期间 onPhase(\"generate\") 不得回调单行 host.onProgress(manga_translating)：${host.progressResIds}",
+            host.progressResIds.none { it == com.moe.starflow.R.string.manga_translating },
+        )
+        assertTrue("SPLIT_TWO 必须通过双行回调上报批次进度", host.parallelUpdates.isNotEmpty())
+    }
+
+    @Test
+    fun openAiSse_handlesNullFinishReasonAndRefusalWithoutLiteralNullString() {
+        val api = OpenAITranslation(
+            apiKey = "test-key",
+            baseUrl = "https://example.com/v1",
+            model = "qwen3.8-flash",
+            systemPrompt = "translate",
+            userPrompt = "usesourcetext",
+            appContext = appContext(),
+        )
+        val emptySseWithJsonNulls = listOf(
+            """data: {"choices":[{"delta":{"content":"","refusal":null},"finish_reason":null}]}""",
+            "data: [DONE]",
+            "",
+        ).joinToString("\n")
+        val err = try {
+            api.parseSseStream(Buffer().writeUtf8(emptySseWithJsonNulls))
+            null
+        } catch (e: IOException) {
+            e
+        }
+        assertTrue("空内容流应抛 IOException", err != null)
+        val msg = err!!.message.orEmpty()
+        assertTrue("finish_reason 为 JSON null 时不得输出字面量 finish_reason=null：$msg", !msg.contains("finish_reason=null"))
+        assertTrue("refusal 为 JSON null 时不得拼接 refusal=null：$msg", !msg.contains("refusal=null"))
+    }
 }

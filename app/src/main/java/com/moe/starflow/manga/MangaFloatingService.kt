@@ -109,14 +109,12 @@ import kotlinx.coroutines.CancellationException
 import kotlin.coroutines.resume
 import translationapi.bingtranslation.BingTranslation
 import translationapi.niutrans.NiuTranslation
-import translationapi.openaitranslation.OpenAITranslation
 import translationapi.doubaotranslation.DoubaoTranslation
 import translationapi.volctranslation.VolcTranslation
 import translationapi.azuretranslation.AzureTranslation
 import translationapi.deepltranslation.DeepLTranslation
 import translationapi.baidutranslation.BaiduTranslationText
 import translationapi.tencentcloud.TencentTranslationText
-import translationapi.customtranslation.CustomTranslationText
 import translationapi.nllbtranslation.NLLBTranslation
 import translationapi.TranslatorFactory
 import com.moe.starflow.data.CacheEntry
@@ -246,6 +244,7 @@ class MangaFloatingService : LifecycleService() {
      * 分批管线（`IncrementalBatchPipeline` 的 `HandledEmpty`）与普通 OCR 空两条路径共用。
      */
     private var pendingEmptyNoticeRes: Int? = null
+    private var pendingPartialFailureNotice: String? = null
     private var pendingAutoStart = false   // 等待权限授权后自动启动
     private lateinit var autoTranslateEngine: MangaAutoTranslateEngine
     private lateinit var engineManager: MangaEngineManager
@@ -1719,7 +1718,7 @@ class MangaFloatingService : LifecycleService() {
                 if (requestGeneration == translationGeneration.get()) isProcessing = false
                 return@launch
             }
-            LogCollector.d(TAG, "triggerTranslation: translatorText=${translatorText?.javaClass?.simpleName}")
+            LogCollector.d(TAG, "triggerTranslation: translatorText=${translatorText?.effectiveEngineName}")
             LogCollector.d(TAG, "triggerTranslation: cropRect=$cropRect")
             if (cropRect != null) {
                 LogCollector.d(TAG, "triggerTranslation: taking cropped screenshot")
@@ -2456,8 +2455,8 @@ class MangaFloatingService : LifecycleService() {
             ballStateManager?.setState(BallStateManager.State.Completed)
         }
         if (partialFailures.failedCount > 0) {
-            statusOverlay.showError(
-                TranslateUtils.formatPartialFailureNotice(this, partialFailures.failedCount, partialFailures.sampleError)
+            pendingPartialFailureNotice = TranslateUtils.formatPartialFailureNotice(
+                this, partialFailures.failedCount, partialFailures.sampleError
             )
         } else {
             statusOverlay.showImmediate(getString(R.string.translating_done))
@@ -2972,6 +2971,7 @@ class MangaFloatingService : LifecycleService() {
             val pageRequestMode = MangaRequestPolicy.pageRequestMode(prefs)
             val streamingOn = pageRequestMode == MangaPageRequestMode.PER_BUBBLE ||
                 pageRequestMode == MangaPageRequestMode.SPLIT_TWO ||
+                (pageRequestMode == MangaPageRequestMode.WHOLE_PAGE && MangaRequestPolicy.isStreamOutputEnabled(prefs.getSharedPreferences())) ||
                 translatorText?.prefersSingleBatchStreaming == true
             val fallbackPipeline = batchPipeline(bitmap)
             val newTranslatedBubbles = fallbackPipeline.translateWithCache(allBubbles) { partialBubbles ->
@@ -2987,8 +2987,8 @@ class MangaFloatingService : LifecycleService() {
             LogCollector.d(TAG, "processMangaScreenshot: Step 4 - DONE")
             val partialFailures = fallbackPipeline.partialFailureStats
             if (partialFailures.failedCount > 0) {
-                statusOverlay.showError(
-                    TranslateUtils.formatPartialFailureNotice(this, partialFailures.failedCount, partialFailures.sampleError)
+                pendingPartialFailureNotice = TranslateUtils.formatPartialFailureNotice(
+                    this, partialFailures.failedCount, partialFailures.sampleError
                 )
             } else {
                 statusOverlay.showImmediate(getString(R.string.translating_done))
@@ -3024,9 +3024,11 @@ class MangaFloatingService : LifecycleService() {
             LogCollector.d(TAG, "processMangaScreenshot: FINALLY - dismissing progress, isProcessing=false")
             isProcessing = false
             dismissProgressOverlay()
-            // ⚠️ 必须在清屏**之后**：dismiss() 清空全部 chip，先发会被吃掉
+            // ⚠️ 必须在清屏**之后**：dismiss() 清空全部非 sticky chip，先发会被吃掉
             pendingEmptyNoticeRes?.let { statusOverlay.show(getString(it)) }
             pendingEmptyNoticeRes = null
+            pendingPartialFailureNotice?.let { statusOverlay.showError(it, autoDismissMs = 5000L) }
+            pendingPartialFailureNotice = null
         }
     }
 

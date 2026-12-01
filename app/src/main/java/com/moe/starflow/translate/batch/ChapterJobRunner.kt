@@ -6,6 +6,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ChannelResult
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -13,6 +14,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 在途项**此刻在哪一段**。
@@ -258,6 +261,8 @@ class ChapterJobRunner<T>(
 
     private var ocrChannel = newOcrChannel()
     private var preparedChannel = newPreparedChannel()
+    /** 唤醒攒批中的 ocrLoop（pause / cancel 时立即刷出或退回 pending，避免永久阻塞在 ocrChannel）。 */
+    private var ocrWakeSignal = Channel<Unit>(capacity = Channel.CONFLATED)
 
     /** 通道是否已被关掉（关掉就作废，下次提交必须换一对新的）。 */
     private var channelsClosed = false
@@ -287,7 +292,10 @@ class ChapterJobRunner<T>(
         ensureStarted()
     }
 
-    fun pause(chapterIndex: Int) = setState(chapterIndex, ChapterJobState.PAUSED)
+    fun pause(chapterIndex: Int) {
+        setState(chapterIndex, ChapterJobState.PAUSED)
+        ocrWakeSignal.trySend(Unit)
+    }
 
     fun resume(chapterIndex: Int) {
         setState(chapterIndex, ChapterJobState.QUEUED)
@@ -321,6 +329,7 @@ class ChapterJobRunner<T>(
             "第 $chapterIndex 章 取消：强制结束 ${toCancel.size} 项在途（不入库、不等待）"
         )
         toCancel.forEach { it.cancel() }
+        ocrWakeSignal.trySend(Unit)
         // **立刻收尾**：界面不必等在途项 unwind（用户口径「不等待」）
         dispatchFinished(rt, cancelled = true)
         finishIfIdle()
@@ -451,6 +460,7 @@ class ChapterJobRunner<T>(
                 // （第一次任务是对的、第二次起开始预取整章），见 [newPreparedChannel] 的注释。
                 ocrChannel = newOcrChannel()
                 preparedChannel = newPreparedChannel()
+                ocrWakeSignal = Channel(capacity = Channel.CONFLATED)
                 channelsClosed = false
             }
             if (pumpJob?.isActive != true) pumpJob = scope.launch { pumpLoop() }
@@ -620,8 +630,63 @@ class ChapterJobRunner<T>(
             }
         }
 
+        fun requeueOrDiscardPendingIfInactive() {
+            if (pending.isEmpty()) return
+            val rt = pending[0].task.runtime
+            val state = synchronized(lock) { if (rt in runtimes) rt.state else ChapterJobState.CANCELLED }
+            if (state == ChapterJobState.PAUSED) {
+                val toReturn = pending.toList()
+                pending.clear()
+                synchronized(lock) {
+                    for (item in toReturn.asReversed()) {
+                        inFlight.remove(item.task.id)
+                        if (rt in runtimes && rt.state == ChapterJobState.PAUSED) {
+                            rt.queue.addFirst(item.task.page)
+                        }
+                    }
+                    publish()
+                }
+                toReturn.forEach { discardProduct(it.task, it.product) }
+                maybeFinish(rt.chapterIndex)
+                finishIfIdle()
+            } else if (state == ChapterJobState.CANCELLED || state == ChapterJobState.DONE) {
+                val toDrop = pending.toList()
+                pending.clear()
+                toDrop.forEach { item ->
+                    discardProduct(item.task, item.product)
+                    onPageSettled(item.task, ok = false)
+                }
+            }
+        }
+
         try {
-            for (task in ocrChannel) {
+            while (true) {
+                val received: ChannelResult<Task>? = if (pending.isNotEmpty()) {
+                    // 攒批期间同时监听 pause/cancel 唤醒信号，避免 pending 未满批时永久卡死在 ocrChannel
+                    requeueOrDiscardPendingIfInactive()
+                    if (pending.isNotEmpty() && !hasMorePendingForRuntime(pending[0].task.runtime)) {
+                        flushPending()
+                    }
+                    if (pending.isEmpty()) {
+                        ocrChannel.receiveCatching()
+                    } else {
+                        select<ChannelResult<Task>?> {
+                            ocrChannel.onReceiveCatching { it }
+                            ocrWakeSignal.onReceive { null }
+                        }
+                    }
+                } else {
+                    ocrChannel.receiveCatching()
+                }
+                if (received == null) {
+                    requeueOrDiscardPendingIfInactive()
+                    if (pending.isNotEmpty() && !hasMorePendingForRuntime(pending[0].task.runtime)) {
+                        flushPending()
+                    }
+                    continue
+                }
+                if (received.isClosed) break
+                val task = received.getOrNull() ?: continue
                 // 换章前先把上一章已攒好的半批送出，不跨章混批
                 if (pending.isNotEmpty() && pending[0].task.runtime !== task.runtime) {
                     flushPending()
@@ -778,15 +843,26 @@ class ChapterJobRunner<T>(
                 LogCollector.d(TAG, "第 ${activeItems[0].task.chapterIndex} 章 pages=[$pagesDesc] → 多页合并翻译中")
                 val tasks = activeItems.map { it.task }
                 val payload = activeItems.map { it.task.page to it.product!! }
-                val results: Map<Int, Boolean> = when (val outcome = runTasks(tasks) { batchHandler(payload) }) {
-                    is TaskOutcome.Done -> outcome.value
-                    TaskOutcome.Aborted -> {
-                        LogCollector.d(TAG, "第 ${activeItems[0].task.chapterIndex} 章 pages=[$pagesDesc] 翻译阶段被取消（不入库）")
-                        emptyMap()
+                val entered = AtomicBoolean(false)
+                val results: Map<Int, Boolean> = try {
+                    when (val outcome = runTasks(tasks) {
+                        entered.set(true)
+                        batchHandler(payload)
+                    }) {
+                        is TaskOutcome.Done -> outcome.value
+                        TaskOutcome.Aborted -> {
+                            LogCollector.d(TAG, "第 ${activeItems[0].task.chapterIndex} 章 pages=[$pagesDesc] 翻译阶段被取消（不入库）")
+                            emptyMap()
+                        }
+                        is TaskOutcome.Failed -> {
+                            LogCollector.e(TAG, "多页翻译阶段异常 pages=[$pagesDesc]", outcome.error)
+                            emptyMap()
+                        }
                     }
-                    is TaskOutcome.Failed -> {
-                        LogCollector.e(TAG, "多页翻译阶段异常 pages=[$pagesDesc]", outcome.error)
-                        emptyMap()
+                } finally {
+                    // 若取消发生在协程进入 batchHandler 之前，batchHandler 的 finally 不会跑，必须在此兜底回收页图
+                    if (!entered.get()) {
+                        activeItems.forEach { discardProduct(it.task, it.product) }
                     }
                 }
                 for (item in activeItems) {
@@ -796,12 +872,22 @@ class ChapterJobRunner<T>(
                 for (item in activeItems) {
                     LogCollector.d(TAG, "第 ${item.task.chapterIndex} 章 page=${item.task.page} → 翻译中")
                     var ok = false
-                    when (val outcome = runTask(item.task) { translate(item.task.page, item.product!!) }) {
-                        is TaskOutcome.Done -> ok = outcome.value
-                        TaskOutcome.Aborted -> {
-                            LogCollector.d(TAG, "第 ${item.task.chapterIndex} 章 page=${item.task.page} 翻译阶段被取消（不入库）")
+                    val entered = AtomicBoolean(false)
+                    try {
+                        when (val outcome = runTask(item.task) {
+                            entered.set(true)
+                            translate(item.task.page, item.product!!)
+                        }) {
+                            is TaskOutcome.Done -> ok = outcome.value
+                            TaskOutcome.Aborted -> {
+                                LogCollector.d(TAG, "第 ${item.task.chapterIndex} 章 page=${item.task.page} 翻译阶段被取消（不入库）")
+                            }
+                            is TaskOutcome.Failed -> LogCollector.e(TAG, "翻译阶段异常 page=${item.task.page}", outcome.error)
                         }
-                        is TaskOutcome.Failed -> LogCollector.e(TAG, "翻译阶段异常 page=${item.task.page}", outcome.error)
+                    } finally {
+                        if (!entered.get()) {
+                            discardProduct(item.task, item.product)
+                        }
                     }
                     onPageSettled(item.task, ok = ok)
                 }

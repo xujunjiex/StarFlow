@@ -42,6 +42,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -171,7 +172,11 @@ class OpenAITranslation(
         text = text,
         sourceLanguage = sourceLanguage,
         targetLanguage = targetLanguage,
-        allowStream = MangaRequestPolicy.isStreamOutputEnabled(appContext) && continuationType != "json",
+        // 仅当调用方显式订阅流式增量（如漫画交互、文本翻译、悬浮窗）且用户开启流式开关时启用 SSE；
+        // 小说后台批与多页后台批传入 NOOP_PARTIAL，保持非流式 JSON，避免干扰不支持 SSE 的中转站。
+        allowStream = onPartial !== TranslationTextAPI.NOOP_PARTIAL &&
+            MangaRequestPolicy.isStreamOutputEnabled(appContext) &&
+            continuationType != "json",
         onPhase = onPhase,
         onPartial = onPartial,
         callback = callback,
@@ -190,6 +195,7 @@ class OpenAITranslation(
         val snapshotHistory = currentContextHistory
         val snapshotEnabled = currentContextEnabled
         val activeCall = AtomicReference<Call?>()
+        val cancelled = AtomicBoolean(false)
         val job = inFlight.track(coroutineScope) {
             try {
                 onPhase("generate")
@@ -200,6 +206,7 @@ class OpenAITranslation(
                     stream = allowStream,
                     onPartial = onPartial,
                     callRef = activeCall,
+                    cancelFlag = cancelled,
                     contextEnabled = snapshotEnabled,
                     contextHistory = snapshotHistory,
                 )
@@ -210,7 +217,7 @@ class OpenAITranslation(
                 // 协程被取消，不调用callback
                 throw e
             } catch (e: Exception) {
-                if (!currentCoroutineContext().isActive) {
+                if (cancelled.get() || !currentCoroutineContext().isActive) {
                     throw CancellationException("OpenAI request cancelled", e)
                 }
                 LogCollector.e(TAG, "Translation error", e)
@@ -221,7 +228,15 @@ class OpenAITranslation(
                 activeCall.set(null)
             }
         }
+        // 无论来自单请求 cancel() 还是 cancelTranslation()/release() 的整批 cancelAll()，都能真正中断阻塞中的 OkHttp Call
+        job.invokeOnCompletion { cause ->
+            if (cause is CancellationException) {
+                cancelled.set(true)
+                activeCall.getAndSet(null)?.cancel()
+            }
+        }
         return TranslationRequest {
+            cancelled.set(true)
             activeCall.getAndSet(null)?.cancel()
             job.cancel()
         }
@@ -234,6 +249,7 @@ class OpenAITranslation(
         stream: Boolean = false,
         onPartial: (String) -> Unit = {},
         callRef: AtomicReference<Call?>? = null,
+        cancelFlag: AtomicBoolean? = null,
         contextEnabled: Boolean = currentContextEnabled,
         contextHistory: List<Pair<String, String>> = currentContextHistory,
     ): String = withContext(Dispatchers.IO) {
@@ -296,6 +312,11 @@ class OpenAITranslation(
         }
         val call = client.newCall(requestBuilder.build())
         callRef?.set(call)
+        if (cancelFlag?.get() == true || !currentCoroutineContext().isActive) {
+            callRef?.compareAndSet(call, null)
+            call.cancel()
+            throw CancellationException("OpenAI request cancelled")
+        }
         try {
             call.execute().use { response ->
                 ensureActive()
@@ -565,10 +586,14 @@ class OpenAITranslation(
             val choices = chunk.optJSONArray("choices") ?: continue
             if (choices.length() == 0) continue
             val firstChoice = choices.optJSONObject(0) ?: continue
-            firstChoice.optString("finish_reason").takeIf(String::isNotBlank)?.let { lastFinishReason = it }
+            if (!firstChoice.isNull("finish_reason")) {
+                firstChoice.optString("finish_reason").takeIf(String::isNotBlank)?.let { lastFinishReason = it }
+            }
 
             val delta = firstChoice.optJSONObject("delta") ?: firstChoice.optJSONObject("message") ?: continue
-            delta.optString("refusal").takeIf(String::isNotBlank)?.let { lastRefusal = it }
+            if (!delta.isNull("refusal")) {
+                delta.optString("refusal").takeIf(String::isNotBlank)?.let { lastRefusal = it }
+            }
             val piece = extractContentText(delta.opt("content"))
             if (piece.isNotEmpty()) {
                 accumulated.append(piece)

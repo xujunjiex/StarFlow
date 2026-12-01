@@ -374,6 +374,7 @@ class MangaReaderActivity : AppCompatActivity() {
                         binding.viewPager.width.takeIf { it > 0 }
                             ?: resources.displayMetrics.widthPixels
                     },
+                    chapters = { source.chapters },
                 )
                 // Webtoon 译图按列表宽精确缩放（超长页直接全解析会 OOM），气泡坐标按缩放比例还原
                 c.bindWebtoonSource(

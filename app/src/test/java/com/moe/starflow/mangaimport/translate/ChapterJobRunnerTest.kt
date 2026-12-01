@@ -902,4 +902,92 @@ class ChapterJobRunnerTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun multiPageBatch_pauseMidBatch_requeuesPendingWithoutDeadlockingOtherChapter() = runBlocking {
+        val scope = newScope()
+        try {
+            val page1OcrDone = CompletableDeferred<Unit>()
+            val allowPage2Ocr = CompletableDeferred<Unit>()
+            val discarded = Collections.synchronizedList(mutableListOf<Int>())
+            val translated = Collections.synchronizedList(mutableListOf<Int>())
+            val runner = ChapterJobRunner(
+                scope = scope,
+                concurrency = { 1 },
+                ocr = { page ->
+                    if (page == 1 && !page1OcrDone.isCompleted) {
+                        page1OcrDone.complete(Unit)
+                    } else if (page == 2) {
+                        allowPage2Ocr.await()
+                    }
+                    page
+                },
+                translate = { page, _ ->
+                    translated += page
+                    true
+                },
+                batchSize = { 3 },
+                translateBatch = { items ->
+                    items.forEach { translated += it.first }
+                    items.associate { it.first to true }
+                },
+                discard = { page, _ -> discarded += page },
+            )
+
+            runner.submit(chapterIndex = 0, pages = listOf(1, 2, 3))
+            withTimeout(3_000) { page1OcrDone.await() }
+            // 等一小会确保 page 1 已进入 ocrLoop 的 pending，而 page 2 卡在 ocr 之前或被暂停
+            delay(30)
+            runner.pause(0)
+            allowPage2Ocr.complete(Unit)
+            runner.submit(chapterIndex = 1, pages = listOf(11, 12))
+
+            withTimeout(4_000) {
+                while (runner.stateOf(1) != ChapterJobState.DONE) delay(15)
+            }
+            assertEquals("暂停第 0 章的半成品批次不得阻塞第 1 章", ChapterJobState.DONE, runner.stateOf(1))
+            assertEquals(ChapterJobState.PAUSED, runner.stateOf(0))
+            assertTrue("被暂停退回的 pending 页产物必须被回收", discarded.contains(1))
+            assertTrue("第 0 章被退回的页应回到等待队列", runner.waitingPages.value.contains(1))
+
+            runner.resume(0)
+            withTimeout(4_000) { awaitIdle(runner) }
+            assertEquals(ChapterJobState.DONE, runner.stateOf(0))
+            assertTrue("恢复后第 0 章全部页都要翻译完成：$translated", translated.containsAll(listOf(1, 2, 3, 11, 12)))
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun multiPageBatch_cancelMidBatch_discardsPendingAndDoesNotDeadlock() = runBlocking {
+        val scope = newScope()
+        try {
+            val page1OcrDone = CompletableDeferred<Unit>()
+            val discarded = Collections.synchronizedList(mutableListOf<Int>())
+            val runner = ChapterJobRunner(
+                scope = scope,
+                concurrency = { 1 },
+                ocr = { page ->
+                    if (page == 1) page1OcrDone.complete(Unit)
+                    delay(20)
+                    page
+                },
+                translate = { _, _ -> true },
+                batchSize = { 3 },
+                translateBatch = { items -> items.associate { it.first to true } },
+                discard = { page, _ -> discarded += page },
+            )
+            runner.submit(chapterIndex = 0, pages = listOf(1, 2, 3, 4))
+            withTimeout(3_000) { page1OcrDone.await() }
+            delay(10)
+            runner.cancel(0)
+
+            withTimeout(4_000) { awaitIdle(runner) }
+            assertEquals(ChapterJobState.CANCELLED, runner.stateOf(0))
+            assertTrue("取消后等待队列必须清空", runner.waitingPages.value.isEmpty())
+        } finally {
+            scope.cancel()
+        }
+    }
 }

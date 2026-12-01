@@ -270,4 +270,74 @@ class MangaBatchFallbackAndCircuitBreakerTest {
             com.moe.starflow.manga.config.MangaRequestPolicy.effectiveBatchFallbackMode(sp, singleTranslator),
         )
     }
+
+    @Test
+    fun singleBubbleAndPartialParsing_handlesZhipuJsonAndPrefillOmittedNumberOne() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val prefs = CustomPreference.getInstance(app)
+
+        // 1) 智谱 JSON 模式单气泡回复必须解包出真实译文，不能直接渲染原始 JSON
+        val zhipuTranslator = ScriptedAiTranslator { _ ->
+            TranslationResult.Success("""{"translations":["你好世界"]}""")
+        }
+        val singleOut = TranslateUtils.translateBubbles(
+            translator = zhipuTranslator,
+            bubbles = listOf(bubble("Hello world", 0)),
+            sourceLang = "en",
+            targetLang = "zh",
+            prefs = prefs,
+            requestMode = com.moe.starflow.manga.config.MangaPageRequestMode.PER_BUBBLE,
+        )
+        assertEquals(listOf("你好世界"), singleOut.map { it.translatedText })
+
+        // 2) 续写 prefill 吞掉 [1] 时，流式解析在 [2] 出现后应立刻吐出第 1 条译文
+        assertEquals(
+            listOf(1 to "第一句"),
+            TranslateUtils.parseNumberedTranslationsPartial("第一句\n[2] 第二", expectedCount = 2),
+        )
+        assertEquals(
+            listOf(1 to "第一句", 2 to "第二句"),
+            TranslateUtils.parseNumberedTranslationsPartial("第一句\n[2] 第二句\n[3] 第", expectedCount = 3),
+        )
+        // 模型输出多余前言 + [1] 时仍保持保守返回空，防止把前言误渲染到气泡 #1
+        assertEquals(
+            emptyList<Pair<Int, String>>(),
+            TranslateUtils.parseNumberedTranslationsPartial("好的译文如下：\n[1] 第一句\n[2] 第二", expectedCount = 2),
+        )
+    }
+
+    @Test
+    fun multiPageBatch_malformedJsonTriggersFallback_andEnglishNoModelIsFatal() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val prefs = CustomPreference.getInstance(app)
+
+        // 1) 英文 "No model selected" 必须归类为 FATAL（1 次即熔断）
+        assertEquals(
+            TranslationCircuitBreaker.ErrorKind.FATAL,
+            TranslationCircuitBreaker.classify(IllegalStateException("No model selected")),
+        )
+
+        // 2) 多页合并拿到残缺 JSON 时不能静默写空译文，必须触发单页降级
+        val translator = ScriptedAiTranslator { text ->
+            if (text.contains("[2]")) {
+                TranslationResult.Success("""{"translations": ["broken""")
+            } else {
+                TranslationResult.Success("""{"translations": ["正常译文"]}""")
+            }
+        }
+        val pages = listOf(
+            TranslateUtils.PageBubbleInput(0, listOf(bubble("A", 0))),
+            TranslateUtils.PageBubbleInput(1, listOf(bubble("B", 0))),
+        )
+        val outcomes = TranslateUtils.translateMultiPageBatch(
+            translator = translator,
+            pages = pages,
+            sourceLang = "en",
+            targetLang = "zh",
+            prefs = prefs,
+            fallbackMode = com.moe.starflow.manga.config.MangaBatchFallbackMode.SINGLE_PAGE,
+        )
+        assertEquals("残缺 JSON 应触发拆单页重试（1 次合批 + 2 次单页 = 3 次）", 3, translator.calls.size)
+        assertTrue("拆单页后 2 页均应成功恢复", outcomes.all { it.error == null && it.translated.single().translatedText == "正常译文" })
+    }
 }

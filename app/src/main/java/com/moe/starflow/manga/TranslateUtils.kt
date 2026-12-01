@@ -61,6 +61,7 @@ object TranslateUtils {
     //  - 本地引擎（Hy-MT2）：不设总时长，改为「30s 无任何新输出」的卡死看门狗
     private const val API_TIMEOUT_MS = 35_000L
     private const val LOCAL_STALL_TIMEOUT_MS = 30_000L
+    private val NOOP_PARTIAL_BUBBLES: (List<TranslatedBubble>) -> Unit = {}
 
     // ========== 对外入口 ==========
 
@@ -160,7 +161,7 @@ object TranslateUtils {
         contextHistory: LinkedList<Pair<String, String>> = LinkedList(),
         forceContext: Boolean = false,
         onPhase: (String) -> Unit = {},
-        onPartialBubbles: (List<TranslatedBubble>) -> Unit = {},
+        onPartialBubbles: (List<TranslatedBubble>) -> Unit = NOOP_PARTIAL_BUBBLES,
         /** 用户停止翻译的检测回调：返回 true 时立即解除等待并中止翻译（修复网络 API cancel 后回调永不触发导致卡死） */
         isCancelled: (() -> Boolean)? = null,
         /** 部分气泡单条失败/被接口拦截时的回调（整批全失败仍直接抛异常）。 */
@@ -233,6 +234,9 @@ object TranslateUtils {
                     val firstHalf = preparedBubbles.subList(0, mid)
                     val secondHalf = preparedBubbles.subList(mid, preparedBubbles.size)
                     val splitContext = LinkedList<Pair<String, String>>()
+                    val firstPartialCb: (List<TranslatedBubble>) -> Unit =
+                        if (onPartialBubbles === NOOP_PARTIAL_BUBBLES) NOOP_PARTIAL_BUBBLES
+                        else { partial -> if (partial.isNotEmpty()) onPartialBubbles(passthroughBubbles + partial) }
                     val firstResults = translateBubblesBatch(
                         translator = translator,
                         bubbles = firstHalf,
@@ -242,15 +246,16 @@ object TranslateUtils {
                         contextHistory = splitContext,
                         forceContext = true,
                         onPhase = onPhase,
-                        onPartialBubbles = { partial ->
-                            if (partial.isNotEmpty()) onPartialBubbles(passthroughBubbles + partial)
-                        },
+                        onPartialBubbles = firstPartialCb,
                         isCancelled = isCancelled,
                     )
-                    if (firstResults.isNotEmpty()) {
+                    if (firstResults.isNotEmpty() && onPartialBubbles !== NOOP_PARTIAL_BUBBLES) {
                         onPartialBubbles(passthroughBubbles + firstResults)
                     }
                     if (isCancelled?.invoke() == true) throw TranslationCancelledException()
+                    val secondPartialCb: (List<TranslatedBubble>) -> Unit =
+                        if (onPartialBubbles === NOOP_PARTIAL_BUBBLES) NOOP_PARTIAL_BUBBLES
+                        else { partial -> if (partial.isNotEmpty()) onPartialBubbles(passthroughBubbles + firstResults + partial) }
                     val secondResults = translateBubblesBatch(
                         translator = translator,
                         bubbles = secondHalf,
@@ -260,14 +265,15 @@ object TranslateUtils {
                         contextHistory = splitContext,
                         forceContext = true,
                         onPhase = onPhase,
-                        onPartialBubbles = { partial ->
-                            if (partial.isNotEmpty()) onPartialBubbles(passthroughBubbles + firstResults + partial)
-                        },
+                        onPartialBubbles = secondPartialCb,
                         isCancelled = isCancelled,
                     )
                     firstResults + secondResults
                 } else {
                     // 本地流式引擎（Hy-MT2）即使只有 1 个气泡也走批量+流式路径，享受 30s 无输出卡死看门狗
+                    val singlePartialCb: (List<TranslatedBubble>) -> Unit =
+                        if (onPartialBubbles === NOOP_PARTIAL_BUBBLES) NOOP_PARTIAL_BUBBLES
+                        else { partial -> if (partial.isNotEmpty()) onPartialBubbles(passthroughBubbles + partial) }
                     translateBubblesBatch(
                         translator = translator,
                         bubbles = preparedBubbles,
@@ -277,9 +283,7 @@ object TranslateUtils {
                         contextHistory = contextHistory,
                         forceContext = forceContext,
                         onPhase = onPhase,
-                        onPartialBubbles = { partial ->
-                            if (partial.isNotEmpty()) onPartialBubbles(passthroughBubbles + partial)
-                        },
+                        onPartialBubbles = singlePartialCb,
                         isCancelled = isCancelled,
                     )
                 }
@@ -332,7 +336,7 @@ object TranslateUtils {
         contextHistory: LinkedList<Pair<String, String>> = LinkedList(),
         forceContext: Boolean = false,
         onPhase: (String) -> Unit = {},
-        onPartialBubbles: (List<TranslatedBubble>) -> Unit = {},
+        onPartialBubbles: (List<TranslatedBubble>) -> Unit = NOOP_PARTIAL_BUBBLES,
         isCancelled: (() -> Boolean)? = null,
         allowAmbiguousAutoRetry: Boolean = true,
     ): List<TranslatedBubble> = withContext(Dispatchers.IO) {
@@ -354,10 +358,10 @@ object TranslateUtils {
 
         var lastRenderedBubbles = emptyList<TranslatedBubble>()
         var lastPartialRenderNs = 0L
-        val response = TranslationAwaiter.await(
-            translator, numberedText, sourceLang, targetLang,
-            onPhase = onPhase,
-            onPartial = { partialText ->
+        val onPartialCallback: (String) -> Unit = if (onPartialBubbles === NOOP_PARTIAL_BUBBLES) {
+            TranslationTextAPI.NOOP_PARTIAL
+        } else {
+            { partialText ->
                 val partialBubbles = parseNumberedTranslationsPartial(partialText, bubbles.size).mapNotNull { (number, translated) ->
                     val (bubble, originalText) = bubbles.getOrNull(number - 1) ?: return@mapNotNull null
                     TranslatedBubble(bubble.rect, originalText, translated, Color.TRANSPARENT,
@@ -371,7 +375,12 @@ object TranslateUtils {
                     lastPartialRenderNs = now
                     onPartialBubbles(partialBubbles)
                 }
-            },
+            }
+        }
+        val response = TranslationAwaiter.await(
+            translator, numberedText, sourceLang, targetLang,
+            onPhase = onPhase,
+            onPartial = onPartialCallback,
             isCancelled = isCancelled,
             timeoutMs = API_TIMEOUT_MS,
             stallMs = LOCAL_STALL_TIMEOUT_MS,
@@ -408,7 +417,11 @@ object TranslateUtils {
             return@withContext recovered
         }
         val translations = if (result.startsWith("{")) {
-            parseJsonTranslations(result, bubbles.size)
+            val parsed = parseJsonTranslations(result, bubbles.size)
+            if (!allowAmbiguousAutoRetry && (parsed.size != bubbles.size || parsed.any { it.isBlank() })) {
+                throw IllegalStateException("Invalid JSON batch response (expected ${bubbles.size})")
+            }
+            parsed
         } else {
             parseNumberedTranslations(result, bubbles.size)
         }
@@ -495,6 +508,11 @@ object TranslateUtils {
         fun cleanSingleBubbleReply(raw: String): String {
             val trimmed = raw.trim()
             if (!translator.supportsNumberedBatch) return trimmed
+            // 智谱等 JSON 模式提供商在单气泡模式下仍可能返回 {"translations":["..."]} 或 ["..."]
+            if (trimmed.startsWith("{") || trimmed.startsWith("[\"") || trimmed.startsWith("[{")) {
+                val fromJson = parseJsonTranslations(trimmed, 1).firstOrNull()?.takeIf { it.isNotBlank() }
+                if (fromJson != null) return fromJson
+            }
             return trimmed.replaceFirst(Regex("""^\[1]\s*"""), "").trim()
         }
 
@@ -981,11 +999,19 @@ object TranslateUtils {
             val content = singleRegionTranslation(normalized)
             return if (content.isBlank()) emptyList() else listOf(1 to content)
         }
-        val results = mutableListOf<Pair<Int, String>>()
         val matches = NUMBERED_TRANSLATION_REGEX.findAll(normalized).toList()
+        if (matches.isEmpty()) return emptyList()
         val numbers = matches.map { it.groupValues[1].toIntOrNull() }
         if (numbers.any { it == null || it !in 1..expectedCount } || numbers.distinct().size != numbers.size) {
             return emptyList()
+        }
+        val results = mutableListOf<Pair<Int, String>>()
+        // 续写 prefill 吞掉 [1] 时（DeepSeek prefix / 千问 partial / 火山 standard），
+        // 第一个标记（如 [2]）出现后，其前的正文即为已完整的第 1 条译文。
+        val prefix = normalized.substring(0, matches[0].range.first).trim()
+        if (prefix.isNotEmpty()) {
+            if (1 in numbers) return emptyList()
+            results.add(1 to prefix)
         }
         for (idx in 0 until matches.size - 1) {
             val number = matches[idx].groupValues[1].toIntOrNull()
@@ -1109,15 +1135,16 @@ object TranslateUtils {
 
         val parts = mutableListOf(apiStr, "$det+$ocr")
 
-        // 分批翻译：开关打开 + 支持的组合（RT-DETR+manga-ocr 或 PP-OCRv5/v6 独立）
-        val incrementalEnabled = prefs.getBoolean("Incremental_Render", true)
+        // 请求方式：读取新三态 MangaPageRequestMode（兼容旧 Incremental_Render）
+        val pageMode = MangaRequestPolicy.pageRequestMode(prefs)
         val isRTDetrMangaOcr = detEngine == DetEngine.RT_DETR_V2 && ocrEngine == OcrEngine.MangaOcr
         val isPPOcrV5Standalone = detEngine == DetEngine.PP_OCR_V5 && ocrEngine == OcrEngine.PPOcrV5
         val isPPOcrV6Standalone2 = detEngine == DetEngine.PP_OCR_V6 && ocrEngine == OcrEngine.PPOcrV6
-        if (incrementalEnabled && (isRTDetrMangaOcr || isPPOcrV5Standalone || isPPOcrV6Standalone2)) {
-            parts.add("分批✓")
-        } else if (incrementalEnabled) {
-            parts.add("分批✗")  // 开关打开但组合不支持
+        val supportsOcrSplit = isRTDetrMangaOcr || isPPOcrV5Standalone || isPPOcrV6Standalone2
+        when (pageMode) {
+            MangaPageRequestMode.SPLIT_TWO -> parts.add(if (supportsOcrSplit) "分批✓" else "分批✗")
+            MangaPageRequestMode.WHOLE_PAGE -> parts.add("整页")
+            MangaPageRequestMode.PER_BUBBLE -> parts.add(if (supportsOcrSplit) "逐泡流式✓" else "逐泡")
         }
 
         // 自由文字：开关打开 + 检测器是 RT-DETR-V2

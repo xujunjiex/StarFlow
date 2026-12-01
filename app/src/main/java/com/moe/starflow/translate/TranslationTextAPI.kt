@@ -55,6 +55,9 @@ interface TranslationTextAPI {
     /** 面向日志、历史记录与调试面板的真实底层引擎名（包装器必须穿透转发）。 */
     val effectiveEngineName: String get() = javaClass.simpleName
 
+    /** 上下文同步更新 + 启动请求的原子锁对象（包装器穿透到真实底层引擎，避免跨包装器并发写上下文竞态）。 */
+    val contextLockTarget: Any get() = this
+
     // 异步翻译方法
     fun getTranslation(
         text: String,
@@ -92,7 +95,7 @@ interface TranslationTextAPI {
         sourceLanguage: String,
         targetLanguage: String,
         onPhase: (String) -> Unit = {},
-        onPartial: (String) -> Unit = {},
+        onPartial: (String) -> Unit = NOOP_PARTIAL,
         callback: (TranslationResult) -> Unit,
     ): TranslationRequest {
         getTranslationStreaming(text, sourceLanguage, targetLanguage, onPhase, onPartial, callback)
@@ -103,4 +106,12 @@ interface TranslationTextAPI {
 
     // 释放资源
     fun release()
+
+    companion object {
+        /**
+         * 默认空局部回调哨兵：未显式订阅流式增量（如小说后台批、多页后台批）的调用方传它，
+         * OpenAI 兼容接口据此保持非流式 JSON 请求，避免干扰不支持 SSE 的后台批场景。
+         */
+        val NOOP_PARTIAL: (String) -> Unit = {}
+    }
 }

@@ -459,85 +459,96 @@ class PersonalizationConfig : PreferenceFragmentCompat() {
         restoreSection(savedInstanceState)
     }
 
+    private fun mangaPageModeSummary(mode: MangaPageRequestMode): String = when (mode) {
+        MangaPageRequestMode.SPLIT_TWO -> getString(R.string.manga_page_request_mode_summary_split_2)
+        MangaPageRequestMode.WHOLE_PAGE -> getString(R.string.manga_page_request_mode_summary_whole_page)
+        MangaPageRequestMode.PER_BUBBLE -> getString(R.string.manga_page_request_mode_summary_per_bubble)
+    }
+
+    private fun mangaBatchFallbackSummary(mode: MangaBatchFallbackMode): String = when (mode) {
+        MangaBatchFallbackMode.OFF -> getString(R.string.manga_batch_fallback_summary_off)
+        MangaBatchFallbackMode.SINGLE_PAGE -> getString(R.string.manga_batch_fallback_summary_single_page)
+        MangaBatchFallbackMode.PER_BUBBLE -> getString(R.string.manga_batch_fallback_summary_per_bubble)
+    }
+
     /** 漫画请求策略两项设置：单页 3 态（手动/自动）与多页合并 1~5 页滑块（增量/整章）。 */
     private fun setupMangaRequestPolicyPreferences() {
         val sp = prefs.getSharedPreferences()
-        fun pageModeSummary(mode: MangaPageRequestMode): String = when (mode) {
-            MangaPageRequestMode.SPLIT_TWO -> getString(R.string.manga_page_request_mode_summary_split_2)
-            MangaPageRequestMode.WHOLE_PAGE -> getString(R.string.manga_page_request_mode_summary_whole_page)
-            MangaPageRequestMode.PER_BUBBLE -> getString(R.string.manga_page_request_mode_summary_per_bubble)
+        findPreference<ListPreference>(MangaRequestPolicy.KEY_PAGE_REQUEST_MODE)?.setOnPreferenceChangeListener { pref, newValue ->
+            val mode = MangaPageRequestMode.fromPrefValue(newValue?.toString())
+                ?: MangaPageRequestMode.SPLIT_TWO
+            MangaRequestPolicy.setPageRequestMode(sp, mode)
+            pref.summary = mangaPageModeSummary(mode)
+            true
         }
-        findPreference<ListPreference>(MangaRequestPolicy.KEY_PAGE_REQUEST_MODE)?.apply {
-            val current = MangaRequestPolicy.pageRequestMode(sp)
-            value = current.prefValue
-            summary = pageModeSummary(current)
-            setOnPreferenceChangeListener { _, newValue ->
-                val mode = MangaPageRequestMode.fromPrefValue(newValue?.toString())
-                    ?: MangaPageRequestMode.SPLIT_TWO
-                MangaRequestPolicy.setPageRequestMode(sp, mode)
-                summary = pageModeSummary(mode)
-                true
-            }
+        findPreference<SwitchPreference>(MangaRequestPolicy.KEY_STREAM_OUTPUT)?.setOnPreferenceChangeListener { _, newValue ->
+            MangaRequestPolicy.setStreamOutputEnabled(sp, newValue as Boolean)
+            true
         }
-        findPreference<SwitchPreference>(MangaRequestPolicy.KEY_STREAM_OUTPUT)?.apply {
-            isChecked = MangaRequestPolicy.isStreamOutputEnabled(sp)
-            setOnPreferenceChangeListener { _, newValue ->
-                MangaRequestPolicy.setStreamOutputEnabled(sp, newValue as Boolean)
-                true
-            }
-        }
-        fun fallbackSummary(mode: MangaBatchFallbackMode): String = when (mode) {
-            MangaBatchFallbackMode.OFF -> getString(R.string.manga_batch_fallback_summary_off)
-            MangaBatchFallbackMode.SINGLE_PAGE -> getString(R.string.manga_batch_fallback_summary_single_page)
-            MangaBatchFallbackMode.PER_BUBBLE -> getString(R.string.manga_batch_fallback_summary_per_bubble)
-        }
-        val fallbackPref = findPreference<ListPreference>(MangaRequestPolicy.KEY_BATCH_FALLBACK_MODE)
-        fun refreshFallbackPref() {
-            fallbackPref?.apply {
-                val configurable = MangaRequestPolicy.isBatchFallbackConfigurableFromPrefs(sp)
-                val current = MangaRequestPolicy.batchFallbackMode(sp)
-                value = current.prefValue
-                isEnabled = configurable
-                summary = if (configurable) {
-                    fallbackSummary(current)
-                } else {
-                    getString(R.string.manga_batch_fallback_disabled_single)
-                }
-            }
-        }
-        fallbackPref?.setOnPreferenceChangeListener { _, newValue ->
+        findPreference<ListPreference>(MangaRequestPolicy.KEY_BATCH_FALLBACK_MODE)?.setOnPreferenceChangeListener { pref, newValue ->
             val mode = MangaBatchFallbackMode.fromPrefValue(newValue?.toString())
             MangaRequestPolicy.setBatchFallbackMode(sp, mode)
-            fallbackPref.summary = if (MangaRequestPolicy.isBatchFallbackConfigurableFromPrefs(sp)) {
-                fallbackSummary(mode)
+            pref.summary = if (MangaRequestPolicy.isBatchFallbackConfigurableFromPrefs(sp)) {
+                mangaBatchFallbackSummary(mode)
             } else {
                 getString(R.string.manga_batch_fallback_disabled_single)
             }
             true
         }
-
         findPreference<SeekBarPreference>(MangaRequestPolicy.KEY_BATCH_PAGES)?.apply {
             min = MangaRequestPolicy.MIN_BATCH_PAGES
             max = MangaRequestPolicy.MAX_BATCH_PAGES
+            setOnPreferenceChangeListener { pref, newValue ->
+                val n = (newValue as? Int ?: MangaRequestPolicy.DEFAULT_BATCH_PAGES)
+                    .coerceIn(MangaRequestPolicy.MIN_BATCH_PAGES, MangaRequestPolicy.MAX_BATCH_PAGES)
+                MangaRequestPolicy.setBatchPages(sp, n)
+                pref.summary = getString(R.string.manga_batch_pages_summary, n)
+                syncMangaRequestPolicyState()
+                true
+            }
+        }
+        syncMangaRequestPolicyState()
+    }
+
+    /** 同步漫画请求策略分组的展示态与可用性（onCreatePreferences 与 onResume 共用，锁定时不覆写用户已存页数）。 */
+    internal fun syncMangaRequestPolicyState() {
+        if (!isAdded) return
+        val sp = prefs.getSharedPreferences()
+        findPreference<ListPreference>(MangaRequestPolicy.KEY_PAGE_REQUEST_MODE)?.apply {
+            val current = MangaRequestPolicy.pageRequestMode(sp)
+            value = current.prefValue
+            summary = mangaPageModeSummary(current)
+        }
+        findPreference<SwitchPreference>(MangaRequestPolicy.KEY_STREAM_OUTPUT)?.apply {
+            isChecked = MangaRequestPolicy.isStreamOutputEnabled(sp)
+        }
+        findPreference<SeekBarPreference>(MangaRequestPolicy.KEY_BATCH_PAGES)?.apply {
             val supports = MangaRequestPolicy.supportsMultiPageFromPrefs(sp)
             val pages = MangaRequestPolicy.batchPages(sp)
+            // 临时切到不支持多页的引擎时只调整 UI 展示值，关闭持久化避免覆写 SharedPreferences 中已保存的多页配置
+            isPersistent = false
             value = if (supports) pages else MangaRequestPolicy.MIN_BATCH_PAGES
+            isPersistent = true
             isEnabled = supports
             summary = when {
                 supports -> getString(R.string.manga_batch_pages_summary, pages)
                 MangaRequestPolicy.isLocalEngineFromPrefs(sp) -> getString(R.string.manga_batch_pages_locked_local)
                 else -> getString(R.string.manga_batch_pages_locked_mt)
             }
-            setOnPreferenceChangeListener { _, newValue ->
-                val n = (newValue as? Int ?: MangaRequestPolicy.DEFAULT_BATCH_PAGES)
-                    .coerceIn(MangaRequestPolicy.MIN_BATCH_PAGES, MangaRequestPolicy.MAX_BATCH_PAGES)
-                MangaRequestPolicy.setBatchPages(sp, n)
-                summary = getString(R.string.manga_batch_pages_summary, n)
-                refreshFallbackPref()
-                true
+        }
+        findPreference<ListPreference>(MangaRequestPolicy.KEY_BATCH_FALLBACK_MODE)?.apply {
+            val configurable = MangaRequestPolicy.isBatchFallbackConfigurableFromPrefs(sp)
+            val current = MangaRequestPolicy.batchFallbackMode(sp)
+            isPersistent = false
+            value = current.prefValue
+            isPersistent = true
+            isEnabled = configurable
+            summary = if (configurable) {
+                mangaBatchFallbackSummary(current)
+            } else {
+                getString(R.string.manga_batch_fallback_disabled_single)
             }
         }
-        refreshFallbackPref()
     }
 
     /**
@@ -973,6 +984,7 @@ class PersonalizationConfig : PreferenceFragmentCompat() {
         // 「多条显示」「隐藏结果浮窗」可能在别处被改（例如恢复默认），回来时按现值再同步一次
         syncResultSettingsAvailability()
         syncMangaEraseState()
+        syncMangaRequestPolicyState()
     }
 
     /**
