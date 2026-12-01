@@ -145,108 +145,27 @@ class MangaStreamingPipelineAndSseTest {
         assertTrue("SSE 错误分片应抛出带错误信息的 IOException", threw)
     }
 
-    // ───────────────────────── 2. SPLIT_TWO 并行 / 上下文串行 ─────────────────────────
+    // ───────────────────────── 2. SPLIT_TWO 同页上下文 + 批次双行进度 ─────────────────────────
 
     @Test
-    fun splitTwo_withoutContext_runsSecondApiConcurrentlyBeforeFirstFinishes() = runBlocking(Dispatchers.Default) {
+    fun splitTwo_alwaysSharesSamePageContextEvenWhenGlobalOffAndEmitsBatchDualLineProgress() = runBlocking(Dispatchers.Default) {
         val ctx = appContext()
         val customPrefs = CustomPreference.getInstance(ctx)
+        // 全局 AI 上下文关闭时，同一页分两批仍必须共享同页上下文
         customPrefs.setBoolean("game_context_enabled", false)
 
-        val firstStarted = CompletableDeferred<Unit>()
-        val releaseFirst = CompletableDeferred<Unit>()
-        val secondStartedBeforeFirstDone = CompletableDeferred<Boolean>()
-        val callIndex = AtomicInteger(0)
+        val secondOcrCanFinish = CompletableDeferred<Unit>()
+        val firstApiStarted = CompletableDeferred<Unit>()
+        val observedContexts = CopyOnWriteArrayList<List<Pair<String, String>>>()
 
         val translator = object : TranslationTextAPI, ContextAwareTranslation {
-            override val supportsNumberedBatch: Boolean get() = true
-            override val supportsMultiPageBatch: Boolean get() = true
-            override fun updateContext(history: List<Pair<String, String>>, enabled: Boolean, budgetTokens: Int) {}
-            override fun getTranslation(
-                text: String,
-                sourceLanguage: String,
-                targetLanguage: String,
-                callback: (TranslationResult) -> Unit,
-            ) {
-                val n = callIndex.incrementAndGet()
-                Thread {
-                    if (n == 1) {
-                        firstStarted.complete(Unit)
-                        runBlocking { releaseFirst.await() }
-                    } else if (n == 2) {
-                        // 第 1 批尚未被放行时第 2 批就已发出，说明两批 API 真正并行
-                        secondStartedBeforeFirstDone.complete(!releaseFirst.isCompleted)
-                        releaseFirst.complete(Unit)
-                    }
-                    val reply = text.lines().filter { it.isNotBlank() }.mapIndexed { idx, line ->
-                        "[${idx + 1}] 译:${line.replaceFirst(Regex("""^\[\d+]\s*"""), "")}"
-                    }.joinToString("\n")
-                    callback(TranslationResult.Success(reply))
-                }.start()
-            }
-            override fun cancelTranslation() {}
-            override fun release() {}
-        }
-
-        val ops = object : BatchOcrOps {
-            override fun resolveRecLangV5(ctx: Context, lang: String) = PPOcrV5Engine.RecLang.JA to null
-            override suspend fun detectLinesV5(ctx: Context, bmp: Bitmap, verticalDirection: TextDirection) = emptyList<CroppedTextLine>()
-            override suspend fun detectLinesV6(ctx: Context, bmp: Bitmap, verticalDirection: TextDirection) = emptyList<CroppedTextLine>()
-            override suspend fun detectBubblesRTDetr(bmp: Bitmap, keepTextFree: Boolean): List<CroppedBubble> =
-                (0 until 6).map { i ->
-                    CroppedBubble(
-                        croppedBitmap = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888),
-                        rect = Rect(10, i * 220, 120, i * 220 + 60),
-                        classId = 1,
-                        confidence = 0.95f,
-                    )
-                }
-            override suspend fun recognizeV5(ctx: Context, crops: List<Bitmap>, lang: PPOcrV5Engine.RecLang) = emptyList<RecResult>()
-            override suspend fun recognizeV6(ctx: Context, crops: List<Bitmap>) = emptyList<RecResult>()
-            override suspend fun recognizeCroppedBubbles(
-                crops: List<CroppedBubble>,
-                lang: String,
-                rtDirection: TextDirection,
-            ): List<TextBlockInfo> = crops.mapIndexed { idx, b ->
-                b.croppedBitmap.recycle()
-                TextBlockInfo("BUBBLE_${b.rect.top}_$idx", b.rect, null, isVertical = true)
-            }
-        }
-
-        val cfg = BatchPipelineConfig(
-            detEngine = DetEngine.RT_DETR_V2,
-            ocrEngine = OcrEngine.MangaOcr,
-            sourceLang = "ja",
-            targetLang = "zh",
-            textDirection = TextDirection.VERTICAL_RL,
-            keepTextFree = true,
-            prefs = CustomPreference.getInstance(ctx),
-            incrementalEnabled = true,
-            isAutoTranslating = false,
-            pageRequestMode = MangaPageRequestMode.SPLIT_TWO,
-        )
-
-        val outcome = withTimeout(5_000) {
-            IncrementalBatchPipeline(makeHost(translator), this, cfg, ops).run(pageBitmap())
-        }
-        assertTrue(outcome is BatchOutcome.Handled)
-        assertEquals(6, (outcome as BatchOutcome.Handled).translated.size)
-        assertTrue("关闭上下文时第 2 批 API 必须在第 1 批返回前就并发发出", secondStartedBeforeFirstDone.await())
-    }
-
-    @Test
-    fun splitTwo_withContextEnabled_waitsForFirstBatchAndInjectsContext() = runBlocking(Dispatchers.Default) {
-        val ctx = appContext()
-        val customPrefs = CustomPreference.getInstance(ctx)
-        customPrefs.setBoolean("game_context_enabled", true)
-
-        val observedContextSizes = CopyOnWriteArrayList<Int>()
-        val translator = object : TranslationTextAPI, ContextAwareTranslation {
-            @Volatile private var lastHistorySize = 0
+            @Volatile private var currentHistory: List<Pair<String, String>> = emptyList()
+            @Volatile private var currentEnabled: Boolean = false
             override val supportsNumberedBatch: Boolean get() = true
             override val supportsMultiPageBatch: Boolean get() = true
             override fun updateContext(history: List<Pair<String, String>>, enabled: Boolean, budgetTokens: Int) {
-                lastHistorySize = if (enabled) history.size else 0
+                currentHistory = if (enabled) history else emptyList()
+                currentEnabled = enabled
             }
             override fun getTranslation(
                 text: String,
@@ -254,7 +173,13 @@ class MangaStreamingPipelineAndSseTest {
                 targetLanguage: String,
                 callback: (TranslationResult) -> Unit,
             ) {
-                observedContextSizes += lastHistorySize
+                val snap = if (currentEnabled) currentHistory else emptyList()
+                observedContexts += snap
+                if (observedContexts.size == 1) {
+                    firstApiStarted.complete(Unit)
+                    // 放行第 2 批 OCR，确保并行期产生「识别第 2/2 批 + 翻译第 1/2 批」双行进度
+                    secondOcrCanFinish.complete(Unit)
+                }
                 val reply = text.lines().filter { it.isNotBlank() }.mapIndexed { idx, line ->
                     "[${idx + 1}] 译:${line.replaceFirst(Regex("""^\[\d+]\s*"""), "")}"
                 }.joinToString("\n")
@@ -264,6 +189,7 @@ class MangaStreamingPipelineAndSseTest {
             override fun release() {}
         }
 
+        val ocrBatchCall = AtomicInteger(0)
         val ops = object : BatchOcrOps {
             override fun resolveRecLangV5(ctx: Context, lang: String) = PPOcrV5Engine.RecLang.JA to null
             override suspend fun detectLinesV5(ctx: Context, bmp: Bitmap, verticalDirection: TextDirection) = emptyList<CroppedTextLine>()
@@ -283,9 +209,16 @@ class MangaStreamingPipelineAndSseTest {
                 crops: List<CroppedBubble>,
                 lang: String,
                 rtDirection: TextDirection,
-            ): List<TextBlockInfo> = crops.mapIndexed { idx, b ->
-                b.croppedBitmap.recycle()
-                TextBlockInfo("CTX_${b.rect.top}_$idx", b.rect, null, isVertical = true)
+            ): List<TextBlockInfo> {
+                val n = ocrBatchCall.incrementAndGet()
+                if (n == 2) {
+                    withTimeout(3_000) { firstApiStarted.await() }
+                    withTimeout(3_000) { secondOcrCanFinish.await() }
+                }
+                return crops.mapIndexed { idx, b ->
+                    b.croppedBitmap.recycle()
+                    TextBlockInfo("SPLIT_${n}_${b.rect.top}_$idx", b.rect, null, isVertical = true)
+                }
             }
         }
 
@@ -297,18 +230,112 @@ class MangaStreamingPipelineAndSseTest {
             targetLang = "zh",
             textDirection = TextDirection.VERTICAL_RL,
             keepTextFree = true,
-            prefs = CustomPreference.getInstance(ctx),
+            prefs = customPrefs,
             incrementalEnabled = true,
             isAutoTranslating = false,
             pageRequestMode = MangaPageRequestMode.SPLIT_TWO,
         )
 
-        val outcome = IncrementalBatchPipeline(host, this, cfg, ops).run(pageBitmap())
+        val outcome = withTimeout(5_000) {
+            IncrementalBatchPipeline(host, this, cfg, ops).run(pageBitmap())
+        }
         assertTrue(outcome is BatchOutcome.Handled)
-        assertEquals(2, observedContextSizes.size)
-        assertEquals(0, observedContextSizes[0])
-        assertTrue("开启上下文时第 2 批必须携带第 1 批译文作为前文", observedContextSizes[1] > 0)
-        assertEquals("分批结束后临时上下文必须回滚", 0, host.contextHistory().size)
+        assertEquals(6, (outcome as BatchOutcome.Handled).translated.size)
+        assertEquals(2, observedContexts.size)
+        assertEquals(0, observedContexts[0].size)
+        assertTrue("即使全局 AI 上下文关闭，同页第 2 批也必须携带第 1 批上下文", observedContexts[1].isNotEmpty())
+        assertEquals("单页分批不得污染宿主/跨页上下文历史", 0, host.contextHistory().size)
+        assertTrue(
+            "分两次模式并行阶段应显示批次级双行（第 2/2 批识别 + 第 1/2 批翻译），实际=${host.parallelUpdates}",
+            host.parallelUpdates.any { (ocrLine, transLine) ->
+                ocrLine != null && ocrLine.contains("2/2") && transLine != null && transLine.contains("1/2")
+            },
+        )
+        assertTrue(
+            "分两次模式收尾应显示第 2/2 批翻译，实际=${host.parallelUpdates}",
+            host.parallelUpdates.any { (_, transLine) -> transLine != null && transLine.contains("2/2") },
+        )
+    }
+
+    @Test
+    fun separateChapterHistories_stayIsolatedOnSharedTranslatorInstance() = runBlocking(Dispatchers.Default) {
+        val ctx = appContext()
+        val prefs = CustomPreference.getInstance(ctx)
+        val ch1History = LinkedList<Pair<String, String>>()
+        val ch2History = LinkedList<Pair<String, String>>()
+        val seenByRequest = CopyOnWriteArrayList<Pair<String, List<Pair<String, String>>>>()
+
+        val sharedTranslator = object : TranslationTextAPI, ContextAwareTranslation {
+            @Volatile private var h: List<Pair<String, String>> = emptyList()
+            @Volatile private var en: Boolean = false
+            override val supportsNumberedBatch: Boolean get() = true
+            override val supportsMultiPageBatch: Boolean get() = true
+            override fun updateContext(history: List<Pair<String, String>>, enabled: Boolean, budgetTokens: Int) {
+                h = if (enabled) history else emptyList()
+                en = enabled
+            }
+            override fun getTranslation(
+                text: String,
+                sourceLanguage: String,
+                targetLanguage: String,
+                callback: (TranslationResult) -> Unit,
+            ) {
+                seenByRequest += text to (if (en) h else emptyList())
+                val reply = text.lines().filter { it.isNotBlank() }.mapIndexed { idx, line ->
+                    "[${idx + 1}] 译:${line.replaceFirst(Regex("""^\[\d+]\s*"""), "")}"
+                }.joinToString("\n")
+                callback(TranslationResult.Success(reply))
+            }
+            override fun cancelTranslation() {}
+            override fun release() {}
+        }
+
+        fun makePage(pageIdx: Int, text: String) = com.moe.starflow.manga.TranslateUtils.PageBubbleInput(
+            pageIdx,
+            listOf(
+                com.moe.starflow.manga.types.BubbleRegion(
+                    rect = Rect(0, 0, 100, 40),
+                    texts = listOf(text),
+                    fontSize = 20f,
+                    direction = TextDirection.HORIZONTAL,
+                )
+            ),
+        )
+
+        // 第 1 章翻 P0 和 P1
+        com.moe.starflow.manga.TranslateUtils.translateMultiPageBatch(
+            translator = sharedTranslator,
+            pages = listOf(makePage(0, "CH1_P0")),
+            sourceLang = "en",
+            targetLang = "zh",
+            prefs = prefs,
+            contextHistory = ch1History,
+            forceContext = true,
+        )
+        com.moe.starflow.manga.TranslateUtils.translateMultiPageBatch(
+            translator = sharedTranslator,
+            pages = listOf(makePage(1, "CH1_P1")),
+            sourceLang = "en",
+            targetLang = "zh",
+            prefs = prefs,
+            contextHistory = ch1History,
+            forceContext = true,
+        )
+        // 第 2 章用自己独立的 ch2History 翻 P20：绝不能吃到第 1 章的 CH1_P0 / CH1_P1！
+        com.moe.starflow.manga.TranslateUtils.translateMultiPageBatch(
+            translator = sharedTranslator,
+            pages = listOf(makePage(20, "CH2_P0")),
+            sourceLang = "en",
+            targetLang = "zh",
+            prefs = prefs,
+            contextHistory = ch2History,
+            forceContext = true,
+        )
+
+        val ch1P1Context = seenByRequest.first { it.first.contains("CH1_P1") }.second
+        val ch2P0Context = seenByRequest.first { it.first.contains("CH2_P0") }.second
+        assertTrue("同章 P1 必须携带同章 P0 前文", ch1P1Context.any { it.first.contains("CH1_P0") })
+        assertTrue("不同章节 CH2 绝不能继承 CH1 的上下文", ch2P0Context.isEmpty())
     }
 
     // ───────────────────────── 3. PER_BUBBLE 边 OCR 边并发发请求 ─────────────────────────

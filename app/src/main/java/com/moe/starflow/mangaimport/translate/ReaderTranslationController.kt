@@ -1264,6 +1264,8 @@ class ReaderTranslationController(
         ocr = { page -> ocrPhase(page) },
         translate = { page, prep -> translatePhase(page, prep) },
         onJobFinished = { chapterIndex, ok, total, cancelled ->
+            // 本章收尾或取消时释放该章独立上下文历史，避免跨章或后续重翻串联
+            chapterContextHistories.remove(chapterIndex)
             // 取消时把残留的「翻译中」退回未翻译（正常跑完每页已各自落库）
             if (cancelled) resetTranslatingRowsAsync()
             jobFinishedListeners.forEach { runCatching { it(chapterIndex, ok, total, cancelled) } }
@@ -2015,21 +2017,29 @@ class ReaderTranslationController(
             val contextEnabled = appPrefs.getBoolean("game_context_enabled", false)
             val batchCoroutineContext = currentCoroutineContext()
             val outcomesByPage = if (apiInputs.isNotEmpty()) {
-                TranslateUtils.translateMultiPageBatch(
-                    translator = translator,
-                    pages = apiInputs,
-                    sourceLang = firstPrep.srcLang,
-                    targetLang = firstPrep.tgtLang,
-                    prefs = customPrefs,
-                    contextHistory = readerContextHistory,
-                    forceContext = contextEnabled,
-                    isCancelled = { !batchCoroutineContext.isActive },
-                    circuitBreaker = TranslationCircuitBreaker(),
-                    fallbackMode = MangaRequestPolicy.effectiveBatchFallbackMode(appPrefs, translator),
-                    onDegradeNotice = { notice ->
-                        AppNotice.show(context, notice, AppNotice.Style.ERROR)
-                    },
-                ).associateBy { it.pageIndex }
+                // 按章节隔离上下文与多页请求：不同章节绝不共用同一个上下文历史，增量跨章边界也自然拆开
+                val groupedByChapter = apiInputs.groupBy { chapterIndexForPage(it.pageIndex) }
+                val merged = LinkedHashMap<Int, TranslateUtils.PageBatchOutcome>(apiInputs.size)
+                for ((chIdx, chInputs) in groupedByChapter) {
+                    val chHistory = contextHistoryForChapter(chIdx)
+                    val batchOutcomes = TranslateUtils.translateMultiPageBatch(
+                        translator = translator,
+                        pages = chInputs,
+                        sourceLang = firstPrep.srcLang,
+                        targetLang = firstPrep.tgtLang,
+                        prefs = customPrefs,
+                        contextHistory = chHistory,
+                        forceContext = contextEnabled,
+                        isCancelled = { !batchCoroutineContext.isActive },
+                        circuitBreaker = TranslationCircuitBreaker(),
+                        fallbackMode = MangaRequestPolicy.effectiveBatchFallbackMode(appPrefs, translator),
+                        onDegradeNotice = { notice ->
+                            AppNotice.show(context, notice, AppNotice.Style.ERROR)
+                        },
+                    )
+                    batchOutcomes.forEach { merged[it.pageIndex] = it }
+                }
+                merged
             } else {
                 emptyMap()
             }
@@ -2296,7 +2306,7 @@ class ReaderTranslationController(
                     sourceLang = prep.srcLang,
                     targetLang = prep.tgtLang,
                     prefs = customPrefs,
-                    contextHistory = readerContextHistory,
+                    contextHistory = contextHistoryForChapter(chapterIndexForPage(page)),
                     forceContext = contextEnabled,
                     isCancelled = { !singleCoroutineContext.isActive },
                     circuitBreaker = TranslationCircuitBreaker(),
@@ -3378,15 +3388,27 @@ class ReaderTranslationController(
             withContext(Dispatchers.Main) { onVisual() }
         }
 
+        /** 单页分批专用的页内临时上下文（与整章按章隔离的上下文互不干扰）。 */
+        private val pageContextHistory = LinkedList<Pair<String, String>>()
+
         override fun isCancelled(): Boolean = cancelled()
 
-        override fun contextHistory(): LinkedList<Pair<String, String>> = readerContextHistory
+        override fun contextHistory(): LinkedList<Pair<String, String>> = pageContextHistory
 
         override fun textCache(): RegionCacheManager = readerTextCache
     }
 
-    /** 阅读器侧上下文历史（分批的批次间上下文用；阅读器按页翻译，正常不跨页复用）。 */
-    private val readerContextHistory = LinkedList<Pair<String, String>>()
+    /** 按章节隔离的 AI 上下文历史（chapterIndex → 该章独立历史），避免跨章串文与相互污染。 */
+    private val chapterContextHistories = ConcurrentHashMap<Int, LinkedList<Pair<String, String>>>()
+
+    private fun chapterIndexForPage(page: Int): Int {
+        val chapters = ownSource.chapters
+        if (chapters.isEmpty()) return 0
+        return chapters.indexOfLast { page >= it.startPage }.coerceAtLeast(0)
+    }
+
+    private fun contextHistoryForChapter(chapterIndex: Int): LinkedList<Pair<String, String>> =
+        chapterContextHistories.computeIfAbsent(chapterIndex) { LinkedList() }
     private val readerTextCache = RegionCacheManager()
     private val eraseSession = ReaderEraseSession(ReaderEraseGeometryStore.directory(context,mangaKey))
 

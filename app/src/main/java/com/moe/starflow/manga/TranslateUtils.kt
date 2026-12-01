@@ -220,7 +220,7 @@ object TranslateUtils {
             // 避免被 ChineseConversionTranslation 等包装器遮蔽而退化成逐气泡单发请求。
             val useBatch = requestMode != MangaPageRequestMode.PER_BUBBLE &&
                 translator.supportsNumberedBatch &&
-                (preparedBubbles.size > 1 || translator.prefersSingleBatchStreaming)
+                (preparedBubbles.size > 1 || translator.prefersSingleBatchStreaming || forceContext)
 
             val translatedResults = if (useBatch) {
                 if (requestMode == MangaPageRequestMode.SPLIT_TWO &&
@@ -228,94 +228,44 @@ object TranslateUtils {
                     preparedBubbles.size >= 2
                 ) {
                     // 未走 OCR 分批管线（如 MLKit 或 <=3 气泡）时的分两次请求：
-                    // 关闭上下文时两半并发飞行，哪半先回先渲染；开启上下文时前半返回后再带前文发后半
+                    // 同页两批必须共享同一页上下文（独立局部历史，不污染跨页/跨章），前半页返回即渲染并带入后半页
                     val mid = (preparedBubbles.size + 1) / 2
                     val firstHalf = preparedBubbles.subList(0, mid)
                     val secondHalf = preparedBubbles.subList(mid, preparedBubbles.size)
-                    val useSplitContext = forceContext || prefs.getBoolean("game_context_enabled", false)
-                    if (!useSplitContext) {
-                        coroutineScope {
-                            val renderLock = Any()
-                            var latestFirst: List<TranslatedBubble> = emptyList()
-                            var latestSecond: List<TranslatedBubble> = emptyList()
-                            fun emitSplit(first: List<TranslatedBubble>? = null, second: List<TranslatedBubble>? = null) {
-                                val merged = synchronized(renderLock) {
-                                    if (first != null) latestFirst = first
-                                    if (second != null) latestSecond = second
-                                    passthroughBubbles + latestFirst + latestSecond
-                                }
-                                if (merged.isNotEmpty()) onPartialBubbles(merged)
-                            }
-                            val firstJob = async(Dispatchers.IO) {
-                                val r = translateBubblesBatch(
-                                    translator = translator,
-                                    bubbles = firstHalf,
-                                    sourceLang = sourceLang,
-                                    targetLang = targetLang,
-                                    prefs = prefs,
-                                    contextHistory = LinkedList(),
-                                    forceContext = false,
-                                    onPhase = onPhase,
-                                    onPartialBubbles = { partial -> if (partial.isNotEmpty()) emitSplit(first = partial) },
-                                    isCancelled = isCancelled,
-                                )
-                                if (r.isNotEmpty()) emitSplit(first = r)
-                                r
-                            }
-                            val secondJob = async(Dispatchers.IO) {
-                                val r = translateBubblesBatch(
-                                    translator = translator,
-                                    bubbles = secondHalf,
-                                    sourceLang = sourceLang,
-                                    targetLang = targetLang,
-                                    prefs = prefs,
-                                    contextHistory = LinkedList(),
-                                    forceContext = false,
-                                    onPhase = onPhase,
-                                    onPartialBubbles = { partial -> if (partial.isNotEmpty()) emitSplit(second = partial) },
-                                    isCancelled = isCancelled,
-                                )
-                                if (r.isNotEmpty()) emitSplit(second = r)
-                                r
-                            }
-                            firstJob.await() + secondJob.await()
-                        }
-                    } else {
-                        val splitContext = LinkedList<Pair<String, String>>(synchronized(contextHistory) { contextHistory.toList() })
-                        val firstResults = translateBubblesBatch(
-                            translator = translator,
-                            bubbles = firstHalf,
-                            sourceLang = sourceLang,
-                            targetLang = targetLang,
-                            prefs = prefs,
-                            contextHistory = splitContext,
-                            forceContext = forceContext,
-                            onPhase = onPhase,
-                            onPartialBubbles = { partial ->
-                                if (partial.isNotEmpty()) onPartialBubbles(passthroughBubbles + partial)
-                            },
-                            isCancelled = isCancelled,
-                        )
-                        if (firstResults.isNotEmpty()) {
-                            onPartialBubbles(passthroughBubbles + firstResults)
-                        }
-                        if (isCancelled?.invoke() == true) throw TranslationCancelledException()
-                        val secondResults = translateBubblesBatch(
-                            translator = translator,
-                            bubbles = secondHalf,
-                            sourceLang = sourceLang,
-                            targetLang = targetLang,
-                            prefs = prefs,
-                            contextHistory = splitContext,
-                            forceContext = true,
-                            onPhase = onPhase,
-                            onPartialBubbles = { partial ->
-                                if (partial.isNotEmpty()) onPartialBubbles(passthroughBubbles + firstResults + partial)
-                            },
-                            isCancelled = isCancelled,
-                        )
-                        firstResults + secondResults
+                    val splitContext = LinkedList<Pair<String, String>>()
+                    val firstResults = translateBubblesBatch(
+                        translator = translator,
+                        bubbles = firstHalf,
+                        sourceLang = sourceLang,
+                        targetLang = targetLang,
+                        prefs = prefs,
+                        contextHistory = splitContext,
+                        forceContext = true,
+                        onPhase = onPhase,
+                        onPartialBubbles = { partial ->
+                            if (partial.isNotEmpty()) onPartialBubbles(passthroughBubbles + partial)
+                        },
+                        isCancelled = isCancelled,
+                    )
+                    if (firstResults.isNotEmpty()) {
+                        onPartialBubbles(passthroughBubbles + firstResults)
                     }
+                    if (isCancelled?.invoke() == true) throw TranslationCancelledException()
+                    val secondResults = translateBubblesBatch(
+                        translator = translator,
+                        bubbles = secondHalf,
+                        sourceLang = sourceLang,
+                        targetLang = targetLang,
+                        prefs = prefs,
+                        contextHistory = splitContext,
+                        forceContext = true,
+                        onPhase = onPhase,
+                        onPartialBubbles = { partial ->
+                            if (partial.isNotEmpty()) onPartialBubbles(passthroughBubbles + firstResults + partial)
+                        },
+                        isCancelled = isCancelled,
+                    )
+                    firstResults + secondResults
                 } else {
                     // 本地流式引擎（Hy-MT2）即使只有 1 个气泡也走批量+流式路径，享受 30s 无输出卡死看门狗
                     translateBubblesBatch(
@@ -400,16 +350,7 @@ object TranslateUtils {
         // 上下文预算（token，不再是轮数）：网络 API 用设置值；本地 LlamaCpp 不受它影响
         val currentContextBudget = ContextBudget.budgetOf(prefs)
 
-        // 更新 AI 上下文（唯一入口；NLLB 等纯机器翻译不实现 ContextAwareTranslation，会被跳过）
-        // ⚠️ `contextHistory` 可能是**跨页共享**的同一份（阅读器的 N 个并发翻译工人共用
-        //    `ReaderTranslationController.readerContextHistory`）→ 读也要在同一把锁里做快照，
-        //    否则「A 迭代读」与「B addLast」并发就是 ConcurrentModificationException。
-        ContextBudget.applyTo(
-            translator,
-            synchronized(contextHistory) { contextHistory.toList() },
-            currentContextEnabled,
-            prefs
-        )
+        val contextSnapshot = synchronized(contextHistory) { contextHistory.toList() }
 
         var lastRenderedBubbles = emptyList<TranslatedBubble>()
         var lastPartialRenderNs = 0L
@@ -436,6 +377,10 @@ object TranslateUtils {
             stallMs = LOCAL_STALL_TIMEOUT_MS,
             stallMessage = appContext?.getString(R.string.error_local_engine_stall, (LOCAL_STALL_TIMEOUT_MS / 1000).toInt())
                 ?: "Local engine not responding",
+            // 更新 AI 上下文与启动请求原子执行，避免多章/前台并发请求共享同一翻译器实例时互相覆写上下文
+            beforeStart = {
+                ContextBudget.applyTo(translator, contextSnapshot, currentContextEnabled, prefs)
+            },
         )
         val resultText = when (response) {
             is TranslationResult.Success -> response.translatedText
@@ -561,7 +506,8 @@ object TranslateUtils {
             val (bubble, text) = item
             val response = TranslationAwaiter.await(
                 translator, text, sourceLang, targetLang,
-                isCancelled = isCancelled, timeoutMs = 30_000L
+                isCancelled = isCancelled, timeoutMs = 30_000L,
+                beforeStart = { ContextBudget.clear(translator) },
             )
             return when (response) {
                 is TranslationResult.Success -> {
@@ -735,7 +681,9 @@ object TranslateUtils {
                         ?: IllegalStateException("Circuit breaker tripped")
                     return PageBatchOutcome(p.pageIndex, emptyList(), error = err)
                 }
-                if (!translator.supportsNumberedBatch || (p.prepared.size == 1 && !translator.prefersSingleBatchStreaming)) {
+                if (!translator.supportsNumberedBatch ||
+                    (p.prepared.size == 1 && !translator.prefersSingleBatchStreaming && !forceContext)
+                ) {
                     var partialInfo: PartialFailureInfo? = null
                     return try {
                         val res = translateBubblesSequential(

@@ -186,6 +186,9 @@ class OpenAITranslation(
         onPartial: (String) -> Unit,
         callback: (TranslationResult) -> Unit,
     ): TranslationRequest {
+        // 在调用线程同步抓拍上下文快照，避免并发请求（不同章节或前台同页分批）在协程切线程前互相覆盖上下文
+        val snapshotHistory = currentContextHistory
+        val snapshotEnabled = currentContextEnabled
         val activeCall = AtomicReference<Call?>()
         val job = inFlight.track(coroutineScope) {
             try {
@@ -197,6 +200,8 @@ class OpenAITranslation(
                     stream = allowStream,
                     onPartial = onPartial,
                     callRef = activeCall,
+                    contextEnabled = snapshotEnabled,
+                    contextHistory = snapshotHistory,
                 )
                 withContext(Dispatchers.Main) {
                     callback(TranslationResult.Success(result))
@@ -229,6 +234,8 @@ class OpenAITranslation(
         stream: Boolean = false,
         onPartial: (String) -> Unit = {},
         callRef: AtomicReference<Call?>? = null,
+        contextEnabled: Boolean = currentContextEnabled,
+        contextHistory: List<Pair<String, String>> = currentContextHistory,
     ): String = withContext(Dispatchers.IO) {
         ensureActive()
 
@@ -241,11 +248,16 @@ class OpenAITranslation(
 
         // 构建翻译提示词
         val toLang = CustomLocale.getInstance(to).getDisplayName()
-        val systemPrompt = buildSystemPrompt(toLang)
-        val userPrompt = buildUserPrompt(text, from, to)
+        val systemPrompt = buildSystemPrompt(toLang, contextEnabled, contextHistory)
+        val userPrompt = buildUserPrompt(text, from, to, contextEnabled, contextHistory)
 
         // 构建请求体：按思考模式决定是否发送 thinking 参数（0=不发送，1=强制关闭，2=强制开启）
-        val requestBody = buildRequestBody(systemPrompt, userPrompt, thinkingMode, stream = stream)
+        val requestBody = buildRequestBody(
+            systemPrompt, userPrompt, thinkingMode,
+            stream = stream,
+            contextEnabled = contextEnabled,
+            contextHistory = contextHistory,
+        )
         LogCollector.d(TAG, "Request (stream=$stream): $requestBody")
 
         val endpoint = if (continuationType == "prefix") {
@@ -325,20 +337,30 @@ class OpenAITranslation(
         }
     }
 
-    private fun buildSystemPrompt(toLang: String): String {
+    private fun buildSystemPrompt(
+        toLang: String,
+        contextEnabled: Boolean = currentContextEnabled,
+        contextHistory: List<Pair<String, String>> = currentContextHistory,
+    ): String {
         val prompt = systemPrompt.replace("usetolang", toLang)
-        return if (currentContextEnabled && currentContextHistory.isNotEmpty()) {
+        return if (contextEnabled && contextHistory.isNotEmpty()) {
             "根据上下文剧情进行翻译，保持角色语气和用词一致。\n\n$prompt"
         } else {
             prompt
         }
     }
 
-    private fun buildUserPrompt(text: String, from: String, to: String): String {
+    private fun buildUserPrompt(
+        text: String,
+        from: String,
+        to: String,
+        contextEnabled: Boolean = currentContextEnabled,
+        contextHistory: List<Pair<String, String>> = currentContextHistory,
+    ): String {
         val fromLang = CustomLocale.getInstance(from).getDisplayName()
         val toLang = CustomLocale.getInstance(to).getDisplayName()
 
-        LogCollector.d(TAG, "翻译配置: model=$model, from=$from($fromLang), to=$to($toLang), continuationType=$continuationType, context=${if (currentContextEnabled) "${currentContextHistory.size}轮" else "关闭"}")
+        LogCollector.d(TAG, "翻译配置: model=$model, from=$from($fromLang), to=$to($toLang), continuationType=$continuationType, context=${if (contextEnabled) "${contextHistory.size}轮" else "关闭"}")
         LogCollector.d(TAG, "SystemPrompt: $systemPrompt")
         LogCollector.d(TAG, "UserPrompt模板: $userPrompt")
 
@@ -352,11 +374,13 @@ class OpenAITranslation(
         return fullUserPrompt
     }
 
-    private fun buildRequestBody(
+    internal fun buildRequestBody(
         systemPrompt: String,
         userPrompt: String,
         thinkingMode: Int = OpenAIProviderConfig.THINKING_DEFAULT,
         stream: Boolean = false,
+        contextEnabled: Boolean = currentContextEnabled,
+        contextHistory: List<Pair<String, String>> = currentContextHistory,
     ): String {
         val messages = JSONArray().apply {
             put(JSONObject().apply {
@@ -364,8 +388,8 @@ class OpenAITranslation(
                 put("content", systemPrompt)
             })
             // 上下文历史：插入历史 user/assistant 对
-            if (currentContextEnabled && currentContextHistory.isNotEmpty()) {
-                for ((src, tgt) in currentContextHistory) {
+            if (contextEnabled && contextHistory.isNotEmpty()) {
+                for ((src, tgt) in contextHistory) {
                     put(JSONObject().apply {
                         put("role", "user")
                         put("content", "翻译：$src")

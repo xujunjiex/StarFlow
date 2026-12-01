@@ -21,6 +21,7 @@ object TranslationAwaiter {
         timeoutMs: Long = 35_000L,
         stallMs: Long = 30_000L,
         stallMessage: String = "Local translation stopped producing output",
+        beforeStart: (() -> Unit)? = null,
     ): TranslationResult = coroutineScope {
         val finished = AtomicBoolean()
         val abandoned = AtomicBoolean()
@@ -57,19 +58,39 @@ object TranslationAwaiter {
                     request.get()?.cancel()
                 }
                 try {
-                    val handle = translator.startTranslation(
-                        text, sourceLang, targetLang,
-                        onPhase = { phase ->
-                            if (!finished.get()) { progress.set(System.nanoTime()); onPhase(phase) }
-                        },
-                        onPartial = { partial ->
-                            if (!finished.get()) { progress.set(System.nanoTime()); onPartial(partial) }
-                        },
-                        callback = { result ->
-                            if (finished.compareAndSet(false, true))
-                                continuation.getAndSet(null)?.let { if (it.isActive) it.resume(result) }
-                        },
-                    )
+                    val handle = if (beforeStart != null) {
+                        // 上下文写入与启动请求必须在同一把锁内同步完成，防止多路并发请求互相覆盖上下文快照
+                        synchronized(translator) {
+                            beforeStart()
+                            translator.startTranslation(
+                                text, sourceLang, targetLang,
+                                onPhase = { phase ->
+                                    if (!finished.get()) { progress.set(System.nanoTime()); onPhase(phase) }
+                                },
+                                onPartial = { partial ->
+                                    if (!finished.get()) { progress.set(System.nanoTime()); onPartial(partial) }
+                                },
+                                callback = { result ->
+                                    if (finished.compareAndSet(false, true))
+                                        continuation.getAndSet(null)?.let { if (it.isActive) it.resume(result) }
+                                },
+                            )
+                        }
+                    } else {
+                        translator.startTranslation(
+                            text, sourceLang, targetLang,
+                            onPhase = { phase ->
+                                if (!finished.get()) { progress.set(System.nanoTime()); onPhase(phase) }
+                            },
+                            onPartial = { partial ->
+                                if (!finished.get()) { progress.set(System.nanoTime()); onPartial(partial) }
+                            },
+                            callback = { result ->
+                                if (finished.compareAndSet(false, true))
+                                    continuation.getAndSet(null)?.let { if (it.isActive) it.resume(result) }
+                            },
+                        )
+                    }
                     request.set(handle)
                     if (abandoned.get()) handle.cancel()
                 } catch (e: Exception) { fail(e) }
