@@ -52,8 +52,10 @@ object MangaDirectoryUpdates {
                 else session.sourceIssues.remove(book.source)
                 val missing = updated.pages.count { it.missing }
                 val changed = updated.pages.count { !it.missing && it.path in updated.problems }
+                // ⚠️ 只比**页键顺序 + 缺页**：章键是派生的标签（目录书会按公共外层目录剥壳），
+                // 仅章名/章键变化不该把阅读进度重置到开头。页序真变了键序就会变，仍然会重置。
                 val structureChanged = old != null && (
-                    old.pages.map { Triple(it.key, it.chapter, it.missing) } != updated.pages.map { Triple(it.key, it.chapter, it.missing) } ||
+                    old.pages.map { it.key to it.missing } != updated.pages.map { it.key to it.missing } ||
                     old.problems != updated.problems)
                 fun keys(value: String): Set<String> = JSONArray(value).let { a -> (0 until a.length()).map(a::getString).toSet() }
                 val ignored = keys(body.optString("ignoredMissingRecordKeys", "[]"))

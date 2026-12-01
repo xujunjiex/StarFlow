@@ -53,6 +53,23 @@ class MangaReaderPillResizeTest {
 
     @Test fun webtoonReaderResizesThePillWithoutScrolling() = assertResizesWithoutPaging(3)
 
+    /** 顶部胶囊的页码 = **当前章**的页数，不是整本（多章书翻页时用户报过的 bug）。 */
+    @Test fun pillShowsCurrentChapterPageCountNotWholeBook() {
+        val (activity, binding) = reader(0)
+        ReflectionHelpers.setField(
+            activity,
+            "chapters",
+            listOf(MangaChapter(1, "ch1", 0, 2), MangaChapter(2, "ch2", 2, 3)),
+        )
+        ReflectionHelpers.setField(activity, "currentPage", 3)
+
+        ReflectionHelpers.callInstanceMethod<Unit>(activity, "refreshPageIndicator")
+
+        val text = binding.tvPageIndicator.text.toString()
+        assertTrue("应显示当前章 ch2，实际：$text", text.contains("ch2"))
+        assertTrue("分母必须是本章页数 3，实际：$text", text.endsWith("2/3"))
+    }
+
     private fun assertResizesWithoutPaging(mode: Int) {
         val (activity, binding) = reader(mode)
         layout(binding, 800)

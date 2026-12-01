@@ -36,7 +36,10 @@ data class MangaSourceIndex(val pages: List<MangaPageRef>, val problems: List<St
                     val inner = NestedArchiveSupport.displayTitleForNestedKey(key.substringAfter(NestedArchiveSupport.SEPARATOR))
                     if (inner.isEmpty()) outer else "$outer · $inner"
                 }
-                refs.any { it.path == key && supported(key) } -> File(key).nameWithoutExtension
+                // 章单位是**容器文件**时去掉扩展名。⚠️ 不能再用 `it.path == key` 判定：
+                // 目录书的章键已剥掉公共外层目录（见 [applyDirectoryChapterKeys]），
+                // 容器页的 path 仍带那层目录，键与 path 不再逐字相等。
+                refs.any { it.kind != "IMAGE" } -> File(key).nameWithoutExtension
                 else -> File(key).name
             }
             MangaChapter(if (groups.containsKey("") && groups.size > 1) i else i + 1,
@@ -145,6 +148,8 @@ data class MangaSourceIndex(val pages: List<MangaPageRef>, val problems: List<St
                 }
             }
             old.filterKeys { it !in present }.values.flatten().forEach { pages += it.copy(missing = true, sourceMissing = true) }
+            // 目录书的章键必须在**排序之前**按「剥掉公共外层目录」重推：章分组同时决定页序与章区间。
+            if (onlyPath == null) applyDirectoryChapterKeys(pages)
             val natural = ArchivedMangaReader.naturalComparator()
             if (onlyPath != null) {
                 val ordered = if (pages.firstOrNull()?.kind == "PDF" && pages.none { NestedArchiveSupport.hasNested(it.entry) }) {
@@ -168,6 +173,66 @@ data class MangaSourceIndex(val pages: List<MangaPageRef>, val problems: List<St
                 }
             }
             return MangaSourceIndex(ordered, problems)
+        }
+
+        /**
+         * 目录书的章键 = **剥掉所有页共有的外层目录后**的第一层（与 [MangaChapterSplitter] 同规则）。
+         *
+         * ⚠️ 以前直接取 `path.substringBefore('/')`：书多包一层目录时
+         * （`Book/Series/ch1/...`、`Book/Series/ch1.cbz`），整本会被并成「Series」一章 ——
+         * 顶部胶囊、进度条、章目录都只剩一章，翻页时显示的是**整本页数**（用户报的 bug）。
+         * 同一个压缩包直接导入时切分器会剥壳，两条路径必须同源。
+         *
+         * 规则：
+         * - 图片页：章 = 剥壳后所在目录的第一段；直接躺在公共外层目录里的散图 = 第0章（`""`）。
+         * - 容器页（zip/rar/7z/pdf）：章 = 剥壳后的第一段目录；容器在根上就是文件名本身。
+         *   嵌套子压缩包保留容器完整相对路径 + `"!/子章"`（同目录两个容器的同名子章不能撞键）。
+         * - 整本只有一层图片目录时保留该目录名（单章书不因为剥壳丢掉章名）。
+         *
+         * 必须在排序前调用：章分组同时决定页序与章区间。
+         */
+        private fun applyDirectoryChapterKeys(pages: MutableList<MangaPageRef>) {
+            val normalized = pages.map { it.path.replace('\\', '/') }
+            val prefix = MangaChapterSplitter.commonWrapperPrefix(normalized)
+            val singleImageFolder = prefix.isNotEmpty() && pages.indices.all { i ->
+                pages[i].kind == "IMAGE" && '/' !in normalized[i].removePrefix(prefix)
+            }
+            val rootName = if (singleImageFolder) prefix.trimEnd('/').substringAfterLast('/') else null
+            for (i in pages.indices) {
+                val page = pages[i]
+                val relative = normalized[i].removePrefix(prefix)
+                // 嵌套章的后缀与外壳目录无关：老键 "path!/inner"、新键 "rel!/inner" 都取 "!/inner"。
+                val nested = if (page.kind != "IMAGE" && NestedArchiveSupport.hasNested(page.chapter)) {
+                    NestedArchiveSupport.SEPARATOR + page.chapter.substringAfter(NestedArchiveSupport.SEPARATOR)
+                } else ""
+                val base = when {
+                    page.kind == "IMAGE" -> {
+                        val dir = relative.substringBeforeLast('/', "")
+                        when {
+                            dir.isNotEmpty() -> dir.substringBefore('/')
+                            rootName != null -> rootName
+                            else -> ""
+                        }
+                    }
+                    // 嵌套子压缩包自带章粒度：保留容器完整相对路径，避免同目录两个容器的同名子章撞键。
+                    nested.isNotEmpty() -> relative
+                    '/' in relative -> relative.substringBefore('/')
+                    else -> relative
+                }
+                pages[i] = page.copy(chapter = base + nested)
+            }
+        }
+
+        /** 一组相对目录的公共前缀（按路径段对齐）；空表或没有公共段时返回 `""`。 */
+        internal fun commonDirPrefix(dirs: List<String>): String {
+            if (dirs.isEmpty()) return ""
+            val split = dirs.map { dir ->
+                dir.replace('\\', '/').trim('/').split('/').filter { it.isNotEmpty() }
+            }
+            val limit = split.minOf { it.size }
+            var n = 0
+            while (n < limit && split.all { it[n] == split.first()[n] }) n++
+            return split.first().take(n).joinToString("/")
         }
 
         private fun chapterComparator(natural: Comparator<String>): Comparator<String> = Comparator { a, b ->

@@ -132,6 +132,56 @@ class NestedArchiveMangaTest {
     }
 
     @Test
+    fun archiveWithRootCoverAndWrapperFolderSplitsInnerChapters() = runBlocking {
+        LibraryScanFixtures.zip(
+            File(root, "manga_import/Covered.cbz"),
+            "cover.png" to LibraryScanFixtures.png(),
+            "Series/ch1/001.png" to LibraryScanFixtures.png(),
+            "Series/ch2/001.png" to LibraryScanFixtures.png(),
+        )
+        LibraryScanner.scan(app, "manga")
+        val book = ImportedMangaStore.load(app).single()
+        assertEquals(listOf("", "ch1", "ch2"), book.chapters.map { it.title })
+        assertEquals(listOf(1, 1, 1), book.chapters.map { it.pageCount })
+
+        val reader = ReaderPageSource(isArchive = true, localRoot = book.localRoot)
+        try {
+            assertEquals(listOf("", "ch1", "ch2"), reader.chapters.map { it.title })
+            assertEquals(listOf(1, 1, 1), reader.chapters.map { it.pageCount })
+            assertEquals(listOf(0, 1, 2), (0 until reader.size).map { chapterIndexOf(reader.chapters, it) })
+            for (i in 0 until reader.size) assertNotNull("page $i", reader.loadFull(i))
+        } finally {
+            reader.close()
+        }
+    }
+
+    @Test
+    fun directoryBookWithWrapperFolderExposesPerChapterPageCounts() = runBlocking {
+        val dir = File(root, "manga_import/Wrapped").apply { mkdirs() }
+        listOf("Series/ch1/001.png", "Series/ch1/002.png", "Series/ch2/001.png").forEach { rel ->
+            File(dir, rel).apply {
+                parentFile!!.mkdirs()
+                writeBytes(LibraryScanFixtures.png())
+            }
+        }
+        LibraryScanner.scan(app, "manga")
+        val book = ImportedMangaStore.load(app).single()
+        assertEquals(listOf("ch1", "ch2"), book.chapters.map { it.title })
+        assertEquals(listOf(2, 1), book.chapters.map { it.pageCount })
+
+        val reader = ReaderPageSource(isArchive = false, localRoot = book.localRoot)
+        try {
+            assertEquals(listOf("ch1", "ch2"), reader.chapters.map { it.title })
+            assertEquals(listOf(2, 1), reader.chapters.map { it.pageCount })
+            // 每一页都必须落在自己的章里；否则顶部胶囊会退回整本页数。
+            assertEquals(listOf(0, 0, 1), (0 until reader.size).map { chapterIndexOf(reader.chapters, it) })
+            for (i in 0 until reader.size) assertNotNull("page $i", reader.loadFull(i))
+        } finally {
+            reader.close()
+        }
+    }
+
+    @Test
     fun directoryBookWithMixedNestedArchiveOrdersRootThenFolderThenSubArchive() = runBlocking {
         val dir = File(root, "manga_import/DirBook").apply { mkdirs() }
         LibraryScanFixtures.zip(

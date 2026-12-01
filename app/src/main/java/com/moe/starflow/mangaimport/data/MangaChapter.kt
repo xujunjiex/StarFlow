@@ -156,20 +156,40 @@ object MangaChapterSplitter {
      *
      * - `Book/ch1/a.jpg` + `Book/ch2/b.jpg` → 剥掉 `Book` → 两章
      * - `ch1/a.jpg` + `ch1/b.jpg` → 剥掉 `ch1` → 单章（名为空 → 显示「第1章」）
-     * - 只要有一页直接在根上就不再剥（那种情况根散图本身就是一章）
+     * - 根散图 + 一层包装目录 + 多个子章 → 剥掉包装层，根散图留作第0章（见 [commonWrapperPrefix]）
      */
     private fun stripCommonRoot(paths: List<String>): List<Pair<String, String>> {
-        var entries = paths.map { it to it }
+        val prefix = commonWrapperPrefix(paths)
+        return paths.map { it to it.removePrefix(prefix) }
+    }
+
+    /**
+     * 可以安全剥掉的公共外层目录前缀（含结尾 `/`；没有可剥的返回 `""`）。
+     *
+     * 与 [stripCommonRoot] 同规则，额外照顾「根散图 + 一层包装目录」：
+     * `cover.jpg` + `Series/ch1/…` + `Series/ch2/…` 应当剥掉 `Series/`（封面留作第0章），
+     * 否则所有章会被并成一个「Series」章 —— 阅读器顶部胶囊就会显示整本页数。
+     *
+     * ⚠️ 有根散图时**只剥到每个目录页剥完仍有目录**为止：`cover.jpg` + `ch1/…`
+     * 里的 `ch1` 是章名不是包装层，剥掉会把封面和唯一章并进第0章。
+     */
+    internal fun commonWrapperPrefix(paths: List<String>): String {
+        val normalized = paths.map { it.replace('\\', '/').trim('/') }
+        var current = normalized
+        var prefix = ""
         while (true) {
-            val relatives = entries.map { it.second }
-            val dirs = relatives.map { it.substringBeforeLast('/', "") }
-            // 有页直接在根上 → 不存在公共外层
-            if (dirs.any { it.isEmpty() }) break
-            val tops = dirs.map { it.substringBefore('/') }.toSet()
+            val dirPages = current.filter { '/' in it }
+            if (dirPages.isEmpty()) break
+            val tops = dirPages.mapTo(HashSet()) { it.substringBefore('/') }
             if (tops.size != 1) break
-            val root = tops.first()
-            entries = entries.map { it.first to it.second.removePrefix("$root/") }
+            val top = tops.first()
+            val next = current.map { it.removePrefix("$top/") }
+            // 逐轮重算：剥掉一层后可能已有页落在根上，再剥就会把唯一章并进第0章。
+            val hasRootPages = current.any { '/' !in it }
+            if (hasRootPages && current.indices.any { i -> '/' in current[i] && '/' !in next[i] }) break
+            prefix += "$top/"
+            current = next
         }
-        return entries
+        return prefix
     }
 }

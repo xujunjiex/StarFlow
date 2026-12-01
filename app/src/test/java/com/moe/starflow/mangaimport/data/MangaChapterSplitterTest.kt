@@ -104,6 +104,28 @@ class MangaChapterSplitterTest {
         assertEquals(0, r.chapters[0].number)
     }
 
+    /** 根散图 + 一层包装目录 + 多个子章：包装层要剥掉，根散图留作第0章。 */
+    @Test
+    fun rootFileWithWrapperOfSeveralChapters_stripsWrapper() {
+        val r = MangaChapterSplitter.split(
+            listOf("cover.jpg", "Series/ch1/001.jpg", "Series/ch2/001.jpg")
+        )
+        assertEquals(listOf("", "ch1", "ch2"), r.chapters.map { it.title })
+        assertEquals(listOf(0, 1, 2), r.chapters.map { it.number })
+        assertEquals(
+            listOf("cover.jpg", "Series/ch1/001.jpg", "Series/ch2/001.jpg"),
+            r.keys,
+        )
+    }
+
+    /** 根散图 + 唯一章目录：目录是章名不是包装层，不能剥（否则并进第0章）。 */
+    @Test
+    fun rootFileWithSingleChapterFolder_keepsFolderAsChapter() {
+        val r = MangaChapterSplitter.split(listOf("cover.jpg", "ch1/001.jpg"))
+        assertEquals(listOf("", "ch1"), r.chapters.map { it.title })
+        assertEquals(listOf(1, 1), r.chapters.map { it.pageCount })
+    }
+
     @Test
     fun emptyInput_yieldsNothing() {
         val r = MangaChapterSplitter.split(emptyList())

@@ -155,11 +155,15 @@ object BookMetadataReader {
             if (index.standalone) return source
             val page = index.pages.getOrNull(chapter.startPage)
                 ?: throw java.io.IOException("Chapter has no source page: ${chapter.number}")
-            if (page.chapter.isEmpty()) return source
-            if (com.moe.starflow.mangaimport.data.NestedArchiveSupport.hasNested(page.chapter)) {
-                return File(source, safeLibraryPath(page.path))
-            }
-            return File(source, safeLibraryPath(page.chapter))
+            // 容器章 = 容器文件本身（嵌套章由 chapterMetadata 先抽取，不会走到这里）。
+            if (page.kind != "IMAGE") return File(source, safeLibraryPath(page.path))
+            // 图片章 = 本章所有页共有的目录。⚠️ 不能用 `page.chapter` 当路径：
+            // 目录书的章键已剥掉公共外层目录（`Book/Series/ch1` 的键是 `ch1`，真实目录是 `Series/ch1`）。
+            val pages = index.pages.drop(chapter.startPage).take(chapter.pageCount)
+            val dir = MangaSourceIndex.commonDirPrefix(
+                pages.map { it.path.replace('\\', '/').substringBeforeLast('/', "") }
+            )
+            return if (dir.isEmpty()) source else File(source, safeLibraryPath(dir))
         }
         if (!isDirectory(source) || chapter.title.isBlank()) return source
         // Legacy directory books without an index have direct child names as chapter titles.

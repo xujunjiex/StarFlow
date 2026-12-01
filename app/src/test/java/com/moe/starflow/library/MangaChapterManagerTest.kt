@@ -98,6 +98,51 @@ class MangaChapterManagerTest {
     }
 
     @Test
+    fun deleteChapterInWrapperFolderRemovesOnlyThatChapterFolder() = runBlocking {
+        png("Wrapped/Series/ch1/001.png")
+        png("Wrapped/Series/ch2/001.png")
+        LibraryScanner.scan(app, "manga")
+        val book = ImportedMangaStore.load(app).single()
+        val ref = BookRef(session.locationId, "manga", book.bookUuid)
+        val index = MangaSourceIndex.load(session, book.sourceIndexPath)!!
+        assertEquals(listOf("ch1", "ch2"), index.chapters.map { it.title })
+
+        MangaChapterManager.deleteOrCleanChapter(app, ref, index.chapters[0])
+
+        // 章键已剥掉包装目录（`ch1`），删除必须落在真实目录 `Series/ch1`，不能误删整本/包装层。
+        assertFalse(File(root, "manga_import/Wrapped/Series/ch1").exists())
+        assertTrue(File(root, "manga_import/Wrapped/Series/ch2/001.png").isFile)
+        assertTrue(File(root, "manga_import/Wrapped/Series").isDirectory)
+        val after = ImportedMangaStore.load(app).single()
+        assertEquals(listOf("ch2"), after.chapters.map { it.title })
+        assertEquals(1, after.pageCount)
+    }
+
+    @Test
+    fun deleteContainerChapterInWrapperFolderRemovesOnlyThatArchive() = runBlocking {
+        LibraryScanFixtures.zip(
+            File(root, "manga_import/WrappedZips/Series/ch1.cbz"),
+            "001.png" to LibraryScanFixtures.png(),
+        )
+        LibraryScanFixtures.zip(
+            File(root, "manga_import/WrappedZips/Series/ch2.cbz"),
+            "001.png" to LibraryScanFixtures.png(),
+        )
+        LibraryScanner.scan(app, "manga")
+        val book = ImportedMangaStore.load(app).single()
+        val ref = BookRef(session.locationId, "manga", book.bookUuid)
+        val index = MangaSourceIndex.load(session, book.sourceIndexPath)!!
+        assertEquals(listOf("ch1", "ch2"), index.chapters.map { it.title })
+
+        MangaChapterManager.deleteOrCleanChapter(app, ref, index.chapters[0])
+
+        assertFalse(File(root, "manga_import/WrappedZips/Series/ch1.cbz").exists())
+        assertTrue(File(root, "manga_import/WrappedZips/Series/ch2.cbz").isFile)
+        val after = ImportedMangaStore.load(app).single()
+        assertEquals(listOf("ch2"), after.chapters.map { it.title })
+    }
+
+    @Test
     fun deleteDirectoryChapterRemovesFilesAndRekeysFollowingRecordsProgressAndEraseFiles() = runBlocking {
         png("Series/ch1/001.png")
         png("Series/ch1/002.png")

@@ -318,19 +318,29 @@ object MangaChapterManager {
         remainingPages: List<com.moe.starflow.mangaimport.data.MangaPageRef>,
     ) {
         val remainingPaths = remainingPages.mapTo(HashSet()) { it.path }
-        val namedChapters = chapterPages.map { it.chapter }.filter { it.isNotEmpty() }.distinct()
-        val targets = if (namedChapters.isNotEmpty()) {
-            namedChapters.map { chap ->
-                val clean = chap.substringBefore(NestedArchiveSupport.SEPARATOR)
-                safeLibraryPath("${book.source}/$clean")
-            }.distinct()
-        } else {
-            chapterPages.map { it.path }.filter { it !in remainingPaths }.distinct().map { rel ->
-                safeLibraryPath("${book.source}/$rel")
+        // ⚠️ 删除目标一律从**页路径**推导：章键是剥过公共外层目录的标签（`Book/Series/ch1` 的键是 `ch1`），
+        // 拿章键拼路径会删错位置甚至删到别的章。见 MangaSourceIndex.applyDirectoryChapterKeys。
+        val containerTargets = chapterPages
+            .filter { it.kind != "IMAGE" && !NestedArchiveSupport.hasNested(it.entry) }
+            .map { it.path }
+            .distinct()
+        val targets: List<String> = when {
+            // 容器章 = 容器文件本身（该文件只属于这一章；嵌套容器章已走「只清记录」）。
+            containerTargets.isNotEmpty() -> containerTargets
+            // 图片章 = 本章所有页共有的目录（`Series/ch1` / `ch1`）。
+            chapterPages.any { it.chapter.isNotEmpty() } -> {
+                val dir = MangaSourceIndex.commonDirPrefix(
+                    chapterPages.map { it.path.replace('\\', '/').substringBeforeLast('/', "") }
+                )
+                if (dir.isNotEmpty()) listOf(dir)
+                else chapterPages.map { it.path }.filter { it !in remainingPaths }.distinct()
             }
+            // 根散图章没有自己的目录 → 只删本章页文件。
+            else -> chapterPages.map { it.path }.filter { it !in remainingPaths }.distinct()
         }
         val bookPrefix = safeLibraryPath(book.source) + "/"
-        targets.forEach { target ->
+        targets.forEach { relative ->
+            val target = safeLibraryPath("${book.source}/$relative")
             require(target.startsWith(bookPrefix)) { "章节删除路径越界：$target" }
             if (session.storage is FileLibraryStorage) {
                 val root = session.storage.root.canonicalPath + File.separator
