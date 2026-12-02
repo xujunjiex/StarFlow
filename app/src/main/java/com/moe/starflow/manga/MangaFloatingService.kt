@@ -96,6 +96,8 @@ import com.moe.starflow.utils.UiUtils
 import com.moe.starflow.utils.UtilTools
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
@@ -2312,24 +2314,76 @@ class MangaFloatingService : LifecycleService() {
         }
     }
 
-    /**
-     * 分批渲染流程：检测+裁剪 → 分两批 OCR+翻译+渲染。
-     * 编排逻辑在 [IncrementalBatchPipeline]（与阅读器共用），此处只做接线与收尾。
-     *
-     * @return true 如果执行了分批流程，false 如果不满足条件（应回退到原有流程）
-     */
-    private suspend fun incrementalTranslateFlow(bitmap: Bitmap): Boolean {
-        val pipeline = batchPipeline(bitmap)
-        return when (val outcome = pipeline.run(bitmap)) {
-            is BatchOutcome.NotApplicable -> false
+    private sealed interface IncrementalFlowOutcome {
+        data object Handled : IncrementalFlowOutcome
+        data object NotApplicable : IncrementalFlowOutcome
+        data class ReuseDetected(val bubbles: List<CroppedBubble>) : IncrementalFlowOutcome
+    }
 
-            // 检测跑了但气泡太少不值得分批：管线把裁剪结果交回来了，**必须**由这里回收
-            // （见 BatchOutcome.DetectedNotBatched 的「谁复用谁回收」）。悬浮窗不复用，
-            // 直接回收后走原有单批流程 —— 行为与改动前一致。
-            is BatchOutcome.DetectedNotBatched -> {
-                outcome.bubbles.forEach { if (!it.croppedBitmap.isRecycled) it.croppedBitmap.recycle() }
-                false
-            }
+    /**
+     * 云端翻译等待期内异步预跑擦除规划（仅非本地重计算引擎启用），
+     * 把 300–600ms 的 BubblePop + 掩膜/填色藏进网络 RTT。
+     */
+    private fun launchFloatingPreEraseAsync(
+        bitmap: Bitmap,
+        ocrBubbles: List<BubbleRegion>,
+    ): kotlinx.coroutines.Deferred<com.moe.starflow.manga.render.erase.PrecomputedErasePlan?>? {
+        if (translatorText?.isLocalHeavyEngine() == true) return null
+        val sp = prefs.getSharedPreferences()
+        val eraseMode = com.moe.starflow.manga.render.erase.EraserFactory.effectiveModeFromPrefs(sp)
+        if (eraseMode == com.moe.starflow.manga.render.erase.EraserFactory.MODE_OFF) return null
+        if (bitmap.isRecycled || ocrBubbles.isEmpty() || ocrBubbles.none { it.originalGeometry != null }) return null
+        val bubbleModel = com.moe.starflow.manga.render.erase.EraserFactory.isBubbleMaskModelEnabled(sp)
+        return lifecycleScope.async(Dispatchers.Default) {
+            val ctx = kotlinx.coroutines.currentCoroutineContext()
+            runCatching {
+                com.moe.starflow.manga.render.erase.EraseSnapshotPlanner.precomputeFromOcr(
+                    context = this@MangaFloatingService,
+                    sourceBitmap = bitmap,
+                    ocrBubbles = ocrBubbles,
+                    eraseMode = eraseMode,
+                    bubbleModel = bubbleModel,
+                    pageKey = "floating-pre:${bitmap.width}x${bitmap.height}:${bitmap.generationId}",
+                    check = {
+                        ctx.ensureActive()
+                        if (translationCancelled) throw CancellationException("Translation cancelled")
+                    },
+                )
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                LogCollector.w(TAG, "截屏异步预擦除失败: ${err.javaClass.simpleName}")
+            }.getOrNull()
+        }
+    }
+
+    /**
+     * 分批渲染流程：检测+裁剪 → 分两批/逐气泡 OCR+翻译+渲染。
+     * 编排逻辑在 [IncrementalBatchPipeline]（与阅读器共用），此处只做接线与收尾。
+     */
+    private suspend fun incrementalTranslateFlow(
+        bitmap: Bitmap,
+        onAllOcrFinished: () -> Unit = {},
+        onPreEraseJob: (kotlinx.coroutines.Deferred<com.moe.starflow.manga.render.erase.PrecomputedErasePlan?>) -> Unit = {},
+    ): IncrementalFlowOutcome {
+        var localPreErase: kotlinx.coroutines.Deferred<com.moe.starflow.manga.render.erase.PrecomputedErasePlan?>? = null
+        val preEraseStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+        val pipeline = batchPipeline(
+            bitmap = bitmap,
+            onAllOcrFinished = onAllOcrFinished,
+            onAllOcrBubblesReady = { ocrBubbles ->
+                if (!translationCancelled && preEraseStarted.compareAndSet(false, true)) {
+                    launchFloatingPreEraseAsync(bitmap, ocrBubbles)?.let { job ->
+                        localPreErase = job
+                        onPreEraseJob(job)
+                    }
+                }
+            },
+        )
+        return when (val outcome = pipeline.run(bitmap)) {
+            is BatchOutcome.NotApplicable -> IncrementalFlowOutcome.NotApplicable
+
+            // 复用已完成的 RT-DETR 检测与裁剪结果交给普通路径直接识别，避免小页（≤3 气泡）重复整页检测
+            is BatchOutcome.DetectedNotBatched -> IncrementalFlowOutcome.ReuseDetected(outcome.bubbles)
 
             // 未检测到文字/气泡：已弹过提示。跳过原流程，但【绝不调 finalizeIncremental】——
             // 旧实现在这两个出口是直接 return true。finalizeIncremental 即使收到空列表也会执行
@@ -2338,16 +2392,19 @@ class MangaFloatingService : LifecycleService() {
                 // 管线已在各出口 toToast 过「未检测到文字」，但那一条同样会被
                 // processMangaScreenshot 的 finally 清屏吃掉 —— 这里重新登记，由 finally 补发
                 pendingEmptyNoticeRes = R.string.no_text_found
-                true
+                IncrementalFlowOutcome.Handled
             }
 
             is BatchOutcome.Handled -> {
                 // 收尾必须留在 try 内：旧实现里 finalizeIncremental 位于三条路线各自的 try 中，
                 // 抛异常 → 被 catch 吞掉 → return false → 回退走普通流程。此处复刻该语义。
                 try {
-                    finalizeIncremental(bitmap, outcome.translated, pipeline.partialFailureStats)
-                    true
+                    val precomputed = localPreErase?.await()
+                    finalizeIncremental(bitmap, outcome.translated, pipeline.partialFailureStats, precomputed)
+                    IncrementalFlowOutcome.Handled
                 } catch (e: TranslationCancelledException) {
+                    throw e
+                } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     LogCollector.e(TAG, "incrementalTranslateFlow: 分批收尾失败，不重复 OCR", e)
@@ -2358,8 +2415,16 @@ class MangaFloatingService : LifecycleService() {
     }
 
     /** 构造分批管线（宿主钩子接回本 Service 的悬浮球 / 状态条 / 结果浮层 / 缓存）。 */
-    private fun batchPipeline(bitmap: Bitmap): IncrementalBatchPipeline =
-        IncrementalBatchPipeline(ServiceBatchHost(bitmap), lifecycleScope, currentBatchConfig())
+    private fun batchPipeline(
+        bitmap: Bitmap,
+        onAllOcrFinished: () -> Unit = {},
+        onAllOcrBubblesReady: (List<BubbleRegion>) -> Unit = {},
+    ): IncrementalBatchPipeline =
+        IncrementalBatchPipeline(
+            ServiceBatchHost(bitmap, onAllOcrFinished, onAllOcrBubblesReady),
+            lifecycleScope,
+            currentBatchConfig(),
+        )
 
     /** 本次翻译的不变入参。 */
     private fun currentBatchConfig(): BatchPipelineConfig {
@@ -2385,11 +2450,19 @@ class MangaFloatingService : LifecycleService() {
      * 分批管线的宿主钩子实现：把管线的"喊话"接回 Service 的既有行为。
      * 每个实现与搬家前的内联代码一一对应，不改变任何可观测行为。
      */
-    private inner class ServiceBatchHost(private val currentBitmap: Bitmap) : BatchPipelineHost {
+    private inner class ServiceBatchHost(
+        private val currentBitmap: Bitmap,
+        private val onAllOcrFinishedCb: () -> Unit = {},
+        private val onAllOcrBubblesReadyCb: (List<BubbleRegion>) -> Unit = {},
+    ) : BatchPipelineHost {
 
         override val context: Context get() = this@MangaFloatingService
 
         override val translator get() = translatorText
+
+        override fun onAllOcrFinished() = onAllOcrFinishedCb()
+
+        override fun onAllOcrBubblesReady(bubbles: List<BubbleRegion>) = onAllOcrBubblesReadyCb(bubbles)
 
         override suspend fun ensureEnginesReady(det: DetEngine, ocr: OcrEngine) {
             when (det) {
@@ -2440,13 +2513,19 @@ class MangaFloatingService : LifecycleService() {
         bitmap: Bitmap,
         allTranslated: List<TranslatedBubble>,
         partialFailures: IncrementalBatchPipeline.PartialFailureStats = IncrementalBatchPipeline.PartialFailureStats(),
+        precomputedErase: com.moe.starflow.manga.render.erase.PrecomputedErasePlan? = null,
     ) {
         if (translationCancelled) {
             LogCollector.d(TAG, "finalizeIncremental: 翻译已取消，跳过保存")
             return
         }
         if (allTranslated.isNotEmpty()) {
-            val snapshot = renderAndShowMergedOverlay(bitmap, allTranslated, saveCache = false)
+            val snapshot = renderAndShowMergedOverlay(
+                bitmap,
+                allTranslated,
+                saveCache = false,
+                precomputedErase = precomputedErase,
+            )
             LogCollector.d(TAG, "finalizeIncremental: 最终渲染完成，共 ${allTranslated.size} 个气泡")
             // Translating 状态已在分批翻译入口处设置（第一批翻译开始时），
             // 此处不再重复设置，避免图标在翻译完成后才短暂闪过。
@@ -2488,6 +2567,7 @@ class MangaFloatingService : LifecycleService() {
 
     private suspend fun processMangaScreenshotCancellable(bitmap: Bitmap, precomputedPHash: Long?, precomputedExtHashes: LongArray?) {
         TranslationBusyRegistry.enter()
+        var activePreEraseJob: kotlinx.coroutines.Deferred<com.moe.starflow.manga.render.erase.PrecomputedErasePlan?>? = null
         try {
             LogCollector.d(TAG, "processMangaScreenshot: START")
             // 整个翻译流程开始（OCR 阶段），立刻标 Processing。
@@ -2808,21 +2888,40 @@ class MangaFloatingService : LifecycleService() {
 
             // OcrLock: 保护 ONNX 模型的多线程访问（PP-OCRv5/manga-ocr 等单例引擎）
             val ocrToken = com.moe.starflow.manga.OcrLock.acquire(kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job], "manga screenshot OCR")
-        if (ocrToken == 0L) {
+            if (ocrToken == 0L) {
                 autoTranslateEngine.scheduleNextDetection(MangaAutoTranslateEngine.DETECT_INTERVAL_MS)
                 isProcessing = false
                 return
             }
             val ocrHeartbeat = com.moe.starflow.manga.OcrLock.startHeartbeat(ocrToken)
+            val ocrLockHeld = java.util.concurrent.atomic.AtomicBoolean(true)
+            fun releaseOcrLockOnce() {
+                if (ocrLockHeld.compareAndSet(true, false)) {
+                    ocrHeartbeat.cancel()
+                    com.moe.starflow.manga.OcrLock.release(ocrToken)
+                }
+            }
             var ocrTextBlocks: List<TextBlockInfo>
+            var preDetectedRtBubbles: List<CroppedBubble>? = null
             try {
-                // 分批渲染：在检测之前尝试分批流程。
-                // BUGFIX (2026-07-06): 之前这里设 Translating，但分批翻译入口还在 OCR 阶段（可能包含多批 OCR），
-                // 切到 Translating 让图标闪。现在保持 Processing，由 finalizeIncremental 在所有气泡 OCR 完成后切 Translating。
+                // 分批渲染：在检测之前尝试分批流程；末批 OCR 结束立即回调提前释放 OcrLock 并异步预擦除。
                 ballStateManager?.setState(BallStateManager.State.Processing)
-                if (!TranslationExecutionMode.isOcrOnly(this) && incrementalTranslateFlow(bitmap)) {
-                    LogCollector.d(TAG, "processMangaScreenshot: 分批渲染完成，跳过原有流程")
-                    return
+                if (!TranslationExecutionMode.isOcrOnly(this)) {
+                    when (val flowOutcome = incrementalTranslateFlow(
+                        bitmap = bitmap,
+                        onAllOcrFinished = ::releaseOcrLockOnce,
+                        onPreEraseJob = { job -> activePreEraseJob = job },
+                    )) {
+                        IncrementalFlowOutcome.Handled -> {
+                            LogCollector.d(TAG, "processMangaScreenshot: 分批渲染完成，跳过原有流程")
+                            return
+                        }
+                        is IncrementalFlowOutcome.ReuseDetected -> {
+                            preDetectedRtBubbles = flowOutcome.bubbles
+                            LogCollector.d(TAG, "processMangaScreenshot: 复用分批检测的 ${flowOutcome.bubbles.size} 个气泡，跳过重复 RT-DETR 检测")
+                        }
+                        IncrementalFlowOutcome.NotApplicable -> Unit
+                    }
                 }
                 LogCollector.d(TAG, "processMangaScreenshot: 分批渲染未触发，走原有流程")
                 // 确保选中的模型已初始化
@@ -2859,7 +2958,16 @@ class MangaFloatingService : LifecycleService() {
                 LogCollector.d(TAG, "Step 1 配置: detEngine=${config.detEngine}, ocrEngine=${config.ocrEngine}, sourceLang=${config.sourceLang}" +
                     if (config.ocrEngine == OcrEngine.PPOcrV5 || config.detEngine == DetEngine.PP_OCR_V5) ", PP-recModel=${ppRecLang?.code ?: "不支持"}" else "")
                 ocrTextBlocks = withContext(Dispatchers.IO) {
-                    when (config.detEngine) {
+                    val reused = preDetectedRtBubbles
+                    if (reused != null) {
+                        preDetectedRtBubbles = null
+                        try {
+                            DetectionBridge.recognizeCroppedBubbles(reused, config.sourceLang, config.rtTextDirection)
+                        } catch (e: Throwable) {
+                            reused.forEach { if (!it.croppedBitmap.isRecycled) it.croppedBitmap.recycle() }
+                            throw e
+                        }
+                    } else when (config.detEngine) {
                         DetEngine.MLKIT -> {
                             LogCollector.d(TAG, "使用 ML Kit(检测+识别), lang=${config.sourceLang}")
                             OCRBridge.recognizeWithLocation(config.sourceLang, bitmap)
@@ -2880,8 +2988,9 @@ class MangaFloatingService : LifecycleService() {
                 }
                 LogCollector.d(TAG, "processMangaScreenshot: Step 1 - OCR done, found ${ocrTextBlocks.size} text blocks")
             } finally {
-                ocrHeartbeat.cancel()
-                com.moe.starflow.manga.OcrLock.release(ocrToken)
+                preDetectedRtBubbles?.forEach { if (!it.croppedBitmap.isRecycled) it.croppedBitmap.recycle() }
+                preDetectedRtBubbles = null
+                releaseOcrLockOnce()
             }
 
             // No text handling — outside OcrLock (early return if empty)
@@ -2976,6 +3085,8 @@ class MangaFloatingService : LifecycleService() {
                 (pageRequestMode == MangaPageRequestMode.WHOLE_PAGE && MangaRequestPolicy.isStreamOutputEnabled(prefs.getSharedPreferences())) ||
                 translatorText?.prefersSingleBatchStreaming == true
             val fallbackPipeline = batchPipeline(bitmap)
+            // 云端等网期间同步预跑擦除规划（本地重计算引擎自动跳过，避免抢占解码 CPU）
+            activePreEraseJob = launchFloatingPreEraseAsync(bitmap, allBubbles)
             val newTranslatedBubbles = fallbackPipeline.translateWithCache(allBubbles) { partialBubbles ->
                 if (streamingOn && partialBubbles.isNotEmpty()) {
                     launchPartialRender { renderAndShowMergedOverlay(bitmap, partialBubbles, saveCache = false, showCopyButton = false) }
@@ -2983,9 +3094,10 @@ class MangaFloatingService : LifecycleService() {
             }
             LogCollector.d(TAG, "processMangaScreenshot: Step 3 - done, got ${newTranslatedBubbles.size} results")
 
-            // Step 4: 合并已缓存翻译 + 新翻译，渲染 overlay
+            // Step 4: 合并已缓存翻译 + 新翻译，渲染 overlay（复用等网期预计算擦除结果）
             LogCollector.d(TAG, "processMangaScreenshot: Step 4 - Rendering merged overlay")
-            renderAndShowMergedOverlay(bitmap, newTranslatedBubbles)
+            val precomputedErase = activePreEraseJob?.await()
+            renderAndShowMergedOverlay(bitmap, newTranslatedBubbles, precomputedErase = precomputedErase)
             LogCollector.d(TAG, "processMangaScreenshot: Step 4 - DONE")
             val partialFailures = fallbackPipeline.partialFailureStats
             if (partialFailures.failedCount > 0) {
@@ -3006,9 +3118,10 @@ class MangaFloatingService : LifecycleService() {
             }
 
         } finally {
-            // 等所有流式渲染协程完成，避免它们读取已 recycle 的截图 bitmap（在 Default 上 join，避免阻塞 Main 造成死锁）
-            withContext(Dispatchers.Default) {
-                synchronized(streamingRenderJobs) { streamingRenderJobs.toList() }.forEach { it.join() }
+            // 等所有流式渲染与异步预擦除协程退出，避免读取已 recycle 的截图 bitmap（在 NonCancellable+Default 上 join）
+            withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Default) {
+                runCatching { activePreEraseJob?.cancelAndJoin() }
+                synchronized(streamingRenderJobs) { streamingRenderJobs.toList() }.forEach { runCatching { it.join() } }
             }
             streamingRenderJobs.clear()
             bitmap.recycle()
@@ -3103,6 +3216,7 @@ class MangaFloatingService : LifecycleService() {
         cropBottom: Int = 0,
         showCopyButton: Boolean = true, // 分批中间结果不显示复制按钮
         allowErase: Boolean = true,     // 仅 OCR 模式严禁触发擦除与 BubblePop
+        precomputedErase: com.moe.starflow.manga.render.erase.PrecomputedErasePlan? = null,
     ): com.moe.starflow.manga.render.erase.PersistedEraseSnapshot? {
         if (translationCancelled) {
             LogCollector.d(TAG, "renderAndShowMergedOverlay: 翻译已取消，跳过渲染")
@@ -3137,15 +3251,30 @@ class MangaFloatingService : LifecycleService() {
                         com.moe.starflow.manga.engine.BubblePopMaskDetector.hasCachedMask(this@MangaFloatingService, original)
                 }
                 if (shouldComputeErase) {
-                    computedSnapshot = com.moe.starflow.manga.render.erase.EraseSnapshotPlanner.compute(
+                    val payloadTag = if (showCopyButton) "floating" else "floating-partial"
+                    val pixelTag = "${original.width}x${original.height}:${original.generationId}"
+                    val boundPrecomputed = if (showCopyButton && precomputedErase != null &&
+                        precomputedErase.requestedEraseMode == lockedEraseMode &&
+                        precomputedErase.bubbleModel == lockedBubbleModel &&
+                        precomputedErase.sourceWidth == original.width &&
+                        precomputedErase.sourceHeight == original.height
+                    ) {
+                        com.moe.starflow.manga.render.erase.EraseSnapshotPlanner.bindFinalBubbles(
+                            precomputed = precomputedErase,
+                            regions = newBubbles,
+                            payloadHash = payloadTag,
+                            pixelHash = pixelTag,
+                        )
+                    } else null
+                    computedSnapshot = boundPrecomputed ?: com.moe.starflow.manga.render.erase.EraseSnapshotPlanner.compute(
                         context = this@MangaFloatingService,
                         sourceBitmap = original,
                         regions = newBubbles,
                         eraseMode = lockedEraseMode,
                         bubbleModel = lockedBubbleModel,
-                        payloadHash = if (showCopyButton) "floating" else "floating-partial",
-                        pixelHash = "${original.width}x${original.height}:${original.generationId}",
-                        pageKey = "floating:${original.width}x${original.height}:${original.generationId}",
+                        payloadHash = payloadTag,
+                        pixelHash = pixelTag,
+                        pageKey = "floating:$pixelTag",
                         showToastOnFailure = showCopyButton,
                         check = check
                     )

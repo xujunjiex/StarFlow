@@ -2107,16 +2107,26 @@ class FloatingBallService : LifecycleService() {
                                     is AutoTranslateEngine.Decision.CacheHit -> {
                                         autoEmptyStreak = 0
                                         val elapsed = System.currentTimeMillis() - translateStartTime
-                                        updateDebugStatus("【LRU缓存命中】", elapsedMs = elapsed, diffRatio = pixelDecision.diffRatio)
-                                        statusOverlay.showImmediate(getString(R.string.cache_hit))
-                                        ballStateManager?.setState(BallStateManager.State.Completed)
-                                        // 内存 LRU 命中：浮窗带 ⚡（与旧版一致）
-                                        showGameResult(
-                                            source = ocrDecision.ocrText,
-                                            translated = ocrDecision.cachedText,
-                                            fromMemoryCache = true,
-                                            cacheHit = true
-                                        )
+                                        if (TranslationExecutionMode.isOcrOnly(this)) {
+                                            // 仅 OCR 模式：直接展示识别原文，绝不回放历史译文或调用翻译 API
+                                            updateDebugStatus("【仅OCR】", elapsedMs = elapsed, diffRatio = pixelDecision.diffRatio)
+                                            statusOverlay.showImmediate(getString(R.string.execution_ocr_only_done))
+                                            ballStateManager?.setState(BallStateManager.State.Completed)
+                                            translationResultView.setText(ocrDecision.ocrText)
+                                            lastTranslatedSource = ocrDecision.ocrText
+                                            saveOcrToCache(ocrDecision.ocrText)
+                                        } else {
+                                            updateDebugStatus("【LRU缓存命中】", elapsedMs = elapsed, diffRatio = pixelDecision.diffRatio)
+                                            statusOverlay.showImmediate(getString(R.string.cache_hit))
+                                            ballStateManager?.setState(BallStateManager.State.Completed)
+                                            // 内存 LRU 命中：浮窗带 ⚡（与旧版一致）
+                                            showGameResult(
+                                                source = ocrDecision.ocrText,
+                                                translated = ocrDecision.cachedText,
+                                                fromMemoryCache = true,
+                                                cacheHit = true
+                                            )
+                                        }
                                         engine.markIdle()
                                         ballStateManager?.setState(BallStateManager.State.Idle)
                                         updateDebugStatus("【IDLE】等待像素变化")
@@ -2124,32 +2134,45 @@ class FloatingBallService : LifecycleService() {
                                     }
                                     is AutoTranslateEngine.Decision.Translate -> {
                                         autoEmptyStreak = 0
-                                        // LRU 未命中，查数据库缓存
-                                        val dbCache = cacheManager.findGameCache(
-                                            ocrDecision.ocrText,
-                                            prefs.getString("Source_Language", "ja"),
-                                            prefs.getString("Target_Language", "zh")
-                                        )
-                                        if (dbCache?.translatedText != null) {
+                                        if (TranslationExecutionMode.isOcrOnly(this)) {
                                             val elapsed = System.currentTimeMillis() - translateStartTime
-                                            updateDebugStatus("【缓存】database", elapsedMs = elapsed, diffRatio = pixelDecision.diffRatio)
-                                            statusOverlay.showImmediate(getString(R.string.cache_hit))
+                                            updateDebugStatus("【仅OCR】", elapsedMs = elapsed, diffRatio = pixelDecision.diffRatio)
+                                            statusOverlay.showImmediate(getString(R.string.execution_ocr_only_done))
                                             ballStateManager?.setState(BallStateManager.State.Completed)
-                                            // 数据库命中：按旧行为不加 ⚡
-                                            showGameResult(
-                                                source = ocrDecision.ocrText,
-                                                translated = dbCache.translatedText,
-                                                cacheHit = true
-                                            )
-                                            autoTranslateEngine?.onTranslationSuccess(ocrDecision.ocrText, dbCache.translatedText)
-                                            autoTranslateEngine?.markIdle()
+                                            translationResultView.setText(ocrDecision.ocrText)
+                                            lastTranslatedSource = ocrDecision.ocrText
+                                            saveOcrToCache(ocrDecision.ocrText)
+                                            engine.markIdle()
                                             ballStateManager?.setState(BallStateManager.State.Idle)
                                             isTranslating.set(false)
                                         } else {
-                                            updateDebugStatus("【翻译中】", diffRatio = pixelDecision.diffRatio)
-                                            statusOverlay.showImmediate(getString(R.string.text_translate_translating))
-                                            ballStateManager?.setState(BallStateManager.State.Translating)
-                                            translateByText(ocrDecision.ocrText)
+                                            // LRU 未命中，查数据库缓存
+                                            val dbCache = cacheManager.findGameCache(
+                                                ocrDecision.ocrText,
+                                                prefs.getString("Source_Language", "ja"),
+                                                prefs.getString("Target_Language", "zh")
+                                            )
+                                            if (dbCache?.translatedText != null) {
+                                                val elapsed = System.currentTimeMillis() - translateStartTime
+                                                updateDebugStatus("【缓存】database", elapsedMs = elapsed, diffRatio = pixelDecision.diffRatio)
+                                                statusOverlay.showImmediate(getString(R.string.cache_hit))
+                                                ballStateManager?.setState(BallStateManager.State.Completed)
+                                                // 数据库命中：按旧行为不加 ⚡
+                                                showGameResult(
+                                                    source = ocrDecision.ocrText,
+                                                    translated = dbCache.translatedText,
+                                                    cacheHit = true
+                                                )
+                                                autoTranslateEngine?.onTranslationSuccess(ocrDecision.ocrText, dbCache.translatedText)
+                                                autoTranslateEngine?.markIdle()
+                                                ballStateManager?.setState(BallStateManager.State.Idle)
+                                                isTranslating.set(false)
+                                            } else {
+                                                updateDebugStatus("【翻译中】", diffRatio = pixelDecision.diffRatio)
+                                                statusOverlay.showImmediate(getString(R.string.text_translate_translating))
+                                                ballStateManager?.setState(BallStateManager.State.Translating)
+                                                translateByText(ocrDecision.ocrText)
+                                            }
                                         }
                                     }
                                     else -> {
