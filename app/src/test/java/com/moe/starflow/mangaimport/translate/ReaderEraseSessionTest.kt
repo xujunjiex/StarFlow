@@ -237,7 +237,9 @@ class ReaderEraseSessionTest {
                 assertTrue(entry.filledTextColors!!.isNotEmpty())
                 assertEquals(0, entry.textMask!![bgSampleIdx].toInt())
             } else {
-                assertNull(entry.filledTextColors)
+                // 默认向外羽化 DEFAULT_FEATHER_PX = 2 时，MODE_SOLID 也会生成逐像素羽化色板（commit 4e081ab4）
+                assertNotNull(entry.filledTextColors)
+                assertTrue(entry.filledTextColors!!.isNotEmpty())
                 assertEquals(1, entry.textMask!![bgSampleIdx].toInt())
             }
 
@@ -402,6 +404,203 @@ class ReaderEraseSessionTest {
             session.restoreSnapshot(1, payload, 1, source))
         assertNotNull("Most-recent page 3 should remain cached in RAM",
             session.restoreSnapshot(3, payload, 1, source))
+        source.recycle()
+    }
+
+    @Test fun precomputeFromOcr_andCommitTranslation_matchesLiveComputeAndPersists() {
+        val ctx = org.robolectric.RuntimeEnvironment.getApplication()
+        val directory = temporary.newFolder()
+        val source = framedBubbleSource()
+        val finalBubble = framedBubble()
+        val ocrBubble = BubbleRegion(
+            rect = finalBubble.rect,
+            texts = listOf(finalBubble.originalText),
+            fontSize = finalBubble.fontSize,
+            direction = finalBubble.direction,
+            originalGeometry = finalBubble.originalGeometry,
+        )
+        val payload = PageTranslationCodec.bubbleRects(listOf(finalBubble))
+
+        val precomputed = com.moe.starflow.manga.render.erase.EraseSnapshotPlanner.precomputeFromOcr(
+            context = ctx,
+            sourceBitmap = source,
+            ocrBubbles = listOf(ocrBubble),
+            eraseMode = EraserFactory.MODE_MASK,
+            bubbleModel = false,
+            pageKey = "test-precompute-1",
+        )
+        assertNotNull("Precomputed erase plan must succeed for valid OCR geometry", precomputed)
+        assertEquals(EraserFactory.MODE_MASK, precomputed!!.requestedEraseMode)
+        assertEquals(1, precomputed.entries.size)
+
+        val writer = ReaderEraseSession(directory)
+        val epoch = writer.begin(1)
+        val committed = writer.commitTranslation(
+            context = ctx,
+            page = 1,
+            payload = payload,
+            bubbles = listOf(finalBubble),
+            source = source,
+            eraseMode = EraserFactory.MODE_MASK,
+            bubbleModel = false,
+            epoch = epoch,
+            precomputed = precomputed,
+        )
+        assertNotNull(committed)
+        assertEquals(1, committed!!.entries.size)
+        assertEquals(com.moe.starflow.manga.render.erase.EraseRefusal.ACCEPTED, committed.entries.single().reason)
+        assertEquals(0, committed.entries.single().regionIndex)
+        writer.clear()
+
+        // Cold session must restore the exact persisted .bin + .erase written from precomputed plan
+        val cold = ReaderEraseSession(directory)
+        val (restoredBubbles, restoredSnap) = cold.restoreForRender(1, payload, listOf(finalBubble.copy(originalGeometry = null)), source)
+        assertNotNull(restoredBubbles.single().originalGeometry)
+        assertNotNull(restoredSnap)
+        assertEquals(com.moe.starflow.manga.render.erase.EraseRefusal.ACCEPTED, restoredSnap!!.entries.single().reason)
+        source.recycle()
+    }
+
+    @Test fun bindFinalBubbles_reordersDroppedFailedBubbleAndRefusesBlankTranslation() {
+        val ctx = org.robolectric.RuntimeEnvironment.getApplication()
+        val source = Bitmap.createBitmap(180, 180, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
+        val geom = OcrSourceGeometry.fromBoxes(
+            180, 180,
+            listOf(
+                floatArrayOf(10f, 10f, 50f, 10f, 50f, 40f, 10f, 40f),
+                floatArrayOf(60f, 10f, 100f, 10f, 100f, 40f, 60f, 40f),
+                floatArrayOf(110f, 10f, 150f, 10f, 150f, 40f, 110f, 40f),
+            ),
+        )
+        val g0 = geom.group(0, listOf(0))
+        val g1 = geom.group(1, listOf(1))
+        val g2 = geom.group(2, listOf(2))
+        val ocrBubbles = listOf(
+            BubbleRegion(Rect(10, 10, 50, 40), listOf("A"), 18f, originalGeometry = g0),
+            BubbleRegion(Rect(60, 10, 100, 40), listOf("B"), 18f, originalGeometry = g1),
+            BubbleRegion(Rect(110, 10, 150, 40), listOf("C"), 18f, originalGeometry = g2),
+        )
+        val plan = com.moe.starflow.manga.render.erase.EraseSnapshotPlanner.precomputeFromOcr(
+            context = ctx,
+            sourceBitmap = source,
+            ocrBubbles = ocrBubbles,
+            eraseMode = EraserFactory.MODE_SOLID,
+            bubbleModel = false,
+            pageKey = "test-reorder",
+        )!!
+
+        // 模拟 B 被审核过滤丢弃、C 译文为空、A 排到最后一位
+        val finalBubbles = listOf(
+            TranslatedBubble(Rect(110, 10, 150, 40), "C", "", Color.WHITE, originalGeometry = g2),
+            TranslatedBubble(Rect(10, 10, 50, 40), "A", "甲", Color.WHITE, originalGeometry = g0),
+        )
+        val bound = com.moe.starflow.manga.render.erase.EraseSnapshotPlanner.bindFinalBubbles(
+            precomputed = plan,
+            regions = finalBubbles,
+            payloadHash = "p",
+            pixelHash = "x",
+        )
+        assertNotNull(bound)
+        assertEquals(2, bound!!.entries.size)
+        assertEquals(0, bound.entries[0].regionIndex)
+        assertEquals(com.moe.starflow.manga.render.erase.EraseRefusal.UNTRANSLATED, bound.entries[0].reason)
+        assertEquals(1, bound.entries[1].regionIndex)
+        assertEquals(plan.entries[0].reason, bound.entries[1].reason)
+        assertEquals(plan.entries[0].roi, bound.entries[1].roi)
+
+        // 出现不在预计算列表里的陌生几何时必须返回 null，触发调用方回落实时计算
+        val strangerGeom = OcrSourceGeometry.fromBoxes(
+            180, 180, listOf(floatArrayOf(10f, 120f, 60f, 120f, 60f, 160f, 10f, 160f))
+        ).group(9, listOf(0))
+        val mismatched = com.moe.starflow.manga.render.erase.EraseSnapshotPlanner.bindFinalBubbles(
+            precomputed = plan,
+            regions = listOf(TranslatedBubble(Rect(10, 120, 60, 160), "X", "未知", Color.WHITE, originalGeometry = strangerGeom)),
+            payloadHash = "p",
+            pixelHash = "x",
+        )
+        assertNull("Unmatched bubble geometry must return null to fall back to live compute", mismatched)
+        source.recycle()
+    }
+
+    @Test fun precomputeFromOcr_respectsCancellationAndRecycledBitmap() {
+        val ctx = org.robolectric.RuntimeEnvironment.getApplication()
+        val source = framedBubbleSource()
+        val b = framedBubble()
+        val ocr = BubbleRegion(b.rect, listOf(b.originalText), b.fontSize, originalGeometry = b.originalGeometry)
+
+        try {
+            com.moe.starflow.manga.render.erase.EraseSnapshotPlanner.precomputeFromOcr(
+                context = ctx,
+                sourceBitmap = source,
+                ocrBubbles = listOf(ocr),
+                eraseMode = EraserFactory.MODE_MASK,
+                bubbleModel = false,
+                pageKey = "test-cancel",
+                check = { throw java.util.concurrent.CancellationException("cancelled") },
+            )
+            fail("precomputeFromOcr must propagate CancellationException")
+        } catch (_: java.util.concurrent.CancellationException) {
+            // expected
+        }
+
+        assertNull(
+            com.moe.starflow.manga.render.erase.EraseSnapshotPlanner.precomputeFromOcr(
+                context = ctx,
+                sourceBitmap = source,
+                ocrBubbles = listOf(ocr),
+                eraseMode = EraserFactory.MODE_OFF,
+                bubbleModel = false,
+                pageKey = "test-off",
+            )
+        )
+        source.recycle()
+        assertNull(
+            com.moe.starflow.manga.render.erase.EraseSnapshotPlanner.precomputeFromOcr(
+                context = ctx,
+                sourceBitmap = source,
+                ocrBubbles = listOf(ocr),
+                eraseMode = EraserFactory.MODE_MASK,
+                bubbleModel = false,
+                pageKey = "test-recycled",
+            )
+        )
+    }
+
+    @Test fun commitTranslation_ignoresMismatchedPrecomputedPlanAndFallsBackToLiveCompute() {
+        val ctx = org.robolectric.RuntimeEnvironment.getApplication()
+        val directory = temporary.newFolder()
+        val source = framedBubbleSource()
+        val b = framedBubble()
+        val payload = PageTranslationCodec.bubbleRects(listOf(b))
+
+        // 构造一个尺寸与模式均不匹配的过期预计算计划
+        val stalePlan = com.moe.starflow.manga.render.erase.PrecomputedErasePlan(
+            requestedEraseMode = EraserFactory.MODE_SOLID,
+            resolvedEraseMode = EraserFactory.MODE_SOLID,
+            bubbleModel = false,
+            sourceWidth = 999,
+            sourceHeight = 999,
+            sourceGeometries = emptyList(),
+            sourceRects = emptyList(),
+            entries = emptyList(),
+        )
+        val session = ReaderEraseSession(directory)
+        val epoch = session.begin(1)
+        val committed = session.commitTranslation(
+            context = ctx,
+            page = 1,
+            payload = payload,
+            bubbles = listOf(b),
+            source = source,
+            eraseMode = EraserFactory.MODE_MASK,
+            bubbleModel = false,
+            epoch = epoch,
+            precomputed = stalePlan,
+        )
+        assertNotNull(committed)
+        assertEquals(EraserFactory.MODE_MASK, committed!!.eraseMode)
+        assertEquals(source.width, committed.sourceWidth)
+        assertEquals(com.moe.starflow.manga.render.erase.EraseRefusal.ACCEPTED, committed.entries.single().reason)
         source.recycle()
     }
 }
