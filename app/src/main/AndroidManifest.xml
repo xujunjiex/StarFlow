@@ -125,6 +125,11 @@
             android:exported="false" />
 
         <activity
+            android:name=".ui.telemetry.PipelineTraceExplorerActivity"
+            android:exported="false"
+            android:theme="@style/Base.Theme.MT" />
+
+        <activity
             android:name=".translate.screenshot.ScreenCapturePermissionActivity"
             android:exported="false"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
