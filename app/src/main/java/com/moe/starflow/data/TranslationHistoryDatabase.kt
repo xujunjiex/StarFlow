@@ -9,8 +9,18 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
-    entities = [HistoryEntity::class, PageCacheEntity::class, TextTranslateRecord::class, ChatMessageEntity::class, ImportedPageTranslation::class, NovelParagraphTranslation::class, ImportedPageSr::class],
-    version = 24,
+    entities = [
+        HistoryEntity::class,
+        PageCacheEntity::class,
+        TextTranslateRecord::class,
+        ChatMessageEntity::class,
+        ImportedPageTranslation::class,
+        NovelParagraphTranslation::class,
+        ImportedPageSr::class,
+        PipelineTraceEntity::class,
+        PipelineTraceLinkEntity::class,
+    ],
+    version = 25,
     exportSchema = false
 )
 abstract class TranslationHistoryDatabase : RoomDatabase() {
@@ -27,6 +37,9 @@ abstract class TranslationHistoryDatabase : RoomDatabase() {
 
     /** 超分逐页记录（阅读器超分面板的记录系统）。 */
     abstract fun importedPageSrDao(): ImportedPageSrDao
+
+    /** 全应用翻译/识别/擦除/超分管线耗时追踪记录与关联索引。 */
+    abstract fun pipelineTraceDao(): PipelineTraceDao
 
     companion object {
         @Volatile
@@ -388,13 +401,54 @@ abstract class TranslationHistoryDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * v24 → v25：纯新增幂等建表 `pipeline_trace` 与 `pipeline_trace_link`，
+         * 用于常开低开销记录全应用 4 大模块的真实执行甘特图，不改动任何已有表结构。
+         */
+        val MIGRATION_24_25 = object : Migration(24, 25) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `pipeline_trace` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`module` TEXT NOT NULL, " +
+                        "`mode` TEXT NOT NULL, " +
+                        "`title` TEXT NOT NULL, " +
+                        "`engine_summary` TEXT NOT NULL, " +
+                        "`total_ms` INTEGER NOT NULL, " +
+                        "`ttfp_ms` INTEGER NOT NULL, " +
+                        "`api_calls` INTEGER NOT NULL, " +
+                        "`status` TEXT NOT NULL, " +
+                        "`created_at` INTEGER NOT NULL, " +
+                        "`trace_json` TEXT NOT NULL)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_pipeline_trace_module_created_at` " +
+                        "ON `pipeline_trace` (`module`, `created_at`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_pipeline_trace_created_at` " +
+                        "ON `pipeline_trace` (`created_at`)"
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `pipeline_trace_link` (" +
+                        "`record_key` TEXT NOT NULL, " +
+                        "`trace_id` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`record_key`, `trace_id`))"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_pipeline_trace_link_trace_id` " +
+                        "ON `pipeline_trace_link` (`trace_id`)"
+                )
+            }
+        }
+
         fun getInstance(context: Context): TranslationHistoryDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
                     context.applicationContext,
                     TranslationHistoryDatabase::class.java,
                     "translation_history.db"
-                ).addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23, MIGRATION_23_24)
+                ).addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23, MIGRATION_23_24, MIGRATION_24_25)
                 .fallbackToDestructiveMigration()
                 .build().also { instance = it }
             }
