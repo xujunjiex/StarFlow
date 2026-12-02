@@ -650,9 +650,39 @@ class ReaderPageStateAdapter(
         item.findViewById<TextView>(R.id.tv_detail_list).text = sb
         item.findViewById<TextView>(R.id.tv_detail_list).setTextColor(labelColor)
 
-        // 底部收起（与顶部「详情/收起」同一逻辑）
-        item.findViewById<TextView>(R.id.tv_detail_collapse).apply {
+        // 底部收起（与顶部「详情/收起」同一逻辑）+ 耗时甘特图入口
+        val collapseBtn = item.findViewById<TextView>(R.id.tv_detail_collapse).apply {
             setTextColor(accent)
+        }
+        val detailParent = collapseBtn.parent as? android.view.ViewGroup
+        if (detailParent != null) {
+            val ganttTag = "reader_row_gantt_btn"
+            val existing = detailParent.findViewWithTag<TextView>(ganttTag)
+            val mk = row.mangaKey?.takeIf { it.isNotBlank() }
+            if (mk != null) {
+                val btn = existing ?: TextView(item.context).apply {
+                    tag = ganttTag
+                    text = item.context.getString(R.string.pipeline_gantt_action)
+                    textSize = 13f
+                    val pad = (8 * item.resources.displayMetrics.density).toInt()
+                    setPadding(pad, pad / 2, pad, pad / 2)
+                    val idx = detailParent.indexOfChild(collapseBtn).coerceAtLeast(0)
+                    detailParent.addView(this, idx)
+                }
+                btn.visibility = View.VISIBLE
+                btn.setTextColor(accent)
+                btn.setOnClickListener {
+                    com.moe.starflow.ui.telemetry.PipelineGanttSheet.showForRecordKey(
+                        item.context,
+                        com.moe.starflow.telemetry.PipelineTraceKeys.mangaPage(mk, row.pageIndex),
+                        "P${row.pageIndex + 1}",
+                    )
+                }
+            } else {
+                existing?.visibility = View.GONE
+            }
+        }
+        collapseBtn.apply {
             setOnClickListener {
                 expandedPage = null
                 notifyItemChanged(notifyPositionOfPage(row.pageIndex))

@@ -16,7 +16,7 @@ import com.moe.starflow.R
 /** One selectable document lets the native selection span labels, values and text blocks. */
 internal object BookDataSheet {
     fun create(activity: BookDataActivity, title: String, content: CharSequence, raw: String? = null,
-        monospace: Boolean = false): BottomSheetDialog {
+        monospace: Boolean = false, traceKey: String? = null): BottomSheetDialog {
         val context = activity
         fun dp(value: Int) = (value * context.resources.displayMetrics.density).toInt()
         fun color(id: Int) = ContextCompat.getColor(context, id)
@@ -49,6 +49,17 @@ internal object BookDataSheet {
             val background = android.util.TypedValue()
             context.theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, background, true)
             setBackgroundResource(background.resourceId); setOnClickListener(action)
+        }
+        if (!traceKey.isNullOrBlank()) {
+            header.addView(TextView(context).apply {
+                text = context.getString(R.string.pipeline_gantt_action)
+                textSize = 12.5f
+                setTextColor(color(R.color.primary))
+                setPadding(dp(10), dp(6), dp(6), dp(6))
+                setOnClickListener {
+                    com.moe.starflow.ui.telemetry.PipelineGanttSheet.showForRecordKey(context, traceKey, title)
+                }
+            })
         }
         if (raw != null) {
             var showingRaw = false

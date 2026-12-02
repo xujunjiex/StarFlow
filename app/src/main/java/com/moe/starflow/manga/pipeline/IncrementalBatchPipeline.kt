@@ -588,7 +588,18 @@ class IncrementalBatchPipeline(
         host.ensureEnginesReady(config.detEngine, config.ocrEngine)
 
         LogCollector.d(TAG, "rtDetrMangaOcr: 开始检测+裁剪, keepTextFree=${config.keepTextFree}, rtDirection=${config.rtTextDirection}")
-        val croppedBubbles = ops.detectBubblesRTDetr(bitmap, config.keepTextFree)
+        val detSpan = host.traceRecorder?.beginSpan(
+            com.moe.starflow.telemetry.TraceLane.OCR,
+            com.moe.starflow.telemetry.TraceSpanKind.OCR,
+            "RT-DETR 检测",
+            lockState = "OcrLock",
+            fn = "detectBubblesRTDetr()",
+        )
+        val croppedBubbles = try {
+            ops.detectBubblesRTDetr(bitmap, config.keepTextFree)
+        } finally {
+            detSpan?.end()
+        }
         if (croppedBubbles.isEmpty()) {
             LogCollector.d(TAG, "rtDetrMangaOcr: 未检测到气泡")
             if (!config.isAutoTranslating) {
@@ -619,7 +630,18 @@ class IncrementalBatchPipeline(
         val batchProgress = SplitTwoBatchProgress()
         try {
             batchProgress.onOcrBatch(1)
-            val firstTextBlocks = ops.recognizeCroppedBubbles(firstBatch, config.sourceLang, config.rtTextDirection)
+            val rec1Span = host.traceRecorder?.beginSpan(
+                com.moe.starflow.telemetry.TraceLane.OCR,
+                com.moe.starflow.telemetry.TraceSpanKind.OCR,
+                "第 1 批 REC (${firstBatch.size}泡)",
+                lockState = "OcrLock",
+                fn = "recognizeCroppedBubbles(1/2)",
+            )
+            val firstTextBlocks = try {
+                ops.recognizeCroppedBubbles(firstBatch, config.sourceLang, config.rtTextDirection)
+            } finally {
+                rec1Span?.end()
+            }
             LogCollector.d(TAG, "rtDetrMangaOcr: 第一批 OCR ${firstTextBlocks.size} 个文字块")
 
             val firstBubbleRegions = if (firstTextBlocks.isEmpty()) {
@@ -629,7 +651,18 @@ class IncrementalBatchPipeline(
             }
             batchProgress.onOcrBatch(2)
             val ocr = scope.async(Dispatchers.IO + com.moe.starflow.manga.engine.OcrExecution.context()) {
-                ops.recognizeCroppedBubbles(secondBatch, config.sourceLang, config.rtTextDirection)
+                val rec2Span = host.traceRecorder?.beginSpan(
+                    com.moe.starflow.telemetry.TraceLane.OCR,
+                    com.moe.starflow.telemetry.TraceSpanKind.OCR,
+                    "第 2 批 REC (${secondBatch.size}泡)",
+                    lockState = "OcrLock",
+                    fn = "recognizeCroppedBubbles(2/2)",
+                )
+                try {
+                    ops.recognizeCroppedBubbles(secondBatch, config.sourceLang, config.rtTextDirection)
+                } finally {
+                    rec2Span?.end()
+                }
             }
             ocrJob = ocr
             val batch = translateFirstThenSecondBatch(firstBubbleRegions, ocr, batchProgress)
@@ -1266,6 +1299,18 @@ class IncrementalBatchPipeline(
                 cacheStats.hits += cacheHits
             }
             val allCached = mergeInReadingOrder(emptyList())
+            host.traceRecorder?.let { rec ->
+                val now = rec.elapsedNowMs()
+                rec.recordSpan(
+                    com.moe.starflow.telemetry.TraceLane.CACHE,
+                    com.moe.starflow.telemetry.TraceSpanKind.CACHE,
+                    "文本缓存全命中 (${allCached.size}泡)",
+                    startMs = now,
+                    endMs = now,
+                    fn = "translateWithCache()",
+                )
+                rec.markTtfp(now)
+            }
             LogCollector.d(
                 TAG,
                 "translateWithCache: ${bubbles.size} 个气泡 -> $candidates 个有文字，全部命中文本缓存（0 次 API）；" +
@@ -1285,19 +1330,35 @@ class IncrementalBatchPipeline(
             host.onProgress(R.string.manga_translating)
         }
 
-        // 用 translateBubbles 走和手动翻译完全相同的路径，流式增量也按原阅读顺序合并缓存命中项
-        val results = translateBubbles(
-            needTranslation,
-            forceContext,
-            requestModeOverride,
-            contextHistoryOverride,
-            onPartialBubbles = { partial ->
-                if (partial.isNotEmpty()) {
-                    onPartialBubbles(mergeInReadingOrder(partial))
-                }
-            },
-            suppressProgress = suppressProgress,
+        val apiSpan = host.traceRecorder?.beginSpan(
+            com.moe.starflow.telemetry.TraceLane.API,
+            com.moe.starflow.telemetry.TraceSpanKind.API,
+            "翻译 API (${needTranslation.size}泡${if (cacheHits > 0) "·缓存$cacheHits" else ""})",
+            lockState = if (forceContext) "带上下文" else "无上下文",
+            fn = "translateWithCache()",
         )
+        host.traceRecorder?.incrementApiCalls(1)
+        // 用 translateBubbles 走和手动翻译完全相同的路径，流式增量也按原阅读顺序合并缓存命中项
+        val results = try {
+            translateBubbles(
+                needTranslation,
+                forceContext,
+                requestModeOverride,
+                contextHistoryOverride,
+                onPartialBubbles = { partial ->
+                    if (partial.isNotEmpty()) {
+                        host.traceRecorder?.markTtfp()
+                        onPartialBubbles(mergeInReadingOrder(partial))
+                    }
+                },
+                suppressProgress = suppressProgress,
+            )
+        } finally {
+            apiSpan?.end()
+        }
+        if (results.isNotEmpty()) {
+            host.traceRecorder?.markTtfp()
+        }
 
         // 缓存翻译结果
         synchronized(pipelineCacheLock) {

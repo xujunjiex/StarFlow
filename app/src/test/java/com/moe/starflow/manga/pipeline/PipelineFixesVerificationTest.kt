@@ -72,6 +72,7 @@ class PipelineFixesVerificationTest {
         override val translator: TranslationTextAPI?,
         private val onOcrDone: () -> Unit = {},
         private val onOcrBubbles: (List<BubbleRegion>) -> Unit = {},
+        override val traceRecorder: com.moe.starflow.telemetry.PipelineTraceRecorder? = null,
     ) : BatchPipelineHost {
         private val cache = RegionCacheManager()
         private val history = LinkedList<Pair<String, String>>()
@@ -218,11 +219,17 @@ class PipelineFixesVerificationTest {
                 }.also { crops.forEach { c -> if (!c.croppedBitmap.isRecycled) c.croppedBitmap.recycle() } }
             }
         }
+        val recorder = com.moe.starflow.telemetry.PipelineTraceRecorder(
+            module = com.moe.starflow.telemetry.PipelineModule.MANGA_READER,
+            mode = "SPLIT_TWO",
+            title = "P1",
+        )
         val host = SimpleHost(
             context = ctx,
             translator = fakeTranslator,
             onOcrDone = { ocrFinishedBeforeApi.complete(!allowApiFinish.isCompleted) },
             onOcrBubbles = { bubbles -> bubblesReadyBeforeApi.complete(bubbles.size) },
+            traceRecorder = recorder,
         )
         val config = BatchPipelineConfig(
             detEngine = DetEngine.RT_DETR_V2,
@@ -254,6 +261,10 @@ class PipelineFixesVerificationTest {
             assertTrue(outcome is BatchOutcome.Handled)
             assertEquals(6, (outcome as BatchOutcome.Handled).translated.size)
             assertEquals(2, apiCalls.get())
+            val snap = recorder.buildSnapshot(com.moe.starflow.telemetry.TraceStatus.SUCCESS)
+            assertEquals(2, snap.apiCalls)
+            assertTrue("Trace must capture OCR spans", snap.spans.count { it.kind == com.moe.starflow.telemetry.TraceSpanKind.OCR } >= 3)
+            assertTrue("Trace must capture both API batch spans", snap.spans.count { it.kind == com.moe.starflow.telemetry.TraceSpanKind.API } == 2)
         } finally {
             allowApiFinish.complete(Unit)
             source.recycle()

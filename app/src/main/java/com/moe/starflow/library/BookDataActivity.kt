@@ -1085,14 +1085,34 @@ class BookDataActivity : BaseActivity() {
     }
 
     private fun showRecord(type: String, title: String, row: JSONObject) {
-        showText(title, BookRecordDetails(this).format(type, row, overview.optString("availability") == "MISSING"), row.toString(2))
+        val traceKey = resolveTraceKey(type, row)
+        showText(title, BookRecordDetails(this).format(type, row, overview.optString("availability") == "MISSING"), row.toString(2), traceKey = traceKey)
+    }
+
+    private fun resolveTraceKey(type: String, row: JSONObject): String? {
+        if (type == "source" || type == "sr") return null
+        val mangaKey = row.optString("mangaKey", "")
+        if (mangaKey.isNotBlank() && row.has("pageIndex")) {
+            return com.moe.starflow.telemetry.PipelineTraceKeys.mangaPage(mangaKey, row.optInt("pageIndex"))
+        }
+        val novelKey = row.optString("novelKey", "")
+        if (novelKey.isNotBlank() && row.has("chapterIndex")) {
+            val ch = row.optInt("chapterIndex")
+            val hasImg = row.has("imagePayload") && !row.isNull("imagePayload") && row.optString("imagePayload").isNotBlank()
+            return if (hasImg && row.has("paraIndex")) {
+                com.moe.starflow.telemetry.PipelineTraceKeys.novelImage(novelKey, ch, row.optInt("paraIndex"))
+            } else {
+                com.moe.starflow.telemetry.PipelineTraceKeys.novelChapter(novelKey, ch)
+            }
+        }
+        return null
     }
 
     private fun showJson(value: String) = showText(getString(R.string.book_data_raw), value, monospace = true)
 
-    private fun showText(title: String, value: CharSequence, raw: String? = null, monospace: Boolean = false) {
+    private fun showText(title: String, value: CharSequence, raw: String? = null, monospace: Boolean = false, traceKey: String? = null) {
         detailSheet?.dismiss()
-        detailSheet = BookDataSheet.create(this, title, value, raw, monospace).also { it.show() }
+        detailSheet = BookDataSheet.create(this, title, value, raw, monospace, traceKey).also { it.show() }
     }
 
     private fun field(parent: LinearLayout, label: String, value: String) {

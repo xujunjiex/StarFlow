@@ -53,6 +53,9 @@ interface BatchPipelineHost {
      */
     fun onAllOcrBubblesReady(bubbles: List<BubbleRegion>) = Unit
 
+    /** 可选耗时追踪记录器（为空时零开销）。 */
+    val traceRecorder: com.moe.starflow.telemetry.PipelineTraceRecorder? get() = null
+
     /** 提示（旧 `showToast(text, long)`）。 */
     fun onToast(text: String, long: Boolean)
 
