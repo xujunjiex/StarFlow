@@ -116,8 +116,8 @@ class OpenAITranslation(
 
     private val JSON = "application/json; charset=utf-8".toMediaType()
 
-    // 创建OkHttpClient实例
-    private val client = OkHttpClient.Builder()
+    // 共享底层连接池与线程池，避免每页新建实例重复做 TCP/TLS 握手
+    private val client = translationapi.SharedHttpClient.newBuilder()
         .connectTimeout(SOCKET_TIMEOUT, TimeUnit.SECONDS)
         .readTimeout(SOCKET_TIMEOUT, TimeUnit.SECONDS)
         .writeTimeout(SOCKET_TIMEOUT, TimeUnit.SECONDS)

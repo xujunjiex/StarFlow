@@ -52,7 +52,7 @@ class CustomTranslationText(private val config: CustomTextAPIConfig): Translatio
     private val JSON = "application/json; charset=utf-8".toMediaType()
 
     // 创建OkHttpClient实例
-    private val client = OkHttpClient.Builder()
+    private val client = translationapi.SharedHttpClient.newBuilder()
         .connectTimeout(SOCKET_TIMEOUT, TimeUnit.SECONDS)
         .readTimeout(SOCKET_TIMEOUT, TimeUnit.SECONDS)
         .writeTimeout(SOCKET_TIMEOUT, TimeUnit.SECONDS)

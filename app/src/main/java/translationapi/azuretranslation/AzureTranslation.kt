@@ -45,7 +45,7 @@ class AzureTranslation(private val subscriptionKey: String) : TranslationTextAPI
     private val JSON = "application/json; charset=utf-8".toMediaType()
 
     // 创建OkHttpClient实例
-    private val client = OkHttpClient.Builder()
+    private val client = translationapi.SharedHttpClient.newBuilder()
         .connectTimeout(SOCKET_TIMEOUT, TimeUnit.SECONDS)
         .readTimeout(SOCKET_TIMEOUT, TimeUnit.SECONDS)
         .writeTimeout(SOCKET_TIMEOUT, TimeUnit.SECONDS)

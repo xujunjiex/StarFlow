@@ -2,6 +2,7 @@ package com.moe.starflow.manga.pipeline
 
 import android.content.Context
 import com.moe.starflow.manga.state.RegionCacheManager
+import com.moe.starflow.manga.types.BubbleRegion
 import com.moe.starflow.manga.types.DetEngine
 import com.moe.starflow.manga.types.OcrEngine
 import com.moe.starflow.manga.types.TranslatedBubble
@@ -46,6 +47,11 @@ interface BatchPipelineHost {
      * 宿主可在此提前释放 `OcrLock` 并对网络引擎并行启动自动超分（须幂等，可在任意线程触发）。
      */
     fun onAllOcrFinished() = Unit
+
+    /**
+     * 本页所有本地 OCR 气泡已齐备（按页面顺序），供宿主在云端 API 等待期内异步预跑擦除规划（须幂等）。
+     */
+    fun onAllOcrBubblesReady(bubbles: List<BubbleRegion>) = Unit
 
     /** 提示（旧 `showToast(text, long)`）。 */
     fun onToast(text: String, long: Boolean)

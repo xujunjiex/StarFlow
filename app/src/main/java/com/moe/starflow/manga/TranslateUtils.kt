@@ -231,46 +231,101 @@ object TranslateUtils {
                     preparedBubbles.size >= 2
                 ) {
                     // 未走 OCR 分批管线（如 MLKit 或 <=3 气泡）时的分两次请求：
-                    // 同页两批必须共享同一页上下文（独立局部历史，不污染跨页/跨章），前半页返回即渲染并带入后半页
+                    // 跟随全局 AI 上下文开关（本地重计算引擎强制串行）：开上下文时串行传递页内上下文，关上下文时两批并发飞行。
                     val mid = (preparedBubbles.size + 1) / 2
                     val firstHalf = preparedBubbles.subList(0, mid)
                     val secondHalf = preparedBubbles.subList(mid, preparedBubbles.size)
-                    val splitContext = LinkedList<Pair<String, String>>()
-                    val firstPartialCb: (List<TranslatedBubble>) -> Unit =
-                        if (onPartialBubbles === NOOP_PARTIAL_BUBBLES) NOOP_PARTIAL_BUBBLES
-                        else { partial -> if (partial.isNotEmpty()) onPartialBubbles(passthroughBubbles + partial) }
-                    val firstResults = translateBubblesBatch(
-                        translator = translator,
-                        bubbles = firstHalf,
-                        sourceLang = sourceLang,
-                        targetLang = targetLang,
-                        prefs = prefs,
-                        contextHistory = splitContext,
-                        forceContext = true,
-                        onPhase = onPhase,
-                        onPartialBubbles = firstPartialCb,
-                        isCancelled = isCancelled,
-                    )
-                    if (firstResults.isNotEmpty() && onPartialBubbles !== NOOP_PARTIAL_BUBBLES) {
-                        onPartialBubbles(passthroughBubbles + firstResults)
+                    val splitWithContext = forceContext || prefs.getBoolean("game_context_enabled", false) || local
+                    if (splitWithContext) {
+                        val splitContext = LinkedList<Pair<String, String>>()
+                        val firstPartialCb: (List<TranslatedBubble>) -> Unit =
+                            if (onPartialBubbles === NOOP_PARTIAL_BUBBLES) NOOP_PARTIAL_BUBBLES
+                            else { partial -> if (partial.isNotEmpty()) onPartialBubbles(passthroughBubbles + partial) }
+                        val firstResults = translateBubblesBatch(
+                            translator = translator,
+                            bubbles = firstHalf,
+                            sourceLang = sourceLang,
+                            targetLang = targetLang,
+                            prefs = prefs,
+                            contextHistory = splitContext,
+                            forceContext = true,
+                            onPhase = onPhase,
+                            onPartialBubbles = firstPartialCb,
+                            isCancelled = isCancelled,
+                        )
+                        if (firstResults.isNotEmpty() && onPartialBubbles !== NOOP_PARTIAL_BUBBLES) {
+                            onPartialBubbles(passthroughBubbles + firstResults)
+                        }
+                        if (isCancelled?.invoke() == true) throw TranslationCancelledException()
+                        val secondPartialCb: (List<TranslatedBubble>) -> Unit =
+                            if (onPartialBubbles === NOOP_PARTIAL_BUBBLES) NOOP_PARTIAL_BUBBLES
+                            else { partial -> if (partial.isNotEmpty()) onPartialBubbles(passthroughBubbles + firstResults + partial) }
+                        val secondResults = translateBubblesBatch(
+                            translator = translator,
+                            bubbles = secondHalf,
+                            sourceLang = sourceLang,
+                            targetLang = targetLang,
+                            prefs = prefs,
+                            contextHistory = splitContext,
+                            forceContext = true,
+                            onPhase = onPhase,
+                            onPartialBubbles = secondPartialCb,
+                            isCancelled = isCancelled,
+                        )
+                        firstResults + secondResults
+                    } else {
+                        coroutineScope {
+                            val emitLock = Any()
+                            var firstBuf: List<TranslatedBubble> = emptyList()
+                            var secondBuf: List<TranslatedBubble> = emptyList()
+                            fun emitCombined() {
+                                if (onPartialBubbles === NOOP_PARTIAL_BUBBLES) return
+                                val merged = synchronized(emitLock) { passthroughBubbles + firstBuf + secondBuf }
+                                if (merged.isNotEmpty() && isCancelled?.invoke() != true) {
+                                    onPartialBubbles(merged)
+                                }
+                            }
+                            val d1 = async(Dispatchers.IO) {
+                                translateBubblesBatch(
+                                    translator = translator,
+                                    bubbles = firstHalf,
+                                    sourceLang = sourceLang,
+                                    targetLang = targetLang,
+                                    prefs = prefs,
+                                    forceContext = false,
+                                    onPhase = onPhase,
+                                    onPartialBubbles = if (onPartialBubbles === NOOP_PARTIAL_BUBBLES) NOOP_PARTIAL_BUBBLES else { p ->
+                                        synchronized(emitLock) { firstBuf = p }
+                                        emitCombined()
+                                    },
+                                    isCancelled = isCancelled,
+                                ).also { res ->
+                                    synchronized(emitLock) { firstBuf = res }
+                                    emitCombined()
+                                }
+                            }
+                            val d2 = async(Dispatchers.IO) {
+                                translateBubblesBatch(
+                                    translator = translator,
+                                    bubbles = secondHalf,
+                                    sourceLang = sourceLang,
+                                    targetLang = targetLang,
+                                    prefs = prefs,
+                                    forceContext = false,
+                                    onPhase = onPhase,
+                                    onPartialBubbles = if (onPartialBubbles === NOOP_PARTIAL_BUBBLES) NOOP_PARTIAL_BUBBLES else { p ->
+                                        synchronized(emitLock) { secondBuf = p }
+                                        emitCombined()
+                                    },
+                                    isCancelled = isCancelled,
+                                ).also { res ->
+                                    synchronized(emitLock) { secondBuf = res }
+                                    emitCombined()
+                                }
+                            }
+                            d1.await() + d2.await()
+                        }
                     }
-                    if (isCancelled?.invoke() == true) throw TranslationCancelledException()
-                    val secondPartialCb: (List<TranslatedBubble>) -> Unit =
-                        if (onPartialBubbles === NOOP_PARTIAL_BUBBLES) NOOP_PARTIAL_BUBBLES
-                        else { partial -> if (partial.isNotEmpty()) onPartialBubbles(passthroughBubbles + firstResults + partial) }
-                    val secondResults = translateBubblesBatch(
-                        translator = translator,
-                        bubbles = secondHalf,
-                        sourceLang = sourceLang,
-                        targetLang = targetLang,
-                        prefs = prefs,
-                        contextHistory = splitContext,
-                        forceContext = true,
-                        onPhase = onPhase,
-                        onPartialBubbles = secondPartialCb,
-                        isCancelled = isCancelled,
-                    )
-                    firstResults + secondResults
                 } else {
                     // 本地流式引擎（Hy-MT2）即使只有 1 个气泡也走批量+流式路径，享受 30s 无输出卡死看门狗
                     val singlePartialCb: (List<TranslatedBubble>) -> Unit =
@@ -842,14 +897,36 @@ object TranslateUtils {
                             continue
                         }
                         // 多页合批遇任何非致命返回报错：先拆成单页各尝试 1 次，并写日志 + 状态栏提示
+                        // 仅内容审核拦截/编号错位且关闭上下文的云端引擎允许受控 2 并发恢复；限流/超时/5xx/开上下文保持串行防雪崩与乱序
                         val notice = formatDegradeToSinglePageNotice(appContext, chunk.size, e.message)
+                        val allowBoundedParallel = !local && !forceContext && chunk.size >= 2 &&
+                            (kind == TranslationCircuitBreaker.ErrorKind.CONTENT_FILTER ||
+                                kind == TranslationCircuitBreaker.ErrorKind.FORMAT_OR_NUMBERING)
                         LogCollector.w(
                             TAG,
-                            "多页合并(${chunk.size}页)请求失败(kind=$kind, reason=${e.message}) → 拆分为单页各重试 1 次"
+                            "多页合并(${chunk.size}页)请求失败(kind=$kind, reason=${e.message}) → 拆分为单页各重试 1 次" +
+                                if (allowBoundedParallel) "（受控 2 并发）" else "（串行）"
                         )
                         onDegradeNotice(notice)
-                        for (p in chunk) {
-                            outcomesByPage[p.pageIndex] = runSinglePageWithFallback(p)
+                        if (allowBoundedParallel) {
+                            val sem = kotlinx.coroutines.sync.Semaphore(2)
+                            val retryResults = coroutineScope {
+                                chunk.map { p ->
+                                    async(Dispatchers.IO) {
+                                        sem.acquire()
+                                        try {
+                                            p.pageIndex to runSinglePageWithFallback(p)
+                                        } finally {
+                                            sem.release()
+                                        }
+                                    }
+                                }.awaitAll()
+                            }
+                            retryResults.forEach { (pageIndex, outcome) -> outcomesByPage[pageIndex] = outcome }
+                        } else {
+                            for (p in chunk) {
+                                outcomesByPage[p.pageIndex] = runSinglePageWithFallback(p)
+                            }
                         }
                         continue
                     }

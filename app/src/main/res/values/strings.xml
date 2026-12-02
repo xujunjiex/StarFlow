@@ -925,7 +925,7 @@
     <string name="pixel_check_interval_title">Check Interval</string>
     <string name="pixel_check_interval_summary">Current: %s. Pixel check interval</string>
     <string name="game_context_title">AI Context</string>
-    <string name="game_context_summary">Off by default. Retains prior context per chapter (trimmed to Context Length) in Game and Manga chapter modes for consistent names and tone, at higher input token cost without reducing API calls (same-page Split ×2 context always stays active).</string>
+    <string name="game_context_summary">Off by default. Retains prior context (trimmed to Context Length) in Game, Manga chapter, and Split ×2 modes for consistent names and tone, at higher input token cost without reducing API calls. Does not share context across bubbles in Per-bubble mode because bubbles are sent concurrently.</string>
     <string name="game_context_budget_title">Context Length</string>
     <string name="game_context_budget_summary">Keep the most recent %s of history as context. Larger = slower and more expensive (token usage); local LlamaCpp models always use the model\'s own context size instead.</string>
 
@@ -1447,9 +1447,9 @@
     <string name="manga_page_request_mode_split_2_short">Split ×2</string>
     <string name="manga_page_request_mode_whole_page_short">Whole page</string>
     <string name="manga_page_request_mode_per_bubble_short">Per bubble</string>
-    <string name="manga_page_request_mode_summary_split_2">OCRs the first 1/3 and translates immediately while running remaining OCR in parallel; both halves always share same-page context (~1 extra system prompt).</string>
+    <string name="manga_page_request_mode_summary_split_2">OCRs the first 1/3 and translates immediately while running remaining OCR in parallel; chains both halves with same-page context when AI Context is on, or sends both halves concurrently for higher speed when off (~1 extra system prompt).</string>
     <string name="manga_page_request_mode_summary_whole_page">Saves the most calls and prompt tokens (enable Streaming to display bubbles as they generate); a filter hit affects the whole page.</string>
-    <string name="manga_page_request_mode_summary_per_bubble">Sends each bubble concurrently as soon as OCR finishes for fastest first display and isolated filter hits, but uses the most calls/tokens.</string>
+    <string name="manga_page_request_mode_summary_per_bubble">Sends each bubble concurrently as soon as OCR finishes for fastest first display and isolated filter hits. Bubbles are translated independently—even with AI Context enabled, same-page bubbles cannot share context (names/tone may vary)—and uses the most calls/tokens.</string>
     <string name="manga_stream_output_title">Cloud streaming output</string>
     <string name="manga_stream_output_summary">Renders cloud AI output as it generates for faster first display at zero extra call cost; turn off if a proxy does not support SSE.</string>
     <string name="progress_recognizing_bubbles">Recognizing %1$d/%2$d bubbles</string>

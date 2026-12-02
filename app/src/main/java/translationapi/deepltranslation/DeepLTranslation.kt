@@ -55,7 +55,7 @@ class DeepLTranslation(private val host: String, private val apiKey: String) : T
     }
 
     // 创建OkHttpClient实例
-    private val client = OkHttpClient.Builder()
+    private val client = translationapi.SharedHttpClient.newBuilder()
         .connectTimeout(SOCKET_TIMEOUT, TimeUnit.SECONDS)
         .readTimeout(SOCKET_TIMEOUT, TimeUnit.SECONDS)
         .writeTimeout(SOCKET_TIMEOUT, TimeUnit.SECONDS)

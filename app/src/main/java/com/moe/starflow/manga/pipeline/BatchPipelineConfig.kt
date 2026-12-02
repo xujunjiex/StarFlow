@@ -45,6 +45,12 @@ data class BatchPipelineConfig(
     /** 单页请求方式（拆2次 / 整页1次 / 逐气泡）；默认按旧 incrementalEnabled 推导，保持测试兼容。 */
     val pageRequestMode: MangaPageRequestMode =
         if (incrementalEnabled) MangaPageRequestMode.SPLIT_TWO else MangaPageRequestMode.WHOLE_PAGE,
+    /**
+     * `SPLIT_TWO`（一页分两次）是否串行共享同页上下文（跟随全局 `game_context_enabled` 开关）：
+     * - `true`：第 1 批译完注入页内上下文后再发第 2 批（保同页上下半页术语/称呼一致）；
+     * - `false`：第 2 批 OCR 一完成即与第 1 批 API 并发飞行（总耗时更短，不等待第 1 批返回）。
+     */
+    val splitTwoContextEnabled: Boolean = false,
 )
 
 /**

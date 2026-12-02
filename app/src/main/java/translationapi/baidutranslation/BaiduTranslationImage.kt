@@ -76,7 +76,7 @@ class BaiduTranslationImage(
     private val MULTIPART_FORM_DATA = "multipart/form-data".toMediaType()
 
     // 创建OkHttpClient实例
-    private val client = OkHttpClient.Builder()
+    private val client = translationapi.SharedHttpClient.newBuilder()
         .connectTimeout(SOCKET_TIMEOUT, TimeUnit.SECONDS)
         .readTimeout(SOCKET_TIMEOUT, TimeUnit.SECONDS)
         .writeTimeout(SOCKET_TIMEOUT, TimeUnit.SECONDS)

@@ -73,7 +73,7 @@ class CustomTranslationImage(
     private val JSON_TYPE = "application/json; charset=utf-8".toMediaType()
     private val MULTIPART_FORM_DATA = "multipart/form-data".toMediaType()
 
-    private val client = OkHttpClient.Builder()
+    private val client = translationapi.SharedHttpClient.newBuilder()
         .connectTimeout(SOCKET_TIMEOUT, TimeUnit.SECONDS)
         .readTimeout(SOCKET_TIMEOUT, TimeUnit.SECONDS)
         .writeTimeout(SOCKET_TIMEOUT, TimeUnit.SECONDS)

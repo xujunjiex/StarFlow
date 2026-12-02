@@ -26,6 +26,7 @@ import com.moe.starflow.manga.types.originalGeometryFrom
 import com.moe.starflow.manga.types.OcrSourceGeometry
 import com.moe.starflow.manga.types.TextRegionGroup
 import com.moe.starflow.manga.types.TranslatedBubble
+import com.moe.starflow.translate.isLocalHeavyEngine
 import com.moe.starflow.translate.widget.BallStateManager
 import com.moe.starflow.utils.LogCollector
 import kotlinx.coroutines.CoroutineScope
@@ -138,11 +139,14 @@ class IncrementalBatchPipeline(
 
     /** 单次管线运行中被接口拦截或报错跳过的气泡统计（按次实例持有，不跨页串号）。 */
     class PartialFailureStats {
+        @Volatile
         var failedCount: Int = 0
             internal set
+        @Volatile
         var sampleError: String? = null
             internal set
 
+        @Synchronized
         fun record(info: TranslateUtils.PartialFailureInfo) {
             if (info.failedCount <= 0) return
             failedCount += info.failedCount
@@ -247,14 +251,28 @@ class IncrementalBatchPipeline(
         firstBubbleRegions: List<BubbleRegion>,
         secondOcrJob: Deferred<List<TextBlockInfo>>,
         batchProgress: SplitTwoBatchProgress? = null,
-    ): BatchTranslationResult {
-        // 同一页拆两批必须共享同一页上下文（使用页内独立历史，不受全局 AI 上下文开关影响，也不污染跨页/跨章历史）
-        val pageContext = java.util.LinkedList<Pair<String, String>>()
-        // 第 2 批 OCR 一结束立刻收起第 1 行识别提示并通知宿主提前放锁/并行超分（不等第 1 批 API 返回）
-        secondOcrJob.invokeOnCompletion { cause ->
+    ): BatchTranslationResult = coroutineScope {
+        // 跟随全局 AI 上下文开关（本地重计算引擎强制串行避免 CPU 争抢）：
+        // - 开启上下文：第 1 批译完注入页内上下文后再发第 2 批（保同页上下半页称呼/术语一致）；
+        // - 关闭上下文：第 2 批 OCR 一结束立刻与第 1 批 API 并发飞行，缩短整页总耗时。
+        val usePageContext = config.splitTwoContextEnabled || host.translator?.isLocalHeavyEngine() == true
+        val secondRegionsJob = async(Dispatchers.Default) {
+            val secondTextBlocks = secondOcrJob.await()
+            val secondBubbleRegions = if (secondTextBlocks.isEmpty()) {
+                emptyList()
+            } else {
+                MangaSpatialGrouping.textBlocksToBubbleRegions(
+                    secondTextBlocks, config.renderTextDirection
+                )
+            }
             batchProgress?.onOcrDone()
-            if (cause == null && !host.isCancelled()) host.onAllOcrFinished()
+            if (!host.isCancelled()) {
+                host.onAllOcrFinished()
+                host.onAllOcrBubblesReady(firstBubbleRegions + secondBubbleRegions)
+            }
+            secondTextBlocks to secondBubbleRegions
         }
+
         val translatingMarked = AtomicBoolean(false)
         suspend fun markTranslating() {
             if (translatingMarked.compareAndSet(false, true)) {
@@ -267,59 +285,136 @@ class IncrementalBatchPipeline(
             }
         }
 
-        val firstTranslated = if (firstBubbleRegions.isEmpty()) {
-            emptyList()
-        } else {
-            markTranslating()
-            batchProgress?.onTranslateBatch(1)
-            val result = translateWithCache(
-                firstBubbleRegions,
-                forceContext = true,
-                requestModeOverride = MangaPageRequestMode.WHOLE_PAGE,
-                suppressProgress = batchProgress != null,
-                contextHistoryOverride = pageContext,
-            ) { partialBubbles ->
-                if (partialBubbles.isNotEmpty()) {
-                    host.onPartialRender(partialBubbles)
+        if (usePageContext) {
+            // 串行共享页内上下文（使用页内独立历史，不污染跨页/跨章历史）
+            val pageContext = java.util.LinkedList<Pair<String, String>>()
+            val firstTranslated = if (firstBubbleRegions.isEmpty()) {
+                emptyList()
+            } else {
+                markTranslating()
+                batchProgress?.onTranslateBatch(1)
+                val result = translateWithCache(
+                    firstBubbleRegions,
+                    forceContext = true,
+                    requestModeOverride = MangaPageRequestMode.WHOLE_PAGE,
+                    suppressProgress = batchProgress != null,
+                    contextHistoryOverride = pageContext,
+                ) { partialBubbles ->
+                    if (partialBubbles.isNotEmpty()) {
+                        host.onPartialRender(partialBubbles)
+                    }
+                }
+                if (result.isNotEmpty()) {
+                    host.onBatchResult(result)
+                }
+                result
+            }
+
+            // ⚠️ 第二批**必须**等出来并翻译：第一批识别为空时不得提前返回丢掉半页
+            val (secondTextBlocks, secondBubbleRegions) = secondRegionsJob.await()
+            batchProgress?.onOcrDone()
+            LogCollector.d(TAG, "第二批 OCR ${secondTextBlocks.size} 个文字块（注入同页第 1 批上下文后发网）")
+            val secondTranslated = if (secondBubbleRegions.isEmpty()) {
+                emptyList()
+            } else {
+                markTranslating()
+                batchProgress?.onTranslateBatch(2)
+                translateWithCache(
+                    secondBubbleRegions,
+                    forceContext = true,
+                    requestModeOverride = MangaPageRequestMode.WHOLE_PAGE,
+                    suppressProgress = batchProgress != null,
+                    contextHistoryOverride = pageContext,
+                ) { partialBubbles ->
+                    if (partialBubbles.isNotEmpty()) {
+                        host.onPartialRender(firstTranslated + partialBubbles)
+                    }
                 }
             }
-            if (result.isNotEmpty()) {
-                host.onBatchResult(result)
-            }
-            result
-        }
 
-        // ⚠️ 第二批**必须**等出来并翻译：第一批识别为空（整组被合并/丢弃）时旧写法直接返回，
-        // 第二批既不 OCR 也不翻译、裁剪图也不回收，而服务侧照样按「翻译完成」收尾
-        // （盖 lastTranslatedHash）→ 这半页永远翻不回来，自动翻译下更是从此跳过该页
-        val secondTextBlocks = secondOcrJob.await()
-        batchProgress?.onOcrDone()
-        LogCollector.d(TAG, "第二批 OCR ${secondTextBlocks.size} 个文字块（注入同页第 1 批上下文后发网）")
-        val secondTranslated = if (secondTextBlocks.isEmpty()) {
-            emptyList()
-        } else {
-            markTranslating()
-            batchProgress?.onTranslateBatch(2)
-            val secondBubbleRegions = MangaSpatialGrouping.textBlocksToBubbleRegions(
-                secondTextBlocks, config.renderTextDirection
+            BatchTranslationResult(
+                bubbles = firstTranslated + secondTranslated,
+                recognizedAny = firstBubbleRegions.isNotEmpty() || secondTextBlocks.isNotEmpty(),
             )
-            translateWithCache(
-                secondBubbleRegions,
-                forceContext = true,
-                requestModeOverride = MangaPageRequestMode.WHOLE_PAGE,
-                suppressProgress = batchProgress != null,
-                contextHistoryOverride = pageContext,
-            ) { partialBubbles ->
-                if (partialBubbles.isNotEmpty()) {
-                    host.onPartialRender(firstTranslated + partialBubbles)
+        } else {
+            // 关闭上下文：第 1 批 API 与第 2 批 OCR/API 真正并发飞行，先返回的批次先行上屏，最终严格按阅读顺序合并
+            val emitLock = Any()
+            var firstPartial: List<TranslatedBubble> = emptyList()
+            var secondPartial: List<TranslatedBubble> = emptyList()
+            var firstFinal: List<TranslatedBubble>? = null
+            var secondFinal: List<TranslatedBubble>? = null
+
+            fun emitMergedPartial() {
+                val merged = synchronized(emitLock) {
+                    (firstFinal ?: firstPartial) + (secondFinal ?: secondPartial)
+                }
+                if (merged.isNotEmpty() && !host.isCancelled()) {
+                    host.onPartialRender(merged)
                 }
             }
-        }
 
-        return BatchTranslationResult(
-            bubbles = firstTranslated + secondTranslated,
-            recognizedAny = firstBubbleRegions.isNotEmpty() || secondTextBlocks.isNotEmpty(),
-        )
+            val firstApiJob = async(Dispatchers.IO) {
+                if (firstBubbleRegions.isEmpty()) return@async emptyList()
+                markTranslating()
+                batchProgress?.onTranslateBatch(1)
+                val result = translateWithCache(
+                    firstBubbleRegions,
+                    forceContext = false,
+                    requestModeOverride = MangaPageRequestMode.WHOLE_PAGE,
+                    suppressProgress = batchProgress != null,
+                ) { partialBubbles ->
+                    if (partialBubbles.isNotEmpty()) {
+                        synchronized(emitLock) { firstPartial = partialBubbles }
+                        emitMergedPartial()
+                    }
+                }
+                val batchSnapshot = synchronized(emitLock) {
+                    firstFinal = result
+                    result + (secondFinal ?: secondPartial)
+                }
+                if (batchSnapshot.isNotEmpty() && !host.isCancelled()) {
+                    host.onBatchResult(batchSnapshot)
+                }
+                result
+            }
+
+            val (secondTextBlocks, secondBubbleRegions) = secondRegionsJob.await()
+            batchProgress?.onOcrDone()
+            LogCollector.d(TAG, "第二批 OCR ${secondTextBlocks.size} 个文字块（关闭上下文，与第 1 批并发发网）")
+            val secondTranslated = if (secondBubbleRegions.isEmpty()) {
+                emptyList()
+            } else {
+                markTranslating()
+                batchProgress?.onTranslateBatch(2)
+                val result = translateWithCache(
+                    secondBubbleRegions,
+                    forceContext = false,
+                    requestModeOverride = MangaPageRequestMode.WHOLE_PAGE,
+                    suppressProgress = batchProgress != null,
+                ) { partialBubbles ->
+                    if (partialBubbles.isNotEmpty()) {
+                        synchronized(emitLock) { secondPartial = partialBubbles }
+                        emitMergedPartial()
+                    }
+                }
+                val firstStillPending: Boolean
+                val batchSnapshot = synchronized(emitLock) {
+                    secondFinal = result
+                    firstStillPending = firstFinal == null
+                    (firstFinal ?: firstPartial) + result
+                }
+                if (firstStillPending && batchSnapshot.isNotEmpty() && !host.isCancelled()) {
+                    host.onBatchResult(batchSnapshot)
+                }
+                result
+            }
+
+            val firstTranslated = firstApiJob.await()
+            BatchTranslationResult(
+                bubbles = firstTranslated + secondTranslated,
+                recognizedAny = firstBubbleRegions.isNotEmpty() || secondTextBlocks.isNotEmpty(),
+            )
+        }
     }
 
     /**
@@ -782,6 +877,7 @@ class IncrementalBatchPipeline(
         val tracker = ParallelProgressTracker(sorted.size)
         val dispatcher = PerBubbleStreamingDispatcher(tracker)
         val decodedCount = AtomicInteger(0)
+        val allRegionsByIndex = java.util.concurrent.ConcurrentHashMap<Int, List<BubbleRegion>>()
         try {
             tracker.onOcrProgress(1)
             val batch = coroutineScope {
@@ -789,10 +885,15 @@ class IncrementalBatchPipeline(
                     val done = decodedCount.incrementAndGet()
                     if (done < sorted.size) tracker.onOcrProgress(done + 1)
                     val regions = MangaSpatialGrouping.textBlocksToBubbleRegions(listOf(block), config.renderTextDirection)
+                    allRegionsByIndex[index] = regions
                     dispatcher.submit(this, regions, orderBase = index * 1024)
                 }
                 tracker.onOcrFinished()
                 host.onAllOcrFinished()
+                val orderedRegions = allRegionsByIndex.entries.sortedBy { it.key }.flatMap { it.value }
+                if (orderedRegions.isNotEmpty() && !host.isCancelled()) {
+                    host.onAllOcrBubblesReady(orderedRegions)
+                }
                 dispatcher.awaitAllAndCollect()
             }
             if (batch.bubbles.isEmpty() && !batch.recognizedAny) {
@@ -880,6 +981,7 @@ class IncrementalBatchPipeline(
     ): BatchOutcome {
         val tracker = ParallelProgressTracker(groups.size)
         val dispatcher = PerBubbleStreamingDispatcher(tracker)
+        val allRegions = mutableListOf<BubbleRegion>()
         var nextGroupIdx = 0
         try {
             val batch = coroutineScope {
@@ -890,11 +992,15 @@ class IncrementalBatchPipeline(
                     val blocks = recognizeGroup(group)
                     if (blocks.isNotEmpty()) {
                         val regions = MangaSpatialGrouping.textBlocksToBubbleRegions(blocks, config.textDirection)
+                        allRegions += regions
                         dispatcher.submit(this, regions)
                     }
                 }
                 tracker.onOcrFinished()
                 host.onAllOcrFinished()
+                if (allRegions.isNotEmpty() && !host.isCancelled()) {
+                    host.onAllOcrBubblesReady(allRegions.toList())
+                }
                 dispatcher.awaitAllAndCollect()
             }
             if (batch.bubbles.isEmpty() && !batch.recognizedAny) {
@@ -922,6 +1028,9 @@ class IncrementalBatchPipeline(
             return BatchOutcome.HandledEmpty
         }
         val regions = MangaSpatialGrouping.textBlocksToBubbleRegions(blocks, config.textDirection)
+        if (regions.isNotEmpty() && !host.isCancelled()) {
+            host.onAllOcrBubblesReady(regions)
+        }
         withContext(Dispatchers.Main) {
             host.onProgress(R.string.translating_do_not_tap)
             host.onBallState(BallStateManager.State.Translating)
@@ -1045,6 +1154,9 @@ class IncrementalBatchPipeline(
         return mergedRegions.map { it.toTextBlockInfo(batch.firstOrNull()?.originalGeometry?.source) }.filter { it.text.isNotBlank() }
     }
 
+    /** 保护并发批次对 host.textCache() 与 cacheStats 的共享读写。 */
+    private val pipelineCacheLock = Any()
+
     /** 本次 [run] 的文本缓存累计统计（两条路线各自持有实例，由面板相加）。 */
     val cacheStats = TextCacheStats()
 
@@ -1055,7 +1167,7 @@ class IncrementalBatchPipeline(
 
     /**
      * 翻译一批气泡（原 `incrementalTranslateBubbles`）：先查文本级缓存（精确 + 模糊），
-     * 未命中的才走翻译 API。
+     * 未命中的才走翻译 API，并按原始阅读顺序回填缓存与 API 译文。
      *
      * **public**：截屏翻译的普通路径（Hy-MT2 流式）也要调它。
      */
@@ -1077,58 +1189,89 @@ class IncrementalBatchPipeline(
         val cache = host.textCache()
         LogCollector.d(
             TAG,
-            "translateWithCache: ${bubbles.size} bubbles, forceContext=$forceContext, cacheSize=${cache.size()}"
+            "translateWithCache: ${bubbles.size} bubbles, forceContext=$forceContext, cacheSize=${synchronized(pipelineCacheLock) { cache.size() }}"
         )
 
-        // 文本级缓存：先精确匹配（快速路径），再模糊匹配（编辑距离）
-        val fromCache = mutableListOf<TranslatedBubble>()
+        // 文本级缓存：先精确匹配（快速路径），再模糊匹配（编辑距离），按原始槽位记录以保持阅读顺序
+        val cachedBySlot = LinkedHashMap<Int, TranslatedBubble>()
+        val needApiSlots = ArrayList<Int>()
         val needTranslation = mutableListOf<BubbleRegion>()
 
-        for (bubble in bubbles) {
-            val combinedText = bubble.texts.map { TranslateUtils.cleanOcrText(it) }
-                .filter { it.isNotBlank() }.joinToString("")
-            if (combinedText.isBlank()) continue
-            candidates++   // 有文字可判定的气泡，无论后面走缓存还是 API
+        synchronized(pipelineCacheLock) {
+            for (bubble in bubbles) {
+                val combinedText = bubble.texts.map { TranslateUtils.cleanOcrText(it) }
+                    .filter { it.isNotBlank() }.joinToString("")
+                if (combinedText.isBlank()) continue
+                val slot = candidates++   // 有文字可判定的气泡，无论后面走缓存还是 API
 
-            // 精确匹配
-            val exactMatch = cache.findExact(combinedText, combinedText.hashCode())
-            if (exactMatch != null) {
-                cacheHits++
-                fromCache.add(bubble.toTranslated(exactMatch.translation, isInMemoryCache = true))
-                // 更新时间
-                cache.remove(exactMatch)
-                cache.add(exactMatch.copy(translatedAt = System.currentTimeMillis()))
-                LogCollector.d(
-                    TAG,
-                    "Text cache hit (exact): '${combinedText.take(20)}' → '${exactMatch.translation.take(20)}'"
-                )
-            } else {
-                // 模糊匹配：编辑距离自适应阈值
-                val fuzzyMatch = cache.findFuzzyMatch(combinedText)
-                if (fuzzyMatch != null) {
+                // 精确匹配
+                val exactMatch = cache.findExact(combinedText, combinedText.hashCode())
+                if (exactMatch != null) {
                     cacheHits++
-                    fromCache.add(bubble.toTranslated(fuzzyMatch.translation, fromCache = true))
-                    cache.remove(fuzzyMatch)
-                    cache.add(fuzzyMatch.copy(translatedAt = System.currentTimeMillis()))
+                    cachedBySlot[slot] = bubble.toTranslated(exactMatch.translation, isInMemoryCache = true)
+                    cache.remove(exactMatch)
+                    cache.add(exactMatch.copy(translatedAt = System.currentTimeMillis()))
                     LogCollector.d(
                         TAG,
-                        "Text cache hit (fuzzy): '${combinedText.take(20)}' ~ '${fuzzyMatch.ocrText.take(20)}' → '${fuzzyMatch.translation.take(20)}'"
+                        "Text cache hit (exact): '${combinedText.take(20)}' → '${exactMatch.translation.take(20)}'"
                     )
                 } else {
-                    needTranslation.add(bubble)
+                    // 模糊匹配：编辑距离自适应阈值
+                    val fuzzyMatch = cache.findFuzzyMatch(combinedText)
+                    if (fuzzyMatch != null) {
+                        cacheHits++
+                        cachedBySlot[slot] = bubble.toTranslated(fuzzyMatch.translation, fromCache = true)
+                        cache.remove(fuzzyMatch)
+                        cache.add(fuzzyMatch.copy(translatedAt = System.currentTimeMillis()))
+                        LogCollector.d(
+                            TAG,
+                            "Text cache hit (fuzzy): '${combinedText.take(20)}' ~ '${fuzzyMatch.ocrText.take(20)}' → '${fuzzyMatch.translation.take(20)}'"
+                        )
+                    } else {
+                        needApiSlots += slot
+                        needTranslation.add(bubble)
+                    }
                 }
             }
         }
 
+        fun mergeInReadingOrder(fresh: List<TranslatedBubble>): List<TranslatedBubble> {
+            val ordered = arrayOfNulls<TranslatedBubble>(candidates)
+            for ((idx, tb) in cachedBySlot) ordered[idx] = tb
+            if (fresh.size == needApiSlots.size) {
+                for (k in fresh.indices) ordered[needApiSlots[k]] = fresh[k]
+            } else {
+                val matched = BooleanArray(needApiSlots.size)
+                for (tb in fresh) {
+                    var targetK = -1
+                    for (k in needApiSlots.indices) {
+                        if (!matched[k] && needTranslation[k].rect == tb.rect) {
+                            targetK = k
+                            break
+                        }
+                    }
+                    if (targetK < 0) targetK = matched.indexOfFirst { !it }
+                    if (targetK >= 0) {
+                        matched[targetK] = true
+                        ordered[needApiSlots[targetK]] = tb
+                    }
+                }
+            }
+            return ordered.filterNotNull()
+        }
+
         if (needTranslation.isEmpty()) {
-            cacheStats.candidates += candidates
-            cacheStats.hits += cacheHits
+            synchronized(pipelineCacheLock) {
+                cacheStats.candidates += candidates
+                cacheStats.hits += cacheHits
+            }
+            val allCached = mergeInReadingOrder(emptyList())
             LogCollector.d(
                 TAG,
                 "translateWithCache: ${bubbles.size} 个气泡 -> $candidates 个有文字，全部命中文本缓存（0 次 API）；" +
-                    "命中 ${fromCache.size}/${candidates}（精确+模糊）"
+                    "命中 ${allCached.size}/${candidates}（精确+模糊）"
             )
-            return fromCache
+            return allCached
         }
 
         LogCollector.d(
@@ -1142,41 +1285,47 @@ class IncrementalBatchPipeline(
             host.onProgress(R.string.manga_translating)
         }
 
-        // 用 translateBubbles 走和手动翻译完全相同的路径
+        // 用 translateBubbles 走和手动翻译完全相同的路径，流式增量也按原阅读顺序合并缓存命中项
         val results = translateBubbles(
             needTranslation,
             forceContext,
             requestModeOverride,
             contextHistoryOverride,
-            onPartialBubbles,
+            onPartialBubbles = { partial ->
+                if (partial.isNotEmpty()) {
+                    onPartialBubbles(mergeInReadingOrder(partial))
+                }
+            },
             suppressProgress = suppressProgress,
         )
 
         // 缓存翻译结果
-        for (result in results) {
-            // ⚠️ 空译文**绝不入缓存**：解析错位/模型漏给产生的 "" 一旦写进缓存，同一阅读会话里
-            // 相同（精确）或相似（模糊）的文本会直接命中、连 API 都不调 —— 表现为「换 API 也没用、
-            // 同一句反复漏翻」。2026-09-25 日志实证：'NO, NO, NO,THAT'S NO' → '' 被缓存后一直复用。
-            if (result.translatedText.isBlank()) {
-                LogCollector.w(TAG, "跳过缓存空译文: '${result.originalText.take(20)}'")
-                continue
-            }
-            val textHash = result.originalText.hashCode()
-            cache.add(
-                RegionCacheManager.TranslatedRegion(
-                    ocrText = result.originalText,
-                    ocrTextHash = textHash,
-                    translation = result.translatedText
+        synchronized(pipelineCacheLock) {
+            for (result in results) {
+                // ⚠️ 空译文**绝不入缓存**：解析错位/模型漏给产生的 "" 一旦写进缓存，同一阅读会话里
+                // 相同（精确）或相似（模糊）的文本会直接命中、连 API 都不调 —— 表现为「换 API 也没用、
+                // 同一句反复漏翻」。2026-09-25 日志实证：'NO, NO, NO,THAT'S NO' → '' 被缓存后一直复用。
+                if (result.translatedText.isBlank()) {
+                    LogCollector.w(TAG, "跳过缓存空译文: '${result.originalText.take(20)}'")
+                    continue
+                }
+                val textHash = result.originalText.hashCode()
+                cache.add(
+                    RegionCacheManager.TranslatedRegion(
+                        ocrText = result.originalText,
+                        ocrTextHash = textHash,
+                        translation = result.translatedText
+                    )
                 )
-            )
-            LogCollector.d(
-                TAG,
-                "Cached bubble: '${result.originalText.take(20)}' → '${result.translatedText.take(20)}'"
-            )
+                LogCollector.d(
+                    TAG,
+                    "Cached bubble: '${result.originalText.take(20)}' → '${result.translatedText.take(20)}'"
+                )
+            }
+            cacheStats.candidates += candidates
+            cacheStats.hits += cacheHits
         }
-        cacheStats.candidates += candidates
-        cacheStats.hits += cacheHits
-        return fromCache + results
+        return mergeInReadingOrder(results)
     }
 
     /** 调底层翻译（原 `MangaFloatingService.translateBubbles` 包装）。 */

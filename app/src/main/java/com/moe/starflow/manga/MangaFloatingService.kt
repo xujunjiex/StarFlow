@@ -2377,6 +2377,7 @@ class MangaFloatingService : LifecycleService() {
             isAutoTranslating = autoTranslateEngine.isAutoTranslating,
             rtTextDirection = config.rtTextDirection,
             pageRequestMode = pageRequestMode,
+            splitTwoContextEnabled = prefs.getBoolean("game_context_enabled", false),
         )
     }
 

@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import com.moe.starflow.manga.render.erase.EraseSnapshotCodec
 import com.moe.starflow.manga.render.erase.EraseSnapshotPlanner
 import com.moe.starflow.manga.render.erase.PersistedEraseSnapshot
+import com.moe.starflow.manga.render.erase.PrecomputedErasePlan
 import com.moe.starflow.manga.types.OriginalTextGeometry
 import com.moe.starflow.manga.types.TranslatedBubble
 import com.moe.starflow.utils.LogCollector
@@ -164,6 +165,7 @@ internal class ReaderEraseSession(private val storageDirectory: File? = null) {
         eraseMode: Int,
         bubbleModel: Boolean,
         epoch: Long = token(page),
+        precomputed: PrecomputedErasePlan? = null,
         check: () -> Unit = {}
     ): PersistedEraseSnapshot? {
         check()
@@ -182,7 +184,14 @@ internal class ReaderEraseSession(private val storageDirectory: File? = null) {
         synchronized(diskWriteLock) { snapshotFile(page)?.let(EraseSnapshotCodec::delete) }
 
         val payloadHash = ReaderEraseGeometryStore.hash(payload)
-        val snapshot = EraseSnapshotPlanner.compute(
+        val snapshot = precomputed?.takeIf {
+            it.requestedEraseMode == eraseMode &&
+                it.bubbleModel == bubbleModel &&
+                it.sourceWidth == source.width &&
+                it.sourceHeight == source.height
+        }?.let { plan ->
+            EraseSnapshotPlanner.bindFinalBubbles(plan, bubbles, payloadHash, pixelHash)
+        } ?: EraseSnapshotPlanner.compute(
             context = context,
             sourceBitmap = source,
             regions = bubbles,

@@ -870,7 +870,7 @@
     <string name="pixel_check_interval_title">检测间隔</string>
     <string name="pixel_check_interval_summary">当前: %s。像素快检的间隔时间</string>
     <string name="game_context_title">AI 上下文</string>
-    <string name="game_context_summary">默认关闭。开启后在游戏与漫画整章翻译中按章节独立保留前文（受「上下文长度」上限裁剪），提升称呼与语境连贯性，但会明显增加输入 token 消耗且不减少请求次数（不影响单页分批的页内上下文）。</string>
+    <string name="game_context_summary">默认关闭。开启后在游戏、漫画整章及「一页分两次」模式下保留前文（受「上下文长度」上限裁剪），提升称呼与语境连贯性，但会明显增加输入 token 消耗且不减少请求次数；「逐气泡」模式因并发独立请求，开启后也无法在同页气泡间共享上下文。</string>
     <string name="game_context_budget_title">上下文长度</string>
     <string name="game_context_budget_summary">保留最近 %s 的翻译作为上下文。越大越慢、越费 token；本地 LlamaCpp 模型固定用模型自身的上下文长度，不受此设置影响。</string>
 
@@ -1375,9 +1375,9 @@
     <string name="manga_page_request_mode_split_2_short">拆2次</string>
     <string name="manga_page_request_mode_whole_page_short">整页1次</string>
     <string name="manga_page_request_mode_per_bubble_short">逐气泡</string>
-    <string name="manga_page_request_mode_summary_split_2">先识别前 1/3 立即翻译并与后半 OCR 并行，同页两批自动共享页内上下文；多耗约 1 份提示词，审核拦截只波及半页。</string>
+    <string name="manga_page_request_mode_summary_split_2">先识别前 1/3 立即翻译并与后半 OCR 并行；开启「AI 上下文」时两批串行共享同页上下文（更连贯），关闭时两批并发请求（更快）。多耗约 1 份提示词，审核拦截只波及半页。</string>
     <string name="manga_page_request_mode_summary_whole_page">最省请求与 token，需等整页译完才显示（配合流式输出可边生成边显示），单句审核拦截会影响整页。</string>
-    <string name="manga_page_request_mode_summary_per_bubble">边 OCR 边并发发请求，首字极快且单句审核互不波及；请求数与 token 消耗最高，易触发限流。</string>
+    <string name="manga_page_request_mode_summary_per_bubble">边 OCR 边并发发请求，首字极快且单句审核互不波及；各气泡独立发送，即使开启「AI 上下文」也无法在同页气泡间共享上下文（同页译名/称呼可能不一致），请求数与 token 消耗最高，易触发限流。</string>
     <string name="manga_stream_output_title">云端流式输出</string>
     <string name="manga_stream_output_summary">开启后云端 AI 边生成边渲染，缩短首字等待且不增加请求费用；若中转站不兼容 SSE 可关闭。</string>
     <string name="progress_recognizing_bubbles">正在识别 %1$d/%2$d 气泡</string>

@@ -2,7 +2,11 @@ package com.moe.starflow.manga.render.erase
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.Rect
 import android.util.AtomicFile
+import com.moe.starflow.manga.types.BubbleRegion
+import com.moe.starflow.manga.types.OriginalTextGeometry
 import com.moe.starflow.manga.types.TranslatedBubble
 import com.moe.starflow.utils.LogCollector
 import java.io.ByteArrayOutputStream
@@ -112,9 +116,163 @@ internal data class PersistedEraseSnapshot(
 }
 
 /**
+ * 云端 API 飞行期间基于 OCR 几何提前算好的整页擦除规划。
+ * 待译文返回后仅按最终气泡顺序重排 `regionIndex` 并校验非空译文后直接落盘，
+ * 把 300–600ms 的 BubblePop + 掩膜/填色计算藏进网络 RTT。
+ */
+internal data class PrecomputedErasePlan(
+    val requestedEraseMode: Int,
+    val resolvedEraseMode: Int,
+    val bubbleModel: Boolean,
+    val sourceWidth: Int,
+    val sourceHeight: Int,
+    val sourceGeometries: List<OriginalTextGeometry?>,
+    val sourceRects: List<Rect>,
+    val entries: List<PersistedEraseEntry>,
+)
+
+/**
  * 翻译流水线阶段的擦除快照计算器。
  */
 internal object EraseSnapshotPlanner {
+
+    /**
+     * 在 OCR 结束、云端翻译请求在途时预先计算整页气泡擦除补丁（不写磁盘、不依赖译文文本）。
+     */
+    fun precomputeFromOcr(
+        context: Context,
+        sourceBitmap: Bitmap,
+        ocrBubbles: List<BubbleRegion>,
+        eraseMode: Int,
+        bubbleModel: Boolean,
+        pageKey: String,
+        showToastOnFailure: Boolean = true,
+        edgeConfig: EraseEdgeConfig = EraserFactory.edgeConfigFromPrefs(
+            androidx.preference.PreferenceManager.getDefaultSharedPreferences(context)
+        ),
+        check: () -> Unit = {},
+    ): PrecomputedErasePlan? {
+        check()
+        if (sourceBitmap.isRecycled || eraseMode == EraserFactory.MODE_OFF || ocrBubbles.isEmpty()) return null
+        if (ocrBubbles.none { it.originalGeometry != null }) return null
+        val placeholderRegions = ocrBubbles.map { bubble ->
+            TranslatedBubble(
+                rect = bubble.rect,
+                originalText = "",
+                translatedText = "placeholder",
+                backgroundColor = Color.TRANSPARENT,
+                fontSize = bubble.fontSize,
+                direction = bubble.direction,
+                angle = bubble.angle,
+                centerX = bubble.centerX,
+                centerY = bubble.centerY,
+                balloonRect = bubble.balloonRect,
+                originalGeometry = bubble.originalGeometry,
+            )
+        }
+        val snapshot = compute(
+            context = context,
+            sourceBitmap = sourceBitmap,
+            regions = placeholderRegions,
+            eraseMode = eraseMode,
+            bubbleModel = bubbleModel,
+            payloadHash = "precompute",
+            pixelHash = "precompute",
+            pageKey = pageKey,
+            showToastOnFailure = showToastOnFailure,
+            edgeConfig = edgeConfig,
+            check = check,
+        )
+        return PrecomputedErasePlan(
+            requestedEraseMode = eraseMode,
+            resolvedEraseMode = snapshot.eraseMode,
+            bubbleModel = bubbleModel,
+            sourceWidth = snapshot.sourceWidth,
+            sourceHeight = snapshot.sourceHeight,
+            sourceGeometries = ocrBubbles.map { it.originalGeometry },
+            sourceRects = ocrBubbles.map { it.rect },
+            entries = snapshot.entries,
+        )
+    }
+
+    /**
+     * 将预计算擦除规划绑定到最终译文气泡列表：
+     * - 严格按最终气泡索引重排 `regionIndex`，兼容部分失败丢泡与纯符号直通重排；
+     * - 最终译文为空的气泡强制标为 [EraseRefusal.UNTRANSLATED]，绝不误擦未译气泡；
+     * - 若出现未能匹配的带几何气泡则返回 null，交由调用方回落实时计算（仍复用 BubblePop 内存掩膜）。
+     */
+    fun bindFinalBubbles(
+        precomputed: PrecomputedErasePlan,
+        regions: List<TranslatedBubble>,
+        payloadHash: String,
+        pixelHash: String,
+    ): PersistedEraseSnapshot? {
+        if (precomputed.resolvedEraseMode == EraserFactory.MODE_OFF || precomputed.entries.isEmpty()) {
+            return PersistedEraseSnapshot(
+                payloadHash = payloadHash,
+                pixelHash = pixelHash,
+                sourceWidth = precomputed.sourceWidth,
+                sourceHeight = precomputed.sourceHeight,
+                eraseMode = EraserFactory.MODE_OFF,
+                bubbleModel = precomputed.bubbleModel,
+                entries = emptyList(),
+            )
+        }
+        val totalPre = precomputed.entries.size
+        val used = BooleanArray(totalPre)
+        val mapped = ArrayList<PersistedEraseEntry>(regions.size)
+        for ((finalIdx, region) in regions.withIndex()) {
+            if (region.translatedText.isBlank()) {
+                mapped += PersistedEraseEntry(regionIndex = finalIdx, reason = EraseRefusal.UNTRANSLATED)
+                continue
+            }
+            val geom = region.originalGeometry
+            if (geom == null) {
+                mapped += PersistedEraseEntry(regionIndex = finalIdx, reason = EraseRefusal.MISSING_GEOMETRY)
+                continue
+            }
+            var matchedIdx = -1
+            if (finalIdx < totalPre && !used[finalIdx] && precomputed.sourceGeometries[finalIdx] === geom) {
+                matchedIdx = finalIdx
+            }
+            if (matchedIdx < 0) {
+                for (k in 0 until totalPre) {
+                    if (!used[k] && precomputed.sourceGeometries[k] === geom) {
+                        matchedIdx = k
+                        break
+                    }
+                }
+            }
+            if (matchedIdx < 0) {
+                for (k in 0 until totalPre) {
+                    if (!used[k] && precomputed.sourceGeometries[k] == geom) {
+                        matchedIdx = k
+                        break
+                    }
+                }
+            }
+            if (matchedIdx < 0) {
+                for (k in 0 until totalPre) {
+                    if (!used[k] && precomputed.sourceRects[k] == region.rect) {
+                        matchedIdx = k
+                        break
+                    }
+                }
+            }
+            if (matchedIdx < 0) return null
+            used[matchedIdx] = true
+            mapped += precomputed.entries[matchedIdx].copy(regionIndex = finalIdx)
+        }
+        return PersistedEraseSnapshot(
+            payloadHash = payloadHash,
+            pixelHash = pixelHash,
+            sourceWidth = precomputed.sourceWidth,
+            sourceHeight = precomputed.sourceHeight,
+            eraseMode = precomputed.resolvedEraseMode,
+            bubbleModel = precomputed.bubbleModel,
+            entries = mapped,
+        )
+    }
 
     fun compute(
         context: Context,

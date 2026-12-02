@@ -372,4 +372,86 @@ class MangaBatchFallbackAndCircuitBreakerTest {
         )
         assertTrue("降级提示应包含章内页码 P3 而非全书 P43：$notices", notices.any { it.contains("P3") && !it.contains("P43") })
     }
+
+    @Test
+    fun multiPageDegrade_runsBoundedTwoParallelOnContentFilter_andStaysSerialOnRateLimit() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val prefs = CustomPreference.getInstance(app)
+
+        // 1) 400 内容审核拦截 + 关上下文：拆单页重试应受控 2 并发（maxInFlight == 2 且不超过 2）
+        val filterInFlight = java.util.concurrent.atomic.AtomicInteger(0)
+        val filterMax = java.util.concurrent.atomic.AtomicInteger(0)
+        val twoSingleStarted = java.util.concurrent.CountDownLatch(2)
+        val filterTranslator = object : TranslationTextAPI {
+            override val supportsNumberedBatch = true
+            override val supportsMultiPageBatch = true
+            override fun getTranslation(text: String, sourceLanguage: String, targetLanguage: String, callback: (TranslationResult) -> Unit) {
+                if (text.contains("[2]")) {
+                    callback(TranslationResult.Error(IOException("HTTP 400: Output data may contain inappropriate content")))
+                    return
+                }
+                Thread {
+                    val cur = filterInFlight.incrementAndGet()
+                    filterMax.accumulateAndGet(cur, Math::max)
+                    twoSingleStarted.countDown()
+                    twoSingleStarted.await(1500, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    Thread.sleep(30)
+                    filterInFlight.decrementAndGet()
+                    callback(TranslationResult.Success("[1] 恢复译文"))
+                }.start()
+            }
+            override fun cancelTranslation() {}
+            override fun release() {}
+        }
+        val threePages = listOf(
+            TranslateUtils.PageBubbleInput(0, listOf(bubble("P0", 0))),
+            TranslateUtils.PageBubbleInput(1, listOf(bubble("P1", 0))),
+            TranslateUtils.PageBubbleInput(2, listOf(bubble("P2", 0))),
+        )
+        val filterOut = TranslateUtils.translateMultiPageBatch(
+            translator = filterTranslator,
+            pages = threePages,
+            sourceLang = "en",
+            targetLang = "zh",
+            prefs = prefs,
+            forceContext = false,
+            fallbackMode = com.moe.starflow.manga.config.MangaBatchFallbackMode.SINGLE_PAGE,
+        )
+        assertTrue("3 页均应恢复成功", filterOut.all { it.error == null && it.translated.single().translatedText == "恢复译文" })
+        assertEquals("审核拦截拆单页应保持受控 2 并发（既提速又不超上限）", 2, filterMax.get())
+
+        // 2) 429 限流：拆单页必须保持严格串行（maxInFlight == 1）避免限流雪崩
+        val rateInFlight = java.util.concurrent.atomic.AtomicInteger(0)
+        val rateMax = java.util.concurrent.atomic.AtomicInteger(0)
+        val rateTranslator = object : TranslationTextAPI {
+            override val supportsNumberedBatch = true
+            override val supportsMultiPageBatch = true
+            override fun getTranslation(text: String, sourceLanguage: String, targetLanguage: String, callback: (TranslationResult) -> Unit) {
+                if (text.contains("[2]")) {
+                    callback(TranslationResult.Error(IOException("HTTP 429 Too Many Requests")))
+                    return
+                }
+                Thread {
+                    val cur = rateInFlight.incrementAndGet()
+                    rateMax.accumulateAndGet(cur, Math::max)
+                    Thread.sleep(50)
+                    rateInFlight.decrementAndGet()
+                    callback(TranslationResult.Success("[1] 串行恢复"))
+                }.start()
+            }
+            override fun cancelTranslation() {}
+            override fun release() {}
+        }
+        val rateOut = TranslateUtils.translateMultiPageBatch(
+            translator = rateTranslator,
+            pages = threePages,
+            sourceLang = "en",
+            targetLang = "zh",
+            prefs = prefs,
+            forceContext = false,
+            fallbackMode = com.moe.starflow.manga.config.MangaBatchFallbackMode.SINGLE_PAGE,
+        )
+        assertTrue(rateOut.all { it.error == null })
+        assertEquals("429 限流拆单页必须保持串行防止雪崩", 1, rateMax.get())
+    }
 }
