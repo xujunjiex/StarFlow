@@ -851,7 +851,7 @@ class TranslationCacheManager(private val context: Context) {
         sourceLang: String,
         targetLang: String,
         newEntry: CacheEntry
-    ) = withContext(Dispatchers.IO) {
+    ): Long = withContext(Dispatchers.IO) {
         var inheritedSessionId = newEntry.sessionId
         var inheritedCreatedAt = System.currentTimeMillis()
         val oldHistory = dao.findHistoryBySourceText(sourceText.trim(), sourceLang, targetLang)
@@ -870,7 +870,7 @@ class TranslationCacheManager(private val context: Context) {
                     lastSessionId = newEntry.lastSessionId,
                 ))
                 dao.findCacheByHistoryId(oldHistory.id)?.let { dao.updateLastAccessed(it.id, now) }
-                return@withContext
+                return@withContext oldHistory.id
             }
             // sessionId 继承旧值（按创建排序位置不变）
             inheritedSessionId = oldHistory.sessionId
@@ -882,8 +882,9 @@ class TranslationCacheManager(private val context: Context) {
         }
 
         // lastSessionId 使用调用方的当前会话（不继承旧值），sessionId 和 createdAt 继承旧值
-        saveToCache(newEntry.copy(sessionId = inheritedSessionId), createdAt = inheritedCreatedAt)
-        LogCollector.d(TAG, "refreshGameCache: 保存新结果, sessionId=$inheritedSessionId, lastSessionId=${newEntry.lastSessionId}, createdAt=$inheritedCreatedAt")
+        val savedId = saveToCache(newEntry.copy(sessionId = inheritedSessionId), createdAt = inheritedCreatedAt)
+        LogCollector.d(TAG, "refreshGameCache: 保存新结果, id=$savedId, sessionId=$inheritedSessionId, lastSessionId=${newEntry.lastSessionId}, createdAt=$inheritedCreatedAt")
+        savedId
     }
 
     // ========== 历史操作 ==========

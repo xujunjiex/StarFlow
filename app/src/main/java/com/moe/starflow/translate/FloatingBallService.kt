@@ -247,6 +247,10 @@ class FloatingBallService : LifecycleService() {
     // 翻译会话 ID（每次服务启动生成新的）
     private val sessionId = java.util.UUID.randomUUID().toString()
 
+    // 当前游戏翻译周期的耗时追踪记录器
+    @Volatile
+    private var activeGameTrace: com.moe.starflow.telemetry.PipelineTraceRecorder? = null
+
     // 自动翻译相关属性
     private var isAutoTranslating = false
     private var pendingAutoStart = false   // 等待权限授权后自动启动
@@ -2126,19 +2130,64 @@ class FloatingBallService : LifecycleService() {
                         is AutoTranslateEngine.Decision.PixelStabilizing -> {
                             if (pixelDecision.stableCount >= 2) {
                                 // 达到稳定阈值，触发 OCR
+                                val ocrStartElapsed = android.os.SystemClock.elapsedRealtime()
+                                val changeStart = engine.cycleChangeStartElapsedMs.takeIf { it in 1L..ocrStartElapsed } ?: ocrStartElapsed
+                                val trace = com.moe.starflow.telemetry.PipelineTraceRecorder(
+                                    module = com.moe.starflow.telemetry.PipelineModule.GAME_FLOATING,
+                                    mode = if (TranslationExecutionMode.isOcrOnly(this)) "AUTO_OCR_ONLY" else "AUTO_TRANSLATE",
+                                    title = if (TranslationExecutionMode.isOcrOnly(this)) "游戏自动 · 仅 OCR" else "游戏自动翻译",
+                                    engineSummary = translatorText?.effectiveEngineName ?: "OCR",
+                                    initialStartElapsedMs = changeStart,
+                                )
+                                activeGameTrace = trace
+                                if (ocrStartElapsed > changeStart) {
+                                    trace.recordElapsedSpan(
+                                        com.moe.starflow.telemetry.TraceLane.SCHEDULE,
+                                        com.moe.starflow.telemetry.TraceSpanKind.POLL,
+                                        "像素变化 → 2 帧稳定",
+                                        changeStart,
+                                        ocrStartElapsed,
+                                        fn = "AutoTranslateEngine.checkPixel()",
+                                    )
+                                }
                                 updateDebugStatus("【触发OCR】", diffRatio = pixelDecision.diffRatio)
                                 statusOverlay.showImmediate(getString(R.string.text_recognizing))
                                 ballStateManager?.setState(BallStateManager.State.Processing)
+                                val ocrSpan = trace.beginSpan(
+                                    com.moe.starflow.telemetry.TraceLane.OCR,
+                                    com.moe.starflow.telemetry.TraceSpanKind.OCR,
+                                    "GameOcrEngine 识别",
+                                    lockState = "OcrLock",
+                                    fn = "AutoTranslateEngine.ocrAndTranslate()",
+                                )
+                                val ocrDecision = try {
+                                    engine.ocrAndTranslate(bitmap)
+                                } finally {
+                                    ocrSpan.end()
+                                }
+                                var matchedDbHistoryId = 0L
                                 when (
                                     val action = resolveAutoOcrAction(
-                                        decision = engine.ocrAndTranslate(bitmap),
+                                        decision = ocrDecision,
                                         isOcrOnly = TranslationExecutionMode.isOcrOnly(this),
                                         lookupDbCache = { ocrText ->
-                                            cacheManager.findGameCache(
-                                                ocrText,
-                                                prefs.getString("Source_Language", "ja"),
-                                                prefs.getString("Target_Language", "zh")
-                                            )?.translatedText
+                                            val dbSpan = trace.beginSpan(
+                                                com.moe.starflow.telemetry.TraceLane.CACHE,
+                                                com.moe.starflow.telemetry.TraceSpanKind.CACHE,
+                                                "Room findGameCache",
+                                                fn = "cacheManager.findGameCache()",
+                                            )
+                                            try {
+                                                val found = cacheManager.findGameCache(
+                                                    ocrText,
+                                                    prefs.getString("Source_Language", "ja"),
+                                                    prefs.getString("Target_Language", "zh")
+                                                )
+                                                if (found != null) matchedDbHistoryId = found.historyId
+                                                found?.translatedText
+                                            } finally {
+                                                dbSpan.end()
+                                            }
                                         },
                                     )
                                 ) {
@@ -2151,7 +2200,9 @@ class FloatingBallService : LifecycleService() {
                                         ballStateManager?.setState(BallStateManager.State.Completed)
                                         translationResultView.setText(action.ocrText)
                                         lastTranslatedSource = action.ocrText
-                                        saveOcrToCache(action.ocrText)
+                                        trace.markTtfp()
+                                        saveOcrToCache(action.ocrText, trace)
+                                        activeGameTrace = null
                                         engine.markIdle()
                                         ballStateManager?.setState(BallStateManager.State.Idle)
                                         isTranslating.set(false)
@@ -2169,6 +2220,21 @@ class FloatingBallService : LifecycleService() {
                                             fromMemoryCache = true,
                                             cacheHit = true
                                         )
+                                        val now = trace.elapsedNowMs()
+                                        trace.recordSpan(
+                                            com.moe.starflow.telemetry.TraceLane.CACHE,
+                                            com.moe.starflow.telemetry.TraceSpanKind.CACHE,
+                                            "内存 LRU 命中 ⚡",
+                                            now, now,
+                                            fn = "AutoTranslateEngine.translationCache",
+                                        )
+                                        trace.markTtfp(now)
+                                        trace.mode = "AUTO_LRU_CACHE"
+                                        com.moe.starflow.telemetry.PipelineTraceStore.saveAsync(
+                                            this,
+                                            trace.buildSnapshot(com.moe.starflow.telemetry.TraceStatus.CACHE_HIT),
+                                        )
+                                        activeGameTrace = null
                                         engine.markIdle()
                                         ballStateManager?.setState(BallStateManager.State.Idle)
                                         updateDebugStatus("【IDLE】等待像素变化")
@@ -2186,6 +2252,14 @@ class FloatingBallService : LifecycleService() {
                                             translated = action.translatedText,
                                             cacheHit = true
                                         )
+                                        trace.markTtfp()
+                                        trace.mode = "AUTO_DB_CACHE"
+                                        com.moe.starflow.telemetry.PipelineTraceStore.saveAsync(
+                                            this,
+                                            trace.buildSnapshot(com.moe.starflow.telemetry.TraceStatus.CACHE_HIT),
+                                            if (matchedDbHistoryId > 0L) listOf(com.moe.starflow.telemetry.PipelineTraceKeys.history(matchedDbHistoryId)) else emptyList(),
+                                        )
+                                        activeGameTrace = null
                                         autoTranslateEngine?.onTranslationSuccess(action.ocrText, action.translatedText)
                                         autoTranslateEngine?.markIdle()
                                         ballStateManager?.setState(BallStateManager.State.Idle)
@@ -2199,6 +2273,7 @@ class FloatingBallService : LifecycleService() {
                                         translateByText(action.ocrText)
                                     }
                                     AutoOcrAction.Ignore -> {
+                                        activeGameTrace = null
                                         isTranslating.set(false)
                                     }
                                 }
@@ -2500,7 +2575,21 @@ class FloatingBallService : LifecycleService() {
             prefs
         )
 
-            val engine = checkNotNull(translatorText)
+        val engine = checkNotNull(translatorText)
+            val trace = activeGameTrace ?: com.moe.starflow.telemetry.PipelineTraceRecorder(
+                module = com.moe.starflow.telemetry.PipelineModule.GAME_FLOATING,
+                mode = "MANUAL_TRANSLATE",
+                title = "游戏手动翻译",
+                engineSummary = engine.effectiveEngineName,
+            ).also { activeGameTrace = it }
+            trace.engineSummary = engine.effectiveEngineName
+            val apiSpan = trace.beginSpan(
+                com.moe.starflow.telemetry.TraceLane.API,
+                com.moe.starflow.telemetry.TraceSpanKind.API,
+                "游戏翻译 API (${engine.effectiveEngineName})",
+                fn = "translateByText()",
+            )
+            trace.incrementApiCalls(1)
             request.attach(engine.startTranslation(
                 engineInput, sourceLang, targetLang,
             onPhase = { phase ->
@@ -2514,6 +2603,7 @@ class FloatingBallService : LifecycleService() {
                 }
             },
             onPartial = { partial ->
+                if (partial.isNotBlank()) trace.markTtfp()
                 // 流式显示：Hy-MT2 等本地引擎边生成边更新悬浮窗，不等翻译完成
                 lifecycleScope.launch(Dispatchers.Main) {
                     if (generation != translationGeneration.get() || translationCancelled) return@launch
@@ -2523,6 +2613,7 @@ class FloatingBallService : LifecycleService() {
                 }
             },
             callback = { result ->
+            apiSpan.end()
             request.finish()
             lease?.close()
             if (lease != null) localTranslationLease.compareAndSet(lease, null)
@@ -2531,6 +2622,11 @@ class FloatingBallService : LifecycleService() {
                 when (result) {
                     is TranslationResult.Success -> {
                         if (translationCancelled) {
+                            com.moe.starflow.telemetry.PipelineTraceStore.saveAsync(
+                                this@FloatingBallService,
+                                trace.buildSnapshot(com.moe.starflow.telemetry.TraceStatus.CANCELLED),
+                            )
+                            activeGameTrace = null
                             // 用户已停止翻译：忽略本次结果（stopTranslationNow 已提示）
                             LogCollector.d(TAG, "translateByText: 用户已停止，忽略成功结果")
                             return@launch
@@ -2547,6 +2643,7 @@ class FloatingBallService : LifecycleService() {
 
                         // 上屏（单条 = 按「同时显示原文」组合原文/译文；多条 = 最近 N 条译文）。
                         showGameResult(source = str, translated = finalText)
+                        trace.markTtfp()
 
                         // 更新缓存并进入 IDLE
                         autoTranslateEngine?.onTranslationSuccess(str, finalText)
@@ -2556,12 +2653,14 @@ class FloatingBallService : LifecycleService() {
                         ballStateManager?.setState(BallStateManager.State.Completed)
                         updateDebugStatus("【IDLE】等待像素变化")
 
-                        // 保存到历史
+                        // 保存到历史并绑定甘特图轨迹
                         saveTranslationToCache(
                             sourceText = str,
                             translatedText = finalText,
-                            translatorName = translatorText?.effectiveEngineName ?: "Unknown"
+                            translatorName = translatorText?.effectiveEngineName ?: "Unknown",
+                            traceRecorder = trace,
                         )
+                        activeGameTrace = null
 
                         // 更新 AI 上下文：支持上下文的引擎（OpenAI 兼容 / 本地 LlamaCpp）都累积
                         if (contextEnabled && translatorText is ContextAwareTranslation) {
@@ -2572,6 +2671,13 @@ class FloatingBallService : LifecycleService() {
                         }
                     }
                     is TranslationResult.Error -> {
+                        val st = if (translationCancelled) com.moe.starflow.telemetry.TraceStatus.CANCELLED
+                        else com.moe.starflow.telemetry.TraceStatus.FAILED
+                        com.moe.starflow.telemetry.PipelineTraceStore.saveAsync(
+                            this@FloatingBallService,
+                            trace.buildSnapshot(st),
+                        )
+                        activeGameTrace = null
                         if (translationCancelled) {
                             // 用户已停止翻译：不按失败处理
                             LogCollector.d(TAG, "translateByText: 用户已停止，忽略错误")
@@ -2689,7 +2795,10 @@ class FloatingBallService : LifecycleService() {
         }
     }
 
-    private fun saveOcrToCache(sourceText: String) {
+    private fun saveOcrToCache(
+        sourceText: String,
+        traceRecorder: com.moe.starflow.telemetry.PipelineTraceRecorder? = null,
+    ) {
         lifecycleScope.launch {
             try {
                 val sourceLang = prefs.getString("Source_Language", "ja")
@@ -2707,7 +2816,14 @@ class FloatingBallService : LifecycleService() {
                     lastSessionId = sessionId,
                     processingState = com.moe.starflow.data.HistoryEntity.PROCESS_OCR,
                 )
-                cacheManager.refreshGameCache(sourceText, sourceLang, targetLang, entry)
+                val historyId = cacheManager.refreshGameCache(sourceText, sourceLang, targetLang, entry)
+                if (traceRecorder != null) {
+                    com.moe.starflow.telemetry.PipelineTraceStore.saveAsync(
+                        this@FloatingBallService,
+                        traceRecorder.buildSnapshot(com.moe.starflow.telemetry.TraceStatus.OCR_ONLY),
+                        if (historyId > 0L) listOf(com.moe.starflow.telemetry.PipelineTraceKeys.history(historyId)) else emptyList(),
+                    )
+                }
             } catch (e: Exception) {
                 LogCollector.e("FloatingBallService", "保存 OCR 历史失败", e)
             }
@@ -2717,7 +2833,8 @@ class FloatingBallService : LifecycleService() {
     private fun saveTranslationToCache(
         sourceText: String,
         translatedText: String,
-        translatorName: String
+        translatorName: String,
+        traceRecorder: com.moe.starflow.telemetry.PipelineTraceRecorder? = null,
     ) {
         lifecycleScope.launch {
             try {
@@ -2735,7 +2852,14 @@ class FloatingBallService : LifecycleService() {
                     processingState = com.moe.starflow.data.HistoryEntity.PROCESS_TRANSLATED,
                 )
                 // 先删除旧的同源记录，再保存新结果
-                cacheManager.refreshGameCache(sourceText, entry.sourceLang, entry.targetLang, entry)
+                val historyId = cacheManager.refreshGameCache(sourceText, entry.sourceLang, entry.targetLang, entry)
+                if (traceRecorder != null) {
+                    com.moe.starflow.telemetry.PipelineTraceStore.saveAsync(
+                        this@FloatingBallService,
+                        traceRecorder.buildSnapshot(com.moe.starflow.telemetry.TraceStatus.SUCCESS),
+                        if (historyId > 0L) listOf(com.moe.starflow.telemetry.PipelineTraceKeys.history(historyId)) else emptyList(),
+                    )
+                }
             } catch (e: Exception) {
                 LogCollector.e("FloatingBallService", "保存缓存失败", e)
             }

@@ -62,6 +62,10 @@ class AutoTranslateEngine(
     // 强制翻译标志（手动点击时跳过像素检查）
     var isManualForceTranslate = false
 
+    /** 本轮像素变化起始单调时间戳（供甘特图还原「像素变化→2帧稳定」耗时）。 */
+    @Volatile
+    var cycleChangeStartElapsedMs: Long = 0L
+
     // 像素比较
     private var lastPixels: IntArray? = null
     private var lastWidth = 0
@@ -107,6 +111,7 @@ class AutoTranslateEngine(
         isManualForceTranslate = false
         lastPixels = null
         lastDiffRatio = 0f
+        cycleChangeStartElapsedMs = 0L
         LogCollector.d(TAG, "自动翻译停止")
     }
 
@@ -148,6 +153,9 @@ class AutoTranslateEngine(
                 // 像素变了
                 stableCount = 0
                 pixelState = PixelState.CHANGED
+                if (cycleChangeStartElapsedMs == 0L) {
+                    cycleChangeStartElapsedMs = android.os.SystemClock.elapsedRealtime()
+                }
                 LogCollector.d(TAG, "【像素变化】diff=${"%.6f".format(result.diffRatio)}")
                 // 关闭稳定性检测时，像素变化立即触发 OCR
                 val stabilityCheck = prefs.getBoolean("pixel_stability_check", false)
@@ -218,6 +226,7 @@ class AutoTranslateEngine(
     fun markIdle() {
         pixelState = PixelState.IDLE
         stableCount = 0
+        cycleChangeStartElapsedMs = 0L
         LogCollector.d(TAG, "【进入IDLE】等待像素变化")
     }
 

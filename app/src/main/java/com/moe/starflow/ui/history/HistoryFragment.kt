@@ -325,7 +325,18 @@ class HistoryFragment : Fragment() {
                 text = name; id = idx; isChecked = idx == currentEngineIdx
             })
         }
-        container.addView(engineGroup)
+        engineGroup.let { container.addView(it) }
+
+        // 执行流水线甘特图总览快捷入口
+        container.addView(android.widget.TextView(requireContext()).apply {
+            text = "📊 " + getString(R.string.pipeline_explorer_title)
+            textSize = 14f
+            setTextColor(androidx.core.content.ContextCompat.getColor(requireContext(), R.color.primary))
+            setPadding(0, 28, 0, 8)
+            setOnClickListener {
+                com.moe.starflow.ui.telemetry.PipelineTraceExplorerActivity.open(requireContext())
+            }
+        })
 
         AlertDialog.Builder(requireContext())
             .setTitle(R.string.history_settings_title)
@@ -604,25 +615,40 @@ class HistoryFragment : Fragment() {
         )
     }
 
-    /** 游戏历史：单条删除（游戏模式无 pHash 分组概念） */
+    /** 游戏历史：长按提供查看耗时甘特图 / 复制 / 删除 */
     private fun showDeleteDialog(entry: HistoryEntry) {
-        showDarkDialog(
-            message = getString(R.string.delete_history_confirm),
-            positiveText = getString(R.string.confirm),
-            negativeText = getString(R.string.user_cancel),
-            onPositive = {
-                viewLifecycleOwner.lifecycleScope.launch {
-                    try {
-                        cacheManager.deleteHistory(entry.id)
-                        LogCollector.d(TAG, "Deleted history: id=${entry.id}")
-                        loadHistory()
-                        Toast.makeText(requireContext(), R.string.history_deleted, Toast.LENGTH_SHORT).show()
-                    } catch (e: Exception) {
-                        LogCollector.e(TAG, "Delete history failed", e)
-                    }
+        val options = arrayOf(
+            getString(R.string.pipeline_gantt_action),
+            getString(R.string.delete_history_confirm),
+        )
+        AlertDialog.Builder(requireContext())
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> com.moe.starflow.ui.telemetry.PipelineGanttSheet.showForRecordKey(
+                        requireContext(),
+                        com.moe.starflow.telemetry.PipelineTraceKeys.history(entry.id),
+                        getString(R.string.pipeline_mod_game_floating),
+                    )
+                    1 -> showDarkDialog(
+                        message = getString(R.string.delete_history_confirm),
+                        positiveText = getString(R.string.confirm),
+                        negativeText = getString(R.string.user_cancel),
+                        onPositive = {
+                            viewLifecycleOwner.lifecycleScope.launch {
+                                try {
+                                    cacheManager.deleteHistory(entry.id)
+                                    LogCollector.d(TAG, "Deleted history: id=${entry.id}")
+                                    loadHistory()
+                                    Toast.makeText(requireContext(), R.string.history_deleted, Toast.LENGTH_SHORT).show()
+                                } catch (e: Exception) {
+                                    LogCollector.e(TAG, "Delete history failed", e)
+                                }
+                            }
+                        }
+                    )
                 }
             }
-        )
+            .show()
     }
 
     private fun showClearDialog() {
