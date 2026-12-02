@@ -173,7 +173,7 @@ object ReaderTranslationHub : ChapterJobSource {
                 state = if (job.queued) ChapterJobState.QUEUED else ChapterJobState.RUNNING,
                 stopping = job.stopping,
                 startPage = c.chapterStartPage(job.chapterIndex),
-                stageText = job.currentPage?.let { "P${it + 1}" },
+                stageText = job.currentPage?.let { "P${c.displayPageNumber(it)}" },
             )
         }
     }

@@ -85,6 +85,15 @@ fun chapterIndexOf(chapters: List<MangaChapter>, page: Int): Int {
 }
 
 /**
+ * 全书 0-based 页号 → 面向用户的 1-based 章内页码（与顶部章节胶囊、底部进度条同坐标系）。
+ * 章表为空或页号越界时退回全书 1-based 页码 `page + 1`。
+ */
+fun chapterPageNumber(chapters: List<MangaChapter>, page: Int): Int {
+    val chapter = chapters.firstOrNull { it.containsPage(page) } ?: return (page + 1).coerceAtLeast(1)
+    return (page - chapter.startPage + 1).coerceAtLeast(1)
+}
+
+/**
  * 把页面存储 key（zip 内条目名 / 目录内相对路径）切成章节。
  *
  * 规则（用户 2026-10 定的口径）：

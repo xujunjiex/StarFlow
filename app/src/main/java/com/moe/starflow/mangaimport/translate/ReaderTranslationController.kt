@@ -12,6 +12,7 @@ import com.moe.starflow.data.ImportedPageTranslation
 import com.moe.starflow.data.TranslationCacheManager
 import com.moe.starflow.data.TranslationCacheUtils
 import com.moe.starflow.mangaimport.data.MangaChapter
+import com.moe.starflow.mangaimport.data.chapterPageNumber
 import com.moe.starflow.manga.OcrLock
 import com.moe.starflow.manga.TranslationCancelledException
 import com.moe.starflow.manga.TranslationCircuitBreaker
@@ -2096,7 +2097,7 @@ class ReaderTranslationController(
                 outcome?.partialFailure?.let { pf ->
                     val notice = TranslateUtils.formatPartialFailureNotice(context, pf.failedCount, pf.sampleError)
                     LogCollector.w(TAG, "$label page=${page + 1} $notice")
-                    if (uiAttached) AppNotice.show(context, "P${page + 1} $notice", AppNotice.Style.BRIEF_ERROR)
+                    if (uiAttached) AppNotice.show(context, "P${displayPageNumber(page)} $notice", AppNotice.Style.BRIEF_ERROR)
                 }
                 prep.eraseEpoch?.let { epoch ->
                     eraseSession.commitTranslation(
@@ -2348,7 +2349,7 @@ class ReaderTranslationController(
             pageOutcome?.partialFailure?.let { pf ->
                 val notice = TranslateUtils.formatPartialFailureNotice(context, pf.failedCount, pf.sampleError)
                 LogCollector.w(TAG, "$label page=${page + 1} $notice")
-                if (uiAttached) AppNotice.show(context, "P${page + 1} $notice", AppNotice.Style.BRIEF_ERROR)
+                if (uiAttached) AppNotice.show(context, "P${displayPageNumber(page)} $notice", AppNotice.Style.BRIEF_ERROR)
             }
             currentCoroutineContext().ensureActive()
             val lockedEraseMode = com.moe.starflow.manga.render.erase.EraserFactory.effectiveModeFromPrefs(appPrefs)
@@ -2625,11 +2626,12 @@ class ReaderTranslationController(
             return context.getString(R.string.reader_translate_chapter_hint, done, total)
         }
         val p = queuePage.value
+        val displayPage = if (p >= 0) displayPageNumber(p) else -1
         if (isOcrOnlyMode()) {
             return when {
-                p >= 0 && mode == MODE_AUTO -> context.getString(R.string.reader_ocr_hint_auto_page, p + 1)
-                p >= 0 && mode == MODE_AHEAD -> context.getString(R.string.reader_ocr_hint_ahead_page, p + 1)
-                p >= 0 -> context.getString(R.string.reader_ocr_hint_page, p + 1)
+                p >= 0 && mode == MODE_AUTO -> context.getString(R.string.reader_ocr_hint_auto_page, displayPage)
+                p >= 0 && mode == MODE_AHEAD -> context.getString(R.string.reader_ocr_hint_ahead_page, displayPage)
+                p >= 0 -> context.getString(R.string.reader_ocr_hint_page, displayPage)
                 mode == MODE_AUTO -> context.getString(R.string.reader_ocr_hint_auto_idle)
                 mode == MODE_AHEAD -> context.getString(R.string.reader_ocr_hint_ahead_idle)
                 else -> context.getString(R.string.reader_ocr_busy)
@@ -2637,9 +2639,9 @@ class ReaderTranslationController(
         }
         return when {
             p >= 0 && mode == MODE_AUTO ->
-                context.getString(R.string.reader_translate_hint_auto_page, p + 1)
+                context.getString(R.string.reader_translate_hint_auto_page, displayPage)
             p >= 0 ->
-                context.getString(R.string.reader_translate_hint_ahead_page, p + 1)
+                context.getString(R.string.reader_translate_hint_ahead_page, displayPage)
             mode == MODE_AUTO ->
                 context.getString(R.string.reader_translate_hint_auto_idle)
             else ->
@@ -2800,7 +2802,7 @@ class ReaderTranslationController(
     private suspend fun runTranslate(page: Int, fromQueue: Boolean) {
         if (!sourcePageAvailable(page)) {
             if (!fromQueue || isPageVisibleOnScreen(page))
-                onPhase(ReaderTranslatePhase.FAILED, context.getString(R.string.manga_source_page_placeholder, page + 1, ""))
+                onPhase(ReaderTranslatePhase.FAILED, context.getString(R.string.manga_source_page_placeholder, displayPageNumber(page), ""))
             return
         }
         // 已有 OCR 的页在普通翻译模式下直接复用；仅 OCR 模式只执行 OCR 并上屏原文。
@@ -3348,7 +3350,7 @@ class ReaderTranslationController(
             if (!uiAttached) return
             val qp = queuePage.value
             fun withPage(base: String) =
-                if (qp >= 0) context.getString(R.string.reader_translate_status_page, base, qp + 1) else base
+                if (qp >= 0) context.getString(R.string.reader_translate_status_page, base, displayPageNumber(qp)) else base
             com.moe.starflow.translate.TranslationStatusOverlay.getInstance(context).showParallelProgress(
                 ocrText?.let(::withPage),
                 translateText?.let(::withPage),
@@ -3420,6 +3422,10 @@ class ReaderTranslationController(
         if (chapters.isEmpty()) return 0
         return chapters.indexOfLast { page >= it.startPage }.coerceAtLeast(0)
     }
+
+    /** 将全书 0-based 页号转换为面向用户的 1-based 章内页码（无章表时退回全书页码）。 */
+    fun displayPageNumber(page: Int): Int =
+        chapterPageNumber(runCatching { chaptersProvider() }.getOrDefault(emptyList()), page)
 
     private fun contextHistoryForChapter(chapterIndex: Int): LinkedList<Pair<String, String>> =
         chapterContextHistories.computeIfAbsent(chapterIndex) { LinkedList() }

@@ -47,6 +47,7 @@ import com.moe.starflow.sr.anime4k.Anime4kMode
 import com.moe.starflow.utils.CustomPreference
 import com.moe.starflow.mangaimport.data.MangaChapter
 import com.moe.starflow.mangaimport.data.chapterIndexOf
+import com.moe.starflow.mangaimport.data.chapterPageNumber
 import com.moe.starflow.mangaimport.data.mangaChapterLabel
 import com.moe.starflow.mangaimport.translate.BusySource
 import com.moe.starflow.mangaimport.translate.ReaderTranslatePhase
@@ -1668,6 +1669,9 @@ class MangaReaderActivity : AppCompatActivity() {
 
     private fun currentChapter(): MangaChapter? = chapters.getOrNull(currentChapterIndex())
 
+    /** 将全书 0-based 页号转换为面向用户的 1-based 章内页码（与顶部胶囊/进度条同口径）。 */
+    private fun displayPageNumber(page: Int): Int = chapterPageNumber(chapters, page)
+
     private fun progressScopeForPage(page: Int): ReaderProgressScope =
         ReaderProgressScope.of(chapters.getOrNull(chapterIndexOf(chapters, page)), page, source.size)
 
@@ -2064,7 +2068,7 @@ class MangaReaderActivity : AppCompatActivity() {
         val controller = translationController ?: return
         ReaderDialogs.show(this, isDarkBackground()) {
             setTitle(R.string.reader_sr_clear_confirm_title)
-            setMessage(getString(R.string.reader_sr_clear_confirm_msg, page + 1))
+            setMessage(getString(R.string.reader_sr_clear_confirm_msg, displayPageNumber(page)))
             setPositiveButton(R.string.reader_sr_clear_ok) { _, _ ->
                 lifecycleScope.launch {
                     controller.deleteSrResult(page, dropRecord = true)
@@ -2240,7 +2244,7 @@ class MangaReaderActivity : AppCompatActivity() {
         ReaderDialogs.show(this, isDarkBackground()) {
             val ocrOnly = translationController?.isOcrOnlyMode() == true
             setTitle(if (ocrOnly) R.string.reader_ocr_clear_page_confirm_title else R.string.reader_clear_page_confirm_title)
-            setMessage(getString(if (ocrOnly) R.string.reader_ocr_clear_page_confirm_msg else R.string.reader_clear_page_confirm_msg, page + 1))
+            setMessage(getString(if (ocrOnly) R.string.reader_ocr_clear_page_confirm_msg else R.string.reader_clear_page_confirm_msg, displayPageNumber(page)))
             setNegativeButton(R.string.user_cancel, null)
             setPositiveButton(R.string.reader_clear_page_confirm_ok) { _, _ -> deletePageTranslation(page) }
         }
@@ -2322,7 +2326,7 @@ class MangaReaderActivity : AppCompatActivity() {
         if (running) {
             srRunningChipByPage[page] = AppNotice.showRunning(
                 this,
-                getString(R.string.sr_enhancing_page, page + 1),
+                getString(R.string.sr_enhancing_page, displayPageNumber(page)),
                 toastIfUnavailable = toastIfUnavailable,
             )
         }
@@ -2373,9 +2377,9 @@ class MangaReaderActivity : AppCompatActivity() {
     private fun onTranslatePhase(phase: ReaderTranslatePhase, message: String?) {
         runOnUiThread {
             val p = translationController?.queuePage?.value ?: -1
-            // 带页码：增量连续翻页时用户要看得出进度走到哪一页
+            // 带页码：增量连续翻页时用户要看得出进度走到哪一页（与顶部章节胶囊统一为章内页码）
             fun withPage(base: String) =
-                if (p >= 0) getString(R.string.reader_translate_status_page, base, p + 1) else base
+                if (p >= 0) getString(R.string.reader_translate_status_page, base, displayPageNumber(p)) else base
             // 进行中的常驻芯片：唯一一处**有意**不走 notifyUser 的浮层用法（见上面的口径）
             fun progress(text: String) =
                 TranslationStatusOverlay.getInstance(this).showImmediate(text, autoDismiss = false)
@@ -2437,7 +2441,7 @@ class MangaReaderActivity : AppCompatActivity() {
         val reason = controller.failMessageOf(currentPage) ?: getString(R.string.reader_translate_failed)
         // 走统一出口：浮层画不出来时（开关关掉 / 没悬浮窗权限）至少还有 Toast，
         // 否则用户点了红色感叹号「什么都没发生」，而失败原因是他唯一能自查的东西
-        notifyUser(getString(R.string.reader_translate_failed_page_hint, currentPage + 1, reason))
+        notifyUser(getString(R.string.reader_translate_failed_page_hint, displayPageNumber(currentPage), reason))
     }
 
     /** 同步翻译浮层组：成功页显示三态按钮、失败页显示感叹号；隐藏态 / Webtoon 整组隐藏。 */
@@ -2601,7 +2605,7 @@ class MangaReaderActivity : AppCompatActivity() {
                 is ReaderTranslationController.SrClickResult.Failed -> showSrNotice(result.message, isError = true)
                 // ⚠️ 报的是**发起时那一页**，不是"现在停在哪一页"
                 is ReaderTranslationController.SrClickResult.Done ->
-                    showSrNotice(getString(R.string.sr_done_page, page + 1), isError = false)
+                    showSrNotice(getString(R.string.sr_done_page, displayPageNumber(page)), isError = false)
             }
         }
     }
@@ -2634,7 +2638,7 @@ class MangaReaderActivity : AppCompatActivity() {
         val page = currentPage
         ReaderDialogs.show(this, isDarkBackground()) {
             setTitle(R.string.reader_sr_clear_confirm_title)
-            setMessage(getString(R.string.reader_sr_clear_confirm_msg, page + 1))
+            setMessage(getString(R.string.reader_sr_clear_confirm_msg, displayPageNumber(page)))
             setPositiveButton(R.string.reader_sr_clear_ok) { _, _ ->
                 lifecycleScope.launch {
                     val deleted = controller.deleteSrResult(page)
@@ -2642,7 +2646,7 @@ class MangaReaderActivity : AppCompatActivity() {
                     showSrNotice(
                         getString(
                             if (deleted) R.string.sr_clear_done_page else R.string.sr_clear_none_page,
-                            page + 1,
+                            displayPageNumber(page),
                         ),
                         isError = false,
                     )

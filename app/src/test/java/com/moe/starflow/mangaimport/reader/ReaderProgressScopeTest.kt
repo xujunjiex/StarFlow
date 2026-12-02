@@ -1,6 +1,7 @@
 package com.moe.starflow.mangaimport.reader
 
 import com.moe.starflow.mangaimport.data.MangaChapter
+import com.moe.starflow.mangaimport.data.chapterPageNumber
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -89,5 +90,26 @@ class ReaderProgressScopeTest {
         assertEquals(40..99, ReaderProgressScope(40, 100).pageRange(100))
         assertEquals(0..9, ReaderProgressScope(0, 30).pageRange(10))
         assertTrue(ReaderProgressScope(0, 10).pageRange(0).isEmpty())
+    }
+
+    @Test
+    fun chapterPageNumberUsesCurrentChapterAndFallsBackWhenUnmapped() {
+        val chapters = listOf(
+            MangaChapter(number = 1, title = "ch1", startPage = 0, pageCount = 40),
+            ch2,
+            MangaChapter(number = 3, title = "ch3", startPage = 70, pageCount = 30),
+        )
+        // 第 1 章：全书 0 -> 第 1 页，39 -> 第 40 页
+        assertEquals(1, chapterPageNumber(chapters, 0))
+        assertEquals(40, chapterPageNumber(chapters, 39))
+        // 第 2 章（startPage=40）：全书 40 -> 本章第 1 页（而非第 41 页），45 -> 本章第 6 页
+        assertEquals(1, chapterPageNumber(chapters, 40))
+        assertEquals(6, chapterPageNumber(chapters, 45))
+        assertEquals(30, chapterPageNumber(chapters, 69))
+        // 第 3 章（startPage=70）：全书 70 -> 本章第 1 页
+        assertEquals(1, chapterPageNumber(chapters, 70))
+        // 无章表或页号越界时回退全书 1-based 页码
+        assertEquals(13, chapterPageNumber(emptyList(), 12))
+        assertEquals(101, chapterPageNumber(chapters, 100))
     }
 }
