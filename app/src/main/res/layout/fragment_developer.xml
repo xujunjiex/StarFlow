@@ -377,6 +377,35 @@
                         android:layout_centerVertical="true" />
                 </RelativeLayout>
 
+                <!-- 执行流水线甘特图总览 -->
+                <RelativeLayout
+                    android:id="@+id/pipeline_trace_explorer_row"
+                    android:layout_width="match_parent"
+                    android:layout_height="48dp"
+                    android:layout_marginTop="5dp"
+                    android:background="?attr/selectableItemBackground"
+                    android:clickable="true"
+                    android:paddingStart="15dp">
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_centerVertical="true"
+                        android:layout_marginEnd="44dp"
+                        android:ellipsize="end"
+                        android:singleLine="true"
+                        android:text="@string/pipeline_explorer_title"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="14sp" />
+
+                    <ImageView
+                        android:layout_width="36dp"
+                        android:layout_height="36dp"
+                        android:layout_alignParentEnd="true"
+                        android:layout_centerVertical="true"
+                        android:src="@drawable/righticon" />
+                </RelativeLayout>
+
             </LinearLayout>
 
         </androidx.constraintlayout.widget.ConstraintLayout>

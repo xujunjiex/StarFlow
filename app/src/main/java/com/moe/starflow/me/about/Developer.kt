@@ -168,6 +168,11 @@ class Developer : Fragment() {
         binding.cacheMarkerSwitch.setOnCheckedChangeListener { _, isChecked ->
             prefs.setBoolean(com.moe.starflow.data.TranslationCacheManager.KEY_CACHE_MARKER, isChecked)
         }
+
+        // 执行流水线甘特图总览（全模块实时耗时追踪）
+        binding.pipelineTraceExplorerRow.setOnClickListener {
+            com.moe.starflow.ui.telemetry.PipelineTraceExplorerActivity.open(requireContext())
+        }
     }
 
 }

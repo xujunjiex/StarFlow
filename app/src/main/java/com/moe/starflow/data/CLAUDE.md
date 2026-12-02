@@ -12,7 +12,7 @@
 - 漫画新记录的 `bubbleRects` JSON 同时保存每个区域的完整 `originalText` / `translatedText` 与几何信息。渲染、详情和复制统一通过 `TranslationCacheUtils.readBubbleTexts` / `rebuildBubblesFromCache` 读取；编号形式的 `sourceText` / `translatedText` 用于展示和检索，不能用正文编号或换行重建区域边界。仅 OCR 的显示回填文本必须在序列化时排除，不能存成译文。
 - 漫画截图命中：256-bit 扩展 pHash 完全相同后，再校验裁剪尺寸和位置；第二层相似度兜底保留实现但默认停用，避免相似版式页面误命中
 - 游戏模式：仅精确匹配（相似度匹配会误判相似背景）
-- Room 数据库 `translation_history.db`，当前 version 24，`fallbackToDestructiveMigration`
+- Room 数据库 `translation_history.db`，当前 version 25，`fallbackToDestructiveMigration`
   - v9→v10 迁移：`ALTER TABLE ... ADD COLUMN pHash2/pHash3/pHash4 INTEGER NOT NULL DEFAULT 0`（256-bit 扩展 hash）
   - v10→v11 迁移：幂等修复漏加的 `last_session_id` 列 + `createdAt`→`created_at` 列名（先 `PRAGMA table_info` 检查再操作）
   - v14→v17：阅读器每页翻译表 `imported_page_translation` 新增 + `mangaKey`（身份指纹）+ `translatorName/sourceLang/targetLang`（详见 `mangaimport/CLAUDE.md` 的「阅读器内嵌翻译」）
@@ -33,6 +33,7 @@
 - v21→v22：小说段落记录增加可空的 `imagePayload`，保存插图 OCR/译文块。
 - v22→v23：超分记录增加 `executionJson` 和稳定源页键 `sourcePageKey`。
 - v23→v24：兼容不同开发分支留下的 v23 schema；按列检查并补齐超分记录字段，保留已有记录。不要改成破坏性迁移。
+- v24→v25：新增全模块真实执行轨迹表 `pipeline_trace` 与关联索引表 `pipeline_trace_link`（纯新增、幂等 `CREATE TABLE IF NOT EXISTS` 与索引，不改现有业务表）。单条轨迹 JSON `<1.6 KB`，最多保留 120 个 span，自动按 3000 条上限滚动清理（`<4 MB`）。守卫：`PipelineTraceMigrationAndDaoTest`（校验 `MIGRATION_24_25` 与实体 schema 的 `PRAGMA table_info` / `PRAGMA index_list` 逐列一致）。
 - ⚠️ **版本号真值以 `TranslationHistoryDatabase` 的 `@Database(...)` 为准**；修改后同步本节。
 - ⚠️ **`rekeyPages`（页序迁移用）必须整体在一个 `@Transaction` 里**（读→删→按新下标重插）：
   中途失败会留下"一半新序一半旧序"的行；也不能逐行 `UPDATE pageIndex` —— 它是主键的一部分，
