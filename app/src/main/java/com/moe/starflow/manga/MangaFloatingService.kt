@@ -2306,6 +2306,9 @@ class MangaFloatingService : LifecycleService() {
             } else {
                 cacheManager.saveToCache(entry, originalBitmap = pendingFullBitmap)
             }
+            if (savedHistoryId > 0L) {
+                lastSavedTraceHistoryId = savedHistoryId
+            }
             if (savedHistoryId > 0L && eraseSnapshot != null) {
                 cacheManager.saveEraseSnapshot(savedHistoryId, eraseSnapshot)
             }
@@ -2313,6 +2316,9 @@ class MangaFloatingService : LifecycleService() {
             LogCollector.e(TAG, "saveCacheEntry 失败", e)
         }
     }
+
+    @Volatile
+    private var lastSavedTraceHistoryId: Long = 0L
 
     private sealed interface IncrementalFlowOutcome {
         data object Handled : IncrementalFlowOutcome
@@ -2327,6 +2333,7 @@ class MangaFloatingService : LifecycleService() {
     private fun launchFloatingPreEraseAsync(
         bitmap: Bitmap,
         ocrBubbles: List<BubbleRegion>,
+        traceRecorder: com.moe.starflow.telemetry.PipelineTraceRecorder? = null,
     ): kotlinx.coroutines.Deferred<com.moe.starflow.manga.render.erase.PrecomputedErasePlan?>? {
         if (translatorText?.isLocalHeavyEngine() == true) return null
         val sp = prefs.getSharedPreferences()
@@ -2336,23 +2343,34 @@ class MangaFloatingService : LifecycleService() {
         val bubbleModel = com.moe.starflow.manga.render.erase.EraserFactory.isBubbleMaskModelEnabled(sp)
         return lifecycleScope.async(Dispatchers.Default) {
             val ctx = kotlinx.coroutines.currentCoroutineContext()
-            runCatching {
-                com.moe.starflow.manga.render.erase.EraseSnapshotPlanner.precomputeFromOcr(
-                    context = this@MangaFloatingService,
-                    sourceBitmap = bitmap,
-                    ocrBubbles = ocrBubbles,
-                    eraseMode = eraseMode,
-                    bubbleModel = bubbleModel,
-                    pageKey = "floating-pre:${bitmap.width}x${bitmap.height}:${bitmap.generationId}",
-                    check = {
-                        ctx.ensureActive()
-                        if (translationCancelled) throw CancellationException("Translation cancelled")
-                    },
-                )
-            }.onFailure { err ->
-                if (err is CancellationException) throw err
-                LogCollector.w(TAG, "截屏异步预擦除失败: ${err.javaClass.simpleName}")
-            }.getOrNull()
+            val span = traceRecorder?.beginSpan(
+                com.moe.starflow.telemetry.TraceLane.ERASE,
+                com.moe.starflow.telemetry.TraceSpanKind.ERASE,
+                "截屏等网预擦除",
+                lockState = "藏进云端 RTT",
+                fn = "EraseSnapshotPlanner.precomputeFromOcr()",
+            )
+            try {
+                runCatching {
+                    com.moe.starflow.manga.render.erase.EraseSnapshotPlanner.precomputeFromOcr(
+                        context = this@MangaFloatingService,
+                        sourceBitmap = bitmap,
+                        ocrBubbles = ocrBubbles,
+                        eraseMode = eraseMode,
+                        bubbleModel = bubbleModel,
+                        pageKey = "floating-pre:${bitmap.width}x${bitmap.height}:${bitmap.generationId}",
+                        check = {
+                            ctx.ensureActive()
+                            if (translationCancelled) throw CancellationException("Translation cancelled")
+                        },
+                    )
+                }.onFailure { err ->
+                    if (err is CancellationException) throw err
+                    LogCollector.w(TAG, "截屏异步预擦除失败: ${err.javaClass.simpleName}")
+                }.getOrNull()
+            } finally {
+                span?.end()
+            }
         }
     }
 
@@ -2364,6 +2382,7 @@ class MangaFloatingService : LifecycleService() {
         bitmap: Bitmap,
         onAllOcrFinished: () -> Unit = {},
         onPreEraseJob: (kotlinx.coroutines.Deferred<com.moe.starflow.manga.render.erase.PrecomputedErasePlan?>) -> Unit = {},
+        traceRecorder: com.moe.starflow.telemetry.PipelineTraceRecorder? = null,
     ): IncrementalFlowOutcome {
         var localPreErase: kotlinx.coroutines.Deferred<com.moe.starflow.manga.render.erase.PrecomputedErasePlan?>? = null
         val preEraseStarted = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -2372,12 +2391,13 @@ class MangaFloatingService : LifecycleService() {
             onAllOcrFinished = onAllOcrFinished,
             onAllOcrBubblesReady = { ocrBubbles ->
                 if (!translationCancelled && preEraseStarted.compareAndSet(false, true)) {
-                    launchFloatingPreEraseAsync(bitmap, ocrBubbles)?.let { job ->
+                    launchFloatingPreEraseAsync(bitmap, ocrBubbles, traceRecorder)?.let { job ->
                         localPreErase = job
                         onPreEraseJob(job)
                     }
                 }
             },
+            traceRecorder = traceRecorder,
         )
         return when (val outcome = pipeline.run(bitmap)) {
             is BatchOutcome.NotApplicable -> IncrementalFlowOutcome.NotApplicable
@@ -2419,9 +2439,10 @@ class MangaFloatingService : LifecycleService() {
         bitmap: Bitmap,
         onAllOcrFinished: () -> Unit = {},
         onAllOcrBubblesReady: (List<BubbleRegion>) -> Unit = {},
+        traceRecorder: com.moe.starflow.telemetry.PipelineTraceRecorder? = null,
     ): IncrementalBatchPipeline =
         IncrementalBatchPipeline(
-            ServiceBatchHost(bitmap, onAllOcrFinished, onAllOcrBubblesReady),
+            ServiceBatchHost(bitmap, onAllOcrFinished, onAllOcrBubblesReady, traceRecorder),
             lifecycleScope,
             currentBatchConfig(),
         )
@@ -2454,6 +2475,7 @@ class MangaFloatingService : LifecycleService() {
         private val currentBitmap: Bitmap,
         private val onAllOcrFinishedCb: () -> Unit = {},
         private val onAllOcrBubblesReadyCb: (List<BubbleRegion>) -> Unit = {},
+        override val traceRecorder: com.moe.starflow.telemetry.PipelineTraceRecorder? = null,
     ) : BatchPipelineHost {
 
         override val context: Context get() = this@MangaFloatingService
@@ -2567,7 +2589,29 @@ class MangaFloatingService : LifecycleService() {
 
     private suspend fun processMangaScreenshotCancellable(bitmap: Bitmap, precomputedPHash: Long?, precomputedExtHashes: LongArray?) {
         TranslationBusyRegistry.enter()
+        lastSavedTraceHistoryId = 0L
         var activePreEraseJob: kotlinx.coroutines.Deferred<com.moe.starflow.manga.render.erase.PrecomputedErasePlan?>? = null
+        val pageModeName = when {
+            TranslationExecutionMode.isImage(this) -> "IMAGE"
+            TranslationExecutionMode.isOcrOnly(this) -> "OCR_ONLY"
+            else -> MangaRequestPolicy.pageRequestMode(prefs).name
+        }
+        val trace = com.moe.starflow.telemetry.PipelineTraceRecorder(
+            module = com.moe.starflow.telemetry.PipelineModule.MANGA_FLOATING,
+            mode = pageModeName,
+            title = "漫画截屏 · $pageModeName",
+            engineSummary = listOfNotNull(
+                config.ocrEngine.name,
+                translatorText?.effectiveEngineName,
+            ).joinToString(" · "),
+        )
+        var traceStatus = com.moe.starflow.telemetry.TraceStatus.FAILED
+        val hashSpan = trace.beginSpan(
+            com.moe.starflow.telemetry.TraceLane.SCHEDULE,
+            com.moe.starflow.telemetry.TraceSpanKind.POLL,
+            "pHash 判重 & 查缓存",
+            fn = "PerceptualHash.computeExtended()",
+        )
         try {
             LogCollector.d(TAG, "processMangaScreenshot: START")
             // 整个翻译流程开始（OCR 阶段），立刻标 Processing。
@@ -2887,6 +2931,7 @@ class MangaFloatingService : LifecycleService() {
             }
 
             // OcrLock: 保护 ONNX 模型的多线程访问（PP-OCRv5/manga-ocr 等单例引擎）
+            hashSpan.end()
             val ocrToken = com.moe.starflow.manga.OcrLock.acquire(kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job], "manga screenshot OCR")
             if (ocrToken == 0L) {
                 autoTranslateEngine.scheduleNextDetection(MangaAutoTranslateEngine.DETECT_INTERVAL_MS)
@@ -2895,10 +2940,18 @@ class MangaFloatingService : LifecycleService() {
             }
             val ocrHeartbeat = com.moe.starflow.manga.OcrLock.startHeartbeat(ocrToken)
             val ocrLockHeld = java.util.concurrent.atomic.AtomicBoolean(true)
+            val lockSpan = trace.beginSpan(
+                com.moe.starflow.telemetry.TraceLane.LOCK,
+                com.moe.starflow.telemetry.TraceSpanKind.LOCK,
+                "OcrLock 截屏识别",
+                lockState = "纯 OCR 持锁",
+                fn = "OcrLock.acquire() -> releaseOcrLockOnce()",
+            )
             fun releaseOcrLockOnce() {
                 if (ocrLockHeld.compareAndSet(true, false)) {
                     ocrHeartbeat.cancel()
                     com.moe.starflow.manga.OcrLock.release(ocrToken)
+                    lockSpan.end()
                 }
             }
             var ocrTextBlocks: List<TextBlockInfo>
@@ -2911,8 +2964,10 @@ class MangaFloatingService : LifecycleService() {
                         bitmap = bitmap,
                         onAllOcrFinished = ::releaseOcrLockOnce,
                         onPreEraseJob = { job -> activePreEraseJob = job },
+                        traceRecorder = trace,
                     )) {
                         IncrementalFlowOutcome.Handled -> {
+                            traceStatus = com.moe.starflow.telemetry.TraceStatus.SUCCESS
                             LogCollector.d(TAG, "processMangaScreenshot: 分批渲染完成，跳过原有流程")
                             return
                         }
@@ -2957,34 +3012,45 @@ class MangaFloatingService : LifecycleService() {
                 }
                 LogCollector.d(TAG, "Step 1 配置: detEngine=${config.detEngine}, ocrEngine=${config.ocrEngine}, sourceLang=${config.sourceLang}" +
                     if (config.ocrEngine == OcrEngine.PPOcrV5 || config.detEngine == DetEngine.PP_OCR_V5) ", PP-recModel=${ppRecLang?.code ?: "不支持"}" else "")
-                ocrTextBlocks = withContext(Dispatchers.IO) {
-                    val reused = preDetectedRtBubbles
-                    if (reused != null) {
-                        preDetectedRtBubbles = null
-                        try {
-                            DetectionBridge.recognizeCroppedBubbles(reused, config.sourceLang, config.rtTextDirection)
-                        } catch (e: Throwable) {
-                            reused.forEach { if (!it.croppedBitmap.isRecycled) it.croppedBitmap.recycle() }
-                            throw e
-                        }
-                    } else when (config.detEngine) {
-                        DetEngine.MLKIT -> {
-                            LogCollector.d(TAG, "使用 ML Kit(检测+识别), lang=${config.sourceLang}")
-                            OCRBridge.recognizeWithLocation(config.sourceLang, bitmap)
-                        }
-                        DetEngine.RT_DETR_V2 -> {
-                            LogCollector.d(TAG, "使用 RT-DETR-V2(检测) + MangaOcr(识别), lang=${config.sourceLang}, rtDirection=${config.rtTextDirection}")
-                            DetectionBridge.detectWithRTDetrV2(bitmap, config.sourceLang, this@MangaFloatingService, config.keepTextFree, config.rtTextDirection)
-                        }
-                        DetEngine.PP_OCR_V5 -> {
-                            LogCollector.d(TAG, "使用 PP-OCRv5(独立det+cls+rec), lang=${config.sourceLang}, rec=${ppRecLang?.code}")
-                            DetectionBridge.detectWithPPOcrV5(bitmap, config.sourceLang, this@MangaFloatingService)
-                        }
-                        DetEngine.PP_OCR_V6 -> {
-                            LogCollector.d(TAG, "使用 PP-OCRv6(独立det+cls+rec), lang=${config.sourceLang}")
-                            DetectionBridge.detectWithPPOcrV6(bitmap, config.sourceLang, this@MangaFloatingService)
+                val ocrSpan = trace.beginSpan(
+                    com.moe.starflow.telemetry.TraceLane.OCR,
+                    com.moe.starflow.telemetry.TraceSpanKind.OCR,
+                    if (preDetectedRtBubbles != null) "复用 RT 裁剪 REC" else "整屏 OCR (${config.detEngine.name})",
+                    lockState = "OcrLock",
+                    fn = if (preDetectedRtBubbles != null) "DetectionBridge.recognizeCroppedBubbles()" else "DetectionBridge.detectWith*()",
+                )
+                ocrTextBlocks = try {
+                    withContext(Dispatchers.IO) {
+                        val reused = preDetectedRtBubbles
+                        if (reused != null) {
+                            preDetectedRtBubbles = null
+                            try {
+                                DetectionBridge.recognizeCroppedBubbles(reused, config.sourceLang, config.rtTextDirection)
+                            } catch (e: Throwable) {
+                                reused.forEach { if (!it.croppedBitmap.isRecycled) it.croppedBitmap.recycle() }
+                                throw e
+                            }
+                        } else when (config.detEngine) {
+                            DetEngine.MLKIT -> {
+                                LogCollector.d(TAG, "使用 ML Kit(检测+识别), lang=${config.sourceLang}")
+                                OCRBridge.recognizeWithLocation(config.sourceLang, bitmap)
+                            }
+                            DetEngine.RT_DETR_V2 -> {
+                                LogCollector.d(TAG, "使用 RT-DETR-V2(检测) + MangaOcr(识别), lang=${config.sourceLang}, rtDirection=${config.rtTextDirection}")
+                                DetectionBridge.detectWithRTDetrV2(bitmap, config.sourceLang, this@MangaFloatingService, config.keepTextFree, config.rtTextDirection)
+                            }
+                            DetEngine.PP_OCR_V5 -> {
+                                LogCollector.d(TAG, "使用 PP-OCRv5(独立det+cls+rec), lang=${config.sourceLang}, rec=${ppRecLang?.code}")
+                                DetectionBridge.detectWithPPOcrV5(bitmap, config.sourceLang, this@MangaFloatingService)
+                            }
+                            DetEngine.PP_OCR_V6 -> {
+                                LogCollector.d(TAG, "使用 PP-OCRv6(独立det+cls+rec), lang=${config.sourceLang}")
+                                DetectionBridge.detectWithPPOcrV6(bitmap, config.sourceLang, this@MangaFloatingService)
+                            }
                         }
                     }
+                } finally {
+                    ocrSpan.end()
                 }
                 LogCollector.d(TAG, "processMangaScreenshot: Step 1 - OCR done, found ${ocrTextBlocks.size} text blocks")
             } finally {
@@ -3084,11 +3150,12 @@ class MangaFloatingService : LifecycleService() {
                 pageRequestMode == MangaPageRequestMode.SPLIT_TWO ||
                 (pageRequestMode == MangaPageRequestMode.WHOLE_PAGE && MangaRequestPolicy.isStreamOutputEnabled(prefs.getSharedPreferences())) ||
                 translatorText?.prefersSingleBatchStreaming == true
-            val fallbackPipeline = batchPipeline(bitmap)
+            val fallbackPipeline = batchPipeline(bitmap, traceRecorder = trace)
             // 云端等网期间同步预跑擦除规划（本地重计算引擎自动跳过，避免抢占解码 CPU）
-            activePreEraseJob = launchFloatingPreEraseAsync(bitmap, allBubbles)
+            activePreEraseJob = launchFloatingPreEraseAsync(bitmap, allBubbles, trace)
             val newTranslatedBubbles = fallbackPipeline.translateWithCache(allBubbles) { partialBubbles ->
                 if (streamingOn && partialBubbles.isNotEmpty()) {
+                    trace.markTtfp()
                     launchPartialRender { renderAndShowMergedOverlay(bitmap, partialBubbles, saveCache = false, showCopyButton = false) }
                 }
             }
@@ -3097,7 +3164,23 @@ class MangaFloatingService : LifecycleService() {
             // Step 4: 合并已缓存翻译 + 新翻译，渲染 overlay（复用等网期预计算擦除结果）
             LogCollector.d(TAG, "processMangaScreenshot: Step 4 - Rendering merged overlay")
             val precomputedErase = activePreEraseJob?.await()
-            renderAndShowMergedOverlay(bitmap, newTranslatedBubbles, precomputedErase = precomputedErase)
+            val renderSpan = trace.beginSpan(
+                com.moe.starflow.telemetry.TraceLane.RENDER,
+                com.moe.starflow.telemetry.TraceSpanKind.RENDER,
+                "悬浮层渲染 + History 落库",
+                fn = "renderAndShowMergedOverlay()",
+            )
+            try {
+                renderAndShowMergedOverlay(bitmap, newTranslatedBubbles, precomputedErase = precomputedErase)
+            } finally {
+                renderSpan.end()
+            }
+            trace.markTtfp()
+            traceStatus = if (fallbackPipeline.partialFailureStats.failedCount > 0) {
+                com.moe.starflow.telemetry.TraceStatus.PARTIAL
+            } else {
+                com.moe.starflow.telemetry.TraceStatus.SUCCESS
+            }
             LogCollector.d(TAG, "processMangaScreenshot: Step 4 - DONE")
             val partialFailures = fallbackPipeline.partialFailureStats
             if (partialFailures.failedCount > 0) {
@@ -3118,6 +3201,19 @@ class MangaFloatingService : LifecycleService() {
             }
 
         } finally {
+            hashSpan.end()
+            val finalTraceStatus = when {
+                translationCancelled -> com.moe.starflow.telemetry.TraceStatus.CANCELLED
+                traceStatus == com.moe.starflow.telemetry.TraceStatus.FAILED && TranslationExecutionMode.isOcrOnly(this) ->
+                    com.moe.starflow.telemetry.TraceStatus.OCR_ONLY
+                else -> traceStatus
+            }
+            val savedId = lastSavedTraceHistoryId
+            com.moe.starflow.telemetry.PipelineTraceStore.saveAsync(
+                this,
+                trace.buildSnapshot(finalTraceStatus),
+                if (savedId > 0L) listOf(com.moe.starflow.telemetry.PipelineTraceKeys.history(savedId)) else emptyList(),
+            )
             // 等所有流式渲染与异步预擦除协程退出，避免读取已 recycle 的截图 bitmap（在 NonCancellable+Default 上 join）
             withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Default) {
                 runCatching { activePreEraseJob?.cancelAndJoin() }
@@ -3399,6 +3495,9 @@ class MangaFloatingService : LifecycleService() {
                     cacheManager.saveToCache(entry, originalBitmap = saveOrigBmp)
                 }
                 val snapToSave = computedSnapshot
+                if (savedHistoryId > 0L) {
+                    lastSavedTraceHistoryId = savedHistoryId
+                }
                 if (savedHistoryId > 0L && snapToSave != null) {
                     cacheManager.saveEraseSnapshot(savedHistoryId, snapToSave)
                 }

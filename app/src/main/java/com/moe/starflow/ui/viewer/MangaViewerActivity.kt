@@ -185,6 +185,26 @@ class MangaViewerActivity : AppCompatActivity() {
         binding.btnCloseSheet.setOnClickListener {
             collapsePanel()
         }
+        (binding.btnCloseSheet.parent as? android.view.ViewGroup)?.let { sheetHeader ->
+            val ganttBtn = TextView(this).apply {
+                text = getString(R.string.pipeline_gantt_action)
+                textSize = 12.5f
+                setTextColor(androidx.core.content.ContextCompat.getColor(this@MangaViewerActivity, R.color.primary))
+                val pad = (10 * resources.displayMetrics.density).toInt()
+                setPadding(pad, pad / 2, pad, pad / 2)
+                setOnClickListener {
+                    if (pageGroups.isEmpty()) return@setOnClickListener
+                    val entry = getCurrentVariant()
+                    com.moe.starflow.ui.telemetry.PipelineGanttSheet.showForRecordKey(
+                        this@MangaViewerActivity,
+                        com.moe.starflow.telemetry.PipelineTraceKeys.history(entry.id),
+                        getString(R.string.pipeline_mod_manga_floating),
+                    )
+                }
+            }
+            val idx = sheetHeader.indexOfChild(binding.btnCloseSheet).coerceAtLeast(0)
+            sheetHeader.addView(ganttBtn, idx)
+        }
 
         // 删除当前条目（顶部按钮）
         binding.btnDeleteEntry.setOnClickListener {
