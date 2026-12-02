@@ -139,6 +139,8 @@ object TranslateUtils {
     data class PageBubbleInput(
         val pageIndex: Int,
         val bubbles: List<BubbleRegion>,
+        /** 面向用户的 1-based 章内页码（用于状态栏降级提示；默认退回 pageIndex + 1）。 */
+        val displayPageNumber: Int = pageIndex + 1,
     )
 
     data class PageBatchOutcome(
@@ -601,6 +603,7 @@ object TranslateUtils {
         try {
             data class PreparedPageData(
                 val pageIndex: Int,
+                val displayPageNumber: Int,
                 val passthrough: List<TranslatedBubble>,
                 val prepared: List<Pair<BubbleRegion, String>>,
                 val totalChars: Int,
@@ -633,7 +636,7 @@ object TranslateUtils {
                         chars += combined.length
                     }
                 }
-                PreparedPageData(page.pageIndex, passthrough, prepared, chars)
+                PreparedPageData(page.pageIndex, page.displayPageNumber, passthrough, prepared, chars)
             }
 
             fun finalizeBubbles(passthrough: List<TranslatedBubble>, translated: List<TranslatedBubble>): List<TranslatedBubble> =
@@ -753,7 +756,7 @@ object TranslateUtils {
                             kind == TranslationCircuitBreaker.ErrorKind.FORMAT_OR_NUMBERING) &&
                         p.prepared.size > 1
                     ) {
-                        val notice = formatDegradeToPerBubbleNotice(appContext, p.pageIndex + 1, e.message)
+                        val notice = formatDegradeToPerBubbleNotice(appContext, p.displayPageNumber, e.message)
                         LogCollector.w(TAG, "单页降级拆气泡：page=${p.pageIndex + 1}, kind=$kind, reason=${e.message}")
                         onDegradeNotice(notice)
                         var partialInfo: PartialFailureInfo? = null

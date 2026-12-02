@@ -340,4 +340,36 @@ class MangaBatchFallbackAndCircuitBreakerTest {
         assertEquals("残缺 JSON 应触发拆单页重试（1 次合批 + 2 次单页 = 3 次）", 3, translator.calls.size)
         assertTrue("拆单页后 2 页均应成功恢复", outcomes.all { it.error == null && it.translated.single().translatedText == "正常译文" })
     }
+
+    @Test
+    fun singlePagePerBubbleDegradeNotice_usesChapterDisplayPageNumber() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val prefs = CustomPreference.getInstance(app)
+        val notices = mutableListOf<String>()
+        val translator = ScriptedAiTranslator { text ->
+            if (text.contains("[2]")) {
+                TranslationResult.Error(IOException("HTTP 400: Output data may contain inappropriate content"))
+            } else {
+                TranslationResult.Success("正常译文")
+            }
+        }
+        // pageIndex=42（全书第 43 页），但属于第 2 章第 3 页（displayPageNumber=3）
+        val pages = listOf(
+            TranslateUtils.PageBubbleInput(
+                pageIndex = 42,
+                bubbles = listOf(bubble("SAFE_A", 0), bubble("SAFE_B", 60)),
+                displayPageNumber = 3,
+            )
+        )
+        TranslateUtils.translateMultiPageBatch(
+            translator = translator,
+            pages = pages,
+            sourceLang = "en",
+            targetLang = "zh",
+            prefs = prefs,
+            fallbackMode = com.moe.starflow.manga.config.MangaBatchFallbackMode.PER_BUBBLE,
+            onDegradeNotice = { notices += it },
+        )
+        assertTrue("降级提示应包含章内页码 P3 而非全书 P43：$notices", notices.any { it.contains("P3") && !it.contains("P43") })
+    }
 }

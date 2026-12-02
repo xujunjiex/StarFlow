@@ -35,12 +35,17 @@ interface BatchPipelineHost {
     /** 固定文案进度（旧 `showProgressOverlay(getString(textRes))`）。 */
     fun onProgress(textRes: Int)
 
-    /**
-     * 双行并行进度回调（检测完成后同时展示 OCR 与翻译实时进度）：
+    /** 双行并行进度回调（检测完成后同时展示 OCR 与翻译实时进度）：
      * - [ocrText] 非空时显示第 1 行（如「正在识别 3/12 气泡」），为 null 表示识别阶段已结束；
      * - [translateText] 非空时显示第 2 行（如「正在翻译 2/12 气泡」），为 null 表示尚未发起翻译请求。
      */
     fun onParallelProgress(ocrText: String?, translateText: String?) = Unit
+
+    /**
+     * 本页所有本地 OCR 识别已全部结束（后续仅剩远端/本地文本翻译），
+     * 宿主可在此提前释放 `OcrLock` 并对网络引擎并行启动自动超分（须幂等，可在任意线程触发）。
+     */
+    fun onAllOcrFinished() = Unit
 
     /** 提示（旧 `showToast(text, long)`）。 */
     fun onToast(text: String, long: Boolean)

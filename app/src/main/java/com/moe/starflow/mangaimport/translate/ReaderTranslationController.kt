@@ -1970,63 +1970,18 @@ class ReaderTranslationController(
                 srJobs.values.forEach { it.join() }
             }
 
-            // 按页先查文本缓存（精确/模糊），未命中的气泡才打包进多页 AI 请求
-            val cachedByPage = LinkedHashMap<Int, List<TranslatedBubble>>(validItems.size)
+            // 按页先查文本缓存（精确/模糊），未命中的气泡才打包进多页 AI 请求；保留原阅读顺序
+            val partitionsByPage = LinkedHashMap<Int, TextCachePartition>(validItems.size)
             val apiInputs = mutableListOf<TranslateUtils.PageBubbleInput>()
             for ((page, prep) in validItems) {
-                val fromCache = mutableListOf<TranslatedBubble>()
-                val needApi = mutableListOf<BubbleRegion>()
-                for (bubble in prep.bubbles) {
-                    val combinedText = bubble.texts.map { TranslateUtils.cleanOcrText(it) }
-                        .filter { it.isNotBlank() }.joinToString("")
-                    if (combinedText.isBlank()) continue
-                    val exact = readerTextCache.findExact(combinedText, combinedText.hashCode())
-                    if (exact != null) {
-                        fromCache += TranslatedBubble(
-                            rect = bubble.rect,
-                            originalText = combinedText,
-                            translatedText = exact.translation,
-                            backgroundColor = Color.TRANSPARENT,
-                            fontSize = bubble.fontSize,
-                            direction = bubble.direction,
-                            angle = bubble.angle,
-                            centerX = bubble.centerX,
-                            centerY = bubble.centerY,
-                            isInMemoryCache = true,
-                            fromCache = true,
-                            originalGeometry = bubble.originalGeometry,
-                            balloonRect = bubble.balloonRect,
-                        )
-                        readerTextCache.remove(exact)
-                        readerTextCache.add(exact.copy(translatedAt = System.currentTimeMillis()))
-                    } else {
-                        val fuzzy = readerTextCache.findFuzzyMatch(combinedText)
-                        if (fuzzy != null) {
-                            fromCache += TranslatedBubble(
-                                rect = bubble.rect,
-                                originalText = combinedText,
-                                translatedText = fuzzy.translation,
-                                backgroundColor = Color.TRANSPARENT,
-                                fontSize = bubble.fontSize,
-                                direction = bubble.direction,
-                                angle = bubble.angle,
-                                centerX = bubble.centerX,
-                                centerY = bubble.centerY,
-                                isInMemoryCache = false,
-                                fromCache = true,
-                                originalGeometry = bubble.originalGeometry,
-                                balloonRect = bubble.balloonRect,
-                            )
-                            readerTextCache.remove(fuzzy)
-                            readerTextCache.add(fuzzy.copy(translatedAt = System.currentTimeMillis()))
-                        } else {
-                            needApi += bubble
-                        }
-                    }
-                }
-                cachedByPage[page] = fromCache
-                if (needApi.isNotEmpty()) {
-                    apiInputs += TranslateUtils.PageBubbleInput(page, needApi)
+                val partition = partitionWithTextCache(prep.bubbles)
+                partitionsByPage[page] = partition
+                if (partition.needApiBubbles.isNotEmpty()) {
+                    apiInputs += TranslateUtils.PageBubbleInput(
+                        pageIndex = page,
+                        bubbles = partition.needApiBubbles,
+                        displayPageNumber = displayPageNumber(page),
+                    )
                 }
             }
 
@@ -2076,18 +2031,8 @@ class ReaderTranslationController(
                     continue
                 }
                 val fresh = outcome?.translated.orEmpty()
-                for (tb in fresh) {
-                    if (tb.translatedText.isNotBlank()) {
-                        readerTextCache.add(
-                            RegionCacheManager.TranslatedRegion(
-                                ocrText = tb.originalText,
-                                ocrTextHash = tb.originalText.hashCode(),
-                                translation = tb.translatedText,
-                            )
-                        )
-                    }
-                }
-                val translated = cachedByPage[page].orEmpty() + fresh
+                recordFreshTextCache(fresh)
+                val translated = partitionsByPage[page]?.mergeInReadingOrder(fresh) ?: fresh
                 if (translated.isEmpty()) {
                     val errMsg = context.getString(R.string.reader_translate_empty)
                     fail(page, "TRANSLATE_EMPTY", errMsg)
@@ -2151,6 +2096,15 @@ class ReaderTranslationController(
                 }
                 onPageVisual(page)
                 results[page] = true
+                // 本页已落库且不再需要源图：若超分未启用或已结束则立刻回收，否则待该页超分结束即回收，降低 K=3..5 峰值内存
+                val srJobForPage = srJobs[page]
+                if (srJobForPage == null || srJobForPage.isCompleted) {
+                    synchronized(prep) { if (!prep.bitmap.isRecycled) prep.bitmap.recycle() }
+                } else {
+                    srJobForPage.invokeOnCompletion {
+                        synchronized(prep) { if (!prep.bitmap.isRecycled) prep.bitmap.recycle() }
+                    }
+                }
             }
             return results
         } catch (e: TranslationCancelledException) {
@@ -2185,7 +2139,7 @@ class ReaderTranslationController(
             withContext(NonCancellable) {
                 srJobs.values.forEach { runCatching { it.join() } }
             }
-            items.forEach { (_, prep) -> if (!prep.bitmap.isRecycled) prep.bitmap.recycle() }
+            items.forEach { (_, prep) -> synchronized(prep) { if (!prep.bitmap.isRecycled) prep.bitmap.recycle() } }
             LogCollector.d(
                 TAG,
                 "$label 多页合批 [$pagesLabel] 结束：成功 ${results.values.count { it }}/${items.size}，耗时 ${System.currentTimeMillis() - startedAt}ms"
@@ -2267,46 +2221,19 @@ class ReaderTranslationController(
             // 超预算自动丢最旧的轮；开关关着时 forceContext=false，与原来完全一致。
             val contextEnabled = appPrefs.getBoolean("game_context_enabled", false)
             // 单页增量/整章也走 translateMultiPageBatch 的单页降级通道（遇 400 审核拦截自动拆逐气泡 + 状态栏提示），
-            // 与多页合批共享同一套容错与熔断口径，同时保持文本缓存命中。
-            val fromCache = mutableListOf<TranslatedBubble>()
-            val needApi = mutableListOf<BubbleRegion>()
-            for (bubble in prep.bubbles) {
-                val combinedText = bubble.texts.map { TranslateUtils.cleanOcrText(it) }
-                    .filter { it.isNotBlank() }.joinToString("")
-                if (combinedText.isBlank()) continue
-                val exact = readerTextCache.findExact(combinedText, combinedText.hashCode())
-                if (exact != null) {
-                    fromCache += TranslatedBubble(
-                        rect = bubble.rect, originalText = combinedText, translatedText = exact.translation,
-                        backgroundColor = Color.TRANSPARENT, fontSize = bubble.fontSize, direction = bubble.direction,
-                        angle = bubble.angle, centerX = bubble.centerX, centerY = bubble.centerY,
-                        isInMemoryCache = true, fromCache = true,
-                        originalGeometry = bubble.originalGeometry, balloonRect = bubble.balloonRect,
-                    )
-                    readerTextCache.remove(exact)
-                    readerTextCache.add(exact.copy(translatedAt = System.currentTimeMillis()))
-                } else {
-                    val fuzzy = readerTextCache.findFuzzyMatch(combinedText)
-                    if (fuzzy != null) {
-                        fromCache += TranslatedBubble(
-                            rect = bubble.rect, originalText = combinedText, translatedText = fuzzy.translation,
-                            backgroundColor = Color.TRANSPARENT, fontSize = bubble.fontSize, direction = bubble.direction,
-                            angle = bubble.angle, centerX = bubble.centerX, centerY = bubble.centerY,
-                            isInMemoryCache = false, fromCache = true,
-                            originalGeometry = bubble.originalGeometry, balloonRect = bubble.balloonRect,
-                        )
-                        readerTextCache.remove(fuzzy)
-                        readerTextCache.add(fuzzy.copy(translatedAt = System.currentTimeMillis()))
-                    } else {
-                        needApi += bubble
-                    }
-                }
-            }
+            // 与多页合批共享同一套容错与熔断口径，同时保持文本缓存命中与原始阅读顺序。
+            val partition = partitionWithTextCache(prep.bubbles)
             val singleCoroutineContext = currentCoroutineContext()
-            val pageOutcome = if (needApi.isNotEmpty()) {
+            val pageOutcome = if (partition.needApiBubbles.isNotEmpty()) {
                 TranslateUtils.translateMultiPageBatch(
                     translator = activeTranslator,
-                    pages = listOf(TranslateUtils.PageBubbleInput(page, needApi)),
+                    pages = listOf(
+                        TranslateUtils.PageBubbleInput(
+                            pageIndex = page,
+                            bubbles = partition.needApiBubbles,
+                            displayPageNumber = displayPageNumber(page),
+                        )
+                    ),
                     sourceLang = prep.srcLang,
                     targetLang = prep.tgtLang,
                     prefs = customPrefs,
@@ -2328,18 +2255,8 @@ class ReaderTranslationController(
                 return false
             }
             val freshTranslated = pageOutcome?.translated.orEmpty()
-            for (tb in freshTranslated) {
-                if (tb.translatedText.isNotBlank()) {
-                    readerTextCache.add(
-                        RegionCacheManager.TranslatedRegion(
-                            ocrText = tb.originalText,
-                            ocrTextHash = tb.originalText.hashCode(),
-                            translation = tb.translatedText,
-                        )
-                    )
-                }
-            }
-            val translated = fromCache + freshTranslated
+            recordFreshTextCache(freshTranslated)
+            val translated = partition.mergeInReadingOrder(freshTranslated)
             if (translated.isEmpty()) {
                 val errMsg = context.getString(R.string.reader_translate_empty)
                 fail(page, "TRANSLATE_EMPTY", errMsg)
@@ -2868,12 +2785,12 @@ class ReaderTranslationController(
         // ⚠️ 分支的取消语义是**每页一个新 flag**（`readerCancel.newFlag()`，配对注销），
         //    没有可重置的队列取消标志字段 —— master 侧那行复位随旧字段一起作废。
         val cancel = readerCancel.newFlag()
-        // ⚠️ 两个标志必须声明在 try 之外：
-        //   · `lockHeld`：`onOcrDone` 会把锁提前放掉，`finally` 里不能再放第二次
-        //     （放两把会让别的任务以为锁空着冲进来，与 native OCR 并发）；
-        //   · `srStarted`：判断"超分是否已启动过"，收尾时才决定要不要兜底启动。
-        var lockHeld = true
-        var srStarted = false
+        // ⚠️ 两个原子标志必须声明在 try 之外：
+        //   · `lockHeld`：`onOcrDone` / `onAllOcrFinished` 会把锁提前放掉，`finally` 里不能再放第二次；
+        //   · `srStarted`：判断"超分是否已启动过"，避免与 `finally` 兜底重复启动。
+        val lockHeld = java.util.concurrent.atomic.AtomicBoolean(true)
+        val srStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+        var activeTranslatorRef: TranslationTextAPI? = null
         // 分批路径仍在交错识别；其余路径在 onOcrDone 释放，文本推理不持 OCR 锁。
         val heartbeatJob = OcrLock.startHeartbeat(ocrToken, OCR_LOCK_POLL_MS * 100)
 
@@ -2916,6 +2833,7 @@ class ReaderTranslationController(
 
             val translator: TranslationTextAPI? =
                 TranslatorFactory.create(context, customPrefs, TranslatorFactory.Mode.MANGA)
+            activeTranslatorRef = translator
             if (translator == null) {
                 val msg = context.getString(R.string.reader_translate_api_not_configured)
                 fail(page, "TRANSLATION_API_NOT_CONFIGURED", msg)
@@ -2947,9 +2865,6 @@ class ReaderTranslationController(
                     "单页策略=$pageRequestMode, 分批=$batchingOn, 位图=${bitmap.width}x${bitmap.height}, mode=${translateMode.value}"
             )
 
-            // ⚠️ OCR 结束回调：**只在"OCR 与翻译分得开"的两条路线会触发**（见 translatePlain）。
-            //    分批路线拿不到 OCR 结束点，锁整段持有 —— `onOcrDone` 一次都不会跑，
-            //    于是下面的 finally 兜底在收尾后启动超分（退化成串行，与 R6 行为一致）。
             val outcome: TranslateOutcome =
                 translateWithPipelineOn(
                     enabled = batchingOn,
@@ -2960,24 +2875,31 @@ class ReaderTranslationController(
                     page = page,
                     cancelled = { cancel.get() },
                     onOcrDone = ocrDone@{ t ->
-                        // Queue order is preserved by awaiting runTranslate; text inference does not own OCR.
                         // ① 放锁：往下只剩翻译请求，不碰 OCR 引擎单例
-                        if (lockHeld) {
-                                // ⚠️ 必须带 token：无参 release 会把**别人的**锁放掉
-                                //（30s 自愈强释后旧持有者 finally 再放一次 → 第三个调用方闯进单例引擎）
-                                heartbeatJob.cancel()
-                                OcrLock.release(ocrToken)
-                                lockHeld = false
+                        if (lockHeld.compareAndSet(true, false)) {
+                            heartbeatJob.cancel()
+                            OcrLock.release(ocrToken)
+                        }
+                        // ② 启动超分（网络 API 并行；本地引擎先 join 退化串行）
+                        if (!cancel.get() && srStarted.compareAndSet(false, true)) {
+                            val job = startAutoSr(page)
+                            if (job == null) {
+                                srStarted.set(false)
+                            } else if (t.isLocalHeavyEngine()) {
+                                job.join()
                             }
-                        // ② 启动超分（可与下面的翻译请求并行）
-                        val job = startAutoSr(page)
-                        srStarted = job != null
-                        // ③ 本地引擎必须串行：LlamaCpp/NLLB 翻译本身也是 CPU 重活，
-                        //    与超分同时跑只会互相抢核（用户口径「本地不行」）。
-                        //    ⚠️ join 的是**本次调用自己的** Job，不是实例字段 ——
-                        //    实例字段会被别的页覆盖（那样 join 的就成了别人的任务）。
-                        //    ⚠️ 这一步**必须**在放锁之后：否则超分在等锁、我们在等超分 = 死锁。
-                        if (job != null && t.isLocalHeavyEngine()) job.join()
+                        }
+                    },
+                    onPipelineOcrFinished = {
+                        // SPLIT_TWO 第 2 批 OCR / PER_BUBBLE 最后一组 OCR 一结束立即放锁，
+                        // 并对网络 API 并行启动自动超分（本地重计算引擎仍留到 finally 串行启动）。
+                        if (lockHeld.compareAndSet(true, false)) {
+                            heartbeatJob.cancel()
+                            OcrLock.release(ocrToken)
+                        }
+                        if (!translator.isLocalHeavyEngine() && !cancel.get() && srStarted.compareAndSet(false, true)) {
+                            if (startAutoSr(page) == null) srStarted.set(false)
+                        }
                     },
                 ) ?: return   // 已写失败记录
             val translated = outcome.bubbles
@@ -3068,20 +2990,17 @@ class ReaderTranslationController(
             fail(page, "PROCESS_EXCEPTION", msg)
             phase(ReaderTranslatePhase.FAILED, msg)
         } finally {
+            runCatching { activeTranslatorRef?.release() }
             // ⚠️ 心跳必须停：这条 finally 是唯一兜底点，漏停会让独立 ticker 永久运行。
             heartbeatJob.cancel()
             // ⚠️ **注销与登记必须配对**：不注销的话 `readerCancel` 集合会一直涨
             //    （每页一个永不回收的 AtomicBoolean，一本 200 页的书翻一遍就多 200 个）。
             readerCancel.retire(cancel)
-            // ⚠️ **条件释放**：`onOcrDone` 可能已经把锁提前放掉了（非分批路线），
-            //    无条件 release 会"放两把" → 别的任务以为锁空着就冲进来，与 native OCR 并发。
-            //    带 token 释放：无参 release 会把**别人的**锁放掉（30s 自愈强释后旧持有者再放一次）。
-            if (lockHeld) OcrLock.release(ocrToken)
+            // ⚠️ **条件释放**：`onOcrDone` / `onPipelineOcrFinished` 可能已经把锁提前放掉。
+            if (lockHeld.compareAndSet(true, false)) OcrLock.release(ocrToken)
             // 「翻译时自动超分」的**兜底**落点：只在刚才那条路线没能提前启动超分时才跑
-            // （分批路线拆不开锁；或者 OCR 为空/模型缺失等中途返回）。
-            // 此刻锁已确定不在手上 —— 超分自己也抢同一把锁，放在锁内只会白等。
-            // ⚠️ **取消过的这一页不再超分**：用户刚掐掉的任务不该在收尾后又去跑一遍本地重计算。
-            if (!srStarted && !cancel.get() && currentCoroutineContext().isActive) maybeStartSrAfterTranslate(page)
+            // （本地重计算引擎或 OCR 为空/中途返回）。
+            if (!srStarted.get() && !cancel.get() && currentCoroutineContext().isActive) maybeStartSrAfterTranslate(page)
         }
     }
 
@@ -3109,6 +3028,7 @@ class ReaderTranslationController(
          * 所以**不回调**：那条路线整段持 `OcrLock`，超分只能等它收尾。
          */
         onOcrDone: suspend (TranslationTextAPI) -> Unit = {},
+        onPipelineOcrFinished: () -> Unit = {},
     ): TranslateOutcome? {
         val pageRequestMode = MangaRequestPolicy.pageRequestMode(appPrefs)
         val cfg = BatchPipelineConfig(
@@ -3126,7 +3046,7 @@ class ReaderTranslationController(
             rtTextDirection = RtTextDirection.load(appPrefs),
             pageRequestMode = pageRequestMode,
         )
-        val host = ReaderBatchHost(bitmap, translator, phase, page, det, ocr, cancelled)
+        val host = ReaderBatchHost(bitmap, translator, phase, page, det, ocr, cancelled, onPipelineOcrFinished)
         val pipeline = IncrementalBatchPipeline(host, scope, cfg)
 
         val outcome = try {
@@ -3180,31 +3100,17 @@ class ReaderTranslationController(
                 return null
             }
             is BatchOutcome.DetectedNotBatched -> {
-                // 分批**已经跑完检测**，只是气泡太少不值得分批：复用它的裁剪结果，只补跑识别，
-                // 省掉普通路径的第二次整页 RT 检测（气泡少的页面恒定走这条，开销省一半）
-                // translatePlain 返回 null = 失败记录已写好（OCR 为空等），调用方直接结束
                 val partialFailures = IncrementalBatchPipeline.PartialFailureStats()
-                val list = translatePlain(
+                return translatePlain(
                     bitmap, det, ocr, srcLang, tgtLang, translator, phase, page,
                     cfg.keepTextFree, outcome.bubbles, cfg.rtTextDirection, cancelled, onOcrDone, partialFailures
-                ) ?: return null
-                return TranslateOutcome(
-                    list,
-                    stats.withPartialFailure(partialFailures.failedCount, partialFailures.sampleError),
                 )
             }
             is BatchOutcome.NotApplicable -> {
-                // 普通路径（增量模式 / 引擎组合不支持分批 / 中途出错回退）。
-                // ⚠️ keepTextFree 必须**显式**带过去：这条路径会重新检测一次，漏传就会丢掉自由文字，
-                // 而同一次翻译的分批路径是保留的 —— 表现为「同一页有时有旁白、有时没有」
                 val partialFailures = IncrementalBatchPipeline.PartialFailureStats()
-                val list = translatePlain(
+                return translatePlain(
                     bitmap, det, ocr, srcLang, tgtLang, translator, phase, page, cfg.keepTextFree, null,
                     cfg.rtTextDirection, cancelled, onOcrDone, partialFailures
-                ) ?: return null
-                return TranslateOutcome(
-                    list,
-                    stats.withPartialFailure(partialFailures.failedCount, partialFailures.sampleError),
                 )
             }
         }
@@ -3246,7 +3152,7 @@ class ReaderTranslationController(
          */
         onOcrDone: suspend (TranslationTextAPI) -> Unit = {},
         partialFailures: IncrementalBatchPipeline.PartialFailureStats = IncrementalBatchPipeline.PartialFailureStats(),
-    ): List<TranslatedBubble>? {
+    ): TranslateOutcome? {
         val blocks: List<TextBlockInfo> = if (preDetected != null) {
             LogCollector.d(TAG, "translatePlain: 复用分批检测的 ${preDetected.size} 个气泡，只跑识别")
             try {
@@ -3264,13 +3170,6 @@ class ReaderTranslationController(
         val bubbleRegions = DetectionBridge.ocrToBubbleRegions(
             blocks, RtTextDirection.resolve(det, rtTextDirection, overlayConfig.textDirection)
         )
-        // ⚠️ 这条路径**不查文本缓存**（缓存只在分批管线的 translateWithCache 里）。
-        // 打出来是为了不让「同页重翻有时调 API 有时不调」变成谜：走哪条路决定了有没有缓存。
-        LogCollector.d(
-            TAG,
-            "translatePlain: OCR ${blocks.size} 个文字块 -> ${bubbleRegions.size} 个气泡" +
-                "（此路径不经文本缓存，全部走 API）"
-        )
         if (bubbleRegions.isEmpty()) {
             val msg = context.getString(R.string.reader_translate_ocr_empty)
             fail(page, "OCR_EMPTY", msg)
@@ -3279,9 +3178,22 @@ class ReaderTranslationController(
         }
 
         // ⚠️ **放锁点**：检测 + 识别都做完了，往下只剩翻译请求（不碰 OCR 引擎单例）。
-        //    回调里会 `OcrLock.release()` 并启动超分 —— 于是"超分 ∥ 翻译请求"才成立；
-        //    本地引擎（LlamaCpp/NLLB）由回调自己 `join`，退化成串行（用户口径：本地不行）。
         onOcrDone(translator)
+
+        // 统一接入内存文本缓存（与分批/批量同口径），命中项免调 API 并严格保留原阅读顺序
+        val partition = partitionWithTextCache(bubbleRegions)
+        val cacheOutcome = CacheOutcome(
+            candidates = partition.totalSlots,
+            hits = partition.cachedSlots.size,
+        )
+        LogCollector.d(
+            TAG,
+            "translatePlain: OCR ${blocks.size} 个文字块 -> ${bubbleRegions.size} 个气泡，" +
+                "缓存命中 ${partition.cachedSlots.size}/${partition.totalSlots}，需调 API ${partition.needApiBubbles.size}"
+        )
+        if (partition.needApiBubbles.isEmpty()) {
+            return TranslateOutcome(partition.mergeInReadingOrder(emptyList()), cacheOutcome)
+        }
 
         phase(ReaderTranslatePhase.TRANSLATING, null)
         val pageRequestMode = MangaRequestPolicy.pageRequestMode(appPrefs)
@@ -3291,23 +3203,24 @@ class ReaderTranslationController(
                 pageRequestMode == MangaPageRequestMode.SPLIT_TWO ||
                 (pageRequestMode == MangaPageRequestMode.WHOLE_PAGE && MangaRequestPolicy.isStreamOutputEnabled(appPrefs)) ||
                 translator.prefersSingleBatchStreaming)
-        return TranslateUtils.translateBubbles(
-            translator, bubbleRegions, srcLang, tgtLang, customPrefs,
+        val fresh = TranslateUtils.translateBubbles(
+            translator, partition.needApiBubbles, srcLang, tgtLang, customPrefs,
             isCancelled = cancelled,
-            // 流式/逐气泡实时结果：PER_BUBBLE 每译完 1 个气泡立即上屏
-            onPartialBubbles = { partial -> if (streamingOn) showPartial(page, partial, bitmap, det) },
+            onPartialBubbles = { partial ->
+                if (streamingOn) {
+                    showPartial(page, partition.mergeInReadingOrder(partial), bitmap, det)
+                }
+            },
             onPartialFailure = { partialFailures.record(it) },
             requestMode = pageRequestMode,
         )
+        recordFreshTextCache(fresh)
+        return TranslateOutcome(
+            partition.mergeInReadingOrder(fresh),
+            cacheOutcome.withPartialFailure(partialFailures.failedCount, partialFailures.sampleError),
+        )
     }
 
-    /**
-     * 分批管线的宿主钩子：进度落状态浮层、首批结果落页面（仅当前页）。
-     *
-     * ⚠️ `det`/`ocr`/`cancelled` **都由构造点显式传进来**（不再读控制器的实例字段）：
-     * 实例字段在并发下会被别的页覆盖 —— 表现是「同一页有时竖排有时横排」、
-     * 「取消 A 页连带取消 B 页」这类**不崩不报错的静默错误**。
-     */
     private inner class ReaderBatchHost(
         private val pageBitmap: Bitmap,
         override val translator: TranslationTextAPI,
@@ -3317,7 +3230,10 @@ class ReaderTranslationController(
         private val det: DetEngine,
         private val ocr: OcrEngine,
         private val cancelled: () -> Boolean,
+        private val onPipelineOcrFinished: () -> Unit = {},
     ) : BatchPipelineHost {
+
+        override fun onAllOcrFinished() = onPipelineOcrFinished()
 
         override val context: Context get() = this@ReaderTranslationController.context
 
@@ -3430,6 +3346,116 @@ class ReaderTranslationController(
     private fun contextHistoryForChapter(chapterIndex: Int): LinkedList<Pair<String, String>> =
         chapterContextHistories.computeIfAbsent(chapterIndex) { LinkedList() }
     private val readerTextCache = RegionCacheManager()
+
+    /**
+     * 将本页 OCR 气泡按内存文本缓存拆分为「命中槽位」与「待调 API 槽位」，
+     * 并在译文回流时严格按原始漫画阅读顺序重组（避免缓存命中项整体前移破坏顺序）。
+     */
+    private class TextCachePartition(
+        val totalSlots: Int,
+        val cachedSlots: Map<Int, TranslatedBubble>,
+        val needApiIndices: List<Int>,
+        val needApiBubbles: List<BubbleRegion>,
+    ) {
+        fun mergeInReadingOrder(fresh: List<TranslatedBubble>): List<TranslatedBubble> {
+            val ordered = arrayOfNulls<TranslatedBubble>(totalSlots)
+            for ((idx, tb) in cachedSlots) ordered[idx] = tb
+            if (fresh.size == needApiIndices.size) {
+                for (k in fresh.indices) ordered[needApiIndices[k]] = fresh[k]
+            } else {
+                val matched = BooleanArray(needApiIndices.size)
+                for (tb in fresh) {
+                    var targetK = -1
+                    for (k in needApiIndices.indices) {
+                        if (!matched[k] && needApiBubbles[k].rect == tb.rect) {
+                            targetK = k
+                            break
+                        }
+                    }
+                    if (targetK < 0) {
+                        targetK = matched.indexOfFirst { !it }
+                    }
+                    if (targetK >= 0) {
+                        matched[targetK] = true
+                        ordered[needApiIndices[targetK]] = tb
+                    }
+                }
+            }
+            return ordered.filterNotNull()
+        }
+    }
+
+    private fun partitionWithTextCache(bubbles: List<BubbleRegion>): TextCachePartition {
+        val cachedSlots = LinkedHashMap<Int, TranslatedBubble>()
+        val needApiIndices = ArrayList<Int>()
+        val needApiBubbles = ArrayList<BubbleRegion>()
+        var slot = 0
+        for (bubble in bubbles) {
+            val combinedText = bubble.texts.map { TranslateUtils.cleanOcrText(it) }
+                .filter { it.isNotBlank() }.joinToString("")
+            if (combinedText.isBlank()) continue
+            val currentSlot = slot++
+            val exact = readerTextCache.findExact(combinedText, combinedText.hashCode())
+            if (exact != null) {
+                cachedSlots[currentSlot] = TranslatedBubble(
+                    rect = bubble.rect,
+                    originalText = combinedText,
+                    translatedText = exact.translation,
+                    backgroundColor = Color.TRANSPARENT,
+                    fontSize = bubble.fontSize,
+                    direction = bubble.direction,
+                    angle = bubble.angle,
+                    centerX = bubble.centerX,
+                    centerY = bubble.centerY,
+                    isInMemoryCache = true,
+                    fromCache = true,
+                    originalGeometry = bubble.originalGeometry,
+                    balloonRect = bubble.balloonRect,
+                )
+                readerTextCache.remove(exact)
+                readerTextCache.add(exact.copy(translatedAt = System.currentTimeMillis()))
+            } else {
+                val fuzzy = readerTextCache.findFuzzyMatch(combinedText)
+                if (fuzzy != null) {
+                    cachedSlots[currentSlot] = TranslatedBubble(
+                        rect = bubble.rect,
+                        originalText = combinedText,
+                        translatedText = fuzzy.translation,
+                        backgroundColor = Color.TRANSPARENT,
+                        fontSize = bubble.fontSize,
+                        direction = bubble.direction,
+                        angle = bubble.angle,
+                        centerX = bubble.centerX,
+                        centerY = bubble.centerY,
+                        isInMemoryCache = false,
+                        fromCache = true,
+                        originalGeometry = bubble.originalGeometry,
+                        balloonRect = bubble.balloonRect,
+                    )
+                    readerTextCache.remove(fuzzy)
+                    readerTextCache.add(fuzzy.copy(translatedAt = System.currentTimeMillis()))
+                } else {
+                    needApiIndices += currentSlot
+                    needApiBubbles += bubble
+                }
+            }
+        }
+        return TextCachePartition(slot, cachedSlots, needApiIndices, needApiBubbles)
+    }
+
+    private fun recordFreshTextCache(fresh: List<TranslatedBubble>) {
+        for (tb in fresh) {
+            if (tb.translatedText.isNotBlank()) {
+                readerTextCache.add(
+                    RegionCacheManager.TranslatedRegion(
+                        ocrText = tb.originalText,
+                        ocrTextHash = tb.originalText.hashCode(),
+                        translation = tb.translatedText,
+                    )
+                )
+            }
+        }
+    }
     private val eraseSession = ReaderEraseSession(ReaderEraseGeometryStore.directory(context,mangaKey))
 
     /**
@@ -3533,6 +3559,9 @@ class ReaderTranslationController(
         if (eraseMode == com.moe.starflow.manga.render.erase.EraserFactory.MODE_OFF) return null
         if (!com.moe.starflow.manga.render.erase.EraserFactory.isBubbleMaskModelEnabled(appPrefs)) return null
         if (bubbles.none { it.originalGeometry != null }) return null
+        // 仅当 BubblePop 掩膜已在 OCR 阶段缓存命中时才做零推理内存预览（PP 命中、RT-DETR 跳过），
+        // 防止流式/分批半成品渲染拉起首次 BubblePop ORT 推理与仍在跑的 OCR 争抢 CPU。
+        if (!com.moe.starflow.manga.engine.BubblePopMaskDetector.hasCachedMask(context, source)) return null
         val ctx = currentCoroutineContext()
         return runCatching {
             com.moe.starflow.manga.render.erase.EraseSnapshotPlanner.compute(

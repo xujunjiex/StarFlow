@@ -80,6 +80,7 @@ class MangaStreamingPipelineAndSseTest {
         val batchResults = CopyOnWriteArrayList<List<TranslatedBubble>>()
         val progressResIds = CopyOnWriteArrayList<Int>()
         val parallelUpdates = CopyOnWriteArrayList<Pair<String?, String?>>()
+        val ocrFinishedCount = AtomicInteger(0)
 
         override suspend fun ensureEnginesReady(det: DetEngine, ocr: OcrEngine) {}
         override fun textCache(): RegionCacheManager = cache
@@ -89,6 +90,7 @@ class MangaStreamingPipelineAndSseTest {
         override fun onParallelProgress(ocrText: String?, translateText: String?) {
             parallelUpdates += ocrText to translateText
         }
+        override fun onAllOcrFinished() { ocrFinishedCount.incrementAndGet() }
         override fun onBallState(state: BallStateManager.State) {}
         override fun onToast(text: String, long: Boolean) {}
         override fun onError(text: String) {}
@@ -593,6 +595,7 @@ class MangaStreamingPipelineAndSseTest {
                 "双行并行模式下单气泡 onPhase 不得刷单行进度覆写双行提示：${host.progressResIds}",
                 host.progressResIds.none { it == com.moe.starflow.R.string.manga_translating },
             )
+            assertEquals("PER_BUBBLE 全部气泡解码完成后必须回调一次 onAllOcrFinished 以便提前放锁", 1, host.ocrFinishedCount.get())
         }
 
     @Test
@@ -656,6 +659,7 @@ class MangaStreamingPipelineAndSseTest {
             host.progressResIds.none { it == com.moe.starflow.R.string.manga_translating },
         )
         assertTrue("SPLIT_TWO 必须通过双行回调上报批次进度", host.parallelUpdates.isNotEmpty())
+        assertTrue("SPLIT_TWO 第 2 批 OCR 完成后必须回调 onAllOcrFinished 以便提前放锁", host.ocrFinishedCount.get() >= 1)
     }
 
     @Test

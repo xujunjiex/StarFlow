@@ -73,6 +73,35 @@ object BubblePopMaskDetector {
     private val cache = WeakHashMap<Bitmap, CachedEntry>()
 
     /**
+     * 无推理查询：判断该源图是否已命中同阈值、同模型版本的有效 BubblePop 掩膜缓存。
+     * 用于前台半成品预览（SPLIT_TWO / PER_BUBBLE / SSE）按需启用零推理擦除预览，
+     * 避免 RT-DETR 等未预热掩膜的路线在 OCR 仍在进行时拉起双 ONNX 争抢 CPU。
+     */
+    fun hasCachedMask(
+        context: Context,
+        bitmap: Bitmap,
+        maskThreshold: Float? = null,
+    ): Boolean {
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return false
+        val modelFile = BubblePopModelFiles.getModelFile(context)
+        if (!modelFile.isFile || modelFile.length() <= 0L) return false
+        val resolvedThreshold = (maskThreshold ?: runCatching {
+            EraserFactory.bubbleMaskThresholdFromPrefs(CustomPreference.getInstance(context).getSharedPreferences())
+        }.getOrDefault(MASK_THRESHOLD)).coerceIn(
+            EraserFactory.MIN_BUBBLE_MASK_THRESHOLD,
+            EraserFactory.MAX_BUBBLE_MASK_THRESHOLD,
+        )
+        val stamp = fileStamp(modelFile)
+        val hit = synchronized(cache) { cache[bitmap] } ?: return false
+        return hit.width == bitmap.width &&
+            hit.height == bitmap.height &&
+            hit.generationId == bitmap.generationId &&
+            hit.modelStamp == stamp &&
+            kotlin.math.abs(hit.maskThreshold - resolvedThreshold) < 1e-4f &&
+            hit.page.hasMask
+    }
+
+    /**
      * 对整张源图执行 BubblePop 气泡掩膜推理（同页相同阈值复用弱引用缓存）。
      */
     fun detect(

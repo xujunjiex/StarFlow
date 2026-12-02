@@ -2372,7 +2372,8 @@ class MangaFloatingService : LifecycleService() {
             textDirection = config.textDirection,
             keepTextFree = config.keepTextFree,
             prefs = prefs,
-            incrementalEnabled = pageRequestMode == MangaPageRequestMode.SPLIT_TWO || pageRequestMode == MangaPageRequestMode.PER_BUBBLE,
+            incrementalEnabled = !TranslationExecutionMode.isOcrOnly(this) &&
+                (pageRequestMode == MangaPageRequestMode.SPLIT_TWO || pageRequestMode == MangaPageRequestMode.PER_BUBBLE),
             isAutoTranslating = autoTranslateEngine.isAutoTranslating,
             rtTextDirection = config.rtTextDirection,
             pageRequestMode = pageRequestMode,
@@ -2818,7 +2819,7 @@ class MangaFloatingService : LifecycleService() {
                 // BUGFIX (2026-07-06): 之前这里设 Translating，但分批翻译入口还在 OCR 阶段（可能包含多批 OCR），
                 // 切到 Translating 让图标闪。现在保持 Processing，由 finalizeIncremental 在所有气泡 OCR 完成后切 Translating。
                 ballStateManager?.setState(BallStateManager.State.Processing)
-                if (incrementalTranslateFlow(bitmap)) {
+                if (!TranslationExecutionMode.isOcrOnly(this) && incrementalTranslateFlow(bitmap)) {
                     LogCollector.d(TAG, "processMangaScreenshot: 分批渲染完成，跳过原有流程")
                     return
                 }
@@ -2953,7 +2954,7 @@ class MangaFloatingService : LifecycleService() {
                         originalGeometry = b.originalGeometry,
                     )
                 }
-                renderAndShowMergedOverlay(bitmap, ocrBubbles)
+                renderAndShowMergedOverlay(bitmap, ocrBubbles, allowErase = false)
                 statusOverlay.showImmediate(getString(R.string.execution_ocr_only_done))
                 ballStateManager?.setState(BallStateManager.State.Completed)
                 autoTranslateEngine.lastTranslatedHash = currentPHash
@@ -3099,7 +3100,8 @@ class MangaFloatingService : LifecycleService() {
         cropTop: Int = 0,
         cropRight: Int = 0,
         cropBottom: Int = 0,
-        showCopyButton: Boolean = true  // 分批中间结果不显示复制按钮
+        showCopyButton: Boolean = true, // 分批中间结果不显示复制按钮
+        allowErase: Boolean = true,     // 仅 OCR 模式严禁触发擦除与 BubblePop
     ): com.moe.starflow.manga.render.erase.PersistedEraseSnapshot? {
         if (translationCancelled) {
             LogCollector.d(TAG, "renderAndShowMergedOverlay: 翻译已取消，跳过渲染")
@@ -3115,26 +3117,38 @@ class MangaFloatingService : LifecycleService() {
             showProgressOverlay(getString(R.string.manga_translating))
         }
 
-        // 渲染（仅在翻译流水线完成时计算一次擦除快照并定稿）
+        // 终稿（showCopyButton=true）正常计算并持久化擦除快照；
+        // 半成品预览（showCopyButton=false）与阅读器统一口径：仅在 BubblePop 掩膜已命中缓存时做零推理内存预览，避免双 ONNX 抢核。
         val renderRequest=kotlinx.coroutines.currentCoroutineContext()
         var computedSnapshot: com.moe.starflow.manga.render.erase.PersistedEraseSnapshot? = null
         val resultBitmap = withContext(Dispatchers.Default) {
             val check = { renderRequest.ensureActive(); if (translationCancelled) throw CancellationException("Translation cancelled") }
             val sp = prefs.getSharedPreferences()
-            if (showCopyButton) {
+            if (allowErase) {
                 val lockedEraseMode = com.moe.starflow.manga.render.erase.EraserFactory.effectiveModeFromPrefs(sp)
                 val lockedBubbleModel = com.moe.starflow.manga.render.erase.EraserFactory.isBubbleMaskModelEnabled(sp)
-                computedSnapshot = com.moe.starflow.manga.render.erase.EraseSnapshotPlanner.compute(
-                    context = this@MangaFloatingService,
-                    sourceBitmap = original,
-                    regions = newBubbles,
-                    eraseMode = lockedEraseMode,
-                    bubbleModel = lockedBubbleModel,
-                    payloadHash = "floating",
-                    pixelHash = "${original.width}x${original.height}:${original.generationId}",
-                    pageKey = "floating:${original.width}x${original.height}:${original.generationId}",
-                    check = check
-                )
+                val shouldComputeErase = if (showCopyButton) {
+                    lockedEraseMode != com.moe.starflow.manga.render.erase.EraserFactory.MODE_OFF
+                } else {
+                    lockedEraseMode != com.moe.starflow.manga.render.erase.EraserFactory.MODE_OFF &&
+                        lockedBubbleModel &&
+                        newBubbles.any { it.originalGeometry != null } &&
+                        com.moe.starflow.manga.engine.BubblePopMaskDetector.hasCachedMask(this@MangaFloatingService, original)
+                }
+                if (shouldComputeErase) {
+                    computedSnapshot = com.moe.starflow.manga.render.erase.EraseSnapshotPlanner.compute(
+                        context = this@MangaFloatingService,
+                        sourceBitmap = original,
+                        regions = newBubbles,
+                        eraseMode = lockedEraseMode,
+                        bubbleModel = lockedBubbleModel,
+                        payloadHash = if (showCopyButton) "floating" else "floating-partial",
+                        pixelHash = "${original.width}x${original.height}:${original.generationId}",
+                        pageKey = "floating:${original.width}x${original.height}:${original.generationId}",
+                        showToastOnFailure = showCopyButton,
+                        check = check
+                    )
+                }
             }
             val precomputedPlan = computedSnapshot?.toErasePagePlan()
             val eraser = if (precomputedPlan != null && computedSnapshot != null) {
@@ -3160,7 +3174,7 @@ class MangaFloatingService : LifecycleService() {
                 replacementRules = TranslationTextRules.load(sp),
                 density = resources.displayMetrics.density,
                 eraser = eraser,
-                eraseContext = if (showCopyButton && precomputedPlan != null) {
+                eraseContext = if (allowErase && precomputedPlan != null) {
                     com.moe.starflow.manga.render.erase.EraseRenderContext(
                         original,
                         check = check,

@@ -250,8 +250,11 @@ class IncrementalBatchPipeline(
     ): BatchTranslationResult {
         // 同一页拆两批必须共享同一页上下文（使用页内独立历史，不受全局 AI 上下文开关影响，也不污染跨页/跨章历史）
         val pageContext = java.util.LinkedList<Pair<String, String>>()
-        // 第 2 批 OCR 一结束立刻收起第 1 行识别提示（不等第 1 批 API 返回）
-        secondOcrJob.invokeOnCompletion { batchProgress?.onOcrDone() }
+        // 第 2 批 OCR 一结束立刻收起第 1 行识别提示并通知宿主提前放锁/并行超分（不等第 1 批 API 返回）
+        secondOcrJob.invokeOnCompletion { cause ->
+            batchProgress?.onOcrDone()
+            if (cause == null && !host.isCancelled()) host.onAllOcrFinished()
+        }
         val translatingMarked = AtomicBoolean(false)
         suspend fun markTranslating() {
             if (translatingMarked.compareAndSet(false, true)) {
@@ -789,6 +792,7 @@ class IncrementalBatchPipeline(
                     dispatcher.submit(this, regions, orderBase = index * 1024)
                 }
                 tracker.onOcrFinished()
+                host.onAllOcrFinished()
                 dispatcher.awaitAllAndCollect()
             }
             if (batch.bubbles.isEmpty() && !batch.recognizedAny) {
@@ -890,6 +894,7 @@ class IncrementalBatchPipeline(
                     }
                 }
                 tracker.onOcrFinished()
+                host.onAllOcrFinished()
                 dispatcher.awaitAllAndCollect()
             }
             if (batch.bubbles.isEmpty() && !batch.recognizedAny) {
@@ -909,6 +914,7 @@ class IncrementalBatchPipeline(
 
     /** DET has already run. Complete small pages without asking the host for ordinary OCR. */
     private suspend fun translateDetectedPp(blocks: List<TextBlockInfo>): BatchOutcome {
+        host.onAllOcrFinished()
         if (blocks.isEmpty()) {
             if (!config.isAutoTranslating) withContext(Dispatchers.Main) {
                 host.onToast(host.context.getString(R.string.no_text_found), true)
