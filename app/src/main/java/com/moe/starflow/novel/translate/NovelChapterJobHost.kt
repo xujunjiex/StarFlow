@@ -168,6 +168,8 @@ class NovelChapterJobHost(
             onImageProgress = { ch, i, n -> onImageStageInternal(ch, i, n) },
             // 一个请求单位落库 → 阅读器立刻上屏（先完成先显示：一张插图 OCR 完就先画出来）
             onUnitSettled = { ch, paras -> onUnitSettled?.invoke(ch, paras) },
+            traceContext = app,
+            traceModeLabel = "NOVEL_CHAPTER",
         ).also { translatorCache = it }
     }
 

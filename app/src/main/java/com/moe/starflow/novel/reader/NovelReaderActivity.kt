@@ -819,6 +819,8 @@ class NovelReaderActivity : AppCompatActivity() {
         onImageProgress = { ch, index, total -> onImageStage(ch, index, total) },
         // 一个请求单位落库就上报：**先完成先显示**（不等整批跑完），同时点亮"刚翻完的是哪几段"
         onUnitSettled = { ch, paras -> onUnitSettled(ch, paras) },
+        traceContext = applicationContext,
+        traceModeLabel = "NOVEL_QUEUE",
     )
 
     /**

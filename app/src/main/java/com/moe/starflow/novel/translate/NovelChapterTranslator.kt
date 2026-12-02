@@ -106,6 +106,8 @@ class NovelChapterTranslator(
      * ⚠️ 失败的段**不上报**（它们的红底由失败明细那条路报），所以这个回调里拿到的段永远是成功的。
      */
     private val onUnitSettled: ((Int, List<Int>) -> Unit)? = null,
+    private val traceContext: android.content.Context? = null,
+    private val traceModeLabel: String = "NOVEL_BATCH",
 ) : NovelBatchTranslator {
 
     private companion object {
@@ -406,6 +408,15 @@ class NovelChapterTranslator(
 
         val got = LinkedHashMap<Int, String>()
         var error: String? = null
+        val batchTrace = traceContext?.let {
+            com.moe.starflow.telemetry.PipelineTraceRecorder(
+                module = com.moe.starflow.telemetry.PipelineModule.NOVEL_READER,
+                mode = if (imageRuns.isNotEmpty() && textIndexes.isEmpty()) "NOVEL_ILLUST" else traceModeLabel,
+                title = "第 ${chapterIndex + 1} 章 · ${paraIndexes.size} 段",
+                engineSummary = translatorName,
+            )
+        }
+        val imageTraceKeys = ArrayList<String>(imageRuns.size)
 
         // ── 逐个请求单位串行发出 ──
         // 批内的请求是**串行**的：插图 OCR 是单例引擎（`OcrLock`），文本与插图也没必要抢带宽。
@@ -414,9 +425,26 @@ class NovelChapterTranslator(
         for (run in runs) {
             if (!run.isImage) {
                 if (textDeclined) continue
-                val result = engine.translateBatch(paragraphs, run.paraIndexes, sourceLang, targetLang)
+                val apiSpan = batchTrace?.beginSpan(
+                    com.moe.starflow.telemetry.TraceLane.API,
+                    com.moe.starflow.telemetry.TraceSpanKind.API,
+                    "文本批翻译 (${run.paraIndexes.size}段)",
+                    fn = "NovelTranslationEngine.translateBatch()",
+                )
+                batchTrace?.incrementApiCalls(1)
+                val result = try {
+                    engine.translateBatch(paragraphs, run.paraIndexes, sourceLang, targetLang)
+                } finally {
+                    apiSpan?.end()
+                }
                 got.putAll(result.translations)
                 if (result.error != null && error == null) error = result.error
+                val persistSpan = batchTrace?.beginSpan(
+                    com.moe.starflow.telemetry.TraceLane.RENDER,
+                    com.moe.starflow.telemetry.TraceSpanKind.RENDER,
+                    "Room 段落落库 (${result.translations.size}段)",
+                    fn = "dao.upsertAll()",
+                )
                 persist(
                     book = book,
                     chapterIndex = chapterIndex,
@@ -426,10 +454,12 @@ class NovelChapterTranslator(
                     sourceLang = sourceLang,
                     targetLang = targetLang,
                 )
+                persistSpan?.end()
                 // **落库即上报**：阅读器马上把这几段上屏（不必等这一批剩下的请求跑完）
                 // ⚠️ 排一下序：`result.translations` 是引擎按**回文顺序**建的（模型可能逆序回包），
                 // 上报顺序跟着它走会让日志/断言随模型脾气变 —— 这里要的是"段号集合"，排一下更稳。
                 if (result.translations.isNotEmpty()) {
+                    batchTrace?.markTtfp()
                     onUnitSettled?.invoke(chapterIndex, result.translations.keys.sorted())
                 }
             } else {
@@ -438,11 +468,27 @@ class NovelChapterTranslator(
                 // 当前正在翻译的图片状态」）
                 imageDone++
                 onImageProgress?.invoke(chapterIndex, imageDone, imageRuns.size)
-                val one = translateOneImage(
-                    book, chapterIndex, para, host!!, sourceLang, targetLang, translatorName,
+                val imgSpan = batchTrace?.beginSpan(
+                    com.moe.starflow.telemetry.TraceLane.OCR,
+                    com.moe.starflow.telemetry.TraceSpanKind.OCR,
+                    "插图 #$imageDone (OCR + 翻译)",
+                    lockState = "插图 OcrLock",
+                    fn = "NovelImagePipeline.translate()",
+                )
+                batchTrace?.incrementApiCalls(1)
+                val one = try {
+                    translateOneImage(
+                        book, chapterIndex, para, host!!, sourceLang, targetLang, translatorName,
+                    )
+                } finally {
+                    imgSpan?.end()
+                }
+                imageTraceKeys += com.moe.starflow.telemetry.PipelineTraceKeys.novelImage(
+                    book.translationKey, chapterIndex, para.index,
                 )
                 if (one.first != null) {
                     got[para.index] = one.first!!
+                    batchTrace?.markTtfp()
                     // **OCR 完一张就先显示一张**（用户口径：先完成先显示，不等整批）
                     onUnitSettled?.invoke(chapterIndex, listOf(para.index))
                 } else {
@@ -469,6 +515,22 @@ class NovelChapterTranslator(
                 now = System.currentTimeMillis(),
             )
             LogCollector.w(TAG, "第 $chapterIndex 章有 ${missed.size} 段没拿到译文：$error")
+        }
+        if (batchTrace != null && traceContext != null) {
+            val st = when {
+                got.isNotEmpty() && missed.isEmpty() -> com.moe.starflow.telemetry.TraceStatus.SUCCESS
+                got.isNotEmpty() -> com.moe.starflow.telemetry.TraceStatus.PARTIAL
+                else -> com.moe.starflow.telemetry.TraceStatus.FAILED
+            }
+            val keys = buildList {
+                add(com.moe.starflow.telemetry.PipelineTraceKeys.novelChapter(book.translationKey, chapterIndex))
+                addAll(imageTraceKeys)
+            }
+            com.moe.starflow.telemetry.PipelineTraceStore.saveAsync(
+                traceContext,
+                batchTrace.buildSnapshot(st),
+                keys,
+            )
         }
         return NovelBatchResult(got, error)
     }
