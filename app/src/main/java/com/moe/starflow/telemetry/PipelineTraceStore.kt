@@ -1,0 +1,177 @@
+package com.moe.starflow.telemetry
+
+import android.content.Context
+import com.moe.starflow.data.PipelineTraceDao
+import com.moe.starflow.data.PipelineTraceLinkEntity
+import com.moe.starflow.data.TranslationHistoryDatabase
+import com.moe.starflow.utils.LogCollector
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * 管线耗时追踪异步仓库：
+ * - 所有写入/追加/淘汰在独立 `Dispatchers.IO` 作用域执行，绝不阻塞翻译主路径；
+ * - 自动按 [MAX_TRACES]（3,000 条，总库 < 4 MB）滚动淘汰最旧记录与孤儿关联索引；
+ * - 支持后置异步任务（如自动超分）在页面已上屏后把真实 span 追加回已落库的 trace。
+ */
+object PipelineTraceStore {
+    private const val TAG = "PipelineTraceStore"
+    const val MAX_TRACES = 3_000
+    private const val PRUNE_EVERY_N_WRITES = 40
+
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val writesSincePrune = AtomicInteger(0)
+
+    private fun dao(context: Context): PipelineTraceDao =
+        TranslationHistoryDatabase.getInstance(context.applicationContext).pipelineTraceDao()
+
+    fun saveAsync(
+        context: Context,
+        snapshot: PipelineTraceSnapshot,
+        recordKeys: Collection<String> = emptyList(),
+    ): Deferred<Long> {
+        val appCtx = context.applicationContext
+        return ioScope.async {
+            saveNow(dao(appCtx), snapshot, recordKeys)
+        }
+    }
+
+    internal suspend fun saveNow(
+        traceDao: PipelineTraceDao,
+        snapshot: PipelineTraceSnapshot,
+        recordKeys: Collection<String> = emptyList(),
+        maxTraces: Int = MAX_TRACES,
+    ): Long = runCatching {
+        val entity = PipelineTraceCodec.toEntity(snapshot)
+        val id = traceDao.insertTraceWithLinks(entity, recordKeys)
+        if (writesSincePrune.incrementAndGet() >= PRUNE_EVERY_N_WRITES) {
+            writesSincePrune.set(0)
+            traceDao.pruneAndCleanup(maxTraces)
+        }
+        id
+    }.onFailure { err ->
+        LogCollector.w(TAG, "保存管线追踪失败: ${err.javaClass.simpleName}: ${err.message}")
+    }.getOrDefault(0L)
+
+    /**
+     * 迟到追加 span（典型场景：漫画阅读器云端翻译已上屏落库后，后台自动超分 `SrProcessor` 才完成）。
+     * 会等待前置 [traceIdDeferred] 落库拿到真实 `traceId` 后原地合并 span 并更新 `totalMs`。
+     */
+    fun appendLateSpanAsync(
+        context: Context,
+        traceIdDeferred: Deferred<Long>,
+        span: TraceSpan,
+    ) {
+        val appCtx = context.applicationContext
+        ioScope.launch {
+            runCatching {
+                val traceId = traceIdDeferred.await()
+                if (traceId > 0L) {
+                    appendLateSpanNow(dao(appCtx), traceId, span)
+                }
+            }.onFailure { err ->
+                LogCollector.w(TAG, "追加后置追踪失败: ${err.javaClass.simpleName}")
+            }
+        }
+    }
+
+    internal suspend fun appendLateSpanNow(
+        traceDao: PipelineTraceDao,
+        traceId: Long,
+        span: TraceSpan,
+    ): Boolean {
+        val existing = traceDao.getTraceById(traceId) ?: return false
+        val snapshot = PipelineTraceCodec.fromEntity(existing) ?: return false
+        val newSpans = if (snapshot.spans.size < PipelineTraceRecorder.MAX_SPANS) {
+            (snapshot.spans + span).sortedWith(compareBy<TraceSpan> { it.startMs }.thenBy { it.endMs })
+        } else {
+            snapshot.spans
+        }
+        val dropped = if (snapshot.spans.size < PipelineTraceRecorder.MAX_SPANS) {
+            snapshot.droppedSpans
+        } else {
+            snapshot.droppedSpans + 1
+        }
+        val newTotal = maxOf(snapshot.totalMs, span.endMs)
+        val newJson = PipelineTraceCodec.encodeSpans(newSpans, dropped)
+        traceDao.updateTracePayload(
+            id = traceId,
+            totalMs = newTotal,
+            ttfpMs = snapshot.ttfpMs,
+            status = snapshot.status,
+            traceJson = newJson,
+        )
+        return true
+    }
+
+    /** 漫画页序重排（`rekeyPages`）时同步重排该书的 `manga:<mangaKey>:<pageIndex>` 关联索引。 */
+    fun rekeyMangaLinksAsync(context: Context, mangaKey: String, mapping: IntArray) {
+        if (mangaKey.isBlank() || mapping.isEmpty()) return
+        val appCtx = context.applicationContext
+        ioScope.launch {
+            runCatching {
+                rekeyMangaLinksNow(dao(appCtx), mangaKey, mapping)
+            }.onFailure { err ->
+                LogCollector.w(TAG, "重排追踪页序失败: ${err.javaClass.simpleName}")
+            }
+        }
+    }
+
+    internal suspend fun rekeyMangaLinksNow(
+        traceDao: PipelineTraceDao,
+        mangaKey: String,
+        mapping: IntArray,
+    ) {
+        val prefix = PipelineTraceKeys.mangaPagePrefix(mangaKey)
+        val oldLinks = traceDao.getLinksByPrefix(prefix)
+        if (oldLinks.isEmpty()) return
+        val newLinks = ArrayList<PipelineTraceLinkEntity>(oldLinks.size)
+        for (link in oldLinks) {
+            val oldPage = link.recordKey.removePrefix(prefix).toIntOrNull() ?: continue
+            val newPage = mapping.getOrNull(oldPage)
+            if (newPage != null && newPage >= 0) {
+                newLinks += PipelineTraceLinkEntity(
+                    recordKey = PipelineTraceKeys.mangaPage(mangaKey, newPage),
+                    traceId = link.traceId,
+                )
+            }
+        }
+        traceDao.replacePrefixLinks(prefix, newLinks)
+    }
+
+    suspend fun loadForRecordKey(context: Context, recordKey: String, limit: Int = 20): List<PipelineTraceSnapshot> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                dao(context).getTracesForRecordKey(recordKey, limit).mapNotNull { PipelineTraceCodec.fromEntity(it) }
+            }.getOrDefault(emptyList())
+        }
+
+    suspend fun loadById(context: Context, traceId: Long): PipelineTraceSnapshot? =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                dao(context).getTraceById(traceId)?.let { PipelineTraceCodec.fromEntity(it) }
+            }.getOrNull()
+        }
+
+    suspend fun loadRecent(context: Context, module: String? = null, limit: Int = 200): List<PipelineTraceSnapshot> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val rows = if (module.isNullOrBlank()) {
+                    dao(context).getRecentTraces(limit)
+                } else {
+                    dao(context).getRecentTracesByModule(module, limit)
+                }
+                rows.mapNotNull { PipelineTraceCodec.fromEntity(it) }
+            }.getOrDefault(emptyList())
+        }
+
+    suspend fun clearAll(context: Context) = withContext(Dispatchers.IO) {
+        runCatching { dao(context).clearAll() }
+    }
+}
