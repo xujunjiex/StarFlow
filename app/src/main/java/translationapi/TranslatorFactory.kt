@@ -42,6 +42,82 @@ object TranslatorFactory {
 
     enum class Mode { GAME, MANGA, TEXT }
 
+    /**
+     * 所有会影响 [create] 返回实例或参数的 SharedPreferences key 唯一真值。
+     * 悬浮窗服务与页面监听器统一复用 [isTextTranslatorPrefKey]，避免某处漏听子模型/厂商切换。
+     */
+    val TEXT_CONFIG_PREF_KEYS: Set<String> = setOf(
+        "Text_API",
+        "Text_AI",
+        "OpenAI_Selected_Provider",
+        "OpenAI_Providers",
+        "Custom_Text_API",
+        "Custom_Text_APIs",
+        LlamaCppModelStore.PREF_ACTIVE_ID,
+        CcPack.KEY_ENABLED,
+        CcPack.KEY_TW_WORDING,
+        "Niutrans_EncryptedKey",
+        "Volc_ACCOUNT_EncryptedKey",
+        "Volc_SECRETKEY_EncryptedKey",
+        "Azure_EncryptedKey",
+        "DeepL_Translate_HOST_EncryptedKey",
+        "DeepL_Translate_APIKEY_EncryptedKey",
+        "Baidu_Translate_ACCOUNT_EncryptedKey",
+        "Baidu_Translate_SECRETKEY_EncryptedKey",
+        "Tencent_Cloud_ACCOUNT_EncryptedKey",
+        "Tencent_Cloud_SECRETKEY_EncryptedKey",
+    )
+
+    fun isTextTranslatorPrefKey(key: String?): Boolean =
+        key != null && (key in TEXT_CONFIG_PREF_KEYS || key.startsWith("Custom_Text_API_"))
+
+    /**
+     * 文本翻译器实例的统一配置指纹（单一真值）：任何会影响实际请求引擎/厂商/模型/凭据/简繁策略的变化都会改变指纹。
+     */
+    fun textConfigFingerprint(context: Context, prefs: CustomPreference): String {
+        val shared = prefs.getSharedPreferences()
+        val textApi = prefs.getInt("Text_API", Constants.TextApi.BING.id)
+        val textAi = prefs.getInt("Text_AI", Constants.TextAI.NLLB.id)
+        val ccEnabled = CcPack.enabled(shared)
+        val ccTw = shared.getBoolean(CcPack.KEY_TW_WORDING, false)
+        val ccAvail = CcPack.isAvailable(context)
+        val detail = when (textApi) {
+            Constants.TextApi.OPENAI.id -> {
+                val idx = prefs.getInt("OpenAI_Selected_Provider", 0)
+                val providersHash = prefs.getString("OpenAI_Providers", "").hashCode()
+                "oai=$idx:$providersHash"
+            }
+            Constants.TextApi.CUSTOM_TEXT.id -> {
+                val idx = prefs.getInt("Custom_Text_API", 0)
+                val listHash = prefs.getString("Custom_Text_APIs", "").hashCode()
+                val slotHash = prefs.getString("Custom_Text_API_$idx", "").hashCode()
+                "custom=$idx:$listHash:$slotHash"
+            }
+            Constants.TextApi.AI.id -> {
+                if (textAi == Constants.TextAI.HYMT2.id) {
+                    LlamaCppModelStore.init(context)
+                    val m = LlamaCppModelStore.active()
+                    if (m == null) {
+                        "llama=none"
+                    } else {
+                        val p = m.params
+                        "llama=${m.id}|${m.fileName}|${p.contextSize}|${p.threads}|${p.batchThreads}|${m.absoluteFile.isFile}"
+                    }
+                } else {
+                    "nllb"
+                }
+            }
+            Constants.TextApi.NIUTRANS.id -> "niu=${prefs.getString("Niutrans_EncryptedKey", "").hashCode()}"
+            Constants.TextApi.VOLC.id -> "volc=${prefs.getString("Volc_ACCOUNT_EncryptedKey", "").hashCode()}:${prefs.getString("Volc_SECRETKEY_EncryptedKey", "").hashCode()}"
+            Constants.TextApi.AZURE.id -> "azure=${prefs.getString("Azure_EncryptedKey", "").hashCode()}"
+            Constants.TextApi.DEEPL.id -> "deepl=${prefs.getString("DeepL_Translate_HOST_EncryptedKey", "").hashCode()}:${prefs.getString("DeepL_Translate_APIKEY_EncryptedKey", "").hashCode()}"
+            Constants.TextApi.BAIDU.id -> "baidu=${prefs.getString("Baidu_Translate_ACCOUNT_EncryptedKey", "").hashCode()}:${prefs.getString("Baidu_Translate_SECRETKEY_EncryptedKey", "").hashCode()}"
+            Constants.TextApi.TENCENT.id -> "tencent=${prefs.getString("Tencent_Cloud_ACCOUNT_EncryptedKey", "").hashCode()}:${prefs.getString("Tencent_Cloud_SECRETKEY_EncryptedKey", "").hashCode()}"
+            else -> "plain"
+        }
+        return "api=$textApi|ai=$textAi|cc=$ccEnabled:$ccTw:$ccAvail|$detail"
+    }
+
     fun create(context: Context, prefs: CustomPreference, mode: Mode): TranslationTextAPI? {
         val shared = prefs.getSharedPreferences()
         if (!CcPack.enabled(shared)) return createDelegate(context, prefs, mode)
@@ -83,9 +159,11 @@ object TranslatorFactory {
         // 引擎切换后换出旧共享模型：切到 NLLB/在线 API 时，缓存的 LlamaCpp 实例不再有调用方，
         // 立即把几百 MB ~ 几 GB 的模型换出内存（get() 只在 LlamaCpp 分支被调，切走后不会自动触发）
         LlamaCppModelStore.init(context)
-        val activeModel = LlamaCppModelStore.active()
-        LlamaCppSharedHolder.releaseIfNotCurrent(activeModel)
         val textApi = prefs.getInt("Text_API", Constants.TextApi.BING.id)
+        val textAi = prefs.getInt("Text_AI", Constants.TextAI.NLLB.id)
+        val isLlamaSelected = textApi == Constants.TextApi.AI.id && textAi == Constants.TextAI.HYMT2.id
+        val activeModel = if (isLlamaSelected) LlamaCppModelStore.active() else null
+        LlamaCppSharedHolder.releaseIfNotCurrent(activeModel)
         return try {
             when (textApi) {
                 Constants.TextApi.AI.id -> {

@@ -154,9 +154,7 @@ class TextTranslateFragment : Fragment() {
 
     private fun setupEngine(b: FragmentTextTranslateBinding) {
         val prefs = CustomPreference.getInstance(requireContext())
-        val shared = prefs.getSharedPreferences()
-        val key = "api=${prefs.getInt("Text_API", 1)}|ai=${prefs.getInt("Text_AI", 0)}" +
-            "|cc=${CcPack.enabled(shared)}|ccAvail=${CcPack.isAvailable(requireContext())}"
+        val key = TranslatorFactory.textConfigFingerprint(requireContext(), prefs)
         if (key != lastEngineKey || translator == null) {
             lastEngineKey = key
             translator?.release()

@@ -52,41 +52,55 @@ object ComicBubbleDetector {
     var isInitialized = false
         private set
 
+    @Volatile
+    private var loadedModelStamp: String = ""
+
     // 保护 session/env 与推理不并发：release() 等推理完成后再关闭
     private val sessionLock = ReentrantLock()
+
+    private fun fileStamp(file: java.io.File): String =
+        if (file.isFile && file.length() > 0L) "${file.length()}:${file.lastModified()}" else ""
 
     /**
      * 初始化模型。仅从 filesDir 加载（需先下载）。
      */
     suspend fun initialize(context: Context) {
         OcrExecution.checkCancellation()
-        if (isInitialized) return
-
-        val modelFile = RTDetrModelFiles.getFilesDirModelFile(context)
-        if (!modelFile.exists() || modelFile.length() == 0L) {
-            throw IllegalStateException(context.getString(R.string.error_det_model_missing))
-        }
-
-        try {
-            LogCollector.d(TAG, "开始初始化 RT-DETR-v2 气泡检测模型...")
-
-            ortEnv = OrtEnvironment.getEnvironment()
-
-            val sessionOptions = OrtSession.SessionOptions().apply {
-                setMemoryPatternOptimization(false)
-                setCPUArenaAllocator(false)
-                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT)
+        sessionLock.withLock {
+            val modelFile = RTDetrModelFiles.getFilesDirModelFile(context)
+            val stamp = fileStamp(modelFile)
+            if (stamp.isEmpty()) {
+                if (isInitialized) release()
+                throw IllegalStateException(context.getString(R.string.error_det_model_missing))
+            }
+            if (isInitialized && loadedModelStamp == stamp) return
+            if (isInitialized) {
+                LogCollector.d(TAG, "RT-DETR-v2 模型文件变更 ($loadedModelStamp → $stamp)，重新加载...")
+                release()
             }
 
-            LogCollector.d(TAG, "从 filesDir 加载模型: ${modelFile.absolutePath}")
-            session = ortEnv!!.createSession(modelFile.absolutePath, sessionOptions)
+            try {
+                LogCollector.d(TAG, "开始初始化 RT-DETR-v2 气泡检测模型...")
 
-            isInitialized = true
-            LogCollector.d(TAG, "RT-DETR-v2 气泡检测模型初始化完成")
-        } catch (e: Exception) {
-            LogCollector.e(TAG, "RT-DETR-v2 初始化失败", e)
-            release()
-            throw e
+                ortEnv = OrtEnvironment.getEnvironment()
+
+                val sessionOptions = OrtSession.SessionOptions().apply {
+                    setMemoryPatternOptimization(false)
+                    setCPUArenaAllocator(false)
+                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT)
+                }
+
+                LogCollector.d(TAG, "从 filesDir 加载模型: ${modelFile.absolutePath}")
+                session = ortEnv!!.createSession(modelFile.absolutePath, sessionOptions)
+
+                loadedModelStamp = stamp
+                isInitialized = true
+                LogCollector.d(TAG, "RT-DETR-v2 气泡检测模型初始化完成")
+            } catch (e: Exception) {
+                LogCollector.e(TAG, "RT-DETR-v2 初始化失败", e)
+                release()
+                throw e
+            }
         }
     }
 
@@ -377,6 +391,7 @@ object ComicBubbleDetector {
         } finally {
             session = null
             ortEnv = null
+            loadedModelStamp = ""
             isInitialized = false
             sessionLock.unlock()
         }

@@ -637,7 +637,16 @@ class ModelManagementFragment : Fragment() {
         } else if (currentTier == "medium") {
             PreferenceManager.getDefaultSharedPreferences(requireContext()).edit().putString("ppocrv6_tier", "small").commit()
             smallRadio.isChecked = true
+            releasePPOcrV6Async()
             android.widget.Toast.makeText(requireContext(), "medium 模型不完整，已自动切回 small", android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun releasePPOcrV6Async() {
+        lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            com.moe.starflow.manga.OcrLock.tryRunExclusive {
+                com.moe.starflow.manga.engine.PPOcrV6Engine.release()
+            }
         }
     }
 
@@ -653,9 +662,7 @@ class ModelManagementFragment : Fragment() {
             if (isChecked) {
                 PreferenceManager.getDefaultSharedPreferences(requireContext()).edit().putString("ppocrv6_tier", "small").commit()
                 mediumRadio.isChecked = false
-                if (!com.moe.starflow.manga.OcrLock.isRunning) {
-                    com.moe.starflow.manga.engine.PPOcrV6Engine.release()
-                }
+                releasePPOcrV6Async()
                 LogCollector.d(TAG, "PP-OCRv6 tier switched to small")
                 android.widget.Toast.makeText(requireContext(), "PP-OCRv6 已切换到 small 模型", android.widget.Toast.LENGTH_SHORT).show()
             }
@@ -664,9 +671,7 @@ class ModelManagementFragment : Fragment() {
             if (isChecked) {
                 PreferenceManager.getDefaultSharedPreferences(requireContext()).edit().putString("ppocrv6_tier", "medium").commit()
                 smallRadio.isChecked = false
-                if (!com.moe.starflow.manga.OcrLock.isRunning) {
-                    com.moe.starflow.manga.engine.PPOcrV6Engine.release()
-                }
+                releasePPOcrV6Async()
                 LogCollector.d(TAG, "PP-OCRv6 tier switched to medium")
                 android.widget.Toast.makeText(requireContext(), "PP-OCRv6 已切换到 medium 模型", android.widget.Toast.LENGTH_SHORT).show()
             }

@@ -146,25 +146,40 @@ object PPOcrV6Engine {
     var isInitialized = false
         private set
 
-    /** 当前已加载的档位（"small" 或 "medium"），用于检测用户在模型管理页切档后自动重载。 */
+    /** 当前已加载的完整模型指纹（tier + det/rec 文件大小与时间戳），覆盖切档、后补下载、删除与覆盖更新。 */
     @Volatile
-    private var loadedTier: String = ""
+    private var loadedFingerprint: String = ""
+
+    @Volatile
+    private var loadedRecStamp: String = ""
+
+    private fun fileStamp(file: File): String =
+        if (file.isFile && file.length() > 0L) "${file.length()}:${file.lastModified()}" else "absent"
 
     /**
-     * 解析当前配置实际应使用的档位（"medium" 仅在配置为 medium 且外部 det 模型存在时生效，否则 "small"）。
+     * 解析当前配置对应的实际模型指纹（含 pref 档位、det medium 与 rec medium 文件状态）。
      */
+    fun resolveModelFingerprint(context: Context): String {
+        val prefTier = CustomPreference.getInstance(context).getString("ppocrv6_tier", "small")
+        val dir = PPOcrModelFiles.getV6ModelDir(context)
+        val detStamp = if (prefTier == "medium") fileStamp(File(dir, "det_v6_medium.onnx")) else "small"
+        val recStamp = if (prefTier == "medium") fileStamp(File(dir, "rec_v6_medium.onnx")) else "small"
+        return "$prefTier|det=$detStamp|rec=$recStamp"
+    }
+
+    /** 解析当前配置下实际生效的 det 档位（向后兼容便捷方法）。 */
     fun resolveEffectiveTier(context: Context): String {
-        val prefTier = CustomPreference.getInstance(context).getString("ppocrv6_tier", "small") ?: "small"
+        val prefTier = CustomPreference.getInstance(context).getString("ppocrv6_tier", "small")
         if (prefTier == "medium") {
             val detFile = File(PPOcrModelFiles.getV6ModelDir(context), "det_v6_medium.onnx")
-            if (detFile.exists() && detFile.length() > 0) return "medium"
+            if (detFile.isFile && detFile.length() > 0L) return "medium"
         }
         return "small"
     }
 
-    /** 当前已初始化的档位是否与用户配置不一致（切档后必须重载，避免继续跑旧模型）。 */
+    /** 当前已初始化的档位或磁盘模型文件是否与当前配置不一致（切档/删改/补下模型后自动重载）。 */
     fun needsTierReload(context: Context): Boolean =
-        isInitialized && loadedTier != resolveEffectiveTier(context)
+        isInitialized && loadedFingerprint != resolveModelFingerprint(context)
 
     /** 最近一次 det 的输入尺寸（原图→预处理后），用于调试面板显示 */
     @Volatile var lastRecInputCount: Int = 0
@@ -190,14 +205,14 @@ object PPOcrV6Engine {
         OcrExecution.checkCancellation()
         PpRecRecognizer.withMemoryGuard(context, TAG, "PP-OCRv6 initialization") {
             synchronized(lock) {
-                val targetTier = resolveEffectiveTier(context)
+                val targetFp = resolveModelFingerprint(context)
                 if (isInitialized) {
-                    if (loadedTier == targetTier) return
-                    LogCollector.d(TAG, "PP-OCRv6 档位变更 ($loadedTier → $targetTier)，释放旧会话并重载...")
+                    if (loadedFingerprint == targetFp) return
+                    LogCollector.d(TAG, "PP-OCRv6 档位/文件变更 ($loadedFingerprint → $targetFp)，释放旧会话并重载...")
                     release()
                 }
                 try {
-                    LogCollector.d(TAG, "开始初始化 PP-OCRv6 引擎 (tier=$targetTier)...")
+                    LogCollector.d(TAG, "开始初始化 PP-OCRv6 引擎 (fp=$targetFp)...")
                     ortEnv = OrtEnvironment.getEnvironment()
                     val sessionOpts = OrtSession.SessionOptions().apply {
                         setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
@@ -215,7 +230,7 @@ object PPOcrV6Engine {
                     // 字典
                     loadDictionary(context)
 
-                    loadedTier = targetTier
+                    loadedFingerprint = targetFp
                     isInitialized = true
                     LogCollector.d(TAG, "PP-OCRv6 引擎初始化完成 (loadedDet=$loadedDetModel)")
                 } catch (e: OutOfMemoryError) {
@@ -233,12 +248,27 @@ object PPOcrV6Engine {
     // -----------------------------------------------------------------------
     // Rec 会话（单模型，懒加载）
     // -----------------------------------------------------------------------
+    private fun resolveRecStamp(context: Context): String {
+        val prefTier = CustomPreference.getInstance(context).getString("ppocrv6_tier", "small")
+        val recStamp = if (prefTier == "medium") {
+            fileStamp(File(PPOcrModelFiles.getV6ModelDir(context), "rec_v6_medium.onnx"))
+        } else "small"
+        return "$prefTier:$recStamp"
+    }
+
     private fun getRecSession(context: Context): OrtSession? {
-        recSession?.let { return it }
+        val targetRecStamp = resolveRecStamp(context)
+        recSession?.let { if (loadedRecStamp == targetRecStamp) return it }
         synchronized(recLock) {
-            recSession?.let { return it }
+            recSession?.let {
+                if (loadedRecStamp == targetRecStamp) return it
+                LogCollector.d(TAG, "PP-OCRv6 rec 模型变更 ($loadedRecStamp → $targetRecStamp)，重载 rec 会话...")
+                runCatching { it.close() }
+                recSession = null
+                loadedRecStamp = ""
+            }
             return try {
-                LogCollector.d(TAG, "懒加载 rec 模型...")
+                LogCollector.d(TAG, "懒加载 rec 模型 ($targetRecStamp)...")
                 val opts = OrtSession.SessionOptions().apply {
                     setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
                     setMemoryPatternOptimization(true)
@@ -249,7 +279,8 @@ object PPOcrV6Engine {
                 val bytes = loadRecModelBytes(context)
                 val session = ortEnv!!.createSession(bytes, opts)
                 recSession = session
-                LogCollector.d(TAG, "rec 模型加载完成")
+                loadedRecStamp = targetRecStamp
+                LogCollector.d(TAG, "rec 模型加载完成 ($loadedRecModel)")
                 session
             } catch (e: Exception) {
                 LogCollector.e(TAG, "rec 模型加载失败", e)
@@ -265,7 +296,7 @@ object PPOcrV6Engine {
         private set
 
     private fun loadDetModelBytes(context: Context): ByteArray {
-        val tier = CustomPreference.getInstance(context).getString("ppocrv6_tier", "small") ?: "small"
+        val tier = CustomPreference.getInstance(context).getString("ppocrv6_tier", "small")
         if (tier == "medium") {
             val file = File(PPOcrModelFiles.getV6ModelDir(context), "det_v6_medium.onnx")
             if (file.exists() && file.length() > 0) {
@@ -281,7 +312,7 @@ object PPOcrV6Engine {
     }
 
     private fun loadRecModelBytes(context: Context): ByteArray {
-        val tier = CustomPreference.getInstance(context).getString("ppocrv6_tier", "small") ?: "small"
+        val tier = CustomPreference.getInstance(context).getString("ppocrv6_tier", "small")
         if (tier == "medium") {
             val file = File(PPOcrModelFiles.getV6ModelDir(context), "rec_v6_medium.onnx")
             if (file.exists() && file.length() > 0) {
@@ -332,7 +363,7 @@ object PPOcrV6Engine {
                 ortEnv = null
                 dictionary = emptyList()
                 loadedDetModel = "unloaded"; loadedRecModel = "unloaded"
-                loadedTier = ""
+                loadedFingerprint = ""; loadedRecStamp = ""
                 lastDetSize = ""; lastRecInputCount = 0
                 isInitialized = false
             }

@@ -313,12 +313,7 @@ class ModelDownloadRepository private constructor(private val context: Context) 
         stateMutex.withLock {
             val info = getModelInfo(modelKey) ?: return@withContext
             queuedKeys.remove(modelKey)
-            if (modelKey == ModelKey.BUBBLE_POP) {
-                com.moe.starflow.manga.engine.BubblePopMaskDetector.release()
-            }
-            if (modelKey == ModelKey.ZH_SCRIPT_CC_GROUP) {
-                com.moe.starflow.translate.cc.ChineseScriptConverter.clearCache()
-            }
+            releaseLoadedEngineForModel(modelKey)
             // ⚠️ 必须看 delete() 的返回值：删不掉（文件被占用 / 外部目录异常）却无条件写成 Idle，
             //    结果是「界面说没下载、磁盘上文件还在」—— 超分照样能用（`SrModelManager.isDownloaded`
             //    直接查文件），重进页面 `computeStateFromDisk` 又会把它翻回「已下载」，前后矛盾且零反馈。
@@ -339,6 +334,42 @@ class ModelDownloadRepository private constructor(private val context: Context) 
             // 状态取**磁盘真值**而不是无条件 Idle：真删干净才是 Idle，没删掉就仍是「未下载完整」可重试
             stateMap[modelKey] = computeStateFromDisk(modelKey)
             emitSnapshot()
+        }
+    }
+
+    /**
+     * 删除磁盘模型前释放对应内存单例（OCR 共享单例经 OcrLock.tryRunExclusive 保护，不与在途推理竞争）。
+     */
+    private fun releaseLoadedEngineForModel(modelKey: ModelKey) {
+        when (modelKey) {
+            ModelKey.BUBBLE_POP -> com.moe.starflow.manga.engine.BubblePopMaskDetector.release()
+            ModelKey.ZH_SCRIPT_CC_GROUP -> com.moe.starflow.translate.cc.ChineseScriptConverter.clearCache()
+            ModelKey.RT_DETR_V2 -> com.moe.starflow.manga.OcrLock.tryRunExclusive {
+                com.moe.starflow.manga.engine.ComicBubbleDetector.release()
+            }
+            ModelKey.MANGA_OCR_GROUP -> com.moe.starflow.manga.OcrLock.tryRunExclusive {
+                com.moe.starflow.manga.engine.MangaOcrRecognizer.release()
+            }
+            ModelKey.PP_OCR_V5_DET,
+            ModelKey.PP_OCR_V5_REC_ZH,
+            ModelKey.PP_OCR_V5_REC_EN,
+            ModelKey.PP_OCR_V5_REC_KO,
+            ModelKey.PP_OCR_V5_REC_RU -> com.moe.starflow.manga.OcrLock.tryRunExclusive {
+                com.moe.starflow.manga.engine.PPOcrV5Engine.release()
+            }
+            ModelKey.PP_OCR_V6_MEDIUM_DET,
+            ModelKey.PP_OCR_V6_MEDIUM_REC -> com.moe.starflow.manga.OcrLock.tryRunExclusive {
+                com.moe.starflow.manga.engine.PPOcrV6Engine.release()
+            }
+            ModelKey.HY_MT2_GROUP,
+            ModelKey.HY_MT2_Q4_KM -> {
+                com.moe.starflow.llamacpp.LlamaCppSharedHolder.releaseIfNotCurrent(null)
+            }
+            else -> {
+                if (modelKey.name.startsWith("SR_")) {
+                    com.moe.starflow.sr.SuperResolutionEngines.releaseSrModel()
+                }
+            }
         }
     }
 

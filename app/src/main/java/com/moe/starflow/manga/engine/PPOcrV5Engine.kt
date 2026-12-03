@@ -273,34 +273,46 @@ object PPOcrV5Engine {
         }
     }
 
+    private fun loadDictionaryForLang(context: Context, lang: RecLang): List<String>? {
+        return try {
+            val modelDir = PPOcrModelFiles.getModelDir(context)
+            val dictFileName = if (lang == RecLang.JA) "rec_zh_dict.txt"
+                else "rec_${lang.code}_dict.txt"
+            val dictFile = java.io.File(modelDir, dictFileName)
+            if (!dictFile.exists() || dictFile.length() == 0L) {
+                LogCollector.w(TAG, "字典 ${lang.code} 未下载，跳过 ($dictFileName)")
+                return null
+            }
+            LogCollector.d(TAG, "从 filesDir 加载字典: ${lang.code} ($dictFileName)")
+            val lines = dictFile.bufferedReader().readLines().filter { it.isNotEmpty() }
+            val dict = mutableListOf<String>()
+            dict.add("blank") // index 0
+            dict.addAll(lines)
+            dict.add(" ")     // end
+            LogCollector.d(TAG, "字典 ${lang.code}: ${dict.size} 条 (含 blank+space)")
+            dict
+        } catch (e: Exception) {
+            LogCollector.e(TAG, "字典 ${lang.code} 加载失败", e)
+            null
+        }
+    }
+
+    /** 按需补载字典：支持运行期在模型管理页新下载 EN/KO/RU 模型后免重启直接生效。 */
+    private fun ensureDictionaryForLang(context: Context, lang: RecLang): List<String>? {
+        dictionary[lang]?.let { if (it.isNotEmpty()) return it }
+        val loaded = loadDictionaryForLang(context, lang) ?: return null
+        dictionary = dictionary + (lang to loaded)
+        return loaded
+    }
+
     /**
      * 加载字典文件：blank(0) + dict_chars + space(end)
      * 仅从 filesDir 读取，不 fallback assets。
      */
     private fun loadDictionary(context: Context) {
         val dicts = mutableMapOf<RecLang, List<String>>()
-        val modelDir = PPOcrModelFiles.getModelDir(context)
-
         for (lang in RecLang.entries) {
-            try {
-                val dictFileName = if (lang == RecLang.JA) "rec_zh_dict.txt"
-                    else "rec_${lang.code}_dict.txt"
-                val dictFile = java.io.File(modelDir, dictFileName)
-                if (!dictFile.exists() || dictFile.length() == 0L) {
-                    LogCollector.w(TAG, "字典 ${lang.code} 未下载，跳过 ($dictFileName)")
-                    continue
-                }
-                LogCollector.d(TAG, "从 filesDir 加载字典: ${lang.code} ($dictFileName)")
-                val lines = dictFile.bufferedReader().readLines().filter { it.isNotEmpty() }
-                val dict = mutableListOf<String>()
-                dict.add("blank") // index 0
-                dict.addAll(lines)
-                dict.add(" ")     // end
-                dicts[lang] = dict
-                LogCollector.d(TAG, "字典 ${lang.code}: ${dict.size} 条 (含 blank+space)")
-            } catch (e: Exception) {
-                LogCollector.e(TAG, "字典 ${lang.code} 加载失败", e)
-            }
+            loadDictionaryForLang(context, lang)?.let { dicts[lang] = it }
         }
         dictionary = dicts
     }
@@ -587,7 +599,7 @@ object PPOcrV5Engine {
     fun recognizeBatch(context: Context, imgList: List<Bitmap>, lang: RecLang): List<RecResult> = synchronized(lock) {
         PpRecRecognizer.withMemoryGuard(context, TAG) {
             if (imgList.isEmpty()) return@withMemoryGuard emptyList()
-            val dict = dictionary[lang] ?: return@withMemoryGuard imgList.map { RecResult("", 0f) }
+            val dict = ensureDictionaryForLang(context, lang) ?: return@withMemoryGuard imgList.map { RecResult("", 0f) }
             val session = getRecSession(context, lang) ?: return@withMemoryGuard imgList.map { RecResult("", 0f) }
             val started = System.currentTimeMillis()
             val result = PpRecRecognizer.recognize(ortEnv!!, session, imgList, dict, REC_BATCH_NUM, TAG)

@@ -328,6 +328,9 @@ class LlamaCppModelFragment : Fragment() {
                         }
                         LlamaCppModelStore.remove(m.id)
                     }
+                    com.moe.starflow.llamacpp.LlamaCppSharedHolder.releaseIfNotCurrent(
+                        LlamaCppModelStore.active()?.takeIf { !LlamaCppModelStore.fileMissing(it) }
+                    )
                     UiUtils.showToast(requireContext(), getString(R.string.llamacpp_delete_done), isShort = true)
                 }
             }
