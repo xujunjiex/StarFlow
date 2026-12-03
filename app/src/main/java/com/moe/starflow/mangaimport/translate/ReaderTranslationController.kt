@@ -1725,13 +1725,26 @@ class ReaderTranslationController(
     }
 
     private suspend fun ocrPhaseLocked(page: Int, trackForegroundPage: Boolean, eraseEpoch: Long): PreparedPage? {
+        // 先在锁外从磁盘/压缩包解码全尺寸原图，避免磁盘 IO 白占全局 OcrLock 阻塞其他任务或自动超分。
+        val bitmap = loadFull(page)
+        if (bitmap == null) {
+            val msg = loadError(page) ?: context.getString(R.string.reader_translate_load_failed)
+            withContext(NonCancellable) { runCatching { fail(page, "PROCESS_EXCEPTION", msg) } }
+            return null
+        }
         // ⚠️ **等锁必须有超时，且超时要如实记账**（2026-09-28 用户报的"进度在涨、什么都没翻、
         // 正在翻译的卡片直接消失"就是这个静默 return null 造成的）：
         // 以前 `while (isRunning) delay()` 之后 `tryAcquire()` 一旦被别人抢先就**静默返回 null** ——
         // 这一页于是既不翻、也不记失败、连日志都没有，而流水线照样把它算作"已结算"（done+1）
         // → 面板上那一行消失、进度在涨、取消后"什么都没留下"。
-        val ocrToken = acquireOcrLockWithWait(page)
+        val ocrToken = try {
+            acquireOcrLockWithWait(page)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            if (!bitmap.isRecycled) bitmap.recycle()
+            throw e
+        }
         if (ocrToken == 0L) {
+            if (!bitmap.isRecycled) bitmap.recycle()
             val msg = context.getString(R.string.reader_translate_ocr_busy)
             LogCollector.w(TAG, "OCR 阶段：等待引擎锁超时 page=$page（别的翻译一直占着）→ 本页记为失败")
             withContext(kotlinx.coroutines.NonCancellable) { runCatching { fail(page, "PROCESS_EXCEPTION", msg) } }
@@ -1749,19 +1762,15 @@ class ReaderTranslationController(
                 // startHeartbeat 覆盖模型加载和后续 native OCR，避免长页识别触发 30s 锁自愈。
                 TranslationEngineInit.ensureReady(context)
             } catch (e: kotlinx.coroutines.CancellationException) {
+                if (!bitmap.isRecycled) bitmap.recycle()
                 throw e
             } catch (e: Exception) {
+                if (!bitmap.isRecycled) bitmap.recycle()
                 LogCollector.e(TAG, "engine init failed page=$page", e)
                 val msg = context.getString(R.string.reader_translate_model_missing, e.message.orEmpty())
                 withContext(NonCancellable) { runCatching { upsertState(page, ImportedPageTranslation.STATE_IDLE) } }
                 // 失败原因落库，面板行里能看到
                 withContext(NonCancellable) { runCatching { fail(page, "OCR_MODEL_MISSING", msg) } }
-                return null
-            }
-            val bitmap = loadFull(page)
-            if (bitmap == null) {
-                val msg = loadError(page) ?: context.getString(R.string.reader_translate_load_failed)
-                withContext(NonCancellable) { runCatching { fail(page, "PROCESS_EXCEPTION", msg) } }
                 return null
             }
             val srcLang = customPrefs.getString("Source_Language", "ja")
@@ -3125,9 +3134,53 @@ class ReaderTranslationController(
                 return
             }
         }
+        if (OcrLock.isRunning) {
+            LogCollector.d(TAG, "runTranslate: OcrLock 被占用，跳过 page=$page")
+            return
+        }
         val eraseEpoch=eraseSession.begin(page)
+        val pageRequestModeForTrace = MangaRequestPolicy.pageRequestMode(appPrefs)
+        val runTrace = com.moe.starflow.telemetry.PipelineTraceRecorder(
+            module = com.moe.starflow.telemetry.PipelineModule.MANGA_READER,
+            mode = pageRequestModeForTrace.name,
+            title = "P${displayPageNumber(page)} · ${pageRequestModeForTrace.name}",
+        )
+        // 先在锁外完成与 OCR 单例无关的准备（构建翻译器 + 解码原图），缩小 OcrLock 持锁范围
+        val prepSpan = runTrace.beginSpan(
+            com.moe.starflow.telemetry.TraceLane.SCHEDULE,
+            com.moe.starflow.telemetry.TraceSpanKind.WAIT,
+            "加载原图 P${displayPageNumber(page)}",
+            lockState = "无锁",
+            fn = "TranslatorFactory.create() + loadFull()",
+        )
+        var preCreatedTranslator: TranslationTextAPI? = null
+        val preLoadedBitmap: Bitmap? = try {
+            preCreatedTranslator = TranslatorFactory.create(context, customPrefs, TranslatorFactory.Mode.MANGA)
+            if (preCreatedTranslator != null) loadFull(page) else null
+        } catch (t: Throwable) {
+            runCatching { preCreatedTranslator?.release() }
+            throw t
+        } finally {
+            prepSpan.end()
+        }
+        if (preCreatedTranslator == null) {
+            val msg = context.getString(R.string.reader_translate_api_not_configured)
+            fail(page, "TRANSLATION_API_NOT_CONFIGURED", msg)
+            phase(ReaderTranslatePhase.FAILED, msg)
+            return
+        }
+        if (preLoadedBitmap == null) {
+            runCatching { preCreatedTranslator.release() }
+            val msg = loadError(page) ?: context.getString(R.string.reader_translate_load_failed)
+            fail(page, "PROCESS_EXCEPTION", msg)
+            phase(ReaderTranslatePhase.FAILED, msg)
+            return
+        }
+
         val ocrToken = OcrLock.acquire(currentCoroutineContext()[Job], "reader OCR page=$page")
         if (ocrToken == 0L) {
+            runCatching { preCreatedTranslator.release() }
+            if (!preLoadedBitmap.isRecycled) preLoadedBitmap.recycle()
             LogCollector.d(TAG, "runTranslate: OcrLock 被占用，跳过 page=$page")
             return
         }
@@ -3141,21 +3194,15 @@ class ReaderTranslationController(
         val lockHeld = java.util.concurrent.atomic.AtomicBoolean(true)
         val preEraseStarted = java.util.concurrent.atomic.AtomicBoolean(false)
         val srStarted = java.util.concurrent.atomic.AtomicBoolean(false)
-        var activeTranslatorRef: TranslationTextAPI? = null
-        var sourceBitmap: Bitmap? = null
+        var activeTranslatorRef: TranslationTextAPI? = preCreatedTranslator
+        var sourceBitmap: Bitmap? = preLoadedBitmap
         var preEraseJob: Deferred<com.moe.starflow.manga.render.erase.PrecomputedErasePlan?>? = null
         var srJob: Job? = null
-        val pageRequestModeForTrace = MangaRequestPolicy.pageRequestMode(appPrefs)
-        val runTrace = com.moe.starflow.telemetry.PipelineTraceRecorder(
-            module = com.moe.starflow.telemetry.PipelineModule.MANGA_READER,
-            mode = pageRequestModeForTrace.name,
-            title = "P${displayPageNumber(page)} · ${pageRequestModeForTrace.name}",
-        )
         val runLockSpan = runTrace.beginSpan(
             com.moe.starflow.telemetry.TraceLane.LOCK,
             com.moe.starflow.telemetry.TraceSpanKind.LOCK,
             "OcrLock P${displayPageNumber(page)}",
-            lockState = "纯 OCR 持锁",
+            lockState = "仅模型就绪 + OCR",
             fn = "OcrLock.acquire() -> release()",
         )
         val savedRunTraceRef = java.util.concurrent.atomic.AtomicReference<Deferred<Long>?>(null)
@@ -3177,14 +3224,27 @@ class ReaderTranslationController(
         val heartbeatJob = OcrLock.startHeartbeat(ocrToken, OCR_LOCK_POLL_MS * 100)
 
         // 引擎组与语言先解析出来：逐气泡日志的「来源/引擎」字段要它们，失败记录也要它们兜底
+        val initSpan = runTrace.beginSpan(
+            com.moe.starflow.telemetry.TraceLane.OCR,
+            com.moe.starflow.telemetry.TraceSpanKind.OCR,
+            "OCR 模型就绪",
+            lockState = "OcrLock",
+            fn = "TranslationEngineInit.ensureReady()",
+        )
         val (det, ocr) = try {
             TranslationEngineInit.ensureReady(context)
         } catch (e: kotlinx.coroutines.CancellationException) {
+            initSpan.end()
+            runLockSpan.end()
             heartbeatJob.cancel()
             OcrLock.release(ocrToken)
             readerCancel.retire(cancel)
+            runCatching { preCreatedTranslator.release() }
+            if (!preLoadedBitmap.isRecycled) preLoadedBitmap.recycle()
             throw e
         } catch (e: Exception) {
+            initSpan.end()
+            runLockSpan.end()
             LogCollector.e(TAG, "engine init failed page=$page", e)
             val msg = context.getString(R.string.reader_translate_model_missing, e.message.orEmpty())
             withContext(kotlinx.coroutines.NonCancellable) {
@@ -3198,9 +3258,12 @@ class ReaderTranslationController(
             //     一轮就在 `readerCancel.live` 里留一个永不回收的 AtomicBoolean（队列每
             //     debounceMs 重试一次 → 集合一直涨，`cancelAll()` 也跟着越来越慢）。
             readerCancel.retire(cancel)
+            runCatching { preCreatedTranslator.release() }
+            if (!preLoadedBitmap.isRecycled) preLoadedBitmap.recycle()
             if(currentCoroutineContext().isActive)startAutoSr(page)
             return
         }
+        initSpan.end()
         // ⚠️ 这两个只作为**兜底**（渲染历史行时 `visualBitmap` 拿不到本次引擎，见 [lastDet] 注释）；
         // 真正的渲染路径一律把 det/ocr **当参数**往下传，不再读实例字段。
         lastDet = det
@@ -3213,24 +3276,8 @@ class ReaderTranslationController(
 
             phase(ReaderTranslatePhase.DETECTING, null)
 
-            val translator: TranslationTextAPI? =
-                TranslatorFactory.create(context, customPrefs, TranslatorFactory.Mode.MANGA)
-            activeTranslatorRef = translator
-            if (translator == null) {
-                val msg = context.getString(R.string.reader_translate_api_not_configured)
-                fail(page, "TRANSLATION_API_NOT_CONFIGURED", msg)
-                phase(ReaderTranslatePhase.FAILED, msg)
-                return
-            }
-
-            val bitmap = loadFull(page)
-            if (bitmap == null) {
-                val msg = loadError(page) ?: context.getString(R.string.reader_translate_load_failed)
-                fail(page, "PROCESS_EXCEPTION", msg)
-                phase(ReaderTranslatePhase.FAILED, msg)
-                return
-            }
-            sourceBitmap = bitmap
+            val translator: TranslationTextAPI = preCreatedTranslator
+            val bitmap: Bitmap = preLoadedBitmap
 
             val srcLang = customPrefs.getString("Source_Language", "ja")
             val tgtLang = customPrefs.getString("Target_Language", "zh")

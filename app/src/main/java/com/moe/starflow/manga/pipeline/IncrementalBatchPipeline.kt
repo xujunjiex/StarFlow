@@ -724,7 +724,18 @@ class IncrementalBatchPipeline(
         if (ppRecLang == null) return BatchOutcome.NotApplicable
 
         LogCollector.d(TAG, "ppOcrV5: 开始检测")
-        val textLines = ops.detectLinesV5(host.context, bitmap, config.textDirection)
+        val detSpan = host.traceRecorder?.beginSpan(
+            com.moe.starflow.telemetry.TraceLane.OCR,
+            com.moe.starflow.telemetry.TraceSpanKind.OCR,
+            "PP-OCRv5 DET",
+            lockState = "OcrLock",
+            fn = "detectLinesV5()",
+        )
+        val textLines = try {
+            ops.detectLinesV5(host.context, bitmap, config.textDirection)
+        } finally {
+            detSpan?.end()
+        }
         if (textLines.isEmpty()) {
             LogCollector.d(TAG, "ppOcrV5: 未检测到文字")
             if (!config.isAutoTranslating) {
@@ -736,17 +747,57 @@ class IncrementalBatchPipeline(
 
         if (textLines.size <= INCREMENTAL_THRESHOLD) {
             LogCollector.d(TAG, "ppOcrV5: ${textLines.size} 行复用本次 DET，单批识别")
-            return translateDetectedPp(recognizePpBatchV5(textLines, ppRecLang, bitmap))
+            val singleRecSpan = host.traceRecorder?.beginSpan(
+                com.moe.starflow.telemetry.TraceLane.OCR,
+                com.moe.starflow.telemetry.TraceSpanKind.OCR,
+                "PP-OCRv5 单批 REC (${textLines.size}行)",
+                lockState = "OcrLock",
+                fn = "recognizePpBatchV5()",
+            )
+            val blocks = try {
+                recognizePpBatchV5(textLines, ppRecLang, bitmap)
+            } finally {
+                singleRecSpan?.end()
+            }
+            return translateDetectedPp(blocks)
         }
 
-        val bubbleMask = PPOcrPostProcessing.resolveBubbleMaskForMerge(host.context, bitmap)
+        val bpEnabled = com.moe.starflow.manga.render.erase.EraserFactory.isBubbleMaskModelEnabled(
+            androidx.preference.PreferenceManager.getDefaultSharedPreferences(host.context)
+        )
+        val bpSpan = if (bpEnabled) {
+            host.traceRecorder?.beginSpan(
+                com.moe.starflow.telemetry.TraceLane.ERASE,
+                com.moe.starflow.telemetry.TraceSpanKind.ERASE,
+                "BubblePop 气泡掩膜",
+                lockState = "OcrLock · 合并辅助",
+                fn = "resolveBubbleMaskForMerge()",
+            )
+        } else null
+        val bubbleMask = try {
+            PPOcrPostProcessing.resolveBubbleMaskForMerge(host.context, bitmap)
+        } finally {
+            bpSpan?.end()
+        }
         val groups = MangaSpatialGrouping.groupByProximity(textLines, { it.rect }, "PP-OCRv5", bubbleMask)
         val (firstBatch, secondBatch) = MangaSpatialGrouping.splitAtGroupBoundaries(
             groups, FIRST_BATCH_FRACTION, FIRST_BATCH_DIVISOR
         )
         if (secondBatch.isEmpty()) {
             LogCollector.d(TAG, "ppOcrV5: 仅 1 个气泡分组，单批识别")
-            return translateDetectedPp(recognizePpBatchV5(firstBatch, ppRecLang, bitmap, bubbleMask, bubbleMaskResolved = true))
+            val singleRecSpan = host.traceRecorder?.beginSpan(
+                com.moe.starflow.telemetry.TraceLane.OCR,
+                com.moe.starflow.telemetry.TraceSpanKind.OCR,
+                "PP-OCRv5 单组 REC (${firstBatch.size}行)",
+                lockState = "OcrLock",
+                fn = "recognizePpBatchV5()",
+            )
+            val blocks = try {
+                recognizePpBatchV5(firstBatch, ppRecLang, bitmap, bubbleMask, bubbleMaskResolved = true)
+            } finally {
+                singleRecSpan?.end()
+            }
+            return translateDetectedPp(blocks)
         }
         LogCollector.d(TAG, "ppOcrV5: 第一批 ${firstBatch.size} 行，第二批 ${secondBatch.size} 行")
 
@@ -754,7 +805,18 @@ class IncrementalBatchPipeline(
         val batchProgress = SplitTwoBatchProgress()
         try {
             batchProgress.onOcrBatch(1)
-            val firstTextBlocks = recognizePpBatchV5(firstBatch, ppRecLang, bitmap, bubbleMask, bubbleMaskResolved = true)
+            val rec1Span = host.traceRecorder?.beginSpan(
+                com.moe.starflow.telemetry.TraceLane.OCR,
+                com.moe.starflow.telemetry.TraceSpanKind.OCR,
+                "第 1 批 REC (${firstBatch.size}行)",
+                lockState = "OcrLock",
+                fn = "recognizePpBatchV5(1/2)",
+            )
+            val firstTextBlocks = try {
+                recognizePpBatchV5(firstBatch, ppRecLang, bitmap, bubbleMask, bubbleMaskResolved = true)
+            } finally {
+                rec1Span?.end()
+            }
             LogCollector.d(TAG, "ppOcrV5: 第一批 OCR ${firstTextBlocks.size} 个文字块")
 
             val firstBubbleRegions = if (firstTextBlocks.isEmpty()) {
@@ -764,7 +826,18 @@ class IncrementalBatchPipeline(
             }
             batchProgress.onOcrBatch(2)
             val ocr = scope.async(Dispatchers.IO + com.moe.starflow.manga.engine.OcrExecution.context()) {
-                recognizePpBatchV5(secondBatch, ppRecLang, bitmap, bubbleMask, bubbleMaskResolved = true)
+                val rec2Span = host.traceRecorder?.beginSpan(
+                    com.moe.starflow.telemetry.TraceLane.OCR,
+                    com.moe.starflow.telemetry.TraceSpanKind.OCR,
+                    "第 2 批 REC (${secondBatch.size}行)",
+                    lockState = "OcrLock",
+                    fn = "recognizePpBatchV5(2/2)",
+                )
+                try {
+                    recognizePpBatchV5(secondBatch, ppRecLang, bitmap, bubbleMask, bubbleMaskResolved = true)
+                } finally {
+                    rec2Span?.end()
+                }
             }
             ocrJob = ocr
             val batch = translateFirstThenSecondBatch(firstBubbleRegions, ocr, batchProgress)
@@ -812,7 +885,18 @@ class IncrementalBatchPipeline(
         host.ensureEnginesReady(config.detEngine, config.ocrEngine)
 
         LogCollector.d(TAG, "ppOcrV6: 开始检测")
-        val textLines = ops.detectLinesV6(host.context, bitmap, config.textDirection)
+        val detSpan = host.traceRecorder?.beginSpan(
+            com.moe.starflow.telemetry.TraceLane.OCR,
+            com.moe.starflow.telemetry.TraceSpanKind.OCR,
+            "PP-OCRv6 DET",
+            lockState = "OcrLock",
+            fn = "detectLinesV6()",
+        )
+        val textLines = try {
+            ops.detectLinesV6(host.context, bitmap, config.textDirection)
+        } finally {
+            detSpan?.end()
+        }
         if (textLines.isEmpty()) {
             LogCollector.d(TAG, "ppOcrV6: 未检测到文字")
             if (!config.isAutoTranslating) {
@@ -824,17 +908,57 @@ class IncrementalBatchPipeline(
 
         if (textLines.size <= INCREMENTAL_THRESHOLD) {
             LogCollector.d(TAG, "ppOcrV6: ${textLines.size} 行复用本次 DET，单批识别")
-            return translateDetectedPp(recognizePpBatchV6(textLines, bitmap))
+            val singleRecSpan = host.traceRecorder?.beginSpan(
+                com.moe.starflow.telemetry.TraceLane.OCR,
+                com.moe.starflow.telemetry.TraceSpanKind.OCR,
+                "PP-OCRv6 单批 REC (${textLines.size}行)",
+                lockState = "OcrLock",
+                fn = "recognizePpBatchV6()",
+            )
+            val blocks = try {
+                recognizePpBatchV6(textLines, bitmap)
+            } finally {
+                singleRecSpan?.end()
+            }
+            return translateDetectedPp(blocks)
         }
 
-        val bubbleMask = PPOcrPostProcessing.resolveBubbleMaskForMerge(host.context, bitmap)
+        val bpEnabled = com.moe.starflow.manga.render.erase.EraserFactory.isBubbleMaskModelEnabled(
+            androidx.preference.PreferenceManager.getDefaultSharedPreferences(host.context)
+        )
+        val bpSpan = if (bpEnabled) {
+            host.traceRecorder?.beginSpan(
+                com.moe.starflow.telemetry.TraceLane.ERASE,
+                com.moe.starflow.telemetry.TraceSpanKind.ERASE,
+                "BubblePop 气泡掩膜",
+                lockState = "OcrLock · 合并辅助",
+                fn = "resolveBubbleMaskForMerge()",
+            )
+        } else null
+        val bubbleMask = try {
+            PPOcrPostProcessing.resolveBubbleMaskForMerge(host.context, bitmap)
+        } finally {
+            bpSpan?.end()
+        }
         val groups = MangaSpatialGrouping.groupByProximity(textLines, { it.rect }, "PP-OCRv6", bubbleMask)
         val (firstBatch, secondBatch) = MangaSpatialGrouping.splitAtGroupBoundaries(
             groups, FIRST_BATCH_FRACTION, FIRST_BATCH_DIVISOR
         )
         if (secondBatch.isEmpty()) {
             LogCollector.d(TAG, "ppOcrV6: 仅 1 个气泡分组，单批识别")
-            return translateDetectedPp(recognizePpBatchV6(firstBatch, bitmap, bubbleMask, bubbleMaskResolved = true))
+            val singleRecSpan = host.traceRecorder?.beginSpan(
+                com.moe.starflow.telemetry.TraceLane.OCR,
+                com.moe.starflow.telemetry.TraceSpanKind.OCR,
+                "PP-OCRv6 单组 REC (${firstBatch.size}行)",
+                lockState = "OcrLock",
+                fn = "recognizePpBatchV6()",
+            )
+            val blocks = try {
+                recognizePpBatchV6(firstBatch, bitmap, bubbleMask, bubbleMaskResolved = true)
+            } finally {
+                singleRecSpan?.end()
+            }
+            return translateDetectedPp(blocks)
         }
         LogCollector.d(TAG, "ppOcrV6: 第一批 ${firstBatch.size} 行，第二批 ${secondBatch.size} 行")
 
@@ -842,7 +966,18 @@ class IncrementalBatchPipeline(
         val batchProgress = SplitTwoBatchProgress()
         try {
             batchProgress.onOcrBatch(1)
-            val firstTextBlocks = recognizePpBatchV6(firstBatch, bitmap, bubbleMask, bubbleMaskResolved = true)
+            val rec1Span = host.traceRecorder?.beginSpan(
+                com.moe.starflow.telemetry.TraceLane.OCR,
+                com.moe.starflow.telemetry.TraceSpanKind.OCR,
+                "第 1 批 REC (${firstBatch.size}行)",
+                lockState = "OcrLock",
+                fn = "recognizePpBatchV6(1/2)",
+            )
+            val firstTextBlocks = try {
+                recognizePpBatchV6(firstBatch, bitmap, bubbleMask, bubbleMaskResolved = true)
+            } finally {
+                rec1Span?.end()
+            }
             LogCollector.d(TAG, "ppOcrV6: 第一批 OCR ${firstTextBlocks.size} 个文字块")
 
             val firstBubbleRegions = if (firstTextBlocks.isEmpty()) {
@@ -852,7 +987,18 @@ class IncrementalBatchPipeline(
             }
             batchProgress.onOcrBatch(2)
             val ocr = scope.async(Dispatchers.IO + com.moe.starflow.manga.engine.OcrExecution.context()) {
-                recognizePpBatchV6(secondBatch, bitmap, bubbleMask, bubbleMaskResolved = true)
+                val rec2Span = host.traceRecorder?.beginSpan(
+                    com.moe.starflow.telemetry.TraceLane.OCR,
+                    com.moe.starflow.telemetry.TraceSpanKind.OCR,
+                    "第 2 批 REC (${secondBatch.size}行)",
+                    lockState = "OcrLock",
+                    fn = "recognizePpBatchV6(2/2)",
+                )
+                try {
+                    recognizePpBatchV6(secondBatch, bitmap, bubbleMask, bubbleMaskResolved = true)
+                } finally {
+                    rec2Span?.end()
+                }
             }
             ocrJob = ocr
             val batch = translateFirstThenSecondBatch(firstBubbleRegions, ocr, batchProgress)
@@ -898,7 +1044,18 @@ class IncrementalBatchPipeline(
     private suspend fun rtDetrMangaOcrStreaming(bitmap: Bitmap): BatchOutcome {
         host.ensureEnginesReady(config.detEngine, config.ocrEngine)
         LogCollector.d(TAG, "rtDetrMangaOcrStreaming: 开始检测+裁剪, keepTextFree=${config.keepTextFree}")
-        val croppedBubbles = ops.detectBubblesRTDetr(bitmap, config.keepTextFree)
+        val detSpan = host.traceRecorder?.beginSpan(
+            com.moe.starflow.telemetry.TraceLane.OCR,
+            com.moe.starflow.telemetry.TraceSpanKind.OCR,
+            "RT-DETR 检测",
+            lockState = "OcrLock",
+            fn = "detectBubblesRTDetr()",
+        )
+        val croppedBubbles = try {
+            ops.detectBubblesRTDetr(bitmap, config.keepTextFree)
+        } finally {
+            detSpan?.end()
+        }
         if (croppedBubbles.isEmpty()) {
             if (!config.isAutoTranslating) {
                 withContext(Dispatchers.Main) { host.onToast(host.context.getString(R.string.no_text_found), true) }
@@ -914,12 +1071,23 @@ class IncrementalBatchPipeline(
         try {
             tracker.onOcrProgress(1)
             val batch = coroutineScope {
-                ops.recognizeCroppedBubblesStreaming(sorted, config.sourceLang, config.rtTextDirection) { index, block ->
-                    val done = decodedCount.incrementAndGet()
-                    if (done < sorted.size) tracker.onOcrProgress(done + 1)
-                    val regions = MangaSpatialGrouping.textBlocksToBubbleRegions(listOf(block), config.renderTextDirection)
-                    allRegionsByIndex[index] = regions
-                    dispatcher.submit(this, regions, orderBase = index * 1024)
+                val recSpan = host.traceRecorder?.beginSpan(
+                    com.moe.starflow.telemetry.TraceLane.OCR,
+                    com.moe.starflow.telemetry.TraceSpanKind.OCR,
+                    "流式 REC (${sorted.size}泡)",
+                    lockState = "OcrLock",
+                    fn = "recognizeCroppedBubblesStreaming()",
+                )
+                try {
+                    ops.recognizeCroppedBubblesStreaming(sorted, config.sourceLang, config.rtTextDirection) { index, block ->
+                        val done = decodedCount.incrementAndGet()
+                        if (done < sorted.size) tracker.onOcrProgress(done + 1)
+                        val regions = MangaSpatialGrouping.textBlocksToBubbleRegions(listOf(block), config.renderTextDirection)
+                        allRegionsByIndex[index] = regions
+                        dispatcher.submit(this, regions, orderBase = index * 1024)
+                    }
+                } finally {
+                    recSpan?.end()
                 }
                 tracker.onOcrFinished()
                 host.onAllOcrFinished()
@@ -963,7 +1131,18 @@ class IncrementalBatchPipeline(
         }
         if (ppRecLang == null) return BatchOutcome.NotApplicable
 
-        val textLines = ops.detectLinesV5(host.context, bitmap, config.textDirection)
+        val detSpan = host.traceRecorder?.beginSpan(
+            com.moe.starflow.telemetry.TraceLane.OCR,
+            com.moe.starflow.telemetry.TraceSpanKind.OCR,
+            "PP-OCRv5 DET",
+            lockState = "OcrLock",
+            fn = "detectLinesV5()",
+        )
+        val textLines = try {
+            ops.detectLinesV5(host.context, bitmap, config.textDirection)
+        } finally {
+            detSpan?.end()
+        }
         if (textLines.isEmpty()) {
             if (!config.isAutoTranslating) {
                 withContext(Dispatchers.Main) { host.onToast(host.context.getString(R.string.no_text_found), true) }
@@ -972,7 +1151,23 @@ class IncrementalBatchPipeline(
         }
 
         val (bubbleMask, groups) = try {
-            val mask = PPOcrPostProcessing.resolveBubbleMaskForMerge(host.context, bitmap)
+            val bpEnabled = com.moe.starflow.manga.render.erase.EraserFactory.isBubbleMaskModelEnabled(
+                androidx.preference.PreferenceManager.getDefaultSharedPreferences(host.context)
+            )
+            val bpSpan = if (bpEnabled) {
+                host.traceRecorder?.beginSpan(
+                    com.moe.starflow.telemetry.TraceLane.ERASE,
+                    com.moe.starflow.telemetry.TraceSpanKind.ERASE,
+                    "BubblePop 气泡掩膜",
+                    lockState = "OcrLock · 合并辅助",
+                    fn = "resolveBubbleMaskForMerge()",
+                )
+            } else null
+            val mask = try {
+                PPOcrPostProcessing.resolveBubbleMaskForMerge(host.context, bitmap)
+            } finally {
+                bpSpan?.end()
+            }
             mask to MangaSpatialGrouping.groupByProximity(textLines, { it.rect }, "PP-OCRv5", mask)
         } catch (t: Throwable) {
             textLines.forEach { if (!it.croppedBitmap.isRecycled) it.croppedBitmap.recycle() }
@@ -987,7 +1182,18 @@ class IncrementalBatchPipeline(
     /** PP-OCRv6：DET + 空间气泡分组 → 逐气泡组 Rec+合并，每识别完 1 组立刻并发发请求。 */
     private suspend fun ppOcrV6Streaming(bitmap: Bitmap): BatchOutcome {
         host.ensureEnginesReady(config.detEngine, config.ocrEngine)
-        val textLines = ops.detectLinesV6(host.context, bitmap, config.textDirection)
+        val detSpan = host.traceRecorder?.beginSpan(
+            com.moe.starflow.telemetry.TraceLane.OCR,
+            com.moe.starflow.telemetry.TraceSpanKind.OCR,
+            "PP-OCRv6 DET",
+            lockState = "OcrLock",
+            fn = "detectLinesV6()",
+        )
+        val textLines = try {
+            ops.detectLinesV6(host.context, bitmap, config.textDirection)
+        } finally {
+            detSpan?.end()
+        }
         if (textLines.isEmpty()) {
             if (!config.isAutoTranslating) {
                 withContext(Dispatchers.Main) { host.onToast(host.context.getString(R.string.no_text_found), true) }
@@ -996,7 +1202,23 @@ class IncrementalBatchPipeline(
         }
 
         val (bubbleMask, groups) = try {
-            val mask = PPOcrPostProcessing.resolveBubbleMaskForMerge(host.context, bitmap)
+            val bpEnabled = com.moe.starflow.manga.render.erase.EraserFactory.isBubbleMaskModelEnabled(
+                androidx.preference.PreferenceManager.getDefaultSharedPreferences(host.context)
+            )
+            val bpSpan = if (bpEnabled) {
+                host.traceRecorder?.beginSpan(
+                    com.moe.starflow.telemetry.TraceLane.ERASE,
+                    com.moe.starflow.telemetry.TraceSpanKind.ERASE,
+                    "BubblePop 气泡掩膜",
+                    lockState = "OcrLock · 合并辅助",
+                    fn = "resolveBubbleMaskForMerge()",
+                )
+            } else null
+            val mask = try {
+                PPOcrPostProcessing.resolveBubbleMaskForMerge(host.context, bitmap)
+            } finally {
+                bpSpan?.end()
+            }
             mask to MangaSpatialGrouping.groupByProximity(textLines, { it.rect }, "PP-OCRv6", mask)
         } catch (t: Throwable) {
             textLines.forEach { if (!it.croppedBitmap.isRecycled) it.croppedBitmap.recycle() }
@@ -1022,7 +1244,18 @@ class IncrementalBatchPipeline(
                     if (host.isCancelled()) throw TranslationCancelledException()
                     nextGroupIdx++
                     tracker.onOcrProgress(nextGroupIdx)
-                    val blocks = recognizeGroup(group)
+                    val recSpan = host.traceRecorder?.beginSpan(
+                        com.moe.starflow.telemetry.TraceLane.OCR,
+                        com.moe.starflow.telemetry.TraceSpanKind.OCR,
+                        "组 $nextGroupIdx/${groups.size} REC (${group.size}行)",
+                        lockState = "OcrLock",
+                        fn = "recognizePpBatch(streaming)",
+                    )
+                    val blocks = try {
+                        recognizeGroup(group)
+                    } finally {
+                        recSpan?.end()
+                    }
                     if (blocks.isNotEmpty()) {
                         val regions = MangaSpatialGrouping.textBlocksToBubbleRegions(blocks, config.textDirection)
                         allRegions += regions

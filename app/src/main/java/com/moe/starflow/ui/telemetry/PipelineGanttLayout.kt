@@ -87,6 +87,7 @@ object PipelineGanttLayout {
             LaneSpec(TraceLane.RENDER, "Room 落库"),
         )
         else -> listOf(
+            LaneSpec(TraceLane.SCHEDULE, "解码 & 准备"),
             LaneSpec(TraceLane.LOCK, "OcrLock 互斥锁"),
             LaneSpec(TraceLane.OCR, "OCR 流水线"),
             LaneSpec(TraceLane.ERASE, "擦除 / BP"),
