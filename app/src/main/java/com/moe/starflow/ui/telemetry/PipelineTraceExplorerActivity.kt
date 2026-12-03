@@ -11,15 +11,18 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.text.Editable
+import android.text.SpannableStringBuilder
+import android.text.Spanned
 import android.text.TextUtils
 import android.text.TextWatcher
 import android.text.format.DateFormat
+import android.text.style.ForegroundColorSpan
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
-import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.PopupMenu
 import android.widget.TextView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
@@ -43,11 +46,12 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * 全屏统一「诊断与日志中心」：
- * - **Tab 1（流水线甘特图）**：按 4 大业务域分类（导入漫画/导入小说按「作品 → 章节」，
- *   漫画截屏/游戏悬浮窗按「日期 → 会话」，已彻底移除文本翻译页），支持「仅异常」筛选；
- * - **Tab 2（结构化日志）**：级别胶囊（全部/仅异常/关键流程）+ 业务模块胶囊 + 关键词搜索
- *   + 降噪状态提示与详细档开关 + 点击蓝色 `[#rXX·STAGE]` 胶囊直跳对应甘特图！
+ * 统一「应用日志与流水线诊断」全屏页（由「关于 → 查看日志」唯一主入口打开）：
+ * - **日志 Tab**：告别每句一个小气泡，按流水线（`#rXX`）与连续系统段合并为可折叠紧凑块；
+ *   含报错/告警的块 + 最近 3 块默认展开，更早正常块折叠为 1 行摘要；顶部仅保留 1 行精简筛选，
+ *   搜索框与「详细调试日志（记录逐气泡与 Prompt）」开关收至标题栏右侧图标与菜单；
+ * - **甘特图 Tab**：按 4 大业务域分类（导入漫画/导入小说按「作品 → 章节」，漫画截屏/游戏悬浮按「日期 → 会话」），
+ *   单行业务域下拉 + 仅异常开关，支持从日志块右上角「甘特图 ↗」一键直达对应轨迹。
  */
 class PipelineTraceExplorerActivity : BaseActivity() {
 
@@ -77,38 +81,52 @@ class PipelineTraceExplorerActivity : BaseActivity() {
         }
     }
 
-    private var activeTab: Int = TAB_GANTT
+    private var activeTab: Int = TAB_LOGS
     private var selectedModule: String = PipelineModule.MANGA_READER
-    private var onlyIssues: Boolean = false
+    private var ganttOnlyIssues: Boolean = false
 
-    // Log Center filter states
-    private var logLevelMode: Int = 0 // 0=ALL, 1=WARN+ERR, 2=KEY(I+W+E)
+    // Streamlined Log filter state
+    private var logOnlyIssues: Boolean = false
     private var selectedLogDomain: LogDomain? = null
     private var logSearchQuery: String = ""
+    private var searchExpanded: Boolean = false
+    private val expandedOverrides = HashMap<String, Boolean>()
 
-    private lateinit var tabGanttBtn: TextView
     private lateinit var tabLogsBtn: TextView
+    private lateinit var tabGanttBtn: TextView
+    private lateinit var searchIconBtn: TextView
+    private lateinit var moreIconBtn: TextView
     private lateinit var ganttContainer: LinearLayout
     private lateinit var logsContainer: LinearLayout
 
+    // Logs UI
+    private lateinit var logSearchInput: EditText
+    private lateinit var verboseNoticeBar: LinearLayout
+    private lateinit var logOnlyIssueBtn: TextView
+    private lateinit var logDomainDropBtn: TextView
+    private lateinit var logStatsTv: TextView
+    private lateinit var logEmptyView: TextView
+    private lateinit var logRecycler: RecyclerView
+    private val logBlockAdapter: LogBlockAdapter by lazy {
+        LogBlockAdapter(
+            isExpanded = { block, pos -> expandedOverrides[block.key] ?: LogBlockGrouper.defaultExpanded(block, pos) },
+            onToggleExpand = { block, pos ->
+                val cur = expandedOverrides[block.key] ?: LogBlockGrouper.defaultExpanded(block, pos)
+                expandedOverrides[block.key] = !cur
+                logBlockAdapter.notifyItemChanged(pos)
+            },
+            onOpenGantt = { runTag, stage -> jumpFromLogToGantt(runTag, stage) },
+        )
+    }
+
     // Gantt UI
-    private lateinit var domainChipRow: LinearLayout
+    private lateinit var ganttDomainDropBtn: TextView
+    private lateinit var ganttOnlyIssueBtn: TextView
+    private lateinit var ganttCountTv: TextView
     private lateinit var ganttEmptyView: TextView
     private lateinit var ganttRecycler: RecyclerView
     private val ganttAdapter = GroupedTraceAdapter { item ->
         PipelineGanttSheet.showForTraceId(this, item.id, item.title)
-    }
-
-    // Logs UI
-    private lateinit var logModeBanner: TextView
-    private lateinit var logModeToggleBtn: TextView
-    private lateinit var logSearchInput: EditText
-    private lateinit var logLevelChipRow: LinearLayout
-    private lateinit var logDomainChipRow: LinearLayout
-    private lateinit var logCountTv: TextView
-    private lateinit var logRecycler: RecyclerView
-    private val logAdapter = StructuredLogAdapter { runTag, stage ->
-        jumpFromLogToGantt(runTag, stage)
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
@@ -118,12 +136,13 @@ class PipelineTraceExplorerActivity : BaseActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        activeTab = intent.getIntExtra(EXTRA_TAB, TAB_GANTT)
+        activeTab = intent.getIntExtra(EXTRA_TAB, TAB_LOGS)
         val extraMod = intent.getStringExtra(EXTRA_MODULE)
         if (!extraMod.isNullOrBlank() && extraMod in PipelineModule.ALL) {
             selectedModule = extraMod
         }
         logSearchQuery = intent.getStringExtra(EXTRA_LOG_QUERY).orEmpty()
+        searchExpanded = logSearchQuery.isNotBlank()
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -131,11 +150,11 @@ class PipelineTraceExplorerActivity : BaseActivity() {
             fitsSystemWindows = true
         }
 
-        // Top Toolbar
+        // ===== SINGLE-ROW TOP TOOLBAR =====
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(8), dp(12), dp(8))
+            setPadding(dp(8), dp(8), dp(8), dp(6))
         }
         val backBtn = TextView(this).apply {
             text = "←"
@@ -145,123 +164,71 @@ class PipelineTraceExplorerActivity : BaseActivity() {
             setOnClickListener { finish() }
         }
         val titleTv = TextView(this).apply {
-            text = getString(R.string.diagnostic_center_title)
+            text = getString(R.string.log_viewer_title)
             textSize = 17f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(color(R.color.text_primary))
         }
-        val clearBtn = TextView(this).apply {
-            text = getString(R.string.pipeline_explorer_clear)
-            textSize = 13f
-            setTextColor(color(R.color.primary))
-            setPadding(dp(10), dp(6), dp(6), dp(6))
-            setOnClickListener { confirmClearActiveTab() }
+        searchIconBtn = TextView(this).apply {
+            text = "🔍"
+            textSize = 16f
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setOnClickListener {
+                searchExpanded = !searchExpanded
+                updateSearchVisibility()
+            }
+        }
+        moreIconBtn = TextView(this).apply {
+            text = "⋮"
+            textSize = 20f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(color(R.color.text_primary))
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setOnClickListener { showMoreMenu(it) }
         }
         topBar.addView(backBtn)
         topBar.addView(titleTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        topBar.addView(clearBtn)
+        topBar.addView(searchIconBtn)
+        topBar.addView(moreIconBtn)
         root.addView(topBar)
 
-        // 2-Tab Segmented Switcher
+        // ===== COMPACT 2-TAB SWITCHER (日志 | 甘特图) =====
         val segWrap = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(3), dp(3), dp(3), dp(3))
             background = GradientDrawable().apply {
                 setColor(if (dark) 0xFF151E2E.toInt() else 0xFFE6ECF4.toInt())
-                cornerRadius = dp(10).toFloat()
+                cornerRadius = dp(9).toFloat()
             }
-        }
-        tabGanttBtn = TextView(this).apply {
-            text = getString(R.string.diagnostic_tab_gantt)
-            textSize = 13f
-            gravity = Gravity.CENTER
-            setTypeface(typeface, Typeface.BOLD)
-            setPadding(dp(12), dp(7), dp(12), dp(7))
-            setOnClickListener { switchTab(TAB_GANTT) }
         }
         tabLogsBtn = TextView(this).apply {
             text = getString(R.string.diagnostic_tab_logs)
             textSize = 13f
             gravity = Gravity.CENTER
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(dp(12), dp(7), dp(12), dp(7))
+            setPadding(dp(12), dp(6), dp(12), dp(6))
             setOnClickListener { switchTab(TAB_LOGS) }
         }
-        segWrap.addView(tabGanttBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        tabGanttBtn = TextView(this).apply {
+            text = getString(R.string.diagnostic_tab_gantt)
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setOnClickListener { switchTab(TAB_GANTT) }
+        }
         segWrap.addView(tabLogsBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        segWrap.addView(tabGanttBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         root.addView(segWrap, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             marginStart = dp(12)
             marginEnd = dp(12)
             bottomMargin = dp(8)
         })
 
-        // ===== TAB 1: GANTT EXPLORER =====
-        ganttContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        domainChipRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(12), dp(2), dp(12), dp(8))
-        }
-        ganttContainer.addView(HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            addView(domainChipRow)
-        })
-        ganttEmptyView = TextView(this).apply {
-            text = getString(R.string.pipeline_gantt_empty)
-            textSize = 13.5f
-            setTextColor(color(R.color.text_secondary))
-            gravity = Gravity.CENTER
-            setPadding(dp(24), dp(48), dp(24), dp(48))
-            visibility = View.GONE
-        }
-        ganttContainer.addView(ganttEmptyView)
-        ganttRecycler = RecyclerView(this).apply {
-            layoutManager = LinearLayoutManager(this@PipelineTraceExplorerActivity)
-            adapter = ganttAdapter
-            setPadding(dp(12), dp(2), dp(12), dp(16))
-            clipToPadding = false
-        }
-        ganttContainer.addView(ganttRecycler, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-        root.addView(ganttContainer, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-
-        // ===== TAB 2: STRUCTURED LOG CENTER =====
+        // ===== TAB 1: STRUCTURED MERGED LOGS =====
         logsContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-        // Verbose mode status banner
-        val bannerRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(7), dp(10), dp(7))
-            background = GradientDrawable().apply {
-                setColor(if (dark) 0xFF132234.toInt() else 0xFFEBF5FF.toInt())
-                setStroke(dp(1), if (dark) 0xFF233B57.toInt() else 0xFFBFDBFE.toInt())
-                cornerRadius = dp(9).toFloat()
-            }
-        }
-        logModeBanner = TextView(this).apply {
-            textSize = 11.5f
-            setTextColor(if (dark) 0xFFA7F3D0.toInt() else 0xFF065F46.toInt())
-        }
-        logModeToggleBtn = TextView(this).apply {
-            textSize = 11f
-            setTypeface(typeface, Typeface.BOLD)
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-            setOnClickListener {
-                val next = !LogCollector.isVerboseDebugEnabled()
-                LogCollector.setVerboseDebugEnabled(this@PipelineTraceExplorerActivity, next)
-                refreshLogs()
-            }
-        }
-        bannerRow.addView(logModeBanner, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        bannerRow.addView(logModeToggleBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            marginStart = dp(8)
-        })
-        logsContainer.addView(bannerRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            marginStart = dp(12)
-            marginEnd = dp(12)
-            bottomMargin = dp(8)
-        })
-
-        // Search input
+        // Collapsible search bar (hidden by default to maximize reading space)
         logSearchInput = EditText(this).apply {
             hint = getString(R.string.log_search_hint)
             setText(logSearchQuery)
@@ -269,12 +236,13 @@ class PipelineTraceExplorerActivity : BaseActivity() {
             setSingleLine(true)
             setTextColor(color(R.color.text_primary))
             setHintTextColor(color(R.color.text_secondary))
-            setPadding(dp(12), dp(8), dp(12), dp(8))
+            setPadding(dp(12), dp(7), dp(12), dp(7))
             background = GradientDrawable().apply {
                 setColor(if (dark) 0xFF141C2B.toInt() else Color.WHITE)
                 setStroke(dp(1), color(R.color.divider))
                 cornerRadius = dp(9).toFloat()
             }
+            visibility = if (searchExpanded) View.VISIBLE else View.GONE
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
@@ -290,174 +258,594 @@ class PipelineTraceExplorerActivity : BaseActivity() {
             bottomMargin = dp(6)
         })
 
-        // Level filter chips
-        logLevelChipRow = LinearLayout(this).apply {
+        // Single-row compact filter bar: [仅看异常] [全部模块 ▾] ... stats
+        val logFilterRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(12), dp(2), dp(12), dp(4))
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(0), dp(12), dp(6))
         }
-        logsContainer.addView(HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            addView(logLevelChipRow)
+        logOnlyIssueBtn = TextView(this).apply {
+            text = getString(R.string.log_filter_warn_err)
+            textSize = 12f
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            setOnClickListener {
+                logOnlyIssues = !logOnlyIssues
+                refreshLogs()
+            }
+        }
+        logDomainDropBtn = TextView(this).apply {
+            textSize = 12f
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            setOnClickListener { showLogDomainMenu(it) }
+        }
+        logStatsTv = TextView(this).apply {
+            textSize = 11.5f
+            gravity = Gravity.END
+            setTextColor(color(R.color.text_secondary))
+        }
+        logFilterRow.addView(logOnlyIssueBtn)
+        logFilterRow.addView(logDomainDropBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            marginStart = dp(6)
+        })
+        logFilterRow.addView(logStatsTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginStart = dp(8)
+        })
+        logsContainer.addView(logFilterRow)
+
+        // Slim amber reminder ONLY visible when Verbose Debug (Prompt/Bubbles) is turned ON
+        verboseNoticeBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = GradientDrawable().apply {
+                setColor(if (dark) 0x26F59E0B else 0x1AD97706)
+                setStroke(dp(1), 0x55F59E0B)
+                cornerRadius = dp(8).toFloat()
+            }
+            visibility = View.GONE
+            addView(
+                TextView(this@PipelineTraceExplorerActivity).apply {
+                    text = getString(R.string.log_mode_verbose_hint)
+                    textSize = 11f
+                    setTextColor(if (dark) 0xFFFDE68A.toInt() else 0xFF92400E.toInt())
+                },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+            )
+            addView(
+                TextView(this@PipelineTraceExplorerActivity).apply {
+                    text = getString(R.string.close)
+                    textSize = 11f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(if (dark) 0xFFFBBF24.toInt() else 0xFFB45309.toInt())
+                    setPadding(dp(8), dp(2), dp(2), dp(2))
+                    setOnClickListener {
+                        LogCollector.setVerboseDebugEnabled(this@PipelineTraceExplorerActivity, false)
+                        UiUtils.showToast(this@PipelineTraceExplorerActivity, getString(R.string.dev_verbose_log_disabled_toast))
+                        refreshLogs()
+                    }
+                },
+            )
+        }
+        logsContainer.addView(verboseNoticeBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            marginStart = dp(12)
+            marginEnd = dp(12)
+            bottomMargin = dp(6)
         })
 
-        // Domain filter chips
-        logDomainChipRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(12), dp(2), dp(12), dp(6))
+        logEmptyView = TextView(this).apply {
+            text = getString(R.string.log_empty)
+            textSize = 13.5f
+            setTextColor(color(R.color.text_secondary))
+            gravity = Gravity.CENTER
+            setPadding(dp(24), dp(48), dp(24), dp(48))
+            visibility = View.GONE
         }
-        logsContainer.addView(HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            addView(logDomainChipRow)
-        })
+        logsContainer.addView(logEmptyView)
 
         logRecycler = RecyclerView(this).apply {
             layoutManager = LinearLayoutManager(this@PipelineTraceExplorerActivity)
-            adapter = logAdapter
-            setPadding(dp(12), dp(2), dp(12), dp(8))
+            adapter = logBlockAdapter
+            setPadding(dp(12), dp(0), dp(12), dp(16))
             clipToPadding = false
         }
         logsContainer.addView(logRecycler, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        root.addView(logsContainer, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
-        // Bottom footer bar for logs
-        val logFooter = LinearLayout(this).apply {
+        // ===== TAB 2: GANTT EXPLORER (SINGLE-ROW STREAMLINED FILTER) =====
+        ganttContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val ganttFilterRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(8), dp(12), dp(10))
-            setBackgroundColor(if (dark) 0xFF111827.toInt() else Color.WHITE)
+            setPadding(dp(12), dp(0), dp(12), dp(8))
         }
-        logCountTv = TextView(this).apply {
+        ganttDomainDropBtn = TextView(this).apply {
+            textSize = 12f
+            setPadding(dp(11), dp(5), dp(11), dp(5))
+            setOnClickListener { showGanttDomainMenu(it) }
+        }
+        ganttOnlyIssueBtn = TextView(this).apply {
+            text = getString(R.string.diagnostic_only_issues)
+            textSize = 12f
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            setOnClickListener {
+                ganttOnlyIssues = !ganttOnlyIssues
+                renderGanttFilterBar()
+                loadTraces()
+            }
+        }
+        ganttCountTv = TextView(this).apply {
             textSize = 11.5f
+            gravity = Gravity.END
             setTextColor(color(R.color.text_secondary))
         }
-        val copyFilteredBtn = TextView(this).apply {
-            text = getString(R.string.log_copy_filtered)
-            textSize = 12.5f
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(color(R.color.primary))
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            setOnClickListener {
-                val text = logAdapter.formattedSanitizedText()
-                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                cm?.setPrimaryClip(ClipData.newPlainText("starflow_filtered_logs", text))
-                UiUtils.showToast(this@PipelineTraceExplorerActivity, getString(R.string.log_copied))
-            }
-        }
-        val exportBtn = TextView(this).apply {
-            text = getString(R.string.log_export)
-            textSize = 12.5f
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(color(R.color.primary))
-            setPadding(dp(10), dp(6), dp(6), dp(6))
-            setOnClickListener { btn ->
-                btn.isEnabled = false
-                lifecycleScope.launch {
-                    try {
-                        val exported = withContext(Dispatchers.IO) { LogExporter.export(applicationContext) }
-                        UiUtils.showToast(this@PipelineTraceExplorerActivity, getString(R.string.log_exported, exported.location))
-                    } catch (_: Exception) {
-                        UiUtils.showToast(this@PipelineTraceExplorerActivity, getString(R.string.log_export_failed_details))
-                    } finally {
-                        btn.isEnabled = true
-                    }
-                }
-            }
-        }
-        logFooter.addView(logCountTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        logFooter.addView(copyFilteredBtn)
-        logFooter.addView(exportBtn)
-        logsContainer.addView(logFooter)
+        ganttFilterRow.addView(ganttDomainDropBtn)
+        ganttFilterRow.addView(ganttOnlyIssueBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            marginStart = dp(6)
+        })
+        ganttFilterRow.addView(ganttCountTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginStart = dp(8)
+        })
+        ganttContainer.addView(ganttFilterRow)
 
-        root.addView(logsContainer, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        ganttEmptyView = TextView(this).apply {
+            text = getString(R.string.pipeline_gantt_empty)
+            textSize = 13.5f
+            setTextColor(color(R.color.text_secondary))
+            gravity = Gravity.CENTER
+            setPadding(dp(24), dp(48), dp(24), dp(48))
+            visibility = View.GONE
+        }
+        ganttContainer.addView(ganttEmptyView)
+
+        ganttRecycler = RecyclerView(this).apply {
+            layoutManager = LinearLayoutManager(this@PipelineTraceExplorerActivity)
+            adapter = ganttAdapter
+            setPadding(dp(12), dp(0), dp(12), dp(16))
+            clipToPadding = false
+        }
+        ganttContainer.addView(ganttRecycler, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        root.addView(ganttContainer, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
         setContentView(root)
         switchTab(activeTab)
     }
 
-    private fun switchTab(tab: Int) {
-        activeTab = tab
-        val isGantt = tab == TAB_GANTT
-        ganttContainer.visibility = if (isGantt) View.VISIBLE else View.GONE
-        logsContainer.visibility = if (isGantt) View.GONE else View.VISIBLE
-
-        tabGanttBtn.background = GradientDrawable().apply {
-            setColor(if (isGantt) color(R.color.primary) else Color.TRANSPARENT)
-            cornerRadius = dp(8).toFloat()
-        }
-        tabGanttBtn.setTextColor(if (isGantt) Color.WHITE else color(R.color.text_secondary))
-
-        tabLogsBtn.background = GradientDrawable().apply {
-            setColor(if (!isGantt) color(R.color.primary) else Color.TRANSPARENT)
-            cornerRadius = dp(8).toFloat()
-        }
-        tabLogsBtn.setTextColor(if (!isGantt) Color.WHITE else color(R.color.text_secondary))
-
-        if (isGantt) {
-            renderDomainChips()
-            loadTraces()
-        } else {
-            renderLogFilterChips()
+    private fun updateSearchVisibility() {
+        logSearchInput.visibility = if (activeTab == TAB_LOGS && searchExpanded) View.VISIBLE else View.GONE
+        if (!searchExpanded && logSearchQuery.isNotEmpty()) {
+            logSearchQuery = ""
+            logSearchInput.setText("")
             refreshLogs()
         }
     }
 
-    private fun makeChip(label: String, active: Boolean, danger: Boolean = false, onClick: () -> Unit): TextView =
-        TextView(this).apply {
-            text = label
-            textSize = 12f
-            setTypeface(typeface, if (active) Typeface.BOLD else Typeface.NORMAL)
-            setPadding(dp(11), dp(5), dp(11), dp(5))
-            background = GradientDrawable().apply {
-                val bg = when {
-                    active && danger -> 0xFFDC2626.toInt()
-                    active -> color(R.color.primary)
-                    else -> if (dark) 0xFF1A2438.toInt() else 0xFFE8EEF6.toInt()
-                }
-                setColor(bg)
-                cornerRadius = dp(15).toFloat()
-            }
-            setTextColor(if (active) Color.WHITE else color(R.color.text_primary))
-            setOnClickListener { onClick() }
-        }
+    private fun switchTab(tab: Int) {
+        activeTab = tab
+        val isLogs = tab == TAB_LOGS
+        logsContainer.visibility = if (isLogs) View.VISIBLE else View.GONE
+        ganttContainer.visibility = if (isLogs) View.GONE else View.VISIBLE
+        searchIconBtn.visibility = if (isLogs) View.VISIBLE else View.GONE
 
-    private fun renderDomainChips() {
-        domainChipRow.removeAllViews()
-        val domains = listOf(
+        tabLogsBtn.background = GradientDrawable().apply {
+            setColor(if (isLogs) color(R.color.primary) else Color.TRANSPARENT)
+            cornerRadius = dp(7).toFloat()
+        }
+        tabLogsBtn.setTextColor(if (isLogs) Color.WHITE else color(R.color.text_secondary))
+
+        tabGanttBtn.background = GradientDrawable().apply {
+            setColor(if (!isLogs) color(R.color.primary) else Color.TRANSPARENT)
+            cornerRadius = dp(7).toFloat()
+        }
+        tabGanttBtn.setTextColor(if (!isLogs) Color.WHITE else color(R.color.text_secondary))
+
+        if (isLogs) {
+            updateSearchVisibility()
+            refreshLogs()
+        } else {
+            renderGanttFilterBar()
+            loadTraces()
+        }
+    }
+
+    private fun stylePillButton(tv: TextView, active: Boolean, danger: Boolean = false) {
+        tv.setTypeface(tv.typeface, if (active) Typeface.BOLD else Typeface.NORMAL)
+        tv.background = GradientDrawable().apply {
+            val bg = when {
+                active && danger -> 0xFFDC2626.toInt()
+                active -> color(R.color.primary)
+                else -> if (dark) 0xFF1A2438.toInt() else 0xFFE8EEF6.toInt()
+            }
+            setColor(bg)
+            cornerRadius = dp(14).toFloat()
+        }
+        tv.setTextColor(if (active) Color.WHITE else color(R.color.text_primary))
+    }
+
+    private fun showMoreMenu(anchor: View) {
+        val menu = PopupMenu(this, anchor)
+        val verboseOn = LogCollector.isVerboseDebugEnabled()
+        val verboseItem = menu.menu.add(0, 1, 0, getString(R.string.dev_verbose_log_title)).apply {
+            isCheckable = true
+            isChecked = verboseOn
+        }
+        if (activeTab == TAB_LOGS) {
+            menu.menu.add(0, 2, 1, getString(R.string.log_copy_filtered))
+            menu.menu.add(0, 3, 2, getString(R.string.log_export))
+            menu.menu.add(0, 4, 3, getString(R.string.log_clear))
+        } else {
+            menu.menu.add(0, 5, 1, getString(R.string.pipeline_explorer_clear))
+        }
+        menu.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                verboseItem.itemId -> {
+                    val next = !LogCollector.isVerboseDebugEnabled()
+                    LogCollector.setVerboseDebugEnabled(this, next)
+                    UiUtils.showToast(
+                        this,
+                        getString(if (next) R.string.dev_verbose_log_enabled_toast else R.string.dev_verbose_log_disabled_toast),
+                    )
+                    if (activeTab == TAB_LOGS) refreshLogs()
+                    true
+                }
+                2 -> {
+                    val text = logBlockAdapter.formattedSanitizedText()
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("starflow_filtered_logs", text))
+                    UiUtils.showToast(this, getString(R.string.log_copied))
+                    true
+                }
+                3 -> {
+                    lifecycleScope.launch {
+                        try {
+                            val exported = withContext(Dispatchers.IO) { LogExporter.export(applicationContext) }
+                            UiUtils.showToast(this@PipelineTraceExplorerActivity, getString(R.string.log_exported, exported.location))
+                        } catch (_: Exception) {
+                            UiUtils.showToast(this@PipelineTraceExplorerActivity, getString(R.string.log_export_failed_details))
+                        }
+                    }
+                    true
+                }
+                4 -> {
+                    LogCollector.clear()
+                    expandedOverrides.clear()
+                    refreshLogs()
+                    UiUtils.showToast(this, getString(R.string.log_clear))
+                    true
+                }
+                5 -> {
+                    AlertDialog.Builder(this)
+                        .setTitle(R.string.pipeline_explorer_clear)
+                        .setMessage(R.string.pipeline_explorer_clear_confirm)
+                        .setPositiveButton(R.string.pipeline_explorer_clear) { _, _ ->
+                            lifecycleScope.launch {
+                                PipelineTraceStore.clearAll(this@PipelineTraceExplorerActivity)
+                                loadTraces()
+                            }
+                        }
+                        .setNegativeButton(R.string.user_cancel, null)
+                        .show()
+                    true
+                }
+                else -> false
+            }
+        }
+        menu.show()
+    }
+
+    private fun showLogDomainMenu(anchor: View) {
+        val options: List<Pair<LogDomain?, String>> = listOf(
+            null to "全部模块",
+            LogDomain.MANGA to "导入漫画",
+            LogDomain.NOVEL to "导入小说",
+            LogDomain.SCREENSHOT to "漫画截屏",
+            LogDomain.GAME to "游戏悬浮",
+            LogDomain.MODEL to "模型管理",
+            LogDomain.NETWORK to "网络接口",
+            LogDomain.CRASH to "崩溃记录",
+        )
+        val menu = PopupMenu(this, anchor)
+        options.forEachIndexed { i, (_, label) -> menu.menu.add(0, i, i, label) }
+        menu.setOnMenuItemClickListener { item ->
+            selectedLogDomain = options.getOrNull(item.itemId)?.first
+            refreshLogs()
+            true
+        }
+        menu.show()
+    }
+
+    private fun showGanttDomainMenu(anchor: View) {
+        val options = listOf(
             PipelineModule.MANGA_READER to getString(R.string.pipeline_mod_manga_reader),
             PipelineModule.NOVEL_READER to getString(R.string.pipeline_mod_novel_reader),
             PipelineModule.MANGA_FLOATING to getString(R.string.pipeline_mod_manga_floating),
             PipelineModule.GAME_FLOATING to getString(R.string.pipeline_mod_game_floating),
         )
-        domains.forEachIndexed { idx, (mod, label) ->
-            val chip = makeChip(label, active = selectedModule == mod) {
-                selectedModule = mod
-                renderDomainChips()
-                loadTraces()
-            }
-            domainChipRow.addView(chip, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                if (idx > 0) marginStart = dp(6)
-            })
-        }
-        val issueChip = makeChip("⚠ ${getString(R.string.diagnostic_only_issues)}", active = onlyIssues, danger = true) {
-            onlyIssues = !onlyIssues
-            renderDomainChips()
+        val menu = PopupMenu(this, anchor)
+        options.forEachIndexed { i, (_, label) -> menu.menu.add(0, i, i, label) }
+        menu.setOnMenuItemClickListener { item ->
+            val picked = options.getOrNull(item.itemId)?.first ?: return@setOnMenuItemClickListener false
+            selectedModule = picked
+            renderGanttFilterBar()
             loadTraces()
+            true
         }
-        domainChipRow.addView(issueChip, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            marginStart = dp(8)
-        })
+        menu.show()
+    }
+
+    private fun renderGanttFilterBar() {
+        val modLabel = when (selectedModule) {
+            PipelineModule.NOVEL_READER -> getString(R.string.pipeline_mod_novel_reader)
+            PipelineModule.MANGA_FLOATING -> getString(R.string.pipeline_mod_manga_floating)
+            PipelineModule.GAME_FLOATING -> getString(R.string.pipeline_mod_game_floating)
+            else -> getString(R.string.pipeline_mod_manga_reader)
+        }
+        ganttDomainDropBtn.text = "$modLabel ▾"
+        stylePillButton(ganttDomainDropBtn, active = true)
+        stylePillButton(ganttOnlyIssueBtn, active = ganttOnlyIssues, danger = true)
+    }
+
+    private fun refreshLogs() {
+        val verboseOn = LogCollector.isVerboseDebugEnabled()
+        verboseNoticeBar.visibility = if (verboseOn) View.VISIBLE else View.GONE
+
+        stylePillButton(logOnlyIssueBtn, active = logOnlyIssues, danger = true)
+        val domLabel = selectedLogDomain?.let { LogBlockGrouper.domainDisplayName(it) } ?: "全部模块"
+        logDomainDropBtn.text = "$domLabel ▾"
+        stylePillButton(logDomainDropBtn, active = selectedLogDomain != null)
+
+        val entries = LogCollector.queryLogs(
+            levels = if (logOnlyIssues) setOf("W", "E") else null,
+            domains = selectedLogDomain?.let { setOf(it) },
+            keyword = logSearchQuery,
+            includeVerbose = verboseOn,
+        )
+        val blocks = LogBlockGrouper.group(entries)
+        logBlockAdapter.submit(blocks)
+        logStatsTv.text = "${blocks.size} 组 · ${entries.size} 条"
+        logEmptyView.visibility = if (blocks.isEmpty()) View.VISIBLE else View.GONE
+        logRecycler.visibility = if (blocks.isEmpty()) View.GONE else View.VISIBLE
     }
 
     private fun loadTraces() {
         lifecycleScope.launch {
             val raw = PipelineTraceStore.loadRecent(this@PipelineTraceExplorerActivity, selectedModule, limit = 300)
-            val filtered = if (onlyIssues) raw.filter { TraceStatus.isIssue(it.status) } else raw
+            val filtered = if (ganttOnlyIssues) raw.filter { TraceStatus.isIssue(it.status) } else raw
             val rows = buildGroupedRows(selectedModule, filtered)
             ganttAdapter.submit(rows)
+            ganttCountTv.text = "${filtered.size} 条轨迹"
             ganttEmptyView.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
             ganttRecycler.visibility = if (rows.isEmpty()) View.GONE else View.VISIBLE
         }
     }
 
+    private fun jumpFromLogToGantt(runTag: String, stage: String?) {
+        lifecycleScope.launch {
+            val found = PipelineTraceStore.loadByRunTag(this@PipelineTraceExplorerActivity, runTag)
+            if (found != null) {
+                PipelineGanttSheet.showSnapshot(this@PipelineTraceExplorerActivity, found, focusStage = stage)
+            } else {
+                UiUtils.showToast(this@PipelineTraceExplorerActivity, getString(R.string.log_jump_gantt_not_found, runTag))
+            }
+        }
+    }
+
+    // ===== MERGED COLLAPSIBLE LOG BLOCK ADAPTER (NO PER-LINE CHAT BUBBLES) =====
+    private inner class LogBlockAdapter(
+        private val isExpanded: (LogBlockGrouper.LogBlock, Int) -> Boolean,
+        private val onToggleExpand: (LogBlockGrouper.LogBlock, Int) -> Unit,
+        private val onOpenGantt: (runTag: String, stage: String?) -> Unit,
+    ) : RecyclerView.Adapter<LogBlockAdapter.BlockHolder>() {
+
+        private val blocks = mutableListOf<LogBlockGrouper.LogBlock>()
+        private val headerTimeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+        private val lineTimeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+
+        fun submit(newBlocks: List<LogBlockGrouper.LogBlock>) {
+            blocks.clear()
+            blocks.addAll(newBlocks)
+            notifyDataSetChanged()
+        }
+
+        fun formattedSanitizedText(): String {
+            val allEntries = blocks.asReversed().flatMap { it.entries }
+            return LogCollector.sanitize(allEntries.joinToString("\n") { it.format() })
+        }
+
+        inner class BlockHolder(
+            val card: LinearLayout,
+            val headerRow: LinearLayout,
+            val chevronTv: TextView,
+            val titleTv: TextView,
+            val metaTv: TextView,
+            val ganttBtn: TextView,
+            val summaryTv: TextView,
+            val divider: View,
+            val bodyTv: TextView,
+        ) : RecyclerView.ViewHolder(card)
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): BlockHolder {
+            val card = LinearLayout(parent.context).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = RecyclerView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(8)
+                }
+            }
+
+            val headerRow = LinearLayout(parent.context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(11), dp(9), dp(10), dp(7))
+            }
+            val chevronTv = TextView(parent.context).apply {
+                textSize = 12f
+                setPadding(0, 0, dp(6), 0)
+            }
+            val titleBox = LinearLayout(parent.context).apply { orientation = LinearLayout.VERTICAL }
+            val titleTv = TextView(parent.context).apply {
+                textSize = 13f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(color(R.color.text_primary))
+            }
+            val metaTv = TextView(parent.context).apply {
+                textSize = 10.5f
+                typeface = Typeface.MONOSPACE
+                setTextColor(color(R.color.text_secondary))
+            }
+            titleBox.addView(titleTv)
+            titleBox.addView(metaTv)
+
+            val ganttBtn = TextView(parent.context).apply {
+                text = "甘特图 ↗"
+                textSize = 11f
+                setTypeface(typeface, Typeface.BOLD)
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                visibility = View.GONE
+            }
+            headerRow.addView(chevronTv)
+            headerRow.addView(titleBox, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            headerRow.addView(ganttBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = dp(6)
+            })
+
+            val summaryTv = TextView(parent.context).apply {
+                textSize = 11.5f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(dp(11), dp(0), dp(11), dp(9))
+            }
+
+            val divider = View(parent.context).apply {
+                setBackgroundColor(color(R.color.divider))
+            }
+
+            val bodyTv = TextView(parent.context).apply {
+                textSize = 10.5f
+                typeface = Typeface.MONOSPACE
+                setPadding(dp(11), dp(7), dp(11), dp(9))
+                setLineSpacing(dp(2).toFloat(), 1f)
+                setTextIsSelectable(true)
+            }
+
+            card.addView(headerRow)
+            card.addView(summaryTv)
+            card.addView(divider, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)))
+            card.addView(bodyTv)
+            return BlockHolder(card, headerRow, chevronTv, titleTv, metaTv, ganttBtn, summaryTv, divider, bodyTv)
+        }
+
+        override fun getItemCount(): Int = blocks.size
+
+        override fun onBindViewHolder(holder: BlockHolder, position: Int) {
+            val block = blocks[position]
+            val expanded = isExpanded(block, position)
+
+            val statusDot = when {
+                block.errorCount > 0 -> "●"
+                block.warnCount > 0 -> "●"
+                else -> "●"
+            }
+            val dotColor = when {
+                block.errorCount > 0 -> 0xFFEF4444.toInt()
+                block.warnCount > 0 -> 0xFFF59E0B.toInt()
+                block.runTag != null -> if (dark) 0xFF34D399.toInt() else 0xFF15803D.toInt()
+                else -> if (dark) 0xFF38BDF8.toInt() else 0xFF0284C7.toInt()
+            }
+
+            holder.card.background = GradientDrawable().apply {
+                setColor(if (dark) 0xFF131B2B.toInt() else Color.WHITE)
+                val stroke = when {
+                    block.errorCount > 0 -> 0x66EF4444
+                    block.warnCount > 0 -> 0x55F59E0B
+                    else -> color(R.color.divider)
+                }
+                setStroke(dp(1), stroke)
+                cornerRadius = dp(10).toFloat()
+            }
+
+            holder.chevronTv.text = if (expanded) "▾" else "▸"
+            holder.chevronTv.setTextColor(dotColor)
+
+            val titleSp = SpannableStringBuilder("$statusDot ${block.title}")
+            titleSp.setSpan(ForegroundColorSpan(dotColor), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            holder.titleTv.text = titleSp
+
+            val timePart = headerTimeFmt.format(Date(block.lastTimestamp))
+            val issuePart = buildList {
+                if (block.errorCount > 0) add("${block.errorCount}错")
+                if (block.warnCount > 0) add("${block.warnCount}警")
+            }.joinToString(" ")
+            holder.metaTv.text = listOf(timePart, "${block.entries.size}条", issuePart)
+                .filter { it.isNotBlank() }
+                .joinToString(" · ")
+
+            if (!block.runTag.isNullOrBlank()) {
+                holder.ganttBtn.visibility = View.VISIBLE
+                holder.ganttBtn.setTextColor(if (dark) 0xFF7DD3FC.toInt() else 0xFF0369A1.toInt())
+                holder.ganttBtn.background = GradientDrawable().apply {
+                    setColor(if (dark) 0x2438BDF8 else 0x160284C7)
+                    setStroke(dp(1), if (dark) 0x4D38BDF8 else 0x4D0284C7)
+                    cornerRadius = dp(7).toFloat()
+                }
+                holder.ganttBtn.setOnClickListener { onOpenGantt(block.runTag, block.focusStage) }
+            } else {
+                holder.ganttBtn.visibility = View.GONE
+                holder.ganttBtn.setOnClickListener(null)
+            }
+
+            holder.headerRow.setOnClickListener {
+                val p = holder.adapterPosition
+                onToggleExpand(block, if (p >= 0) p else position)
+            }
+
+            if (!expanded) {
+                holder.summaryTv.visibility = View.VISIBLE
+                holder.summaryTv.text = block.summary
+                holder.summaryTv.setTextColor(
+                    when {
+                        block.errorCount > 0 -> if (dark) 0xFFFCA5A5.toInt() else 0xFFB91C1C.toInt()
+                        block.warnCount > 0 -> if (dark) 0xFFFDE68A.toInt() else 0xFF92400E.toInt()
+                        else -> color(R.color.text_secondary)
+                    }
+                )
+                holder.summaryTv.setOnClickListener {
+                    val p = holder.adapterPosition
+                    onToggleExpand(block, if (p >= 0) p else position)
+                }
+                holder.divider.visibility = View.GONE
+                holder.bodyTv.visibility = View.GONE
+            } else {
+                holder.summaryTv.visibility = View.GONE
+                holder.divider.visibility = View.VISIBLE
+                holder.bodyTv.visibility = View.VISIBLE
+                holder.bodyTv.text = buildCompactLogStream(block.entries)
+            }
+        }
+
+        private fun buildCompactLogStream(entries: List<LogCollector.LogEntry>): SpannableStringBuilder {
+            val ssb = SpannableStringBuilder()
+            entries.forEachIndexed { idx, e ->
+                if (idx > 0) ssb.append('\n')
+                val lineStart = ssb.length
+                val ts = lineTimeFmt.format(Date(e.timestamp))
+                val stagePart = if (!e.stage.isNullOrBlank()) "[${e.stage}] " else ""
+                val msg = LogCollector.sanitize(e.message)
+                ssb.append(ts).append(' ').append(e.level).append('/').append(e.tag).append(": ").append(stagePart).append(msg)
+                val lineColor = when (e.level) {
+                    "E" -> if (dark) 0xFFFCA5A5.toInt() else 0xFFB91C1C.toInt()
+                    "W" -> if (dark) 0xFFFDE68A.toInt() else 0xFFB45309.toInt()
+                    "I" -> if (dark) 0xFF7DD3FC.toInt() else 0xFF0369A1.toInt()
+                    "V" -> 0xFF64748B.toInt()
+                    else -> color(R.color.text_primary)
+                }
+                ssb.setSpan(ForegroundColorSpan(lineColor), lineStart, ssb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            return ssb
+        }
+    }
+
+    // ===== GROUPED GANTT ADAPTER =====
     private sealed class GroupRow {
         data class PrimaryHeader(val icon: String, val title: String, val count: Int) : GroupRow()
         data class SecondaryHeader(val title: String) : GroupRow()
@@ -500,112 +888,6 @@ class PipelineTraceExplorerActivity : BaseActivity() {
         return out
     }
 
-    private fun renderLogFilterChips() {
-        logLevelChipRow.removeAllViews()
-        val levels = listOf(
-            0 to getString(R.string.log_filter_all),
-            1 to getString(R.string.log_filter_warn_err),
-            2 to getString(R.string.log_filter_key),
-        )
-        levels.forEachIndexed { idx, (mode, label) ->
-            val chip = makeChip(label, active = logLevelMode == mode, danger = mode == 1) {
-                logLevelMode = mode
-                renderLogFilterChips()
-                refreshLogs()
-            }
-            logLevelChipRow.addView(chip, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                if (idx > 0) marginStart = dp(6)
-            })
-        }
-
-        logDomainChipRow.removeAllViews()
-        val domains: List<Pair<LogDomain?, String>> = listOf(
-            null to getString(R.string.pipeline_mod_all),
-            LogDomain.MANGA to "漫画",
-            LogDomain.NOVEL to "小说",
-            LogDomain.SCREENSHOT to "截屏",
-            LogDomain.GAME to "游戏",
-            LogDomain.MODEL to "模型",
-            LogDomain.NETWORK to "网络",
-            LogDomain.CRASH to "崩溃",
-        )
-        domains.forEachIndexed { idx, (dom, label) ->
-            val chip = makeChip(label, active = selectedLogDomain == dom) {
-                selectedLogDomain = dom
-                renderLogFilterChips()
-                refreshLogs()
-            }
-            logDomainChipRow.addView(chip, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                if (idx > 0) marginStart = dp(5)
-            })
-        }
-    }
-
-    private fun refreshLogs() {
-        val verboseOn = LogCollector.isVerboseDebugEnabled()
-        if (verboseOn) {
-            logModeBanner.text = getString(R.string.log_mode_verbose_hint)
-            logModeBanner.setTextColor(if (dark) 0xFFFDE68A.toInt() else 0xFF92400E.toInt())
-            logModeToggleBtn.text = "切精简"
-        } else {
-            logModeBanner.text = getString(R.string.log_mode_compact_hint, LogCollector.getSuppressedVerboseCount())
-            logModeBanner.setTextColor(if (dark) 0xFFA7F3D0.toInt() else 0xFF065F46.toInt())
-            logModeToggleBtn.text = "开详细"
-        }
-        logModeToggleBtn.background = GradientDrawable().apply {
-            setColor(if (verboseOn) 0xFFD97706.toInt() else color(R.color.primary))
-            cornerRadius = dp(12).toFloat()
-        }
-        logModeToggleBtn.setTextColor(Color.WHITE)
-
-        val levelSet = when (logLevelMode) {
-            1 -> setOf("W", "E")
-            2 -> setOf("I", "W", "E")
-            else -> null
-        }
-        val domSet = selectedLogDomain?.let { setOf(it) }
-        val entries = LogCollector.queryLogs(
-            levels = levelSet,
-            domains = domSet,
-            keyword = logSearchQuery,
-            includeVerbose = verboseOn,
-        ).asReversed() // 最新日志在最上方，便于手机端第一眼看刚发生的报错
-        logAdapter.submit(entries)
-        logCountTv.text = "${entries.size} 条 · 点击 #rXX 跳甘特图"
-    }
-
-    private fun jumpFromLogToGantt(runTag: String, stage: String?) {
-        lifecycleScope.launch {
-            val found = PipelineTraceStore.loadByRunTag(this@PipelineTraceExplorerActivity, runTag)
-            if (found != null) {
-                PipelineGanttSheet.showSnapshot(this@PipelineTraceExplorerActivity, found, focusStage = stage)
-            } else {
-                UiUtils.showToast(this@PipelineTraceExplorerActivity, getString(R.string.log_jump_gantt_not_found, runTag))
-            }
-        }
-    }
-
-    private fun confirmClearActiveTab() {
-        if (activeTab == TAB_GANTT) {
-            AlertDialog.Builder(this)
-                .setTitle(R.string.pipeline_explorer_clear)
-                .setMessage(R.string.pipeline_explorer_clear_confirm)
-                .setPositiveButton(R.string.pipeline_explorer_clear) { _, _ ->
-                    lifecycleScope.launch {
-                        PipelineTraceStore.clearAll(this@PipelineTraceExplorerActivity)
-                        loadTraces()
-                    }
-                }
-                .setNegativeButton(R.string.user_cancel, null)
-                .show()
-        } else {
-            LogCollector.clear()
-            refreshLogs()
-            UiUtils.showToast(this, getString(R.string.log_clear))
-        }
-    }
-
-    // ===== GROUPED GANTT ADAPTER =====
     private inner class GroupedTraceAdapter(
         private val onClick: (PipelineTraceSnapshot) -> Unit,
     ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
@@ -682,12 +964,8 @@ class PipelineTraceExplorerActivity : BaseActivity() {
 
         override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
             when (val row = rows[position]) {
-                is GroupRow.PrimaryHeader -> {
-                    (holder.itemView as TextView).text = "${row.icon} ${row.title} (${row.count})"
-                }
-                is GroupRow.SecondaryHeader -> {
-                    (holder.itemView as TextView).text = row.title
-                }
+                is GroupRow.PrimaryHeader -> (holder.itemView as TextView).text = "${row.icon} ${row.title} (${row.count})"
+                is GroupRow.SecondaryHeader -> (holder.itemView as TextView).text = row.title
                 is GroupRow.TraceItem -> {
                     val h = holder as TraceHolder
                     val item = row.trace
@@ -724,115 +1002,5 @@ class PipelineTraceExplorerActivity : BaseActivity() {
 
         private fun formatMs(ms: Long): String =
             if (ms < 1000L) "${ms}ms" else String.format(Locale.US, "%.2fs", ms / 1000.0)
-    }
-
-    // ===== STRUCTURED LOG ADAPTER =====
-    private inner class StructuredLogAdapter(
-        private val onJumpRun: (runTag: String, stage: String?) -> Unit,
-    ) : RecyclerView.Adapter<StructuredLogAdapter.LogHolder>() {
-        private val items = mutableListOf<LogCollector.LogEntry>()
-        private val timeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
-
-        fun submit(newItems: List<LogCollector.LogEntry>) {
-            items.clear()
-            items.addAll(newItems)
-            notifyDataSetChanged()
-        }
-
-        fun formattedSanitizedText(): String =
-            LogCollector.sanitize(items.asReversed().joinToString("\n") { it.format() })
-
-        inner class LogHolder(
-            val card: LinearLayout,
-            val metaTv: TextView,
-            val runPill: TextView,
-            val msgTv: TextView,
-        ) : RecyclerView.ViewHolder(card)
-
-        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): LogHolder {
-            val card = LinearLayout(parent.context).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(10), dp(7), dp(10), dp(7))
-                layoutParams = RecyclerView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = dp(5)
-                }
-            }
-            val topRow = LinearLayout(parent.context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            val metaTv = TextView(parent.context).apply {
-                textSize = 10.5f
-                typeface = Typeface.MONOSPACE
-                setTypeface(typeface, Typeface.BOLD)
-            }
-            val runPill = TextView(parent.context).apply {
-                textSize = 10.5f
-                typeface = Typeface.MONOSPACE
-                setTypeface(typeface, Typeface.BOLD)
-                setPadding(dp(7), dp(2), dp(7), dp(2))
-                visibility = View.GONE
-            }
-            topRow.addView(metaTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            topRow.addView(runPill, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                marginStart = dp(6)
-            })
-            val msgTv = TextView(parent.context).apply {
-                textSize = 11f
-                typeface = Typeface.MONOSPACE
-                setTextIsSelectable(true)
-            }
-            card.addView(topRow)
-            card.addView(msgTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(2)
-            })
-            return LogHolder(card, metaTv, runPill, msgTv)
-        }
-
-        override fun getItemCount(): Int = items.size
-
-        override fun onBindViewHolder(holder: LogHolder, position: Int) {
-            val e = items[position]
-            val ts = timeFmt.format(Date(e.timestamp))
-            holder.metaTv.text = "[$ts] ${e.level}/${e.tag}"
-            val lvlColor = when (e.level) {
-                "E" -> 0xFFEF4444.toInt()
-                "W" -> 0xFFF59E0B.toInt()
-                "I" -> if (dark) 0xFF38BDF8.toInt() else 0xFF0284C7.toInt()
-                "V" -> 0xFF64748B.toInt()
-                else -> color(R.color.text_secondary)
-            }
-            holder.metaTv.setTextColor(lvlColor)
-
-            val bgColor = when (e.level) {
-                "E" -> if (dark) 0x22EF4444 else 0x12DC2626
-                "W" -> if (dark) 0x1DF59E0B else 0x10D97706
-                else -> if (dark) 0xFF131B2B.toInt() else Color.WHITE
-            }
-            holder.card.background = GradientDrawable().apply {
-                setColor(bgColor)
-                setStroke(dp(1), if (e.level == "E") 0x55EF4444 else color(R.color.divider))
-                cornerRadius = dp(8).toFloat()
-            }
-
-            if (!e.runTag.isNullOrBlank()) {
-                holder.runPill.visibility = View.VISIBLE
-                val stagePart = if (!e.stage.isNullOrBlank()) "·${e.stage}" else ""
-                holder.runPill.text = "#${e.runTag}$stagePart 📊"
-                holder.runPill.setTextColor(if (dark) 0xFF7DD3FC.toInt() else 0xFF0369A1.toInt())
-                holder.runPill.background = GradientDrawable().apply {
-                    setColor(if (dark) 0x2638BDF8 else 0x180284C7)
-                    setStroke(dp(1), if (dark) 0x5538BDF8 else 0x550284C7)
-                    cornerRadius = dp(6).toFloat()
-                }
-                holder.runPill.setOnClickListener { onJumpRun(e.runTag, e.stage) }
-            } else {
-                holder.runPill.visibility = View.GONE
-                holder.runPill.setOnClickListener(null)
-            }
-
-            holder.msgTv.text = LogCollector.sanitize(e.message)
-            holder.msgTv.setTextColor(if (e.level == "V") 0xFF64748B.toInt() else color(R.color.text_primary))
-        }
     }
 }

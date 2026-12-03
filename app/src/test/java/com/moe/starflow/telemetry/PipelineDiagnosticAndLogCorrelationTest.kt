@@ -164,4 +164,41 @@ class PipelineDiagnosticAndLogCorrelationTest {
         assertFalse("Must redact apiKey param", bundle.contains("rawKey777"))
         assertTrue("Must contain REDACTED marker", bundle.contains("***REDACTED***"))
     }
+
+    @Test
+    fun logBlockGrouper_mergesByRunTagAndSystemSegmentsAndAppliesDefaultExpandRule() {
+        val entries = listOf(
+            // Older normal system logs (merged into 1 block)
+            LogCollector.LogEntry("I", "LibraryScanner", "scan start", timestamp = 1_000L, domain = LogDomain.SYSTEM),
+            LogCollector.LogEntry("I", "PPOcrV6Engine", "loaded small", timestamp = 1_500L, domain = LogDomain.MODEL),
+            // Older error run #r10 (must stay expanded even at index >= 3)
+            LogCollector.LogEntry("I", "ReaderTranslate", "start r10", timestamp = 2_000L, runTag = "r10", stage = "OCR", domain = LogDomain.MANGA),
+            LogCollector.LogEntry("E", "OpenAITranslation", "HTTP 401", timestamp = 2_500L, runTag = "r10", stage = "API", domain = LogDomain.MANGA),
+            // 3 newer normal runs #r11, #r12, #r13 (interleaved with #r12 to test grouping)
+            LogCollector.LogEntry("I", "ReaderTranslate", "r11 a", timestamp = 3_000L, runTag = "r11", stage = "OCR", domain = LogDomain.MANGA),
+            LogCollector.LogEntry("I", "ReaderTranslate", "r12 a", timestamp = 4_000L, runTag = "r12", stage = "OCR", domain = LogDomain.MANGA),
+            LogCollector.LogEntry("I", "ReaderTranslate", "r11 b", timestamp = 4_100L, runTag = "r11", stage = "RENDER", domain = LogDomain.MANGA),
+            LogCollector.LogEntry("I", "ReaderTranslate", "r12 b", timestamp = 5_000L, runTag = "r12", stage = "RENDER", domain = LogDomain.MANGA),
+            LogCollector.LogEntry("I", "NovelChapterTranslator", "r13 done", timestamp = 6_000L, runTag = "r13", stage = "RENDER", domain = LogDomain.NOVEL),
+        )
+
+        val blocks = com.moe.starflow.ui.telemetry.LogBlockGrouper.group(entries)
+        assertEquals("9 entries should merge into 5 cohesive blocks", 5, blocks.size)
+
+        // Newest-first ordering: r13, r12, r11, r10(err), sys
+        assertEquals("r13", blocks[0].runTag)
+        assertEquals("r12", blocks[1].runTag)
+        assertEquals("r11", blocks[2].runTag)
+        assertEquals("r10", blocks[3].runTag)
+        assertNull(blocks[4].runTag)
+        assertEquals(2, blocks[2].entries.size)
+        assertEquals(2, blocks[4].entries.size)
+
+        // Default expand: latest 3 normal blocks expanded, older error block (#r10 at index 3) expanded, older normal system block (index 4) collapsed
+        assertTrue(com.moe.starflow.ui.telemetry.LogBlockGrouper.defaultExpanded(blocks[0], 0))
+        assertTrue(com.moe.starflow.ui.telemetry.LogBlockGrouper.defaultExpanded(blocks[1], 1))
+        assertTrue(com.moe.starflow.ui.telemetry.LogBlockGrouper.defaultExpanded(blocks[2], 2))
+        assertTrue("Older block with E/W must default to expanded", com.moe.starflow.ui.telemetry.LogBlockGrouper.defaultExpanded(blocks[3], 3))
+        assertFalse("Older normal block should default to collapsed", com.moe.starflow.ui.telemetry.LogBlockGrouper.defaultExpanded(blocks[4], 4))
+    }
 }

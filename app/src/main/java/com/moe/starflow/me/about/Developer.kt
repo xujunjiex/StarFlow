@@ -168,21 +168,6 @@ class Developer : Fragment() {
         binding.cacheMarkerSwitch.setOnCheckedChangeListener { _, isChecked ->
             prefs.setBoolean(com.moe.starflow.data.TranslationCacheManager.KEY_CACHE_MARKER, isChecked)
         }
-
-        // 详细调试日志开关（默认关闭：屏蔽 V 级逐气泡明细与完整 Prompt 正文刷屏）
-        binding.verboseLogSwitch.isChecked = LogCollector.isVerboseDebugEnabled()
-        binding.verboseLogSwitch.setOnCheckedChangeListener { _, isChecked ->
-            LogCollector.setVerboseDebugEnabled(requireContext(), isChecked)
-            UiUtils.showToast(
-                requireContext(),
-                getString(if (isChecked) R.string.dev_verbose_log_enabled_toast else R.string.dev_verbose_log_disabled_toast),
-            )
-        }
-
-        // 诊断与日志中心（甘特图 + 结构化日志）
-        binding.pipelineTraceExplorerRow.setOnClickListener {
-            com.moe.starflow.ui.telemetry.PipelineTraceExplorerActivity.open(requireContext())
-        }
     }
 
 }
