@@ -2374,4 +2374,13 @@
     <string name="log_mode_compact_hint">精简模式 · 已屏蔽 %1$d 条逐气泡/Prompt 冗余</string>
     <string name="log_mode_verbose_hint">详细调试日志已开启 · 正在记录逐气泡与 Prompt 明细</string>
     <string name="log_jump_gantt_not_found">未找到流水线 #%1$s 的甘特图（可能已被清空或淘汰）</string>
+    <string name="reader_translate_state_partial">部分完成</string>
+    <string name="reader_retry_dialog_title">重新翻译第 %1$d 页</string>
+    <string name="reader_retry_partial_msg">本页已保留 %1$d/%2$d 个气泡译文（%3$d 个失败），请选择重试方式：</string>
+    <string name="reader_retry_ocr_msg">本页上次翻译失败，但已保留 OCR 识别结果，请选择重试方式：</string>
+    <string name="reader_retry_only_failed_bubbles">仅重试失败气泡（免 OCR）</string>
+    <string name="reader_retry_skip_ocr">跳过 OCR 直接重翻</string>
+    <string name="reader_retry_full_reocr">重新 OCR 并整页重翻</string>
+    <string name="reader_chapter_include_failed_check">包含翻译失败页（含部分完成，共 %1$d 页）</string>
+    <string name="reader_chapter_only_failed_bubbles_check">已有译文/OCR 的页仅补翻失败部分（免重跑 OCR）</string>
 </resources>

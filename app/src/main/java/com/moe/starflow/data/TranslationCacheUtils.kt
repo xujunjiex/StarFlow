@@ -70,7 +70,8 @@ object TranslationCacheUtils {
                     obj.optDouble("cy", rect.exactCenterY().toDouble()).toFloat(),
                     if (obj.has("originalText")) obj.getString("originalText") else null,
                     if (obj.has("translatedText")) obj.getString("translatedText") else null,
-                    balloonRect = readBalloonRect(obj)
+                    balloonRect = readBalloonRect(obj),
+                    failed = obj.optBoolean("failed", false),
                 ))
             }
             result
@@ -129,6 +130,9 @@ object TranslationCacheUtils {
                 obj.put("br", it.right)
                 obj.put("bb", it.bottom)
             }
+            if (b.failed) {
+                obj.put("failed", true)
+            }
             jsonArray.put(obj)
         }
         return jsonArray.toString()
@@ -156,7 +160,8 @@ object TranslationCacheUtils {
                 centerX = entry.centerX,
                 centerY = entry.centerY,
                 fromCache = true,
-                balloonRect = entry.balloonRect
+                balloonRect = entry.balloonRect,
+                failed = entry.failed,
             )
         }
     }
@@ -173,7 +178,8 @@ data class BubbleJsonEntry(
     val originalText: String? = null,
     val translatedText: String? = null,
     /** 气泡外框；旧记录没有该字段时为 null（擦除器回退到文字框外扩）。 */
-    val balloonRect: Rect? = null
+    val balloonRect: Rect? = null,
+    val failed: Boolean = false,
 )
 
 /** 读取可选的 bl/bt/br/bb 四元组；字段缺失或非法一律返回 null。 */

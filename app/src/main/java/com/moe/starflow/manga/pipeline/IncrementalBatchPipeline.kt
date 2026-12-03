@@ -137,7 +137,7 @@ class IncrementalBatchPipeline(
             internal set
     }
 
-    /** 单次管线运行中被接口拦截或报错跳过的气泡统计（按次实例持有，不跨页串号）。 */
+    /** 单次管线运行中被接口拦截或报错跳过的气泡统计（按次实例持有，不跨页串号，同时保存失败气泡几何与原文）。 */
     class PartialFailureStats {
         @Volatile
         var failedCount: Int = 0
@@ -146,6 +146,8 @@ class IncrementalBatchPipeline(
         var sampleError: String? = null
             internal set
 
+        private val failedBubbles = ArrayList<TranslatedBubble>()
+
         @Synchronized
         fun record(info: TranslateUtils.PartialFailureInfo) {
             if (info.failedCount <= 0) return
@@ -153,8 +155,36 @@ class IncrementalBatchPipeline(
             if (sampleError.isNullOrBlank() && !info.sampleError.isNullOrBlank()) {
                 sampleError = info.sampleError
             }
+            if (info.failedBubbles.isNotEmpty()) {
+                failedBubbles.addAll(info.failedBubbles)
+            }
         }
+
+        @Synchronized
+        fun failedBubblesSnapshot(): List<TranslatedBubble> = failedBubbles.toList()
     }
+
+    private fun regionsToFailedBubbles(regions: List<BubbleRegion>): List<TranslatedBubble> =
+        regions.mapNotNull { bubble ->
+            val orig = bubble.texts.map { TranslateUtils.cleanOcrText(it) }
+                .filter { it.isNotBlank() }
+                .joinToString("")
+            if (orig.isBlank()) null
+            else TranslatedBubble(
+                rect = bubble.rect,
+                originalText = orig,
+                translatedText = "",
+                backgroundColor = android.graphics.Color.TRANSPARENT,
+                fontSize = bubble.fontSize,
+                direction = bubble.direction,
+                angle = bubble.angle,
+                centerX = bubble.centerX,
+                centerY = bubble.centerY,
+                originalGeometry = bubble.originalGeometry,
+                balloonRect = bubble.balloonRect,
+                failed = true,
+            )
+        }
 
     /** 分批翻译结果：译文 + 「有没有识别出任何文字块」（决定空结果算"未检测到文字"还是"翻译没产出"）。 */
     private data class BatchTranslationResult(
@@ -288,56 +318,101 @@ class IncrementalBatchPipeline(
         if (usePageContext) {
             // 串行共享页内上下文（使用页内独立历史，不污染跨页/跨章历史）
             val pageContext = java.util.LinkedList<Pair<String, String>>()
+            var firstErr: Exception? = null
             val firstTranslated = if (firstBubbleRegions.isEmpty()) {
                 emptyList()
             } else {
                 markTranslating()
                 batchProgress?.onTranslateBatch(1)
-                val result = translateWithCache(
-                    firstBubbleRegions,
-                    forceContext = true,
-                    requestModeOverride = MangaPageRequestMode.WHOLE_PAGE,
-                    suppressProgress = batchProgress != null,
-                    contextHistoryOverride = pageContext,
-                ) { partialBubbles ->
-                    if (partialBubbles.isNotEmpty()) {
-                        host.onPartialRender(partialBubbles)
+                try {
+                    val result = translateWithCache(
+                        firstBubbleRegions,
+                        forceContext = true,
+                        requestModeOverride = MangaPageRequestMode.WHOLE_PAGE,
+                        suppressProgress = batchProgress != null,
+                        contextHistoryOverride = pageContext,
+                    ) { partialBubbles ->
+                        if (partialBubbles.isNotEmpty()) {
+                            host.onPartialRender(partialBubbles)
+                        }
                     }
+                    if (result.isNotEmpty()) {
+                        host.onBatchResult(result)
+                    }
+                    result
+                } catch (e: TranslationCancelledException) {
+                    throw e
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: OcrMemoryException) {
+                    throw e
+                } catch (e: Exception) {
+                    firstErr = e
+                    val failed = if (e is TranslateUtils.PartialTranslationException && e.failedBubbles.isNotEmpty()) {
+                        e.failedBubbles
+                    } else {
+                        regionsToFailedBubbles(firstBubbleRegions)
+                    }
+                    partialFailureStats.record(TranslateUtils.PartialFailureInfo(failed.size, e.message ?: e.javaClass.simpleName, failed))
+                    emptyList()
                 }
-                if (result.isNotEmpty()) {
-                    host.onBatchResult(result)
-                }
-                result
             }
 
-            // ⚠️ 第二批**必须**等出来并翻译：第一批识别为空时不得提前返回丢掉半页
+            // ⚠️ 第二批**必须**等出来并翻译：第一批识别为空或失败时不得提前丢掉半页
             val (secondTextBlocks, secondBubbleRegions) = secondRegionsJob.await()
             batchProgress?.onOcrDone()
             LogCollector.d(TAG, "第二批 OCR ${secondTextBlocks.size} 个文字块（注入同页第 1 批上下文后发网）")
+            var secondErr: Exception? = null
             val secondTranslated = if (secondBubbleRegions.isEmpty()) {
                 emptyList()
             } else {
                 markTranslating()
                 batchProgress?.onTranslateBatch(2)
-                translateWithCache(
-                    secondBubbleRegions,
-                    forceContext = true,
-                    requestModeOverride = MangaPageRequestMode.WHOLE_PAGE,
-                    suppressProgress = batchProgress != null,
-                    contextHistoryOverride = pageContext,
-                ) { partialBubbles ->
-                    if (partialBubbles.isNotEmpty()) {
-                        host.onPartialRender(firstTranslated + partialBubbles)
+                try {
+                    translateWithCache(
+                        secondBubbleRegions,
+                        forceContext = true,
+                        requestModeOverride = MangaPageRequestMode.WHOLE_PAGE,
+                        suppressProgress = batchProgress != null,
+                        contextHistoryOverride = pageContext,
+                    ) { partialBubbles ->
+                        if (partialBubbles.isNotEmpty()) {
+                            host.onPartialRender(firstTranslated + partialBubbles)
+                        }
                     }
+                } catch (e: TranslationCancelledException) {
+                    throw e
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: OcrMemoryException) {
+                    throw e
+                } catch (e: Exception) {
+                    secondErr = e
+                    val failed = if (e is TranslateUtils.PartialTranslationException && e.failedBubbles.isNotEmpty()) {
+                        e.failedBubbles
+                    } else {
+                        regionsToFailedBubbles(secondBubbleRegions)
+                    }
+                    partialFailureStats.record(TranslateUtils.PartialFailureInfo(failed.size, e.message ?: e.javaClass.simpleName, failed))
+                    emptyList()
                 }
             }
 
-            BatchTranslationResult(
-                bubbles = firstTranslated + secondTranslated,
-                recognizedAny = firstBubbleRegions.isNotEmpty() || secondTextBlocks.isNotEmpty(),
-            )
+            val merged = firstTranslated + secondTranslated
+            val recognizedAny = firstBubbleRegions.isNotEmpty() || secondTextBlocks.isNotEmpty()
+            if (merged.isEmpty() && recognizedAny && (firstErr != null || secondErr != null)) {
+                val err = firstErr ?: secondErr!!
+                throw TranslateUtils.PartialTranslationException(
+                    succeededBubbles = emptyList(),
+                    failedBubbles = partialFailureStats.failedBubblesSnapshot(),
+                    sampleError = err.message ?: err.javaClass.simpleName,
+                    cause = err,
+                )
+            }
+            BatchTranslationResult(bubbles = merged, recognizedAny = recognizedAny)
         } else {
-            // 关闭上下文：第 1 批 API 与第 2 批 OCR/API 真正并发飞行，先返回的批次先行上屏，最终严格按阅读顺序合并
+            // 关闭上下文：第 1 批 API 与第 2 批 OCR/API 真正并发飞行，先返回的批次先行上屏，最终严格按阅读顺序合并；
+            // 任一批次中途失败时保留另一批次及 SSE 已抢救的气泡与全页 OCR，绝不整页丢弃。
             val emitLock = Any()
             var firstPartial: List<TranslatedBubble> = emptyList()
             var secondPartial: List<TranslatedBubble> = emptyList()
@@ -353,67 +428,114 @@ class IncrementalBatchPipeline(
                 }
             }
 
+            val firstErrRef = java.util.concurrent.atomic.AtomicReference<Exception?>(null)
             val firstApiJob = async(Dispatchers.IO) {
                 if (firstBubbleRegions.isEmpty()) return@async emptyList()
                 markTranslating()
                 batchProgress?.onTranslateBatch(1)
-                val result = translateWithCache(
-                    firstBubbleRegions,
-                    forceContext = false,
-                    requestModeOverride = MangaPageRequestMode.WHOLE_PAGE,
-                    suppressProgress = batchProgress != null,
-                ) { partialBubbles ->
-                    if (partialBubbles.isNotEmpty()) {
-                        synchronized(emitLock) { firstPartial = partialBubbles }
-                        emitMergedPartial()
+                try {
+                    val result = translateWithCache(
+                        firstBubbleRegions,
+                        forceContext = false,
+                        requestModeOverride = MangaPageRequestMode.WHOLE_PAGE,
+                        suppressProgress = batchProgress != null,
+                    ) { partialBubbles ->
+                        if (partialBubbles.isNotEmpty()) {
+                            synchronized(emitLock) { firstPartial = partialBubbles }
+                            emitMergedPartial()
+                        }
                     }
+                    val batchSnapshot = synchronized(emitLock) {
+                        firstFinal = result
+                        result + (secondFinal ?: secondPartial)
+                    }
+                    if (batchSnapshot.isNotEmpty() && !host.isCancelled()) {
+                        host.onBatchResult(batchSnapshot)
+                    }
+                    result
+                } catch (e: TranslationCancelledException) {
+                    throw e
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: OcrMemoryException) {
+                    throw e
+                } catch (e: Exception) {
+                    firstErrRef.set(e)
+                    val failed = if (e is TranslateUtils.PartialTranslationException && e.failedBubbles.isNotEmpty()) {
+                        e.failedBubbles
+                    } else {
+                        regionsToFailedBubbles(firstBubbleRegions)
+                    }
+                    partialFailureStats.record(TranslateUtils.PartialFailureInfo(failed.size, e.message ?: e.javaClass.simpleName, failed))
+                    synchronized(emitLock) { firstFinal = emptyList() }
+                    emptyList()
                 }
-                val batchSnapshot = synchronized(emitLock) {
-                    firstFinal = result
-                    result + (secondFinal ?: secondPartial)
-                }
-                if (batchSnapshot.isNotEmpty() && !host.isCancelled()) {
-                    host.onBatchResult(batchSnapshot)
-                }
-                result
             }
 
             val (secondTextBlocks, secondBubbleRegions) = secondRegionsJob.await()
             batchProgress?.onOcrDone()
             LogCollector.d(TAG, "第二批 OCR ${secondTextBlocks.size} 个文字块（关闭上下文，与第 1 批并发发网）")
+            var secondErr: Exception? = null
             val secondTranslated = if (secondBubbleRegions.isEmpty()) {
                 emptyList()
             } else {
                 markTranslating()
                 batchProgress?.onTranslateBatch(2)
-                val result = translateWithCache(
-                    secondBubbleRegions,
-                    forceContext = false,
-                    requestModeOverride = MangaPageRequestMode.WHOLE_PAGE,
-                    suppressProgress = batchProgress != null,
-                ) { partialBubbles ->
-                    if (partialBubbles.isNotEmpty()) {
-                        synchronized(emitLock) { secondPartial = partialBubbles }
-                        emitMergedPartial()
+                try {
+                    val result = translateWithCache(
+                        secondBubbleRegions,
+                        forceContext = false,
+                        requestModeOverride = MangaPageRequestMode.WHOLE_PAGE,
+                        suppressProgress = batchProgress != null,
+                    ) { partialBubbles ->
+                        if (partialBubbles.isNotEmpty()) {
+                            synchronized(emitLock) { secondPartial = partialBubbles }
+                            emitMergedPartial()
+                        }
                     }
+                    val firstStillPending: Boolean
+                    val batchSnapshot = synchronized(emitLock) {
+                        secondFinal = result
+                        firstStillPending = firstFinal == null
+                        (firstFinal ?: firstPartial) + result
+                    }
+                    if (firstStillPending && batchSnapshot.isNotEmpty() && !host.isCancelled()) {
+                        host.onBatchResult(batchSnapshot)
+                    }
+                    result
+                } catch (e: TranslationCancelledException) {
+                    throw e
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: OcrMemoryException) {
+                    throw e
+                } catch (e: Exception) {
+                    secondErr = e
+                    val failed = if (e is TranslateUtils.PartialTranslationException && e.failedBubbles.isNotEmpty()) {
+                        e.failedBubbles
+                    } else {
+                        regionsToFailedBubbles(secondBubbleRegions)
+                    }
+                    partialFailureStats.record(TranslateUtils.PartialFailureInfo(failed.size, e.message ?: e.javaClass.simpleName, failed))
+                    synchronized(emitLock) { secondFinal = emptyList() }
+                    emptyList()
                 }
-                val firstStillPending: Boolean
-                val batchSnapshot = synchronized(emitLock) {
-                    secondFinal = result
-                    firstStillPending = firstFinal == null
-                    (firstFinal ?: firstPartial) + result
-                }
-                if (firstStillPending && batchSnapshot.isNotEmpty() && !host.isCancelled()) {
-                    host.onBatchResult(batchSnapshot)
-                }
-                result
             }
 
             val firstTranslated = firstApiJob.await()
-            BatchTranslationResult(
-                bubbles = firstTranslated + secondTranslated,
-                recognizedAny = firstBubbleRegions.isNotEmpty() || secondTextBlocks.isNotEmpty(),
-            )
+            val merged = firstTranslated + secondTranslated
+            val recognizedAny = firstBubbleRegions.isNotEmpty() || secondTextBlocks.isNotEmpty()
+            val firstErr = firstErrRef.get()
+            if (merged.isEmpty() && recognizedAny && (firstErr != null || secondErr != null)) {
+                val err = firstErr ?: secondErr!!
+                throw TranslateUtils.PartialTranslationException(
+                    succeededBubbles = emptyList(),
+                    failedBubbles = partialFailureStats.failedBubblesSnapshot(),
+                    sampleError = err.message ?: err.javaClass.simpleName,
+                    cause = err,
+                )
+            }
+            BatchTranslationResult(bubbles = merged, recognizedAny = recognizedAny)
         }
     }
 
@@ -539,9 +661,10 @@ class IncrementalBatchPipeline(
                         throw e
                     } catch (e: Exception) {
                         val msg = e.message ?: e.javaClass.simpleName
-                        LogCollector.w(TAG, "perBubbleStreaming: 槽位#$slotId 翻译失败，已跳过：$msg")
+                        LogCollector.w(TAG, "perBubbleStreaming: 槽位#$slotId 翻译失败，已保留原坐标：$msg")
                         errors += msg
-                        partialFailureStats.record(TranslateUtils.PartialFailureInfo(1, msg))
+                        val failedItem = bubble.toTranslated("").copy(failed = true)
+                        partialFailureStats.record(TranslateUtils.PartialFailureInfo(1, msg, listOf(failedItem)))
                     }
                 }
                 jobs += job
@@ -554,7 +677,12 @@ class IncrementalBatchPipeline(
                 completed.entries.sortedBy { it.key }.map { it.value }
             }
             if (ordered.isEmpty() && errors.isNotEmpty()) {
-                throw IllegalStateException("All bubbles failed to translate: ${errors.distinct().joinToString("; ")}")
+                val msg = "All bubbles failed to translate: ${errors.distinct().joinToString("; ")}"
+                throw TranslateUtils.PartialTranslationException(
+                    succeededBubbles = emptyList(),
+                    failedBubbles = partialFailureStats.failedBubblesSnapshot(),
+                    sampleError = msg,
+                )
             }
             return BatchTranslationResult(
                 bubbles = ordered,
@@ -1586,6 +1714,7 @@ class IncrementalBatchPipeline(
         host.traceRecorder?.incrementApiCalls(1)
         // 用 translateBubbles 走和手动翻译完全相同的路径，流式增量也按原阅读顺序合并缓存命中项
         var apiError: Throwable? = null
+        var partialSalvage: TranslateUtils.PartialTranslationException? = null
         val results = try {
             com.moe.starflow.utils.withTraceStage("API") {
                 translateBubbles(
@@ -1602,12 +1731,45 @@ class IncrementalBatchPipeline(
                     suppressProgress = suppressProgress,
                 )
             }
-        } catch (t: Throwable) {
-            apiError = t
-            throw t
+        } catch (e: TranslateUtils.PartialTranslationException) {
+            apiError = e
+            partialSalvage = e
+            partialFailureStats.record(TranslateUtils.PartialFailureInfo(e.failedBubbles.size, e.sampleError, e.failedBubbles))
+            if (e.succeededBubbles.isEmpty() && cachedBySlot.isEmpty()) {
+                throw e
+            }
+            e.succeededBubbles
+        } catch (e: TranslationCancelledException) {
+            apiError = e
+            throw e
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            apiError = e
+            throw e
+        } catch (e: Exception) {
+            apiError = e
+            val failed = regionsToFailedBubbles(needTranslation)
+            val errMsg = e.message ?: e.javaClass.simpleName
+            if (cachedBySlot.isNotEmpty()) {
+                partialFailureStats.record(TranslateUtils.PartialFailureInfo(failed.size, errMsg, failed))
+                emptyList()
+            } else {
+                throw TranslateUtils.PartialTranslationException(
+                    succeededBubbles = emptyList(),
+                    failedBubbles = failed,
+                    sampleError = errMsg,
+                    cause = e,
+                )
+            }
         } finally {
             val err = apiError
-            if (err != null && err !is kotlinx.coroutines.CancellationException && err !is TranslationCancelledException) {
+            val salvage = partialSalvage
+            if (salvage != null) {
+                apiSpan?.end(
+                    extraNote = "已抢救 ${salvage.succeededBubbles.size} 泡，失败 ${salvage.failedBubbles.size} 泡：${salvage.sampleError}",
+                    overrideLabel = "API 部分失败 (${salvage.failedBubbles.size}/${needTranslation.size}泡)",
+                    overrideKind = com.moe.starflow.telemetry.TraceSpanKind.ERROR,
+                )
+            } else if (err != null && err !is kotlinx.coroutines.CancellationException && err !is TranslationCancelledException) {
                 apiSpan?.end(
                     extraNote = err.message ?: err.javaClass.simpleName,
                     overrideLabel = "API 失败 (${needTranslation.size}泡)",

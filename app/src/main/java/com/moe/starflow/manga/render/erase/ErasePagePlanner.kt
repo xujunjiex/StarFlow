@@ -119,7 +119,7 @@ internal object ErasePagePlanner {
             !geometry.isReliable || geometry.source.members.any { it.points.size!=8 || it.points.any { p -> !p.isFinite() } } ||
                 geometry.source.members.map { it.id }.distinct().size!=geometry.source.members.size -> base.copy(reason=EraseRefusal.INVALID_GEOMETRY)
             frames.size!=1 || geometry.source.width!=width || geometry.source.height!=height -> base.copy(reason=EraseRefusal.FRAME_MISMATCH)
-            region.translatedText.isBlank() -> base.copy(reason=EraseRefusal.UNTRANSLATED)
+            region.failed || region.translatedText.isBlank() -> base.copy(reason=EraseRefusal.UNTRANSLATED)
             result==null || result.roi==null -> base.copy(reason=EraseRefusal.BOUNDARY_REJECTED)
             result.reason==BoundaryReason.ROI_TOO_LARGE -> base.copy(reason=EraseRefusal.ROI_TOO_LARGE)
             result.reason==BoundaryReason.PAGE_BUDGET_EXCEEDED -> base.copy(reason=EraseRefusal.PAGE_BUDGET_EXCEEDED)

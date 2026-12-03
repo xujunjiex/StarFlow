@@ -39,9 +39,16 @@ data class ImportedPageTranslation(
     companion object {
         const val STATE_IDLE = 0          // 未翻译
         const val STATE_TRANSLATING = 1   // 翻译中
-        const val STATE_SUCCESS = 2       // 成功
-        const val STATE_FAILED = 3        // 失败（保留已有 OCR/译文载荷）
+        const val STATE_SUCCESS = 2       // 完整成功
+        const val STATE_FAILED = 3        // 完全失败（无译文；若已跑完 OCR 则保留 OCR 载荷）
         const val STATE_OCR = 4           // OCR 完成，尚未翻译
+        const val STATE_PARTIAL = 5       // 部分翻译完成（保留已翻译文与完整 OCR，含失败气泡）
+
+        fun hasTranslatedOverlay(state: Int): Boolean =
+            state == STATE_SUCCESS || state == STATE_PARTIAL
+
+        fun isFailedOrPartial(state: Int): Boolean =
+            state == STATE_FAILED || state == STATE_PARTIAL
     }
 }
 

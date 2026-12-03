@@ -65,11 +65,23 @@ object TranslateUtils {
 
     // ========== 对外入口 ==========
 
-    /** 单次气泡翻译中被接口拒绝或报错跳过的统计（不中断其余成功气泡的渲染）。 */
+    /** 单次气泡翻译中被接口拒绝或报错跳过的统计（不中断其余成功气泡的渲染，同时保留失败气泡几何与原文供增量补翻）。 */
     data class PartialFailureInfo(
         val failedCount: Int,
         val sampleError: String? = null,
+        val failedBubbles: List<TranslatedBubble> = emptyList(),
     )
+
+    /**
+     * 流式/分批请求中途报错（如 SSE 断流或中段审核拦截）时抛出的带抢救载荷异常：
+     * 继承自 `IOException`，未显式捕获它的调用方行为不变；管线捕获它后可完整落库已翻出气泡与失败气泡坐标。
+     */
+    class PartialTranslationException(
+        val succeededBubbles: List<TranslatedBubble>,
+        val failedBubbles: List<TranslatedBubble>,
+        val sampleError: String,
+        cause: Throwable? = null,
+    ) : java.io.IOException(sampleError, cause)
 
     /** 将底层异常文本归纳为面向用户的简短失败原因，避免浮层直接吐出整段 JSON/URL。 */
     fun summarizeFailureReason(context: Context, sampleError: String?): String {
@@ -415,11 +427,19 @@ object TranslateUtils {
 
         var lastRenderedBubbles = emptyList<TranslatedBubble>()
         var lastPartialRenderNs = 0L
-        val onPartialCallback: (String) -> Unit = if (onPartialBubbles === NOOP_PARTIAL_BUBBLES) {
-            TranslationTextAPI.NOOP_PARTIAL
-        } else {
-            { partialText ->
-                val partialBubbles = parseNumberedTranslationsPartial(partialText, bubbles.size).mapNotNull { (number, translated) ->
+        val lastPartialByNumber = java.util.concurrent.atomic.AtomicReference<Map<Int, String>>(emptyMap())
+        val onPartialCallback: (String) -> Unit = { partialText ->
+            val parsedPairs = parseNumberedTranslationsPartial(partialText, bubbles.size)
+            if (parsedPairs.isNotEmpty()) {
+                val map = LinkedHashMap<Int, String>(parsedPairs.size)
+                for ((num, trans) in parsedPairs) map[num] = trans
+                val prev = lastPartialByNumber.get()
+                if (map.size >= prev.size) {
+                    lastPartialByNumber.set(map)
+                }
+            }
+            if (onPartialBubbles !== NOOP_PARTIAL_BUBBLES) {
+                val partialBubbles = parsedPairs.mapNotNull { (number, translated) ->
                     val (bubble, originalText) = bubbles.getOrNull(number - 1) ?: return@mapNotNull null
                     TranslatedBubble(bubble.rect, originalText, translated, Color.TRANSPARENT,
                         bubble.fontSize, bubble.direction, bubble.angle, bubble.centerX, bubble.centerY,
@@ -450,7 +470,39 @@ object TranslateUtils {
         )
         val resultText = when (response) {
             is TranslationResult.Success -> response.translatedText
-            is TranslationResult.Error -> throw response.error
+            is TranslationResult.Error -> {
+                val salvaged = lastPartialByNumber.get()
+                val errMsg = response.error.message ?: response.error.javaClass.simpleName
+                if (bubbles.isNotEmpty()) {
+                    val okList = ArrayList<TranslatedBubble>(salvaged.size)
+                    val failList = ArrayList<TranslatedBubble>(bubbles.size)
+                    bubbles.forEachIndexed { idx, (bubble, orig) ->
+                        val trans = if (bubbles.size > 1) salvaged[idx + 1] else null
+                        if (!trans.isNullOrBlank()) {
+                            okList += TranslatedBubble(
+                                bubble.rect, orig, trans, Color.TRANSPARENT,
+                                bubble.fontSize, bubble.direction, bubble.angle, bubble.centerX, bubble.centerY,
+                                originalGeometry = bubble.originalGeometry, balloonRect = bubble.balloonRect,
+                                failed = false,
+                            )
+                        } else {
+                            failList += TranslatedBubble(
+                                bubble.rect, orig, "", Color.TRANSPARENT,
+                                bubble.fontSize, bubble.direction, bubble.angle, bubble.centerX, bubble.centerY,
+                                originalGeometry = bubble.originalGeometry, balloonRect = bubble.balloonRect,
+                                failed = true,
+                            )
+                        }
+                    }
+                    if (okList.isNotEmpty()) {
+                        LogCollector.w(TAG, "SSE 流中途报错，已抢救 ${okList.size}/${bubbles.size} 个完整气泡（失败 ${failList.size}）：$errMsg")
+                    }
+                    if (okList.isNotEmpty() || bubbles.size > 1) {
+                        throw PartialTranslationException(okList, failList, errMsg, response.error)
+                    }
+                }
+                throw response.error
+            }
         }
 
         // 按编号解析结果（支持 JSON 格式和编号格式）
@@ -622,11 +674,21 @@ object TranslateUtils {
             throw IllegalStateException("All bubbles failed to translate: ${errors.distinct().joinToString("; ")}")
         }
         if (errors.isNotEmpty()) {
+            val failedBubbles = all.mapIndexedNotNull { idx, (okBubble, err) ->
+                if (okBubble != null || err == null) return@mapIndexedNotNull null
+                val (bubble, text) = bubbles[idx]
+                TranslatedBubble(
+                    bubble.rect, text, "", Color.TRANSPARENT, bubble.fontSize,
+                    bubble.direction, bubble.angle, bubble.centerX, bubble.centerY,
+                    originalGeometry = bubble.originalGeometry, balloonRect = bubble.balloonRect,
+                    failed = true,
+                )
+            }
             LogCollector.w(
                 TAG,
-                "translateBubblesSequential: ${errors.size}/${bubbles.size} 个气泡翻译失败，已跳过；示例原因=${errors.first()}"
+                "translateBubblesSequential: ${errors.size}/${bubbles.size} 个气泡翻译失败，已保留原坐标供补翻；示例原因=${errors.first()}"
             )
-            onPartialFailure(PartialFailureInfo(errors.size, errors.firstOrNull()))
+            onPartialFailure(PartialFailureInfo(errors.size, errors.firstOrNull(), failedBubbles))
         }
         translated
     }
@@ -963,6 +1025,13 @@ object TranslateUtils {
                             if (circuitBreaker.isTripped) notifyBreakerOnce(seqErr.message)
                             PageBatchOutcome(p.pageIndex, emptyList(), error = seqErr)
                         }
+                    } else if (e is PartialTranslationException && e.succeededBubbles.isNotEmpty()) {
+                        LogCollector.w(TAG, "单页翻译中途失败，保留已抢救 ${e.succeededBubbles.size} 泡：page=${p.pageIndex + 1}, kind=$kind, reason=${e.sampleError}")
+                        PageBatchOutcome(
+                            p.pageIndex,
+                            finalizeBubbles(p.passthrough, e.succeededBubbles),
+                            partialFailure = PartialFailureInfo(e.failedBubbles.size, e.sampleError, e.failedBubbles),
+                        )
                     } else {
                         LogCollector.w(TAG, "单页翻译失败(不拆气泡)：page=${p.pageIndex + 1}, kind=$kind, reason=${e.message}")
                         PageBatchOutcome(p.pageIndex, emptyList(), error = e)

@@ -1567,16 +1567,74 @@ class MangaReaderActivity : AppCompatActivity() {
     }
 
     private fun performTranslateButtonClick(controller: ReaderTranslationController, isDouble: Boolean) {
+        // 单击时：若当前页是「部分完成」或「失败但已保留 OCR」，弹出重试方式选择（仅补翻失败气泡/跳过OCR vs 重新OCR整页重翻）
+        if (!isDouble && !controller.isOcrOnlyMode() && controller.busySource() == BusySource.NONE) {
+            val page = currentPage
+            val info = controller.retryInfoOf(page)
+            if (info.state == ImportedPageTranslation.STATE_PARTIAL && info.failedCount > 0) {
+                ReaderDialogs.show(this, isDarkBackground()) {
+                    setTitle(getString(R.string.reader_retry_dialog_title, displayPageNumber(page)))
+                    setMessage(
+                        getString(
+                            R.string.reader_retry_partial_msg,
+                            info.translatedCount,
+                            info.translatedCount + info.failedCount,
+                            info.failedCount,
+                        )
+                    )
+                    setPositiveButton(R.string.reader_retry_only_failed_bubbles) { _, _ ->
+                        binding.ivTranslate.animate().rotationBy(360f).setDuration(420).start()
+                        handleTranslateClickResult(
+                            controller,
+                            controller.translatePageWithPolicy(page, forceReOcr = false, onlyFailedBubbles = true),
+                        )
+                    }
+                    setNeutralButton(R.string.reader_retry_full_reocr) { _, _ ->
+                        binding.ivTranslate.animate().rotationBy(360f).setDuration(420).start()
+                        handleTranslateClickResult(
+                            controller,
+                            controller.translatePageWithPolicy(page, forceReOcr = true, onlyFailedBubbles = false),
+                        )
+                    }
+                    setNegativeButton(R.string.cancel, null)
+                }
+                return
+            } else if (info.state == ImportedPageTranslation.STATE_FAILED && info.hasOcrPayload) {
+                ReaderDialogs.show(this, isDarkBackground()) {
+                    setTitle(getString(R.string.reader_retry_dialog_title, displayPageNumber(page)))
+                    setMessage(R.string.reader_retry_ocr_msg)
+                    setPositiveButton(R.string.reader_retry_skip_ocr) { _, _ ->
+                        binding.ivTranslate.animate().rotationBy(360f).setDuration(420).start()
+                        handleTranslateClickResult(
+                            controller,
+                            controller.translatePageWithPolicy(page, forceReOcr = false, onlyFailedBubbles = false),
+                        )
+                    }
+                    setNeutralButton(R.string.reader_retry_full_reocr) { _, _ ->
+                        binding.ivTranslate.animate().rotationBy(360f).setDuration(420).start()
+                        handleTranslateClickResult(
+                            controller,
+                            controller.translatePageWithPolicy(page, forceReOcr = true, onlyFailedBubbles = false),
+                        )
+                    }
+                    setNegativeButton(R.string.cancel, null)
+                }
+                return
+            }
+        }
         // 「重新翻译 / 重新 OCR」才转一圈；快捷开自动与状态提示都不旋转。
         if (!isDouble) {
             val currentState = controller.stateOf(currentPage)
             val ocrComplete = controller.isOcrOnlyMode() && controller.hasOcr(currentPage)
-            if (currentState == ImportedPageTranslation.STATE_SUCCESS || ocrComplete) {
+            if (ImportedPageTranslation.hasTranslatedOverlay(currentState) || ocrComplete) {
                 binding.ivTranslate.animate().rotationBy(360f).setDuration(420).start()
             }
         }
+        handleTranslateClickResult(controller, controller.onTranslateButtonClick(isDouble))
+    }
 
-        when (val r = controller.onTranslateButtonClick(isDouble)) {
+    private fun handleTranslateClickResult(controller: ReaderTranslationController, r: TranslateClick) {
+        when (r) {
             is TranslateClick.Hint -> notifyUser(r.text, AppNotice.Style.PROGRESS)
             TranslateClick.CancelledToManual -> {
                 setTranslatingPulse(false)
@@ -1941,29 +1999,91 @@ class MangaReaderActivity : AppCompatActivity() {
             controller.stateOf(it) == ImportedPageTranslation.STATE_IDLE && (!ocrOnly || !controller.hasOcr(it))
         }
         val failed = pages.count {
-            controller.stateOf(it) == ImportedPageTranslation.STATE_FAILED && (!ocrOnly || !controller.hasOcr(it))
+            ImportedPageTranslation.isFailedOrPartial(controller.stateOf(it)) && (!ocrOnly || !controller.hasOcr(it))
         }
         val done = if (ocrOnly) pages.count(controller::hasOcr)
         else controller.successCount(chapter.startPage, chapter.endPage)
         val all = pages.toList()
-        val pending = if (ocrOnly) all.filterNot(controller::hasOcr)
-        else all.filter { controller.stateOf(it) != ImportedPageTranslation.STATE_SUCCESS }
+        val idleAndOcrPages = if (ocrOnly) all.filterNot(controller::hasOcr)
+        else all.filter {
+            val s = controller.stateOf(it)
+            s == ImportedPageTranslation.STATE_IDLE || s == ImportedPageTranslation.STATE_OCR
+        }
+        val failedOrPartialPages = if (ocrOnly) emptyList()
+        else all.filter { ImportedPageTranslation.isFailedOrPartial(controller.stateOf(it)) }
+        val hasFailedOrPartial = !ocrOnly && failedOrPartialPages.isNotEmpty()
+        val hasReusableCache = !ocrOnly && controller.hasReusableOcrOrPartial(all)
+        val darkDialog = isDarkBackground()
+        val summaryMsg = getString(
+            if (ocrOnly) R.string.reader_ocr_chapter_confirm_msg else R.string.reader_translate_chapter_confirm_msg,
+            chapter.pageCount, untranslated, failed, done
+        )
         // 弹窗跟随**阅读背景**深浅（用户口径：弹窗也要适配主题配色，别跟系统主题走）
-        ReaderDialogs.show(this, isDarkBackground()) {
+        ReaderDialogs.show(this, darkDialog) {
             setTitle(if (ocrOnly) R.string.reader_ocr_chapter_confirm_title else R.string.reader_translate_chapter_confirm_title)
-            setMessage(
-                getString(
-                    if (ocrOnly) R.string.reader_ocr_chapter_confirm_msg else R.string.reader_translate_chapter_confirm_msg,
-                    chapter.pageCount, untranslated, failed, done
-                )
-            )
+            var includeFailedCheck: android.widget.CheckBox? = null
+            var reuseCacheCheck: android.widget.CheckBox? = null
+            if (hasFailedOrPartial || hasReusableCache) {
+                val dp = resources.displayMetrics.density
+                val box = android.widget.LinearLayout(context).apply {
+                    orientation = android.widget.LinearLayout.VERTICAL
+                    setPadding((22 * dp).toInt(), (10 * dp).toInt(), (22 * dp).toInt(), (4 * dp).toInt())
+                }
+                val msgView = android.widget.TextView(context).apply {
+                    text = summaryMsg
+                    textSize = 14f
+                    setTextColor(if (darkDialog) ReaderDialogs.LABEL_DARK else ReaderDialogs.LABEL_LIGHT)
+                    setPadding(0, 0, 0, (10 * dp).toInt())
+                }
+                box.addView(msgView)
+                if (hasFailedOrPartial) {
+                    includeFailedCheck = android.widget.CheckBox(context).apply {
+                        text = getString(R.string.reader_chapter_include_failed_check, failedOrPartialPages.size)
+                        isChecked = true
+                        textSize = 13.5f
+                        setTextColor(if (darkDialog) ReaderDialogs.LABEL_DARK else ReaderDialogs.LABEL_LIGHT)
+                    }
+                    box.addView(includeFailedCheck)
+                }
+                if (hasReusableCache) {
+                    reuseCacheCheck = android.widget.CheckBox(context).apply {
+                        text = getString(R.string.reader_chapter_only_failed_bubbles_check)
+                        isChecked = true
+                        textSize = 13.5f
+                        setTextColor(if (darkDialog) ReaderDialogs.LABEL_DARK else ReaderDialogs.LABEL_LIGHT)
+                    }
+                    box.addView(reuseCacheCheck)
+                }
+                ReaderDialogs.tintCustomView(box, darkDialog)
+                setView(box)
+            } else {
+                setMessage(summaryMsg)
+            }
             // 正按钮 = 「只翻未完成」→ 系统默认聚焦它 = 默认**不覆盖**（用户口径）
             setPositiveButton(if (ocrOnly) R.string.reader_ocr_chapter_only_pending else R.string.reader_translate_chapter_only_pending) { _, _ ->
-                startChapterBatch(chapterIndex, pending)
+                val chosenPages = if (ocrOnly) {
+                    idleAndOcrPages
+                } else if (includeFailedCheck?.isChecked != false) {
+                    (idleAndOcrPages + failedOrPartialPages).distinct().sorted()
+                } else {
+                    idleAndOcrPages
+                }
+                val reuseCache = reuseCacheCheck?.isChecked != false
+                startChapterBatch(
+                    chapterIndex = chapterIndex,
+                    pages = chosenPages,
+                    forceReOcr = !reuseCache,
+                    onlyFailedBubblesForPartial = reuseCache,
+                )
             }
-            // 中按钮 = 强行覆盖（连已成功的页一起重翻）
+            // 中按钮 = 强行覆盖（连已成功的页一起重新 OCR 并重翻）
             setNeutralButton(if (ocrOnly) R.string.reader_ocr_chapter_overwrite else R.string.reader_translate_chapter_overwrite) { _, _ ->
-                startChapterBatch(chapterIndex, all)
+                startChapterBatch(
+                    chapterIndex = chapterIndex,
+                    pages = all,
+                    forceReOcr = true,
+                    onlyFailedBubblesForPartial = false,
+                )
             }
             setNegativeButton(R.string.cancel, null)
         }
@@ -2110,7 +2230,12 @@ class MangaReaderActivity : AppCompatActivity() {
         overlay.setTopScreenY(loc[1] + pill.height + (2 * density).toInt())
     }
 
-    private fun startChapterBatch(chapterIndex: Int, pages: List<Int>) {
+    private fun startChapterBatch(
+        chapterIndex: Int,
+        pages: List<Int>,
+        forceReOcr: Boolean = false,
+        onlyFailedBubblesForPartial: Boolean = true,
+    ) {
         if (activeDebugEngine() != null) {
             notifyUser(getString(R.string.manga_debug_requires_off))
             return
@@ -2144,6 +2269,8 @@ class MangaReaderActivity : AppCompatActivity() {
             pages = pages,
             label = mangaChapterLabel(this, chapter),
             startPage = chapter.startPage,
+            forceReOcr = forceReOcr,
+            onlyFailedBubblesForPartial = onlyFailedBubblesForPartial,
         )
         // 任务在应用级后台跑：把前台服务拉起来（通知栏进度 + 暂停/取消按钮）
         TranslationJobService.start(applicationContext)
@@ -2489,15 +2616,21 @@ class MangaReaderActivity : AppCompatActivity() {
         val controller = translationController ?: return
         val state = controller.stateOf(currentPage)
         val ocrOnly = controller.isOcrOnlyMode()
-        val translated = !ocrOnly && state == ImportedPageTranslation.STATE_SUCCESS
+        val translated = !ocrOnly && ImportedPageTranslation.hasTranslatedOverlay(state)
         val ocrComplete = ocrOnly && controller.hasOcr(currentPage)
-        val failed = state == ImportedPageTranslation.STATE_FAILED
+        val failedOrPartial = ImportedPageTranslation.isFailedOrPartial(state)
+        val partial = state == ImportedPageTranslation.STATE_PARTIAL
         val hasImageText = controller.imageTextOf(currentPage) != null
 
         // 全阅读模式（含 Webtoon）统一展示单页三态按钮（图片无坐标纯文本页则用于重开文本弹窗）。
         binding.btnToggleTranslate.visibility = if (translated || ocrComplete) View.VISIBLE else View.GONE
-        binding.btnFailTranslate.visibility = if (failed) View.VISIBLE else View.GONE
-        // 清除本页译文（**最右边**，用户口径）：只在当前页**有译文**时出现
+        binding.btnFailTranslate.visibility = if (failedOrPartial) View.VISIBLE else View.GONE
+        if (failedOrPartial) {
+            binding.ivFailTranslate.imageTintList = android.content.res.ColorStateList.valueOf(
+                if (partial) 0xFFFFB74D.toInt() else 0xFFFF8A80.toInt()
+            )
+        }
+        // 清除本页译文（**最右边**，用户口径）：只在当前页**有译文（含部分完成）**时出现
         binding.btnClearTranslate.visibility = if (translated) View.VISIBLE else View.GONE
         refreshSrButtons(controller)
         // 翻译按钮图标：成功 → 重翻图标；未译/失败 → 翻译图标
@@ -2786,7 +2919,7 @@ class MangaReaderActivity : AppCompatActivity() {
             return
         }
         val state = controller.stateOf(pageIndex)
-        val hasOverlay = state == ImportedPageTranslation.STATE_SUCCESS || controller.hasOcr(pageIndex)
+        val hasOverlay = ImportedPageTranslation.hasTranslatedOverlay(state) || controller.hasOcr(pageIndex)
         val visual = if (hasOverlay) controller.currentVisual(pageIndex) else null
         adjacentPrewarmJob?.cancel()
         adjacentPrewarmJob = null

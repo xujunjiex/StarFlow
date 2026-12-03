@@ -348,6 +348,8 @@ object OverlayRenderer {
             // ② 用户「译文替换表」。两步都幂等；放在渲染层 = 改完规则**重新渲染即生效，不用重翻**。
             val rawText = if (useOriginalText) {
                 region.originalText
+            } else if (region.failed) {
+                ""
             } else if (region.isInMemoryCache && showCacheMarker) {
                 "⚡${region.translatedText}"
             } else {

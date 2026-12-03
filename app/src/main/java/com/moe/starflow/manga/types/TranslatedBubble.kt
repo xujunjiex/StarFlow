@@ -20,5 +20,7 @@ data class TranslatedBubble(
     val isInMemoryCache: Boolean = false,  // true = 来自内存 translatedRegions 命中（显示 ⚡）
     /** 气泡外框（RT-DETR class 0）；擦除时优先用它，没有则按文字框外扩。 */
     val balloonRect: Rect? = null,
-    val originalGeometry: OriginalTextGeometry? = null
+    val originalGeometry: OriginalTextGeometry? = null,
+    /** true = 该气泡在本次翻译中失败（保留原文、渲染时跳过擦除覆盖，重试时可增量只补翻失败气泡）。 */
+    val failed: Boolean = false,
 )

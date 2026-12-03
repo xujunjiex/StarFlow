@@ -697,9 +697,9 @@ class ReaderTranslationController(
         if (visual == TranslationCacheManager.OverlayMode.PLAIN) return null
         return when (visual) {
             TranslationCacheManager.OverlayMode.TRANSLATED ->
-                if (stateOf(pageIndex) == ImportedPageTranslation.STATE_SUCCESS) visual else null
+                if (ImportedPageTranslation.hasTranslatedOverlay(stateOf(pageIndex))) visual else null
             TranslationCacheManager.OverlayMode.ORIGINAL ->
-                if (hasOcr(pageIndex) || stateOf(pageIndex) == ImportedPageTranslation.STATE_SUCCESS) visual else null
+                if (hasOcr(pageIndex) || ImportedPageTranslation.hasTranslatedOverlay(stateOf(pageIndex))) visual else null
             else -> null
         }
     }
@@ -997,8 +997,9 @@ class ReaderTranslationController(
         if (isOcrOnlyMode()) return stateOf(page) == ImportedPageTranslation.STATE_IDLE
         return when (stateOf(page)) {
             ImportedPageTranslation.STATE_IDLE -> true
-            ImportedPageTranslation.STATE_OCR,
-            ImportedPageTranslation.STATE_FAILED -> hasOcr(page)
+            ImportedPageTranslation.STATE_OCR -> hasOcr(page)
+            // STATE_FAILED 与 STATE_PARTIAL 均排除出后台自动/增量队列，避免失败页触发无限重试循环；
+            // 用户可通过单页点击重试或整章翻译勾选「包含失败页」主动补翻。
             else -> false
         }
     }
@@ -1526,19 +1527,84 @@ class ReaderTranslationController(
     /** 在途项快照（含阶段）：状态浮层按它拼「识别中 P8 · 翻译中 P5, P6」。 */
     val chapterInFlight: StateFlow<List<InFlightTask>> = chapterRunner.inFlightTasks
 
+    /** 单页重试/补翻上下文信息，供 UI 决定是否弹出「仅重试失败气泡 / 跳过 OCR / 重新 OCR」确认对话框。 */
+    data class PageRetryInfo(
+        val state: Int,
+        val translatedCount: Int,
+        val failedCount: Int,
+        val hasOcrPayload: Boolean,
+    )
+
+    private data class PageRetryPolicy(
+        val forceReOcr: Boolean = false,
+        val onlyFailedBubbles: Boolean = true,
+    )
+
+    /** 针对即将执行单页或整章重试的页保存一次性策略（消费后移除）。 */
+    private val pageRetryPolicies = ConcurrentHashMap<Int, PageRetryPolicy>()
+
+    fun retryInfoOf(pageIndex: Int): PageRetryInfo {
+        val row = rows.value[pageIndex] ?: return PageRetryInfo(
+            state = ImportedPageTranslation.STATE_IDLE,
+            translatedCount = 0,
+            failedCount = 0,
+            hasOcrPayload = false,
+        )
+        val hasOcr = hasOcrPayload(row)
+        if (row.state == ImportedPageTranslation.STATE_PARTIAL) {
+            val bubbles = PageTranslationCodec.fromOcrRow(
+                row, appPrefs.getFloat("Manga_Font_Size", 16f), Color.TRANSPARENT
+            ).orEmpty()
+            val ok = bubbles.count { !it.failed && it.translatedText.isNotBlank() }
+            val fail = bubbles.count { it.failed || it.translatedText.isBlank() }
+            return PageRetryInfo(
+                state = row.state,
+                translatedCount = ok,
+                failedCount = fail,
+                hasOcrPayload = hasOcr,
+            )
+        }
+        return PageRetryInfo(
+            state = row.state,
+            translatedCount = 0,
+            failedCount = 0,
+            hasOcrPayload = hasOcr,
+        )
+    }
+
+    /** 供章节弹窗判断候选页中是否包含可复用 OCR / 部分译文缓存的页。 */
+    fun hasReusableOcrOrPartial(pages: Collection<Int>): Boolean = pages.any { page ->
+        val row = rows.value[page] ?: return@any false
+        (row.state == ImportedPageTranslation.STATE_PARTIAL ||
+            row.state == ImportedPageTranslation.STATE_FAILED ||
+            row.state == ImportedPageTranslation.STATE_OCR) && hasOcrPayload(row)
+    }
+
     /**
      * 提交一章的批量翻译。[pages] 由调用方按状态筛好（默认「未成功」的页）。
      *
      * 会先停掉自动/增量队列与在途手动翻译（它们与本任务抢同一把 `OcrLock`），
      * 已有章节任务继续执行，新章按提交顺序排队，等前章在途项结束后再启动。
      */
-    fun startChapterJob(chapterIndex: Int, pages: List<Int>, label: String = "", startPage: Int = 0) {
+    fun startChapterJob(
+        chapterIndex: Int,
+        pages: List<Int>,
+        label: String = "",
+        startPage: Int = 0,
+        forceReOcr: Boolean = false,
+        onlyFailedBubblesForPartial: Boolean = true,
+    ) {
         val targets = pages.filter { it >= 0 }
         if (targets.isEmpty()) return
         // **互斥**（用户口径 2026-10）：超分本章在跑时不许再开翻译本章。宿主在点击入口
         // 已经拦过并给了提示，这里是第二道（防止别的调用点绕过 —— 例如通知栏/未来的入口）。
         if (translateBatchBlockedBySr()) return
         cancelEverything()
+        val policy = PageRetryPolicy(
+            forceReOcr = forceReOcr,
+            onlyFailedBubbles = onlyFailedBubblesForPartial,
+        )
+        targets.forEach { pageRetryPolicies[it] = policy }
         // ⚠️⚠️ **必须把 cancelFlag 复位**（2026-09-28 定位到的致命 bug）：
         // `cancelEverything()` 会把队列取消标志置 true，而这个标志是**手动/增量队列**的取消信号；
         // 章节批量任务以前**没人复位它**（只有 `runTranslate` 开头会复位），于是：
@@ -1579,7 +1645,7 @@ class ReaderTranslationController(
         }
     }
 
-    /** OCR 阶段的产物：页图 + 气泡（含识别文本）。 */
+    /** OCR 阶段的产物：页图 + 气泡（含识别文本）；若来自 STATE_PARTIAL 增量补翻则携带已保留的成功槽位。 */
     private class PreparedPage(
         val bitmap: Bitmap,
         val bubbles: List<BubbleRegion>,
@@ -1592,7 +1658,67 @@ class ReaderTranslationController(
         val eraseEpoch: Long? = null,
         val ocrStartElapsedMs: Long = 0L,
         val ocrEndElapsedMs: Long = 0L,
-    )
+        /** STATE_PARTIAL 仅补翻失败气泡时，保留原有已成功气泡及其在整页阅读顺序中的槽位。 */
+        val preservedSlots: Map<Int, TranslatedBubble> = emptyMap(),
+        val retrySlotIndices: List<Int> = emptyList(),
+        val totalOriginalSlots: Int = 0,
+    ) {
+        val hasPreservedSucceeded: Boolean get() = preservedSlots.isNotEmpty()
+
+        /**
+         * 将本次重试结果（含成功与仍失败的气泡）按原始阅读顺序回填到整页气泡列表中。
+         * 若本次并非部分补翻，直接原样返回 [attemptAll]。
+         */
+        fun mergeWithPreserved(attemptAll: List<TranslatedBubble>): List<TranslatedBubble> {
+            if (preservedSlots.isEmpty() || totalOriginalSlots <= 0) return attemptAll
+            val ordered = arrayOfNulls<TranslatedBubble>(totalOriginalSlots)
+            for ((slotIdx, tb) in preservedSlots) {
+                if (slotIdx in ordered.indices) ordered[slotIdx] = tb
+            }
+            val matched = BooleanArray(retrySlotIndices.size)
+            for (tb in attemptAll) {
+                var targetK = -1
+                for (k in retrySlotIndices.indices) {
+                    if (!matched[k] && k < bubbles.size && bubbles[k].rect == tb.rect) {
+                        targetK = k
+                        break
+                    }
+                }
+                if (targetK < 0) {
+                    targetK = matched.indexOfFirst { !it }
+                }
+                if (targetK >= 0) {
+                    matched[targetK] = true
+                    val origSlot = retrySlotIndices[targetK]
+                    if (origSlot in ordered.indices) ordered[origSlot] = tb
+                }
+            }
+            for (k in retrySlotIndices.indices) {
+                if (!matched[k] && k < bubbles.size) {
+                    val b = bubbles[k]
+                    val origSlot = retrySlotIndices[k]
+                    if (origSlot in ordered.indices) {
+                        ordered[origSlot] = TranslatedBubble(
+                            rect = b.rect,
+                            originalText = b.texts.map { TranslateUtils.cleanOcrText(it) }
+                                .filter { it.isNotBlank() }.joinToString(""),
+                            translatedText = "",
+                            backgroundColor = Color.TRANSPARENT,
+                            fontSize = b.fontSize,
+                            direction = b.direction,
+                            angle = b.angle,
+                            centerX = b.centerX,
+                            centerY = b.centerY,
+                            originalGeometry = b.originalGeometry,
+                            balloonRect = b.balloonRect,
+                            failed = true,
+                        )
+                    }
+                }
+            }
+            return ordered.filterNotNull()
+        }
+    }
 
     /**
      * OCR 阶段：检测 + 识别，**持 `OcrLock`（全局串行）**。
@@ -1607,38 +1733,75 @@ class ReaderTranslationController(
      * ⚠️ 超时**必须**由调用方如实记账（记失败 + 日志）：静默跳过会让"进度在涨但什么都没翻"
      * 且完全没有线索（见 [ocrPhase] 的注释）。
      */
-    /** 从已保存的 OCR 原文/坐标恢复准备页，翻译时不再重新 OCR。 */
-    private suspend fun cachedPreparedPage(page: Int): PreparedPage? {
+    /** 从已保存的 OCR / 部分译文载荷恢复准备页，翻译时不再重新 OCR。 */
+    private suspend fun cachedPreparedPage(
+        page: Int,
+        policy: PageRetryPolicy = PageRetryPolicy(),
+    ): PreparedPage? {
+        if (policy.forceReOcr) return null
         if (!sourcePageAvailable(page)) return null
         val row = rows.value[page] ?: return null
-        if (row.state != ImportedPageTranslation.STATE_OCR && row.state != ImportedPageTranslation.STATE_FAILED) return null
-        val source = row.sourceText ?: return null
-        val entries = TranslationCacheUtils.parseBubbleEntriesJson(
-            row.bubbleRects, appPrefs.getFloat("Manga_Font_Size", 16f)
-        )
-        val (texts, _) = TranslationCacheUtils.readBubbleTexts(source, row.translatedText, row.bubbleRects)
-        if (entries.isEmpty() || texts.isEmpty()) return null
+        if (row.state != ImportedPageTranslation.STATE_OCR &&
+            row.state != ImportedPageTranslation.STATE_FAILED &&
+            row.state != ImportedPageTranslation.STATE_PARTIAL
+        ) return null
+        val allDecoded = PageTranslationCodec.fromOcrRow(
+            row, appPrefs.getFloat("Manga_Font_Size", 16f), Color.TRANSPARENT
+        ) ?: return null
+        if (allDecoded.isEmpty()) return null
         val bitmap = loadFull(page) ?: return null
-        val decodedBubbles = entries.mapIndexed { index, entry ->
-            BubbleRegion(
-                rect = entry.rect,
-                texts = listOf(texts.getOrElse(index) { "" }),
-                fontSize = entry.fontSize,
-                direction = entry.direction,
-            )
+        val restoreContext = currentCoroutineContext()
+        val attached = eraseSession.restore(page, row.bubbleRects, allDecoded, bitmap) {
+            restoreContext.ensureActive()
         }
-        val restoreContext=currentCoroutineContext()
-        val attached = eraseSession.restore(page, row.bubbleRects, decodedBubbles.map {
-            TranslatedBubble(it.rect,it.texts.joinToString(""),"",Color.TRANSPARENT,it.fontSize,it.direction)
-        }, bitmap) { restoreContext.ensureActive() }
-        val bubbles = decodedBubbles.mapIndexed { i,b -> b.copy(originalGeometry=attached[i].originalGeometry) }
+        fun toRegion(tb: TranslatedBubble) = BubbleRegion(
+            rect = tb.rect,
+            texts = listOf(tb.originalText),
+            fontSize = tb.fontSize,
+            direction = tb.direction,
+            angle = tb.angle,
+            centerX = tb.centerX,
+            centerY = tb.centerY,
+            balloonRect = tb.balloonRect,
+            originalGeometry = tb.originalGeometry,
+        )
+        val srcLang = row.sourceLang ?: customPrefs.getString("Source_Language", "ja")
+        val tgtLang = row.targetLang ?: customPrefs.getString("Target_Language", "zh")
+        if (row.state == ImportedPageTranslation.STATE_PARTIAL && policy.onlyFailedBubbles) {
+            val preservedSlots = LinkedHashMap<Int, TranslatedBubble>()
+            val retryIndices = ArrayList<Int>()
+            val retryRegions = ArrayList<BubbleRegion>()
+            attached.forEachIndexed { idx, tb ->
+                if (!tb.failed && tb.translatedText.isNotBlank()) {
+                    preservedSlots[idx] = tb
+                } else {
+                    retryIndices += idx
+                    retryRegions += toRegion(tb)
+                }
+            }
+            if (retryRegions.isNotEmpty() && preservedSlots.isNotEmpty()) {
+                return PreparedPage(
+                    bitmap = bitmap,
+                    bubbles = retryRegions,
+                    det = lastDet,
+                    ocr = lastOcr,
+                    srcLang = srcLang,
+                    tgtLang = tgtLang,
+                    eraseEpoch = eraseSession.token(page),
+                    preservedSlots = preservedSlots,
+                    retrySlotIndices = retryIndices,
+                    totalOriginalSlots = attached.size,
+                )
+            }
+        }
+        val allRegions = attached.map(::toRegion)
         return PreparedPage(
             bitmap = bitmap,
-            bubbles = bubbles,
+            bubbles = allRegions,
             det = lastDet,
             ocr = lastOcr,
-            srcLang = row.sourceLang ?: customPrefs.getString("Source_Language", "ja"),
-            tgtLang = customPrefs.getString("Target_Language", "zh"),
+            srcLang = srcLang,
+            tgtLang = tgtLang,
             eraseEpoch = eraseSession.token(page),
         )
     }
@@ -1780,9 +1943,10 @@ class ReaderTranslationController(
         if (!sourcePageAvailable(page)) return null
         // 图片模式：整条本地 OCR/检测链路都不进入，直接走云端图片接口。
         if (isImageMode()) return imagePhase(page)
-        // 翻译模式下已有 OCR 载荷直接复用，避免重新调用 OCR；仅 OCR 模式只挑 IDLE 页。
+        // 翻译模式下已有 OCR / 部分译文载荷时，按本次重试策略直接复用（除非用户明确要求重新 OCR）。
+        val retryPolicy = pageRetryPolicies.remove(page) ?: PageRetryPolicy()
         if (!isOcrOnlyMode()) {
-            cachedPreparedPage(page)?.let { return it }
+            cachedPreparedPage(page, retryPolicy)?.let { return it }
         }
         val eraseEpoch = eraseSession.begin(page)
         val prep = run {
@@ -2418,40 +2582,51 @@ class ReaderTranslationController(
             }
 
             val overlayConfig = cacheManager.getOverlayConfig(appPrefs)
+            val partialPages = HashSet<Int>()
 
             for ((page, prep) in validItems) {
                 currentCoroutineContext().ensureActive()
                 val outcome = outcomesByPage[page]
                 if (outcome?.error != null) {
                     val errMsg = outcome.error.message ?: context.getString(R.string.reader_translate_empty)
-                    fail(page, "PROCESS_EXCEPTION", errMsg)
+                    if (prep.hasPreservedSucceeded) {
+                        preservePartialOnRetryFailure(page, prep, "PROCESS_EXCEPTION", errMsg)
+                        partialPages += page
+                    } else {
+                        fail(page, "PROCESS_EXCEPTION", errMsg)
+                    }
                     results[page] = false
                     continue
                 }
                 val fresh = outcome?.translated.orEmpty()
                 recordFreshTextCache(fresh)
-                val translated = partitionsByPage[page]?.mergeInReadingOrder(fresh) ?: fresh
-                if (translated.isEmpty()) {
+                val freshFailed = outcome?.partialFailure?.failedBubbles.orEmpty()
+                val attemptMerged = partitionsByPage[page]?.mergeInReadingOrder(fresh + freshFailed) ?: (fresh + freshFailed)
+                val allBubbles = prep.mergeWithPreserved(attemptMerged)
+                val okBubbles = allBubbles.filter { !it.failed && it.translatedText.isNotBlank() }
+                val failedBubbles = allBubbles.filter { it.failed || it.translatedText.isBlank() }
+                if (okBubbles.isEmpty()) {
                     val errMsg = context.getString(R.string.reader_translate_empty)
                     fail(page, "TRANSLATE_EMPTY", errMsg)
                     results[page] = false
                     continue
                 }
+                val isPartial = failedBubbles.isNotEmpty() || (outcome?.partialFailure?.failedCount ?: 0) > 0
                 outcome?.partialFailure?.let { pf ->
                     val notice = TranslateUtils.formatPartialFailureNotice(context, pf.failedCount, pf.sampleError)
                     LogCollector.w(TAG, "$label page=${page + 1} $notice")
                     if (uiAttached) AppNotice.show(context, "P${displayPageNumber(page)} $notice", AppNotice.Style.BRIEF_ERROR)
                 }
-                val sourceText = PageTranslationCodec.sourceText(translated)
-                val translatedText = PageTranslationCodec.translatedText(translated)
-                val bubbleRects = PageTranslationCodec.bubbleRects(translated)
+                val sourceText = PageTranslationCodec.sourceText(allBubbles)
+                val translatedText = PageTranslationCodec.translatedText(allBubbles)
+                val bubbleRects = PageTranslationCodec.bubbleRects(allBubbles)
                 val precomputedPlan = preErasePlans[page]?.await()
                 val committedSnapshot = prep.eraseEpoch?.let { epoch ->
                     eraseSession.commitTranslation(
                         context = context,
                         page = page,
                         payload = bubbleRects,
-                        bubbles = translated,
+                        bubbles = allBubbles,
                         source = prep.bitmap,
                         eraseMode = lockedEraseMode,
                         bubbleModel = lockedBubbleModel,
@@ -2463,7 +2638,7 @@ class ReaderTranslationController(
                 val renderPayload = RenderPayload(sourceText, translatedText, bubbleRects)
                 if (uiAttached && !isWebtoonActive() && page == currentPageProvider()) {
                     renderInto(
-                        page, translated, TranslationCacheManager.OverlayMode.TRANSLATED,
+                        page, allBubbles, TranslationCacheManager.OverlayMode.TRANSLATED,
                         prep.bitmap, overlayConfig, prep.det,
                         precomputedSnapshot = committedSnapshot,
                         precomputedBubbleRects = bubbleRects,
@@ -2474,12 +2649,14 @@ class ReaderTranslationController(
                 val row = ImportedPageTranslation(
                     mangaId = manga.id,
                     pageIndex = page,
-                    state = ImportedPageTranslation.STATE_SUCCESS,
+                    state = if (isPartial) ImportedPageTranslation.STATE_PARTIAL else ImportedPageTranslation.STATE_SUCCESS,
                     sourceText = sourceText,
                     translatedText = translatedText,
                     bubbleRects = bubbleRects,
-                    failCode = null,
-                    failMessage = null,
+                    failCode = if (isPartial) "PARTIAL_FAILURE" else null,
+                    failMessage = if (isPartial) {
+                        buildPartialFailMessage(okBubbles.size, allBubbles.size, outcome?.partialFailure?.sampleError)
+                    } else null,
                     updatedAtMs = System.currentTimeMillis(),
                     mangaKey = mangaKey,
                     translatorName = TranslateUtils.buildTranslatorDisplayName(activeTranslator, prep.det, prep.ocr, appPrefs),
@@ -2493,7 +2670,7 @@ class ReaderTranslationController(
                 if (isWebtoonActive()) {
                     renderWebtoonInto(
                         pageIndex = page,
-                        bubbles = translated,
+                        bubbles = allBubbles,
                         mode = TranslationCacheManager.OverlayMode.TRANSLATED,
                         fullSource = prep.bitmap,
                         cfg = overlayConfig,
@@ -2504,7 +2681,8 @@ class ReaderTranslationController(
                     )
                 }
                 onPageVisual(page)
-                results[page] = true
+                if (isPartial) partialPages += page
+                results[page] = !isPartial
                 // 本页已落库且不再需要源图：若预擦除与超分均已结束则立刻回收，否则待该页任务结束即回收，降低 K=3..5 峰值内存
                 val srJobForPage = srJobs[page]
                 val preDone = batchPreEraseJob?.isCompleted != false
@@ -2518,27 +2696,31 @@ class ReaderTranslationController(
             }
             return results
         } catch (e: TranslationCancelledException) {
-            LogCollector.w(TAG, "$label 多页合批 [$pagesLabel] 被取消 → 未落库页退回 IDLE")
+            LogCollector.w(TAG, "$label 多页合批 [$pagesLabel] 被取消 → 未落库页恢复原状态")
             withContext(NonCancellable) {
                 items.forEach { (page, _) ->
-                    if (results[page] != true) runCatching { upsertState(page, ImportedPageTranslation.STATE_IDLE) }
+                    if (results[page] == null) runCatching { upsertState(page, restoredStateOnCancel(page)) }
                 }
             }
             return results
         } catch (e: CancellationException) {
-            LogCollector.d(TAG, "$label 多页合批 [$pagesLabel] 协程被取消 → 未落库页退回 IDLE")
+            LogCollector.d(TAG, "$label 多页合批 [$pagesLabel] 协程被取消 → 未落库页恢复原状态")
             withContext(NonCancellable) {
                 items.forEach { (page, _) ->
-                    if (results[page] != true) runCatching { upsertState(page, ImportedPageTranslation.STATE_IDLE) }
+                    if (results[page] == null) runCatching { upsertState(page, restoredStateOnCancel(page)) }
                 }
             }
             throw e
         } catch (e: Exception) {
             LogCollector.e(TAG, "$label 多页合批 [$pagesLabel] 异常", e)
             val msg = e.message ?: "Unknown error"
-            items.forEach { (page, _) ->
+            items.forEach { (page, prep) ->
                 if (results[page] == null) {
-                    fail(page, "PROCESS_EXCEPTION", msg)
+                    if (prep.hasPreservedSucceeded) {
+                        preservePartialOnRetryFailure(page, prep, "PROCESS_EXCEPTION", msg)
+                    } else {
+                        fail(page, "PROCESS_EXCEPTION", msg)
+                    }
                     results[page] = false
                 }
             }
@@ -2552,12 +2734,13 @@ class ReaderTranslationController(
             }
             items.forEach { (_, prep) -> synchronized(prep) { if (!prep.bitmap.isRecycled) prep.bitmap.recycle() } }
             val okCount = results.values.count { it }
+            val anyPartial = items.any { (p, _) -> stateOf(p) == ImportedPageTranslation.STATE_PARTIAL }
             if (ownsTrace) {
                 val probeSnap = batchTrace.buildSnapshot(com.moe.starflow.telemetry.TraceStatus.SUCCESS)
                 val batchStatus = when {
                     probeSnap.breakerMs >= 0L -> com.moe.starflow.telemetry.TraceStatus.CIRCUIT_BROKEN
                     okCount == items.size -> com.moe.starflow.telemetry.TraceStatus.SUCCESS
-                    okCount > 0 -> com.moe.starflow.telemetry.TraceStatus.PARTIAL
+                    okCount > 0 || anyPartial -> com.moe.starflow.telemetry.TraceStatus.PARTIAL
                     else -> com.moe.starflow.telemetry.TraceStatus.FAILED
                 }
                 val keys = buildList {
@@ -2764,35 +2947,45 @@ class ReaderTranslationController(
             } else null
             if (pageOutcome?.error != null) {
                 val errMsg = pageOutcome.error.message ?: context.getString(R.string.reader_translate_empty)
-                fail(page, "PROCESS_EXCEPTION", errMsg)
+                if (prep.hasPreservedSucceeded) {
+                    preservePartialOnRetryFailure(page, prep, "PROCESS_EXCEPTION", errMsg)
+                    traceStatus = com.moe.starflow.telemetry.TraceStatus.PARTIAL
+                } else {
+                    fail(page, "PROCESS_EXCEPTION", errMsg)
+                }
                 result = "失败($errMsg)"
                 return false
             }
             val freshTranslated = pageOutcome?.translated.orEmpty()
             recordFreshTextCache(freshTranslated)
-            val translated = partition.mergeInReadingOrder(freshTranslated)
-            if (translated.isEmpty()) {
+            val freshFailed = pageOutcome?.partialFailure?.failedBubbles.orEmpty()
+            val attemptMerged = partition.mergeInReadingOrder(freshTranslated + freshFailed)
+            val allBubbles = prep.mergeWithPreserved(attemptMerged)
+            val okBubbles = allBubbles.filter { !it.failed && it.translatedText.isNotBlank() }
+            val failedBubbles = allBubbles.filter { it.failed || it.translatedText.isBlank() }
+            if (okBubbles.isEmpty()) {
                 val errMsg = context.getString(R.string.reader_translate_empty)
                 fail(page, "TRANSLATE_EMPTY", errMsg)
                 result = "失败(译文空)"
                 return false
             }
+            val isPartial = failedBubbles.isNotEmpty() || (pageOutcome?.partialFailure?.failedCount ?: 0) > 0
             pageOutcome?.partialFailure?.let { pf ->
                 val notice = TranslateUtils.formatPartialFailureNotice(context, pf.failedCount, pf.sampleError)
                 LogCollector.w(TAG, "$label page=${page + 1} $notice")
                 if (uiAttached) AppNotice.show(context, "P${displayPageNumber(page)} $notice", AppNotice.Style.BRIEF_ERROR)
             }
             currentCoroutineContext().ensureActive()
-            val sourceText = PageTranslationCodec.sourceText(translated)
-            val translatedText = PageTranslationCodec.translatedText(translated)
-            val bubbleRects = PageTranslationCodec.bubbleRects(translated)
-            val precomputedPlan = preEraseJob?.await()
+            val sourceText = PageTranslationCodec.sourceText(allBubbles)
+            val translatedText = PageTranslationCodec.translatedText(allBubbles)
+            val bubbleRects = PageTranslationCodec.bubbleRects(allBubbles)
+            val precomputedPlan = if (prep.hasPreservedSucceeded) null else preEraseJob?.await()
             val committedSnapshot = prep.eraseEpoch?.let { epoch ->
                 eraseSession.commitTranslation(
                     context = context,
                     page = page,
                     payload = bubbleRects,
-                    bubbles = translated,
+                    bubbles = allBubbles,
                     source = prep.bitmap,
                     eraseMode = lockedEraseMode,
                     bubbleModel = lockedBubbleModel,
@@ -2805,7 +2998,7 @@ class ReaderTranslationController(
             // 只有"用户正在看的那一页"才渲染上屏（后台页只写库）；Webtoon 走下方 webtoonLru 渲染
             if (uiAttached && !isWebtoonActive() && page == currentPageProvider()) {
                 renderInto(
-                    page, translated, TranslationCacheManager.OverlayMode.TRANSLATED,
+                    page, allBubbles, TranslationCacheManager.OverlayMode.TRANSLATED,
                     prep.bitmap, overlayConfig, prep.det,
                     precomputedSnapshot = committedSnapshot,
                     precomputedBubbleRects = bubbleRects,
@@ -2815,11 +3008,14 @@ class ReaderTranslationController(
             renderLru.remove(partialKey(page, baseSig(page)))
             val row = ImportedPageTranslation(
                 mangaId = manga.id, pageIndex = page,
-                state = ImportedPageTranslation.STATE_SUCCESS,
+                state = if (isPartial) ImportedPageTranslation.STATE_PARTIAL else ImportedPageTranslation.STATE_SUCCESS,
                 sourceText = sourceText,
                 translatedText = translatedText,
                 bubbleRects = bubbleRects,
-                failCode = null, failMessage = null,
+                failCode = if (isPartial) "PARTIAL_FAILURE" else null,
+                failMessage = if (isPartial) {
+                    buildPartialFailMessage(okBubbles.size, allBubbles.size, pageOutcome?.partialFailure?.sampleError)
+                } else null,
                 updatedAtMs = System.currentTimeMillis(),
                 mangaKey = mangaKey,
                 translatorName = TranslateUtils.buildTranslatorDisplayName(activeTranslator, prep.det, prep.ocr, appPrefs),
@@ -2833,7 +3029,7 @@ class ReaderTranslationController(
             if (isWebtoonActive()) {
                 renderWebtoonInto(
                     pageIndex = page,
-                    bubbles = translated,
+                    bubbles = allBubbles,
                     mode = TranslationCacheManager.OverlayMode.TRANSLATED,
                     fullSource = prep.bitmap,
                     cfg = overlayConfig,
@@ -2845,31 +3041,35 @@ class ReaderTranslationController(
             }
             onPageVisual(page)
             pageTrace.markTtfp()
-            traceStatus = if (pageOutcome?.partialFailure != null) {
+            traceStatus = if (isPartial) {
                 com.moe.starflow.telemetry.TraceStatus.PARTIAL
             } else {
                 com.moe.starflow.telemetry.TraceStatus.SUCCESS
             }
-            LogCollector.d(TAG, "批量翻译完成 page=$page bubbles=${translated.size}")
-            result = "成功(译文 ${translated.size} 条)"
-            return true
+            LogCollector.d(TAG, "批量翻译完成 page=$page ok=${okBubbles.size}/${allBubbles.size} partial=$isPartial")
+            result = if (isPartial) "部分完成(${okBubbles.size}/${allBubbles.size})" else "成功(译文 ${okBubbles.size} 条)"
+            return !isPartial
         } catch (e: TranslationCancelledException) {
             traceStatus = com.moe.starflow.telemetry.TraceStatus.CANCELLED
             // ⚠️ 这个分支以前**完全静默**（只有它会让整章翻译悄无声息地作废：进度在涨、
             // 没有译文、没有成功卡片、日志空白）。现在必须留下痕迹。
-            LogCollector.w(TAG, "$label 翻译 page=$page 被判为「已取消」→ 本页作废（退回未翻译）")
-            withContext(NonCancellable) { runCatching { upsertState(page, ImportedPageTranslation.STATE_IDLE) } }
+            LogCollector.w(TAG, "$label 翻译 page=$page 被判为「已取消」→ 恢复原状态")
+            withContext(NonCancellable) { runCatching { upsertState(page, restoredStateOnCancel(page)) } }
             result = "取消"
             return false
         } catch (e: kotlinx.coroutines.CancellationException) {
             traceStatus = com.moe.starflow.telemetry.TraceStatus.CANCELLED
-            // 任务被整体取消：状态退回未翻译（在 NonCancellable 里写库，否则写不进去）
+            // 任务被整体取消：按原有载荷恢复状态（在 NonCancellable 里写库，否则写不进去）
             LogCollector.d(TAG, "$label 翻译 page=$page 协程被取消（强制退出，不入库）")
-            withContext(NonCancellable) { runCatching { upsertState(page, ImportedPageTranslation.STATE_IDLE) } }
+            withContext(NonCancellable) { runCatching { upsertState(page, restoredStateOnCancel(page)) } }
             result = "任务取消"
             throw e
         } catch (e: Exception) {
-            traceStatus = com.moe.starflow.telemetry.TraceStatus.FAILED
+            traceStatus = if (prep.hasPreservedSucceeded) {
+                com.moe.starflow.telemetry.TraceStatus.PARTIAL
+            } else {
+                com.moe.starflow.telemetry.TraceStatus.FAILED
+            }
             pageTrace.recordError(
                 lane = com.moe.starflow.telemetry.TraceLane.API,
                 label = "P${displayPageNumber(page)} 翻译失败",
@@ -2879,8 +3079,13 @@ class ReaderTranslationController(
                 stage = "API",
             )
             LogCollector.e(TAG, "批量翻译失败 page=$page", e)
-            fail(page, "PROCESS_EXCEPTION", e.message ?: "Unknown error")
-            result = "异常(${e.message})"
+            val errMsg = e.message ?: "Unknown error"
+            if (prep.hasPreservedSucceeded) {
+                preservePartialOnRetryFailure(page, prep, "PROCESS_EXCEPTION", errMsg)
+            } else {
+                fail(page, "PROCESS_EXCEPTION", errMsg)
+            }
+            result = "异常($errMsg)"
             return false
         } finally {
             runCatching { translator?.release() }
@@ -3092,9 +3297,9 @@ class ReaderTranslationController(
     fun pendingCount(from: Int, to: Int): Int =
         rows.value.count { it.key in from..to && it.value.state != ImportedPageTranslation.STATE_SUCCESS }
 
-    /** 该段页号里有失败记录的页数。 */
+    /** 该段页号里有失败（含部分完成）记录的页数。 */
     fun failedCount(from: Int, to: Int): Int =
-        rows.value.count { it.key in from..to && it.value.state == ImportedPageTranslation.STATE_FAILED }
+        rows.value.count { it.key in from..to && ImportedPageTranslation.isFailedOrPartial(it.value.state) }
 
     // ========== 翻译按钮 ==========
 
@@ -3148,6 +3353,47 @@ class ReaderTranslationController(
         }
 
         val page = currentPageProvider()
+        queuePage.value = page
+        val job = scope.launch(Dispatchers.IO) {
+            runTranslate(page, fromQueue = false)
+        }
+        manualJob = job
+        job.invokeOnCompletion {
+            if (manualJob === job) {
+                manualJob = null
+                if (queuePage.value == page) queuePage.value = -1
+            }
+        }
+        return TranslateClick.StartedManual
+    }
+
+    /**
+     * 按明确的重试策略手动翻译指定页（供单页重试对话框与面板单页重试入口调用）：
+     * - [forceReOcr] = false, [onlyFailedBubbles] = true：跳过 OCR，仅重试 STATE_PARTIAL 中的失败气泡（或 STATE_FAILED 中的全部 OCR 气泡）；
+     * - [forceReOcr] = true：忽略已有 OCR / 部分译文，重新执行整页 OCR 并整页重翻。
+     */
+    fun translatePageWithPolicy(
+        page: Int,
+        forceReOcr: Boolean,
+        onlyFailedBubbles: Boolean = true,
+    ): TranslateClick {
+        val source = busySource()
+        if (source != BusySource.NONE) return TranslateClick.Hint(busyHint(source))
+        val needsOcrLock = forceReOcr || !hasOcr(page)
+        if (needsOcrLock && OcrLock.isRunning) {
+            LogCollector.w(TAG, "重试翻译：OcrLock 被占用 → 提示忙（page=$page，${OcrLock.describeOwner()}）")
+            return if (OcrLock.isStopping) {
+                TranslateClick.Hint(context.getString(R.string.reader_ocr_stopping))
+            } else if (SrProcessor.isBusy()) {
+                TranslateClick.Hint(context.getString(R.string.reader_translate_busy_sr))
+            } else {
+                TranslateClick.Busy
+            }
+        }
+        pageRetryPolicies[page] = PageRetryPolicy(
+            forceReOcr = forceReOcr,
+            onlyFailedBubbles = onlyFailedBubbles,
+        )
         queuePage.value = page
         val job = scope.launch(Dispatchers.IO) {
             runTranslate(page, fromQueue = false)
@@ -3250,14 +3496,8 @@ class ReaderTranslationController(
             // 否则该页会永久卡在「翻译中」而再也翻不了。
             stale.forEach { page ->
                 try {
-                    // 有 OCR 载荷就退回 OCR：下次翻译直接复用 OCR，不再重复识别；没有载荷才回到 IDLE。
-                    val old = rows.value[page]
-                    upsertState(
-                        page,
-                        if (!old?.sourceText.isNullOrBlank() && !old?.bubbleRects.isNullOrBlank())
-                            ImportedPageTranslation.STATE_OCR
-                        else ImportedPageTranslation.STATE_IDLE
-                    )
+                    // 按已有载荷恢复最合适的状态：有部分译文回 STATE_PARTIAL，有完整译文回 STATE_SUCCESS，有 OCR 回 STATE_OCR，否则回 IDLE。
+                    upsertState(page, restoredStateOnCancel(page))
                 } catch (e: Exception) {
                     LogCollector.e(TAG, "取消后重置状态失败 page=$page", e)
                 }
@@ -3300,7 +3540,7 @@ class ReaderTranslationController(
      */
     fun imageTextOf(pageIndex: Int): String? {
         val row = rows.value[pageIndex] ?: return null
-        if (row.state != ImportedPageTranslation.STATE_SUCCESS) return null
+        if (!ImportedPageTranslation.hasTranslatedOverlay(row.state)) return null
         if (!row.bubbleRects.isNullOrBlank()) return null
         return row.translatedText?.takeIf { it.isNotBlank() }
     }
@@ -3393,9 +3633,13 @@ class ReaderTranslationController(
                 onPhase(p, msg)
             }
         }
-        if (stateOf(page) == ImportedPageTranslation.STATE_OCR ||
-            stateOf(page) == ImportedPageTranslation.STATE_FAILED) {
-            val cached = cachedPreparedPage(page)
+        val retryPolicy = pageRetryPolicies.remove(page) ?: PageRetryPolicy()
+        if (!retryPolicy.forceReOcr && (
+                stateOf(page) == ImportedPageTranslation.STATE_OCR ||
+                stateOf(page) == ImportedPageTranslation.STATE_FAILED ||
+                stateOf(page) == ImportedPageTranslation.STATE_PARTIAL
+            )) {
+            val cached = cachedPreparedPage(page, retryPolicy)
             if (cached != null) {
                 phase(ReaderTranslatePhase.TRANSLATING, context.getString(R.string.reader_translate_skip_ocr))
                 val ok = try {
@@ -3405,6 +3649,8 @@ class ReaderTranslationController(
                 }
                 if (ok) {
                     phase(ReaderTranslatePhase.SUCCESS, null)
+                } else if (stateOf(page) == ImportedPageTranslation.STATE_PARTIAL) {
+                    phase(ReaderTranslatePhase.SUCCESS, failMessageOf(page))
                 } else if (stateOf(page) == ImportedPageTranslation.STATE_FAILED) {
                     phase(
                         ReaderTranslatePhase.FAILED,
@@ -3706,20 +3952,32 @@ class ReaderTranslationController(
                         }
                     },
                     traceRecorder = runTrace,
+                    eraseEpoch = eraseEpoch,
                 ) ?: return   // 已写失败记录
-            val translated = outcome.bubbles
+            val allBubbles = outcome.bubbles
+            val okBubbles = allBubbles.filter { !it.failed && it.translatedText.isNotBlank() }
+            val failedBubbles = allBubbles.filter { it.failed || it.translatedText.isBlank() }
 
-            if (translated.isEmpty()) {
+            if (okBubbles.isEmpty()) {
                 val msg = context.getString(R.string.reader_translate_empty)
-                fail(page, "TRANSLATE_EMPTY", msg)
+                if (failedBubbles.isNotEmpty()) {
+                    failPreservingOcr(page, "TRANSLATE_EMPTY", msg, failedBubbles, srcLang, tgtLang, bitmap, eraseEpoch)
+                } else {
+                    fail(page, "TRANSLATE_EMPTY", msg)
+                }
                 phase(ReaderTranslatePhase.FAILED, msg)
                 return
             }
 
+            val isPartial = failedBubbles.isNotEmpty() || outcome.cache.failedCount > 0
+            val partialFailMsg = if (isPartial) {
+                buildPartialFailMessage(okBubbles.size, allBubbles.size, outcome.cache.sampleError)
+            } else null
+
             currentCoroutineContext().ensureActive()
-            val sourceText = PageTranslationCodec.sourceText(translated)
-            val translatedText = PageTranslationCodec.translatedText(translated)
-            val bubbleRects = PageTranslationCodec.bubbleRects(translated)
+            val sourceText = PageTranslationCodec.sourceText(allBubbles)
+            val translatedText = PageTranslationCodec.translatedText(allBubbles)
+            val bubbleRects = PageTranslationCodec.bubbleRects(allBubbles)
             val precomputedPlan = preEraseJob?.await()
             val commitSpan = runTrace.beginSpan(
                 com.moe.starflow.telemetry.TraceLane.ERASE,
@@ -3733,7 +3991,7 @@ class ReaderTranslationController(
                         context = context,
                         page = page,
                         payload = bubbleRects,
-                        bubbles = translated,
+                        bubbles = allBubbles,
                         source = bitmap,
                         eraseMode = lockedEraseMode,
                         bubbleModel = lockedBubbleModel,
@@ -3755,14 +4013,14 @@ class ReaderTranslationController(
             // 渲染：分页模式仅"正在看的那页"预热 renderLru；Webtoon 落库后走 webtoonLru
             if (!isWebtoonActive() && shouldRender()) {
                 renderInto(
-                    page, translated, TranslationCacheManager.OverlayMode.TRANSLATED, bitmap, overlayConfig, det,
+                    page, allBubbles, TranslationCacheManager.OverlayMode.TRANSLATED, bitmap, overlayConfig, det,
                     precomputedSnapshot = committedSnapshot,
                     precomputedBubbleRects = bubbleRects,
                     precomputedPayload = renderPayload,
                 )
             }
             // 逐气泡明细（rect / 原文 / 译文 / 来源）：阅读器排查时唯一能看清"这页到底翻了什么"的地方
-            logBubbles(page, translated, det, ocr)
+            logBubbles(page, allBubbles, det, ocr)
             // 半成品不论是否上屏都要清：用户翻走后整页渲染不执行，那个 PARTIAL 会永久占着
             // 100MB 渲染缓存（只能靠 LRU 淘汰），且同页重翻时会先闪出旧半成品
             renderLru.remove(partialKey(page, baseSig(page)))
@@ -3770,11 +4028,12 @@ class ReaderTranslationController(
 
             val row = ImportedPageTranslation(
                 mangaId = manga.id, pageIndex = page,
-                state = ImportedPageTranslation.STATE_SUCCESS,
+                state = if (isPartial) ImportedPageTranslation.STATE_PARTIAL else ImportedPageTranslation.STATE_SUCCESS,
                 sourceText = sourceText,
                 translatedText = translatedText,
                 bubbleRects = bubbleRects,
-                failCode = null, failMessage = null,
+                failCode = if (isPartial) "PARTIAL_FAILURE" else null,
+                failMessage = partialFailMsg,
                 updatedAtMs = System.currentTimeMillis(),
                 mangaKey = mangaKey,
                 translatorName = TranslateUtils.buildTranslatorDisplayName(translator, det, ocr, appPrefs),
@@ -3788,7 +4047,7 @@ class ReaderTranslationController(
             if (isWebtoonActive()) {
                 renderWebtoonInto(
                     pageIndex = page,
-                    bubbles = translated,
+                    bubbles = allBubbles,
                     mode = TranslationCacheManager.OverlayMode.TRANSLATED,
                     fullSource = bitmap,
                     cfg = overlayConfig,
@@ -3801,30 +4060,53 @@ class ReaderTranslationController(
             onPageVisual(page)
             renderSpan.end()
             runTrace.markTtfp()
-            runTraceStatus = if (outcome.cache.failedCount > 0) {
+            runTraceStatus = if (isPartial) {
                 com.moe.starflow.telemetry.TraceStatus.PARTIAL
             } else {
                 com.moe.starflow.telemetry.TraceStatus.SUCCESS
             }
-            phase(ReaderTranslatePhase.SUCCESS, cacheNotice(page, translated.size, outcome.cache))
-            LogCollector.d(TAG, "translated page=$page bubbles=${translated.size} fromQueue=$fromQueue")
+            phase(ReaderTranslatePhase.SUCCESS, partialFailMsg ?: cacheNotice(page, okBubbles.size, outcome.cache))
+            LogCollector.d(TAG, "translated page=$page ok=${okBubbles.size}/${allBubbles.size} partial=$isPartial fromQueue=$fromQueue")
         } catch (e: TranslationCancelledException) {
             runTraceStatus = com.moe.starflow.telemetry.TraceStatus.CANCELLED
-            // 用户主动停止：**不能**保持 TRANSLATING（会永久卡死该页），退回未翻译
+            // 用户主动停止：**不能**保持 TRANSLATING（会永久卡死该页），按已有载荷恢复原状态
             LogCollector.d(TAG, "translate cancelled page=$page")
             withContext(kotlinx.coroutines.NonCancellable) {
-                runCatching { upsertState(page, ImportedPageTranslation.STATE_IDLE) }
+                runCatching { upsertState(page, restoredStateOnCancel(page)) }
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
             runTraceStatus = com.moe.starflow.telemetry.TraceStatus.CANCELLED
-            // 协程被取消（退出阅读器 / 强制取消）：必须在 NonCancellable 里把状态退回 IDLE。
-            // ⚠️ 普通 catch 里调挂起的 dao.upsert 会立刻再抛 CancellationException 而写不进库，
-            // 记录就永久停在 TRANSLATING（进阅读器时的 resetTranslating 能兜底，但不该依赖它）。
+            // 协程被取消（退出阅读器 / 强制取消）：必须在 NonCancellable 里恢复原状态。
             LogCollector.d(TAG, "translate coroutine cancelled page=$page")
             withContext(kotlinx.coroutines.NonCancellable) {
-                runCatching { upsertState(page, ImportedPageTranslation.STATE_IDLE) }
+                runCatching { upsertState(page, restoredStateOnCancel(page)) }
             }
             throw e
+        } catch (e: TranslateUtils.PartialTranslationException) {
+            runTraceStatus = com.moe.starflow.telemetry.TraceStatus.FAILED
+            val msg = e.sampleError.ifBlank { e.message ?: "Unknown error" }
+            if (!runTrace.hasErrorSpan()) {
+                runTrace.recordError(
+                    lane = com.moe.starflow.telemetry.TraceLane.API,
+                    label = "P${displayPageNumber(page)} 翻译失败(已保OCR)",
+                    note = msg,
+                    fn = "runTranslate()",
+                    pageLabel = "P${displayPageNumber(page)}",
+                    stage = "API",
+                )
+            }
+            LogCollector.e(TAG, "translate page=$page failed (OCR preserved=${e.failedBubbles.size}): $msg")
+            failPreservingOcr(
+                pageIndex = page,
+                code = "PROCESS_EXCEPTION",
+                message = msg,
+                failedBubbles = e.failedBubbles,
+                srcLang = customPrefs.getString("Source_Language", "ja"),
+                tgtLang = customPrefs.getString("Target_Language", "zh"),
+                source = sourceBitmap,
+                eraseEpoch = eraseEpoch,
+            )
+            phase(ReaderTranslatePhase.FAILED, msg)
         } catch (e: Exception) {
             runTraceStatus = com.moe.starflow.telemetry.TraceStatus.FAILED
             val msg = e.message ?: "Unknown error"
@@ -3924,6 +4206,7 @@ class ReaderTranslationController(
         onPipelineOcrFinished: () -> Unit = {},
         onPipelineOcrBubblesReady: (List<BubbleRegion>) -> Unit = {},
         traceRecorder: com.moe.starflow.telemetry.PipelineTraceRecorder? = null,
+        eraseEpoch: Long? = null,
     ): TranslateOutcome? {
         val pageRequestMode = MangaRequestPolicy.pageRequestMode(appPrefs)
         val cfg = BatchPipelineConfig(
@@ -3949,6 +4232,7 @@ class ReaderTranslationController(
         val pipeline = IncrementalBatchPipeline(host, scope, cfg)
 
         var pipelineErrorMessage: String? = null
+        var preservedOcrFailedBubbles: List<TranslatedBubble> = emptyList()
         val outcome = try {
             pipeline.run(bitmap)
         } catch (e: TranslationCancelledException) {
@@ -3971,6 +4255,21 @@ class ReaderTranslationController(
             fail(page, "PROCESS_EXCEPTION", msg)
             phase(ReaderTranslatePhase.FAILED, msg)
             return null
+        } catch (e: TranslateUtils.PartialTranslationException) {
+            pipelineErrorMessage = e.sampleError.ifBlank { e.message ?: "Unknown error" }
+            preservedOcrFailedBubbles = e.failedBubbles
+            LogCollector.e(TAG, "pipeline failed page=$page (OCR preserved=${e.failedBubbles.size}): $pipelineErrorMessage")
+            if (traceRecorder != null && !traceRecorder.hasErrorSpan()) {
+                traceRecorder.recordError(
+                    lane = com.moe.starflow.telemetry.TraceLane.API,
+                    label = "P${displayPageNumber(page)} 管线失败",
+                    note = pipelineErrorMessage.orEmpty(),
+                    fn = "pipeline.run()",
+                    pageLabel = "P${displayPageNumber(page)}",
+                    stage = "API",
+                )
+            }
+            null
         } catch (e: Exception) {
             pipelineErrorMessage = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
             if (e is java.io.IOException && !LogCollector.isVerboseDebugEnabled()) {
@@ -3998,9 +4297,13 @@ class ReaderTranslationController(
 
         when (outcome) {
             null -> {
-                // 保留真实上游错误原因（如 data_inspection_failed / HTTP 401 / 429），不再被笼统的「翻译失败」抹掉
+                // 保留真实上游错误原因（如 data_inspection_failed / HTTP 401 / 429），并在有 OCR 结果时同步落库以便免 OCR 重试
                 val msg = pipelineErrorMessage ?: context.getString(R.string.reader_translate_failed)
-                fail(page, "PROCESS_EXCEPTION", msg)
+                if (preservedOcrFailedBubbles.isNotEmpty()) {
+                    failPreservingOcr(page, "PROCESS_EXCEPTION", msg, preservedOcrFailedBubbles, srcLang, tgtLang, bitmap, eraseEpoch)
+                } else {
+                    fail(page, "PROCESS_EXCEPTION", msg)
+                }
                 phase(ReaderTranslatePhase.FAILED, msg)
                 return null
             }
@@ -4008,9 +4311,11 @@ class ReaderTranslationController(
             // → 不回调 [onOcrDone]，锁整段持有（超分只能等这次翻译收尾）。
             is BatchOutcome.Handled -> {
                 val failed = pipeline.partialFailureStats
+                val failedBubbles = failed.failedBubblesSnapshot()
+                val combined = if (failedBubbles.isNotEmpty()) outcome.translated + failedBubbles else outcome.translated
                 return TranslateOutcome(
-                    outcome.translated,
-                    stats.withPartialFailure(failed.failedCount, failed.sampleError),
+                    combined,
+                    stats.withPartialFailure(failed.failedCount.coerceAtLeast(failedBubbles.size), failed.sampleError),
                 )
             }
             // 分批路径处理了但没结果（未检测到文字）：翻失败，落 OCR_EMPTY
@@ -4143,8 +4448,9 @@ class ReaderTranslationController(
             fn = "TranslateUtils.translateBubbles()",
         )
         traceRecorder?.incrementApiCalls(1)
-        val fresh = try {
-            TranslateUtils.translateBubbles(
+        var apiErrorNote: String? = null
+        val freshAndFailed: List<TranslatedBubble> = try {
+            val fresh = TranslateUtils.translateBubbles(
                 translator, partition.needApiBubbles, srcLang, tgtLang, customPrefs,
                 isCancelled = cancelled,
                 onPartialBubbles = { partial ->
@@ -4156,12 +4462,76 @@ class ReaderTranslationController(
                 onPartialFailure = { partialFailures.record(it) },
                 requestMode = pageRequestMode,
             )
+            recordFreshTextCache(fresh)
+            val failedSnap = partialFailures.failedBubblesSnapshot()
+            if (failedSnap.isNotEmpty()) fresh + failedSnap else fresh
+        } catch (e: TranslationCancelledException) {
+            throw e
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: TranslateUtils.PartialTranslationException) {
+            val errMsg = e.sampleError.ifBlank { e.message ?: "Partial translation failed" }
+            apiErrorNote = errMsg
+            if (e.succeededBubbles.isNotEmpty()) {
+                recordFreshTextCache(e.succeededBubbles)
+                partialFailures.record(
+                    TranslateUtils.PartialFailureInfo(
+                        failedCount = e.failedBubbles.size,
+                        sampleError = errMsg,
+                        failedBubbles = e.failedBubbles,
+                    )
+                )
+                e.succeededBubbles + e.failedBubbles
+            } else if (partition.cachedSlots.isNotEmpty()) {
+                partialFailures.record(
+                    TranslateUtils.PartialFailureInfo(
+                        failedCount = e.failedBubbles.size,
+                        sampleError = errMsg,
+                        failedBubbles = e.failedBubbles,
+                    )
+                )
+                e.failedBubbles
+            } else {
+                throw e
+            }
+        } catch (e: Exception) {
+            val errMsg = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+            apiErrorNote = errMsg
+            val failedRegions = regionsToFailedBubbles(partition.needApiBubbles)
+            if (partition.cachedSlots.isNotEmpty() && failedRegions.isNotEmpty()) {
+                partialFailures.record(
+                    TranslateUtils.PartialFailureInfo(
+                        failedCount = failedRegions.size,
+                        sampleError = errMsg,
+                        failedBubbles = failedRegions,
+                    )
+                )
+                failedRegions
+            } else if (failedRegions.isNotEmpty()) {
+                throw TranslateUtils.PartialTranslationException(
+                    succeededBubbles = emptyList(),
+                    failedBubbles = failedRegions,
+                    sampleError = errMsg,
+                    cause = e,
+                )
+            } else {
+                throw e
+            }
         } finally {
-            apiSpan?.end()
+            val err = apiErrorNote
+            if (err != null) {
+                apiSpan?.end(
+                    extraNote = err,
+                    overrideLabel = "整页翻译 API 失败",
+                    overrideKind = com.moe.starflow.telemetry.TraceSpanKind.ERROR,
+                )
+            } else {
+                apiSpan?.end()
+            }
         }
-        recordFreshTextCache(fresh)
+        val mergedAll = partition.mergeInReadingOrder(freshAndFailed)
         return TranslateOutcome(
-            partition.mergeInReadingOrder(fresh),
+            mergedAll,
             cacheOutcome.withPartialFailure(partialFailures.failedCount, partialFailures.sampleError),
         )
     }
@@ -4449,7 +4819,8 @@ class ReaderTranslationController(
     fun cachedDisplayBitmap(pageIndex: Int): Bitmap? {
         if (!sourcePageAvailable(pageIndex)) return null
         val rendered = when (stateOf(pageIndex)) {
-            ImportedPageTranslation.STATE_SUCCESS -> lastFullRender(pageIndex)
+            ImportedPageTranslation.STATE_SUCCESS,
+            ImportedPageTranslation.STATE_PARTIAL -> lastFullRender(pageIndex)
 
             // 翻译中：返回「首批半成品」如果有 —— 否则用户翻走再翻回时看不到已经翻好的那半页。
             // ⚠️ 必须用独立 key（PARTIAL）：不能用 renderKey(TRANSLATED)，
@@ -4634,7 +5005,7 @@ class ReaderTranslationController(
         check()
         if (!sourcePageAvailable(pageIndex)) return null
         val row = rows.value[pageIndex] ?: return null
-        if (row.state != ImportedPageTranslation.STATE_SUCCESS) return null
+        if (!ImportedPageTranslation.hasTranslatedOverlay(row.state)) return null
         val config = cacheManager.getOverlayConfig(appPrefs)
         val bubbles = PageTranslationCodec.fromRow(row, config.fontSize, config.bgColor) ?: return null
         val source = loadFull(pageIndex) ?: return null
@@ -4902,10 +5273,10 @@ class ReaderTranslationController(
 
     // ========== 三态切换 ==========
 
-    /** 译文页循环三态；仅 OCR 页在 PLAIN 与 ORIGINAL 之间切换。没有 OCR 载荷的页忽略。 */
+    /** 译文页（含部分完成）循环三态；仅 OCR 页在 PLAIN 与 ORIGINAL 之间切换。没有 OCR 载荷的页忽略。 */
     fun cycleVisual(pageIndex: Int) {
         val state = stateOf(pageIndex)
-        val order = if (state == ImportedPageTranslation.STATE_SUCCESS && !isOcrOnlyMode()) {
+        val order = if (ImportedPageTranslation.hasTranslatedOverlay(state) && !isOcrOnlyMode()) {
             listOf(
                 TranslationCacheManager.OverlayMode.PLAIN,
                 TranslationCacheManager.OverlayMode.ORIGINAL,
@@ -4927,14 +5298,14 @@ class ReaderTranslationController(
         }
     }
 
-    /** 当前页显示态（成功页默认译文，其余默认原图）。 */
+    /** 当前页显示态（成功/部分完成页默认译文，其余有 OCR 默认原文，否则原图）。 */
     fun currentVisual(pageIndex: Int): TranslationCacheManager.OverlayMode =
         currentVisualByPage[pageIndex]?.let { stored ->
             if (isOcrOnlyMode() && stored == TranslationCacheManager.OverlayMode.TRANSLATED) {
                 TranslationCacheManager.OverlayMode.ORIGINAL
             } else stored
         } ?: when {
-            stateOf(pageIndex) == ImportedPageTranslation.STATE_SUCCESS && !isOcrOnlyMode() ->
+            ImportedPageTranslation.hasTranslatedOverlay(stateOf(pageIndex)) && !isOcrOnlyMode() ->
                 TranslationCacheManager.OverlayMode.TRANSLATED
             hasOcr(pageIndex) -> TranslationCacheManager.OverlayMode.ORIGINAL
             else -> TranslationCacheManager.OverlayMode.PLAIN
@@ -5254,10 +5625,10 @@ class ReaderTranslationController(
         eraseSession.clearRamCaches()
     }
 
-    /** 分页模式下后台预热单个已译邻页，使翻页直接命中 renderLru。 */
+    /** 分页模式下后台预热单个已译（含部分完成）邻页，使翻页直接命中 renderLru。 */
     suspend fun prewarmPage(pageIndex: Int) {
         if (!sourcePageAvailable(pageIndex)) return
-        if (stateOf(pageIndex) != ImportedPageTranslation.STATE_SUCCESS) return
+        if (!ImportedPageTranslation.hasTranslatedOverlay(stateOf(pageIndex))) return
         val visual = currentVisual(pageIndex)
         if (visual == TranslationCacheManager.OverlayMode.PLAIN) return
         if (cachedDisplayBitmap(pageIndex) != null) return
@@ -5369,6 +5740,145 @@ class ReaderTranslationController(
         )
         // ⚠️ 必须 upsert 局部变量 row，不能写 `dao.upsert(rows.value.getValue(pageIndex))`：
         // 并发写入下 rows.value 可能已被别的协程换成不含本页的新 map → NoSuchElementException 崩溃。
+        rows.update { it + (pageIndex to row) }
+        dao.upsert(row)
+        version.value += 1
+    }
+
+    private fun buildPartialFailMessage(okCount: Int, totalCount: Int, sampleError: String?): String {
+        val failCount = (totalCount - okCount).coerceAtLeast(1)
+        val reason = sampleError?.trim()?.takeIf { it.isNotEmpty() }?.take(140)
+        return if (reason != null) {
+            "已保留 $okCount/$totalCount 个气泡译文，$failCount 个失败：$reason"
+        } else {
+            "已保留 $okCount/$totalCount 个气泡译文，$failCount 个失败"
+        }
+    }
+
+    private fun regionsToFailedBubbles(regions: List<BubbleRegion>): List<TranslatedBubble> =
+        regions.mapNotNull { b ->
+            val clean = b.texts.map { TranslateUtils.cleanOcrText(it) }
+                .filter { it.isNotBlank() }.joinToString("")
+            if (clean.isBlank()) return@mapNotNull null
+            TranslatedBubble(
+                rect = b.rect,
+                originalText = clean,
+                translatedText = "",
+                backgroundColor = Color.TRANSPARENT,
+                fontSize = b.fontSize,
+                direction = b.direction,
+                angle = b.angle,
+                centerX = b.centerX,
+                centerY = b.centerY,
+                originalGeometry = b.originalGeometry,
+                balloonRect = b.balloonRect,
+                failed = true,
+            )
+        }
+
+    /** 取消在途翻译时恢复到最合适的持久态，避免取消重试时把已有部分译文/OCR 抹回 IDLE。 */
+    private fun restoredStateOnCancel(pageIndex: Int): Int {
+        val old = rows.value[pageIndex] ?: return ImportedPageTranslation.STATE_IDLE
+        if (!old.sourceText.isNullOrBlank() && !old.bubbleRects.isNullOrBlank()) {
+            val decoded = PageTranslationCodec.fromOcrRow(
+                old, appPrefs.getFloat("Manga_Font_Size", 16f), Color.TRANSPARENT
+            ).orEmpty()
+            val hasTranslated = decoded.any { !it.failed && it.translatedText.isNotBlank() }
+            val hasFailed = decoded.any { it.failed || it.translatedText.isBlank() }
+            return when {
+                hasTranslated && hasFailed -> ImportedPageTranslation.STATE_PARTIAL
+                hasTranslated -> ImportedPageTranslation.STATE_SUCCESS
+                else -> ImportedPageTranslation.STATE_OCR
+            }
+        }
+        return ImportedPageTranslation.STATE_IDLE
+    }
+
+    /**
+     * 0 气泡成功但 OCR 已完成时落库为 STATE_FAILED 并保留完整 OCR 坐标与原文，
+     * 用户再次点击重试时可选择「跳过 OCR 直接重翻」。
+     */
+    private suspend fun failPreservingOcr(
+        pageIndex: Int,
+        code: String,
+        message: String,
+        failedBubbles: List<TranslatedBubble>,
+        srcLang: String? = null,
+        tgtLang: String? = null,
+        source: Bitmap? = null,
+        eraseEpoch: Long? = null,
+    ) {
+        if (failedBubbles.isEmpty()) {
+            fail(pageIndex, code, message)
+            return
+        }
+        if (!sourcePageAvailable(pageIndex)) return
+        LogCollector.w(TAG, "页失败(已保留 ${failedBubbles.size} 个 OCR 气泡) page=$pageIndex code=$code msg=$message")
+        val normalized = failedBubbles.map { it.copy(translatedText = "", failed = true) }
+        val sourceText = PageTranslationCodec.sourceText(normalized)
+        val bubbleRects = PageTranslationCodec.bubbleRects(normalized)
+        if (source != null && !source.isRecycled && eraseEpoch != null) {
+            runCatching { eraseSession.commit(pageIndex, bubbleRects, normalized, source, eraseEpoch) }
+        }
+        val old = rows.value[pageIndex]
+        val row = ImportedPageTranslation(
+            mangaId = manga.id,
+            pageIndex = pageIndex,
+            state = ImportedPageTranslation.STATE_FAILED,
+            sourceText = sourceText,
+            translatedText = null,
+            bubbleRects = bubbleRects,
+            failCode = code,
+            failMessage = message,
+            updatedAtMs = System.currentTimeMillis(),
+            mangaKey = mangaKey,
+            translatorName = old?.translatorName,
+            sourceLang = srcLang ?: old?.sourceLang,
+            targetLang = tgtLang ?: old?.targetLang,
+            ocrModel = old?.ocrModel,
+        )
+        rows.update { it + (pageIndex to row) }
+        dao.upsert(row)
+        version.value += 1
+    }
+
+    /**
+     * STATE_PARTIAL 页面仅补翻失败气泡却再次全部失败时，绝不降级抹掉原有已成功的译文，
+     * 而是保留 STATE_PARTIAL 并更新最新失败说明。
+     */
+    private suspend fun preservePartialOnRetryFailure(
+        pageIndex: Int,
+        prep: PreparedPage,
+        code: String,
+        errMsg: String,
+    ) {
+        if (!sourcePageAvailable(pageIndex)) return
+        val stillFailed = regionsToFailedBubbles(prep.bubbles)
+        val allBubbles = prep.mergeWithPreserved(stillFailed)
+        val okCount = allBubbles.count { !it.failed && it.translatedText.isNotBlank() }
+        if (okCount <= 0) {
+            fail(pageIndex, code, errMsg)
+            return
+        }
+        val msg = buildPartialFailMessage(okCount, allBubbles.size, errMsg)
+        LogCollector.w(TAG, "部分页重试仍失败(已保留 $okCount/${allBubbles.size} 泡) page=$pageIndex code=$code msg=$errMsg")
+        val old = rows.value[pageIndex]
+        val row = ImportedPageTranslation(
+            mangaId = manga.id,
+            pageIndex = pageIndex,
+            state = ImportedPageTranslation.STATE_PARTIAL,
+            sourceText = PageTranslationCodec.sourceText(allBubbles),
+            translatedText = PageTranslationCodec.translatedText(allBubbles),
+            bubbleRects = PageTranslationCodec.bubbleRects(allBubbles),
+            failCode = "PARTIAL_FAILURE",
+            failMessage = msg,
+            updatedAtMs = System.currentTimeMillis(),
+            mangaKey = mangaKey,
+            translatorName = old?.translatorName,
+            sourceLang = prep.srcLang,
+            targetLang = prep.tgtLang,
+            ocrModel = old?.ocrModel ?: prep.ocr.name,
+        )
         rows.update { it + (pageIndex to row) }
         dao.upsert(row)
         version.value += 1

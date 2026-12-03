@@ -301,9 +301,8 @@ class ReaderPageStateAdapter(
             else r.state == ImportedPageTranslation.STATE_SUCCESS
         FILTER_ONGOING -> if (ocrOnly) r.state == ImportedPageTranslation.STATE_TRANSLATING
             else r.state == ImportedPageTranslation.STATE_TRANSLATING ||
-                r.state == ImportedPageTranslation.STATE_OCR ||
-                (r.state == ImportedPageTranslation.STATE_FAILED && hasOcrPayload(r))
-        FILTER_FAILED -> r.state == ImportedPageTranslation.STATE_FAILED
+                r.state == ImportedPageTranslation.STATE_OCR
+        FILTER_FAILED -> ImportedPageTranslation.isFailedOrPartial(r.state)
         else -> true
     }
 
@@ -495,7 +494,7 @@ class ReaderPageStateAdapter(
             row.stage == ChapterTaskStage.OCR -> CardBackdrop.Tone.OCR
             row.stage == ChapterTaskStage.TRANSLATE ||
                 page.state == ImportedPageTranslation.STATE_TRANSLATING -> CardBackdrop.Tone.ACTIVE
-            page.state == ImportedPageTranslation.STATE_FAILED -> CardBackdrop.Tone.FAILED
+            ImportedPageTranslation.isFailedOrPartial(page.state) -> CardBackdrop.Tone.FAILED
             else -> null
         }
         // ⚠️ 子行必须走 `applyNested`（方角 + 左侧 3dp 竖线 + 上下零间距）：
@@ -522,12 +521,13 @@ class ReaderPageStateAdapter(
             badge.setText(R.string.reader_translate_state_translating)
             badge.setBackgroundResource(R.drawable.bg_state_translating)
         } else {
-            val stateLabel = if (ocrOnly && hasOcrPayload(page) && page.state != ImportedPageTranslation.STATE_FAILED) {
+            val stateLabel = if (ocrOnly && hasOcrPayload(page) && !ImportedPageTranslation.isFailedOrPartial(page.state)) {
                 R.string.reader_translate_state_ocr_done
             } else when (page.state) {
                 ImportedPageTranslation.STATE_TRANSLATING -> R.string.reader_translate_state_translating
                 ImportedPageTranslation.STATE_SUCCESS -> if (ocrOnly && hasOcrPayload(page))
                     R.string.reader_translate_state_ocr_done else R.string.reader_translate_state_success
+                ImportedPageTranslation.STATE_PARTIAL -> R.string.reader_translate_state_partial
                 ImportedPageTranslation.STATE_FAILED -> R.string.reader_translate_state_failed
                 ImportedPageTranslation.STATE_OCR -> R.string.reader_translate_state_ocr_done
                 else -> R.string.reader_translate_state_idle
@@ -535,10 +535,12 @@ class ReaderPageStateAdapter(
             badge.setText(contextString(item.context, stateLabel))
             badge.setBackgroundResource(
                 when {
-                    ocrOnly && hasOcrPayload(page) && page.state != ImportedPageTranslation.STATE_FAILED ->
+                    ocrOnly && hasOcrPayload(page) && !ImportedPageTranslation.isFailedOrPartial(page.state) ->
                         R.drawable.bg_state_success
                     page.state == ImportedPageTranslation.STATE_SUCCESS ->
                         R.drawable.bg_state_success
+                    page.state == ImportedPageTranslation.STATE_PARTIAL ->
+                        R.drawable.bg_state_translating
                     page.state == ImportedPageTranslation.STATE_FAILED ->
                         R.drawable.bg_state_failed
                     page.state == ImportedPageTranslation.STATE_TRANSLATING ->

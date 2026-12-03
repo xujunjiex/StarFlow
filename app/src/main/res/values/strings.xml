@@ -2377,4 +2377,13 @@
     <string name="log_mode_compact_hint">Compact mode · %1$d verbose spam lines filtered</string>
     <string name="log_mode_verbose_hint">Verbose debug mode ON · recording per-bubble &amp; prompt logs</string>
     <string name="log_jump_gantt_not_found">Trace #%1$s was pruned or not found</string>
+    <string name="reader_translate_state_partial">Partial</string>
+    <string name="reader_retry_dialog_title">Retry Translation (P%1$d)</string>
+    <string name="reader_retry_partial_msg">This page already has %1$d/%2$d translated bubbles (%3$d failed). Choose how to retry:</string>
+    <string name="reader_retry_ocr_msg">This page failed previously, but OCR results are preserved. Choose how to retry:</string>
+    <string name="reader_retry_only_failed_bubbles">Retry failed bubbles only (skip OCR)</string>
+    <string name="reader_retry_skip_ocr">Retry translation (skip OCR)</string>
+    <string name="reader_retry_full_reocr">Re-OCR &amp; retranslate whole page</string>
+    <string name="reader_chapter_include_failed_check">Include failed &amp; partial pages (%1$d)</string>
+    <string name="reader_chapter_only_failed_bubbles_check">Only retry failed bubbles for partial/OCR pages (skip OCR)</string>
 </resources>

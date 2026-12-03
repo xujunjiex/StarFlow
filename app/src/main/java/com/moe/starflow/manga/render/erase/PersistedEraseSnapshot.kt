@@ -222,7 +222,7 @@ internal object EraseSnapshotPlanner {
         val used = BooleanArray(totalPre)
         val mapped = ArrayList<PersistedEraseEntry>(regions.size)
         for ((finalIdx, region) in regions.withIndex()) {
-            if (region.translatedText.isBlank()) {
+            if (region.failed || region.translatedText.isBlank()) {
                 mapped += PersistedEraseEntry(regionIndex = finalIdx, reason = EraseRefusal.UNTRANSLATED)
                 continue
             }
