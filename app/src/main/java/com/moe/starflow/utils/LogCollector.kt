@@ -28,11 +28,39 @@ object LogCollector {
     const val TAG_OCR = "OCR"
     const val TAG_DETECTION = "DetectionBridge"
 
+    /** 开发者「详细调试日志」开关持久化键（默认关闭：屏蔽 V 级逐气泡/Prompt 刷屏） */
+    const val KEY_VERBOSE_DEBUG = "LogCollector_Verbose_Debug"
+
     /** 日志文件名（统一） */
     const val LOG_FILE_NAME = "starflow.log"
 
     /** 日志条数上限：内存缓冲 + 文件行数，超过自动换出最旧（丢最旧保留最新） */
     private const val MAX_ENTRIES = 1500
+
+    /** 是否开启详细调试日志（V 级入队与落盘）；默认关闭以防 1500 行被逐气泡/Prompt 刷爆 */
+    @Volatile
+    private var verboseDebugEnabled: Boolean = false
+
+    /** 本次进程内因精简模式而屏蔽的 V 级冗余日志计数（供日志中心展示降噪成效） */
+    private val suppressedVerboseCounter = java.util.concurrent.atomic.AtomicLong(0L)
+
+    fun isVerboseDebugEnabled(): Boolean = verboseDebugEnabled
+
+    fun getSuppressedVerboseCount(): Long = suppressedVerboseCounter.get()
+
+    fun setVerboseDebugEnabled(context: Context?, enabled: Boolean) {
+        verboseDebugEnabled = enabled
+        if (context != null) {
+            runCatching {
+                CustomPreference.getInstance(context.applicationContext)
+                    .setBoolean(KEY_VERBOSE_DEBUG, enabled)
+            }
+        }
+    }
+
+    internal fun setVerboseDebugEnabledForTest(enabled: Boolean) {
+        verboseDebugEnabled = enabled
+    }
 
     /** 旧版全量日志残留检测阈值（超了判定为异常残留并清理） */
     private const val MAX_ERROR_REPORT_BYTES = 1024 * 1024L
@@ -92,6 +120,10 @@ object LogCollector {
     fun init(context: Context) {
         try {
             val appCtx = context.applicationContext
+            TraceRunTagGenerator.init(appCtx)
+            verboseDebugEnabled = runCatching {
+                CustomPreference.getInstance(appCtx).getBoolean(KEY_VERBOSE_DEBUG, false)
+            }.getOrDefault(false)
             val internalDir = File(appCtx.filesDir, "logs")
             val internalFile = File(internalDir, LOG_FILE_NAME)
             val extFile = appCtx.getExternalFilesDir(null)?.let { File(File(it, "logs"), LOG_FILE_NAME) }
@@ -154,8 +186,12 @@ object LogCollector {
         }
     }
 
-    // 文件行格式：[HH:mm:ss.SSS] L/TAG: msg
-    private val FILE_LINE_REGEX = Regex("""^\[(\d{2}:\d{2}:\d{2}\.\d{3})] ([VDIWE])/([^:]+): (.*)$""")
+    // 文件行格式（向后兼容旧格式）：
+    // 新：[HH:mm:ss.SSS] L/TAG [#r42·API]: msg  或  [HH:mm:ss.SSS] L/TAG [#r42]: msg
+    // 旧：[HH:mm:ss.SSS] L/TAG: msg
+    private val FILE_LINE_REGEX = Regex(
+        """^\[(\d{2}:\d{2}:\d{2}\.\d{3})] ([VDIWE])/([^\s:\[]+)(?: \[#([A-Za-z0-9_-]+)(?:·([^\]\s]+))?])?: (.*)$"""
+    )
 
     /**
      * 把文件里的日志行解析回 [LogEntry]。带标准前缀的按级别还原（E 级继续红色高亮）；
@@ -169,23 +205,35 @@ object LogCollector {
         if (m != null) {
             val level = m.groupValues[2]
             val tag = m.groupValues[3]
+            val runTag = m.groupValues[4].takeIf { it.isNotBlank() }
+            val stage = m.groupValues[5].takeIf { it.isNotBlank() }
+            val msg = m.groupValues[6]
             val ts = try {
                 SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault())
                     .parse(m.groupValues[1])?.time ?: System.currentTimeMillis()
             } catch (_: Exception) {
                 System.currentTimeMillis()
             }
-            return LogEntry(level, tag, m.groupValues[4], null, ts)
+            return LogEntry(
+                level = level,
+                tag = tag,
+                message = msg,
+                throwable = null,
+                timestamp = ts,
+                runTag = runTag,
+                stage = stage,
+                domain = LogDomain.fromTag(tag),
+            )
         }
         if (line.contains("NATIVE CRASH") || line.contains("END CRASH") ||
             line.startsWith("sig=") || line.startsWith("#")) {
-            return LogEntry("E", "NativeCrash", line)
+            return LogEntry("E", "NativeCrash", line, domain = LogDomain.CRASH)
         }
         // 无前缀行（如 Java 异常堆栈的 \tat ... 后续行）：继承上一条级别，E 级堆栈保持红色
         if (lastLevel == "E") {
-            return LogEntry("E", lastTag, line)
+            return LogEntry("E", lastTag, line, domain = LogDomain.fromTag(lastTag))
         }
-        return LogEntry("I", "History", line)
+        return LogEntry("I", "History", line, domain = LogDomain.SYSTEM)
     }
 
     /** 统一日志文件路径（Java + native 共用） */
@@ -210,12 +258,20 @@ object LogCollector {
         val tag: String,
         val message: String,
         val throwable: Throwable? = null,
-        val timestamp: Long = System.currentTimeMillis()
+        val timestamp: Long = System.currentTimeMillis(),
+        val runTag: String? = null,
+        val stage: String? = null,
+        val domain: LogDomain = LogDomain.fromTag(tag),
     ) {
         fun format(): String {
             val time = SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault())
                 .format(java.util.Date(timestamp))
-            val sb = StringBuilder("[$time] $level/$tag: $message")
+            val runSuffix = when {
+                runTag.isNullOrBlank() -> ""
+                stage.isNullOrBlank() -> " [#$runTag]"
+                else -> " [#$runTag·$stage]"
+            }
+            val sb = StringBuilder("[$time] $level/$tag$runSuffix: $message")
             if (throwable != null) {
                 sb.append("\n").append(Log.getStackTraceString(throwable))
             }
@@ -224,48 +280,67 @@ object LogCollector {
     }
 
     fun v(tag: String, msg: String): Int {
-        addEntry("V", tag, msg)
-        return Log.v(tag, msg)
+        if (verboseDebugEnabled) {
+            addEntry("V", tag, msg)
+        } else {
+            suppressedVerboseCounter.incrementAndGet()
+        }
+        return runCatching { Log.v(tag, msg) }.getOrDefault(0)
     }
 
     fun d(tag: String, msg: String): Int {
         addEntry("D", tag, msg)
-        return Log.d(tag, msg)
+        return runCatching { Log.d(tag, msg) }.getOrDefault(0)
     }
 
     fun i(tag: String, msg: String): Int {
         addEntry("I", tag, msg)
-        return Log.i(tag, msg)
+        return runCatching { Log.i(tag, msg) }.getOrDefault(0)
     }
 
     fun w(tag: String, msg: String): Int {
         addEntry("W", tag, msg)
-        return Log.w(tag, msg)
+        return runCatching { Log.w(tag, msg) }.getOrDefault(0)
     }
 
     fun w(tag: String, msg: String, tr: Throwable?): Int {
         addEntry("W", tag, msg, tr)
-        return Log.w(tag, msg, tr)
+        return runCatching { Log.w(tag, msg, tr) }.getOrDefault(0)
     }
 
     fun e(tag: String, msg: String): Int {
         addEntry("E", tag, msg)
-        return Log.e(tag, msg)
+        return runCatching { Log.e(tag, msg) }.getOrDefault(0)
     }
 
     fun e(tag: String, msg: String, tr: Throwable?): Int {
         addEntry("E", tag, msg, tr)
-        return Log.e(tag, msg, tr)
+        return runCatching { Log.e(tag, msg, tr) }.getOrDefault(0)
     }
 
     private fun addEntry(level: String, tag: String, msg: String, tr: Throwable? = null) {
-        val entry = LogEntry(level, tag, msg, tr)
+        val scope = TraceLogContext.current()
+        val tagDomain = LogDomain.fromTag(tag)
+        val resolvedDomain = if (tagDomain == LogDomain.CRASH) {
+            LogDomain.CRASH
+        } else {
+            scope?.domain ?: tagDomain
+        }
+        val entry = LogEntry(
+            level = level,
+            tag = tag,
+            message = msg,
+            throwable = tr,
+            runTag = scope?.runTag?.takeIf { it.isNotBlank() },
+            stage = scope?.stage?.takeIf { it.isNotBlank() },
+            domain = resolvedDomain,
+        )
         buffer.add(entry)
         while (buffer.size > MAX_ENTRIES) {
             buffer.removeAt(0)
         }
         val formattedLine = entry.format() + "\n"
-        // 文件持久化（所有级别）：追加写入主文件，并在外部镜像可写时同步写入。
+        // 文件持久化（所有入队级别）：追加写入主文件，并在外部镜像可写时同步写入。
         appendToFile(logFile, formattedLine, isPrimary = true)
         appendToFile(externalLogFile, formattedLine, isPrimary = false)
     }
@@ -350,6 +425,71 @@ object LogCollector {
     }
 
     /**
+     * 结构化日志查询（供「诊断与日志中心」、甘特图关联日志面板与诊断包导出器复用）。
+     */
+    fun queryLogs(
+        levels: Set<String>? = null,
+        domains: Set<LogDomain>? = null,
+        runTag: String? = null,
+        stage: String? = null,
+        keyword: String? = null,
+        includeVerbose: Boolean = true,
+    ): List<LogEntry> {
+        val trimmedKeyword = keyword?.trim()?.lowercase().orEmpty()
+        val normalizedRun = runTag?.trim()?.removePrefix("#")?.takeIf { it.isNotBlank() }
+        val normalizedStage = stage?.trim()?.takeIf { it.isNotBlank() }
+        return getAllLogs().filter { e ->
+            if (!includeVerbose && e.level == "V") return@filter false
+            if (levels != null && e.level !in levels) return@filter false
+            if (domains != null && domains.isNotEmpty()) {
+                val tagDomain = LogDomain.fromTag(e.tag)
+                if (e.domain !in domains && tagDomain !in domains) return@filter false
+            }
+            if (normalizedRun != null && !normalizedRun.equals(e.runTag, ignoreCase = true)) {
+                return@filter false
+            }
+            if (normalizedStage != null && !normalizedStage.equals(e.stage, ignoreCase = true)) {
+                return@filter false
+            }
+            if (trimmedKeyword.isNotEmpty()) {
+                val hay = buildString {
+                    append(e.tag).append(' ')
+                    append(e.message).append(' ')
+                    if (!e.runTag.isNullOrBlank()) append('#').append(e.runTag).append(' ')
+                    if (!e.stage.isNullOrBlank()) append(e.stage)
+                }.lowercase()
+                if (!hay.contains(trimmedKeyword)) return@filter false
+            }
+            true
+        }
+    }
+
+    /** 按时间窗口兜底截取日志（兼容无 `runTag` 的历史老轨迹）。 */
+    fun queryByTimeWindow(startMs: Long, endMs: Long, maxLines: Int = 80): List<LogEntry> {
+        return getAllLogs()
+            .filter { it.level != "V" && it.timestamp in startMs..endMs }
+            .takeLast(maxLines)
+    }
+
+    private val REDACT_RULES: List<Pair<Regex, String>> = listOf(
+        Regex("""(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}""", RegexOption.IGNORE_CASE) to "$1***REDACTED***",
+        Regex("""\bsk-[A-Za-z0-9_-]{6,}\b""") to "sk-***REDACTED***",
+        Regex("""((?:api[_-]?key|token|secret|authorization)\s*[:=]\s*["']?)[^\s"',&;]+""", RegexOption.IGNORE_CASE) to "$1***REDACTED***",
+    )
+
+    /** 脱敏日志文本，抹除 API Key / Bearer Token 等敏感凭据。 */
+    fun sanitize(text: String): String {
+        var out = text
+        for ((regex, repl) in REDACT_RULES) {
+            out = regex.replace(out, repl)
+        }
+        return out
+    }
+
+    internal fun parseLineForTest(line: String, lastLevel: String = "I", lastTag: String = "History"): LogEntry =
+        parseFileLine(line, lastLevel, lastTag)
+
+    /**
      * 获取格式化的日志文本
      */
     fun getFormattedLogs(): String {
@@ -361,6 +501,7 @@ object LogCollector {
      */
     fun clear() {
         buffer.clear()
+        suppressedVerboseCounter.set(0L)
         try {
             logFile?.let { synchronized(it) { it.writeText(""); fileLineCount = 0 } }
         } catch (_: Exception) {

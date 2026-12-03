@@ -5,19 +5,41 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * 紧凑短键 JSON 编解码器（单次 12–18 个 span 约 0.6–1.1 KB）。
+ * 紧凑短键 JSON 编解码器（零 Room Schema 迁移，向后兼容 v1/v2 `trace_json`）。
  *
  * 字段缩写：
- * - 根对象：`v` 版本、`d` 被截断丢弃的 span 数、`s` spans 数组
- * - span 对象：`l` lane、`k` kind、`t` label、`a` startMs、`b` endMs、`th` thread、`lk` lockState、`f` fn、`n` note
+ * - 根对象：`v` 版本、`d` 丢弃 span 数、`rt` runTag、`bm` breakerMs、`dg` diagSummary、`mt` TraceGroupMeta、`s` spans 数组
+ * - `mt` 元信息：`bk` bookKey、`bt` bookTitle、`ci` chapterIndex、`cl` chapterLabel、`si` sessionId、`rk` runKind、`pr` pageRange
+ * - span 对象：`l` lane、`k` kind、`t` label、`a` startMs、`b` endMs、`th` thread、`lk` lockState、`f` fn、`n` note、`p` pageLabel、`st` stage
  */
 object PipelineTraceCodec {
-    const val SCHEMA_VERSION = 1
+    const val SCHEMA_VERSION = 2
 
-    fun encodeSpans(spans: List<TraceSpan>, droppedSpans: Int = 0): String {
+    fun encodeSpans(
+        spans: List<TraceSpan>,
+        droppedSpans: Int = 0,
+        runTag: String = "",
+        breakerMs: Long = -1L,
+        diagSummary: String = "",
+        meta: TraceGroupMeta = TraceGroupMeta(),
+    ): String {
         val root = JSONObject()
         root.put("v", SCHEMA_VERSION)
         if (droppedSpans > 0) root.put("d", droppedSpans)
+        if (runTag.isNotEmpty()) root.put("rt", runTag)
+        if (breakerMs >= 0L) root.put("bm", breakerMs)
+        if (diagSummary.isNotEmpty()) root.put("dg", diagSummary)
+        if (!meta.isEmpty()) {
+            val mt = JSONObject()
+            if (meta.bookKey.isNotEmpty()) mt.put("bk", meta.bookKey)
+            if (meta.bookTitle.isNotEmpty()) mt.put("bt", meta.bookTitle)
+            if (meta.chapterIndex >= 0) mt.put("ci", meta.chapterIndex)
+            if (meta.chapterLabel.isNotEmpty()) mt.put("cl", meta.chapterLabel)
+            if (meta.sessionId.isNotEmpty()) mt.put("si", meta.sessionId)
+            if (meta.runKind.isNotEmpty()) mt.put("rk", meta.runKind)
+            if (meta.pageRange.isNotEmpty()) mt.put("pr", meta.pageRange)
+            root.put("mt", mt)
+        }
         val arr = JSONArray()
         for (span in spans) {
             val obj = JSONObject()
@@ -30,6 +52,8 @@ object PipelineTraceCodec {
             if (span.lockState.isNotEmpty()) obj.put("lk", span.lockState)
             if (span.fn.isNotEmpty()) obj.put("f", span.fn)
             if (span.note.isNotEmpty()) obj.put("n", span.note)
+            if (span.pageLabel.isNotEmpty()) obj.put("p", span.pageLabel)
+            if (span.stage.isNotEmpty()) obj.put("st", span.stage)
             arr.put(obj)
         }
         root.put("s", arr)
@@ -39,6 +63,10 @@ object PipelineTraceCodec {
     data class DecodedPayload(
         val spans: List<TraceSpan>,
         val droppedSpans: Int,
+        val runTag: String = "",
+        val breakerMs: Long = -1L,
+        val diagSummary: String = "",
+        val meta: TraceGroupMeta = TraceGroupMeta(),
     )
 
     fun decodeSpans(rawJson: String?): DecodedPayload? {
@@ -47,6 +75,23 @@ object PipelineTraceCodec {
             val root = JSONObject(rawJson)
             val arr = root.optJSONArray("s") ?: return null
             val dropped = root.optInt("d", 0).coerceAtLeast(0)
+            val runTag = root.optString("rt", "")
+            val breakerMs = root.optLong("bm", -1L)
+            val diagSummary = root.optString("dg", "")
+            val mtObj = root.optJSONObject("mt")
+            val meta = if (mtObj != null) {
+                TraceGroupMeta(
+                    bookKey = mtObj.optString("bk", ""),
+                    bookTitle = mtObj.optString("bt", ""),
+                    chapterIndex = mtObj.optInt("ci", -1),
+                    chapterLabel = mtObj.optString("cl", ""),
+                    sessionId = mtObj.optString("si", ""),
+                    runKind = mtObj.optString("rk", ""),
+                    pageRange = mtObj.optString("pr", ""),
+                )
+            } else {
+                TraceGroupMeta()
+            }
             val list = ArrayList<TraceSpan>(arr.length())
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
@@ -65,9 +110,18 @@ object PipelineTraceCodec {
                     lockState = obj.optString("lk", ""),
                     fn = obj.optString("f", ""),
                     note = obj.optString("n", ""),
+                    pageLabel = obj.optString("p", ""),
+                    stage = obj.optString("st", ""),
                 )
             }
-            DecodedPayload(spans = list, droppedSpans = dropped)
+            DecodedPayload(
+                spans = list,
+                droppedSpans = dropped,
+                runTag = runTag,
+                breakerMs = breakerMs,
+                diagSummary = diagSummary,
+                meta = meta,
+            )
         }.getOrNull()
     }
 
@@ -82,7 +136,14 @@ object PipelineTraceCodec {
         apiCalls = snapshot.apiCalls.coerceAtLeast(0),
         status = snapshot.status,
         createdAt = snapshot.createdAt,
-        traceJson = encodeSpans(snapshot.spans, snapshot.droppedSpans),
+        traceJson = encodeSpans(
+            spans = snapshot.spans,
+            droppedSpans = snapshot.droppedSpans,
+            runTag = snapshot.runTag,
+            breakerMs = snapshot.breakerMs,
+            diagSummary = snapshot.diagSummary,
+            meta = snapshot.meta,
+        ),
     )
 
     fun fromEntity(entity: PipelineTraceEntity): PipelineTraceSnapshot? {
@@ -100,6 +161,10 @@ object PipelineTraceCodec {
             createdAt = entity.createdAt,
             spans = decoded.spans,
             droppedSpans = decoded.droppedSpans,
+            runTag = decoded.runTag,
+            breakerMs = decoded.breakerMs,
+            diagSummary = decoded.diagSummary,
+            meta = decoded.meta,
         )
     }
 
@@ -107,6 +172,7 @@ object PipelineTraceCodec {
     fun toPrettyExportJson(snapshot: PipelineTraceSnapshot): String {
         val root = JSONObject()
         root.put("id", snapshot.id)
+        if (snapshot.runTag.isNotEmpty()) root.put("runTag", snapshot.runTag)
         root.put("module", snapshot.module)
         root.put("mode", snapshot.mode)
         root.put("title", snapshot.title)
@@ -114,8 +180,25 @@ object PipelineTraceCodec {
         root.put("status", snapshot.status)
         root.put("totalMs", snapshot.totalMs)
         root.put("ttfpMs", snapshot.ttfpMs)
+        if (snapshot.breakerMs >= 0L) root.put("breakerMs", snapshot.breakerMs)
         root.put("apiCalls", snapshot.apiCalls)
         root.put("createdAt", snapshot.createdAt)
+        val diag = PipelineDiagnosticExporter.buildDiagnosisSummary(snapshot)
+        if (diag.isNotEmpty()) root.put("diagSummary", diag)
+        if (!snapshot.meta.isEmpty()) {
+            root.put(
+                "meta",
+                JSONObject().apply {
+                    if (snapshot.meta.bookKey.isNotEmpty()) put("bookKey", snapshot.meta.bookKey)
+                    if (snapshot.meta.bookTitle.isNotEmpty()) put("bookTitle", snapshot.meta.bookTitle)
+                    if (snapshot.meta.chapterIndex >= 0) put("chapterIndex", snapshot.meta.chapterIndex)
+                    if (snapshot.meta.chapterLabel.isNotEmpty()) put("chapterLabel", snapshot.meta.chapterLabel)
+                    if (snapshot.meta.sessionId.isNotEmpty()) put("sessionId", snapshot.meta.sessionId)
+                    if (snapshot.meta.runKind.isNotEmpty()) put("runKind", snapshot.meta.runKind)
+                    if (snapshot.meta.pageRange.isNotEmpty()) put("pageRange", snapshot.meta.pageRange)
+                },
+            )
+        }
         if (snapshot.droppedSpans > 0) root.put("droppedSpans", snapshot.droppedSpans)
         val arr = JSONArray()
         for (s in snapshot.spans) {
@@ -131,6 +214,10 @@ object PipelineTraceCodec {
                     .put("lock", s.lockState)
                     .put("fn", s.fn)
                     .put("note", s.note)
+                    .apply {
+                        if (s.pageLabel.isNotEmpty()) put("page", s.pageLabel)
+                        if (s.stage.isNotEmpty()) put("stage", s.stage)
+                    }
             )
         }
         root.put("spans", arr)

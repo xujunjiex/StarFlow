@@ -377,6 +377,32 @@
                         android:layout_centerVertical="true" />
                 </RelativeLayout>
 
+                <!-- 详细调试日志开关（默认关闭：过滤逐气泡与完整 Prompt 刷屏） -->
+                <RelativeLayout
+                    android:id="@+id/verbose_log_row"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="5dp"
+                    android:paddingStart="15dp">
+
+                    <TextView
+                        android:id="@+id/verbose_log_title"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_centerVertical="true"
+                        android:layout_marginEnd="56dp"
+                        android:text="@string/dev_verbose_log_title"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="14sp" />
+
+                    <com.google.android.material.switchmaterial.SwitchMaterial
+                        android:id="@+id/verbose_log_switch"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_alignParentEnd="true"
+                        android:layout_centerVertical="true" />
+                </RelativeLayout>
+
                 <!-- 执行流水线甘特图总览 -->
                 <RelativeLayout
                     android:id="@+id/pipeline_trace_explorer_row"
@@ -394,7 +420,7 @@
                         android:layout_marginEnd="44dp"
                         android:ellipsize="end"
                         android:singleLine="true"
-                        android:text="@string/pipeline_explorer_title"
+                        android:text="@string/diagnostic_center_title"
                         android:textColor="@color/text_secondary"
                         android:textSize="14sp" />
 

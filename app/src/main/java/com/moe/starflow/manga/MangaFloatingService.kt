@@ -2601,6 +2601,10 @@ class MangaFloatingService : LifecycleService() {
                 config.ocrEngine.name,
                 translatorText?.effectiveEngineName,
             ).joinToString(" · "),
+            meta = com.moe.starflow.telemetry.TraceGroupMeta(
+                sessionId = sessionId,
+                runKind = com.moe.starflow.telemetry.TraceRunKind.SCREENSHOT,
+            ),
         )
         var traceStatus = com.moe.starflow.telemetry.TraceStatus.FAILED
         val hashSpan = trace.beginSpan(
@@ -3181,6 +3185,13 @@ class MangaFloatingService : LifecycleService() {
             LogCollector.d(TAG, "processMangaScreenshot: Step 4 - DONE")
             val partialFailures = fallbackPipeline.partialFailureStats
             if (partialFailures.failedCount > 0) {
+                trace.recordError(
+                    lane = com.moe.starflow.telemetry.TraceLane.API,
+                    label = "部分气泡失败 (${partialFailures.failedCount}泡)",
+                    note = partialFailures.sampleError.orEmpty(),
+                    fn = "fallbackPipeline.translateWithCache()",
+                    stage = "API",
+                )
                 pendingPartialFailureNotice = TranslateUtils.formatPartialFailureNotice(
                     this, partialFailures.failedCount, partialFailures.sampleError
                 )
@@ -3197,6 +3208,19 @@ class MangaFloatingService : LifecycleService() {
                 autoTranslateEngine.scheduleNextDetection(MangaAutoTranslateEngine.DETECT_INTERVAL_MS)
             }
 
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            traceStatus = com.moe.starflow.telemetry.TraceStatus.CANCELLED
+            throw e
+        } catch (e: Exception) {
+            traceStatus = com.moe.starflow.telemetry.TraceStatus.FAILED
+            trace.recordError(
+                lane = com.moe.starflow.telemetry.TraceLane.API,
+                label = "截屏翻译异常",
+                note = e.message ?: e.javaClass.simpleName,
+                fn = "processMangaScreenshotCancellable()",
+                stage = "API",
+            )
+            throw e
         } finally {
             hashSpan.end()
             val finalTraceStatus = when {

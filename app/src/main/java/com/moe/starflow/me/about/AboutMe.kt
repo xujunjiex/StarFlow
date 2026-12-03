@@ -170,7 +170,7 @@ class AboutMe : Fragment() {
             startActivity(intent)
         }
         binding.viewLogsBtn.setOnClickListener {
-            showLogViewerDialog()
+            com.moe.starflow.ui.telemetry.PipelineTraceExplorerActivity.openLogs(requireContext())
         }
     }
 

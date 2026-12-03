@@ -398,7 +398,7 @@ object TranslateUtils {
         allowAmbiguousAutoRetry: Boolean = true,
     ): List<TranslatedBubble> = withContext(Dispatchers.IO) {
         if (isCancelled?.invoke() == true) throw TranslationCancelledException()
-        LogCollector.d(TAG, "translateBubblesBatch: ${bubbles.size} bubbles, forceContext=$forceContext")
+        LogCollector.v(TAG, "translateBubblesBatch: ${bubbles.size} bubbles, forceContext=$forceContext")
 
         // 构建带编号的文本
         val numberedText = bubbles.mapIndexed { index, (_, text) ->
@@ -482,7 +482,7 @@ object TranslateUtils {
         } else {
             parseNumberedTranslations(result, bubbles.size)
         }
-        LogCollector.d(TAG, "translateBubblesBatch: parsed ${translations.size} translations")
+        LogCollector.v(TAG, "translateBubblesBatch: parsed ${translations.size} translations")
 
         // 更新 AI 上下文历史（仅支持上下文的引擎；按 token 预算裁剪，唯一实现在 ContextBudget）
         // ⚠️ 写入必须与上面的快照读**共用同一把锁**（对象锁）：`addLast` + `trimInPlace`
@@ -631,6 +631,49 @@ object TranslateUtils {
 
     // ========== 多页合并翻译（仅增量翻译 & 整章翻译使用：含拆批降级与连续失败熔断） ==========
 
+    /** 供甘特图采集的轻量多页/降级/熔断事件（完全可选，不影响既有调用方）。 */
+    sealed class BatchTraceEvent {
+        data class MultiPageError(
+            val pagesLabel: String,
+            val kind: TranslationCircuitBreaker.ErrorKind,
+            val message: String,
+            val startElapsedMs: Long,
+            val endElapsedMs: Long,
+        ) : BatchTraceEvent()
+
+        data class DegradeToSinglePage(
+            val pagesLabel: String,
+            val parallel: Boolean,
+            val reason: String,
+        ) : BatchTraceEvent()
+
+        data class SinglePageAttempt(
+            val pageIndex: Int,
+            val displayPage: Int,
+            val ok: Boolean,
+            val errorKind: TranslationCircuitBreaker.ErrorKind?,
+            val message: String,
+            val startElapsedMs: Long,
+            val endElapsedMs: Long,
+            val isFallback: Boolean,
+        ) : BatchTraceEvent()
+
+        data class PerBubbleFallback(
+            val pageIndex: Int,
+            val displayPage: Int,
+            val bubbleCount: Int,
+            val failedCount: Int,
+            val sampleError: String,
+            val startElapsedMs: Long,
+            val endElapsedMs: Long,
+        ) : BatchTraceEvent()
+
+        data class CircuitBreakerTripped(
+            val reason: String,
+            val atElapsedMs: Long,
+        ) : BatchTraceEvent()
+    }
+
     /**
      * 将多页漫画气泡打包合并成尽量少的 AI `[1]..[N]` 编号请求：
      * - 仅对 [TranslationTextAPI.supportsMultiPageBatch] 为 true 的云端 AI 引擎合并多页；
@@ -651,6 +694,7 @@ object TranslateUtils {
         circuitBreaker: TranslationCircuitBreaker = TranslationCircuitBreaker(),
         fallbackMode: MangaBatchFallbackMode = MangaBatchFallbackMode.PER_BUBBLE,
         onDegradeNotice: (String) -> Unit = {},
+        onTraceEvent: ((BatchTraceEvent) -> Unit)? = null,
     ): List<PageBatchOutcome> {
         if (pages.isEmpty()) return emptyList()
         val local = translator.isLocalHeavyEngine()
@@ -746,11 +790,17 @@ object TranslateUtils {
                     breakerNoticeSent = true
                     val msg = formatCircuitBreakerNotice(appContext, sampleError)
                     LogCollector.e(TAG, "熔断中断：$msg（sample=$sampleError）")
+                    onTraceEvent?.invoke(
+                        BatchTraceEvent.CircuitBreakerTripped(
+                            reason = msg,
+                            atElapsedMs = android.os.SystemClock.elapsedRealtime(),
+                        )
+                    )
                     onDegradeNotice(msg)
                 }
             }
 
-            suspend fun runSinglePageWithFallback(p: PreparedPageData): PageBatchOutcome {
+            suspend fun runSinglePageWithFallback(p: PreparedPageData, isFallbackFromMulti: Boolean = false): PageBatchOutcome {
                 if (isCancelled?.invoke() == true) throw TranslationCancelledException()
                 if (circuitBreaker.isTripped) {
                     val err = runCatching { circuitBreaker.checkOrThrow() }.exceptionOrNull()
@@ -761,6 +811,7 @@ object TranslateUtils {
                     (p.prepared.size == 1 && !translator.prefersSingleBatchStreaming && !forceContext)
                 ) {
                     var partialInfo: PartialFailureInfo? = null
+                    val seqStart = android.os.SystemClock.elapsedRealtime()
                     return try {
                         val res = translateBubblesSequential(
                             translator = translator,
@@ -771,6 +822,18 @@ object TranslateUtils {
                             onPartialFailure = { partialInfo = it },
                             circuitBreaker = circuitBreaker,
                         )
+                        onTraceEvent?.invoke(
+                            BatchTraceEvent.SinglePageAttempt(
+                                pageIndex = p.pageIndex,
+                                displayPage = p.displayPageNumber,
+                                ok = partialInfo == null,
+                                errorKind = null,
+                                message = partialInfo?.sampleError ?: "${p.prepared.size}泡",
+                                startElapsedMs = seqStart,
+                                endElapsedMs = android.os.SystemClock.elapsedRealtime(),
+                                isFallback = isFallbackFromMulti,
+                            )
+                        )
                         PageBatchOutcome(p.pageIndex, finalizeBubbles(p.passthrough, res), partialFailure = partialInfo)
                     } catch (e: TranslationCancelledException) {
                         throw e
@@ -778,9 +841,22 @@ object TranslateUtils {
                         throw e
                     } catch (e: Exception) {
                         if (circuitBreaker.isTripped) notifyBreakerOnce(e.message)
+                        onTraceEvent?.invoke(
+                            BatchTraceEvent.SinglePageAttempt(
+                                pageIndex = p.pageIndex,
+                                displayPage = p.displayPageNumber,
+                                ok = false,
+                                errorKind = null,
+                                message = e.message ?: e.javaClass.simpleName,
+                                startElapsedMs = seqStart,
+                                endElapsedMs = android.os.SystemClock.elapsedRealtime(),
+                                isFallback = isFallbackFromMulti,
+                            )
+                        )
                         PageBatchOutcome(p.pageIndex, emptyList(), error = e)
                     }
                 }
+                val singleStart = android.os.SystemClock.elapsedRealtime()
                 return try {
                     val res = translateBubblesBatch(
                         translator = translator,
@@ -794,13 +870,38 @@ object TranslateUtils {
                         allowAmbiguousAutoRetry = false,
                     )
                     circuitBreaker.recordSuccess()
+                    onTraceEvent?.invoke(
+                        BatchTraceEvent.SinglePageAttempt(
+                            pageIndex = p.pageIndex,
+                            displayPage = p.displayPageNumber,
+                            ok = true,
+                            errorKind = null,
+                            message = "${p.prepared.size}泡成功",
+                            startElapsedMs = singleStart,
+                            endElapsedMs = android.os.SystemClock.elapsedRealtime(),
+                            isFallback = isFallbackFromMulti,
+                        )
+                    )
                     PageBatchOutcome(p.pageIndex, finalizeBubbles(p.passthrough, res))
                 } catch (e: TranslationCancelledException) {
                     throw e
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    val singleEnd = android.os.SystemClock.elapsedRealtime()
                     val kind = circuitBreaker.recordFailure(e)
+                    onTraceEvent?.invoke(
+                        BatchTraceEvent.SinglePageAttempt(
+                            pageIndex = p.pageIndex,
+                            displayPage = p.displayPageNumber,
+                            ok = false,
+                            errorKind = kind,
+                            message = e.message ?: e.javaClass.simpleName,
+                            startElapsedMs = singleStart,
+                            endElapsedMs = singleEnd,
+                            isFallback = isFallbackFromMulti,
+                        )
+                    )
                     if (circuitBreaker.isTripped) {
                         notifyBreakerOnce(e.message)
                         return PageBatchOutcome(p.pageIndex, emptyList(), error = e)
@@ -815,6 +916,7 @@ object TranslateUtils {
                         LogCollector.w(TAG, "单页降级拆气泡：page=${p.pageIndex + 1}, kind=$kind, reason=${e.message}")
                         onDegradeNotice(notice)
                         var partialInfo: PartialFailureInfo? = null
+                        val perStart = android.os.SystemClock.elapsedRealtime()
                         try {
                             val seq = translateBubblesSequential(
                                 translator = translator,
@@ -825,6 +927,18 @@ object TranslateUtils {
                                 onPartialFailure = { partialInfo = it },
                                 circuitBreaker = circuitBreaker,
                             )
+                            val perEnd = android.os.SystemClock.elapsedRealtime()
+                            onTraceEvent?.invoke(
+                                BatchTraceEvent.PerBubbleFallback(
+                                    pageIndex = p.pageIndex,
+                                    displayPage = p.displayPageNumber,
+                                    bubbleCount = p.prepared.size,
+                                    failedCount = partialInfo?.failedCount ?: 0,
+                                    sampleError = partialInfo?.sampleError.orEmpty(),
+                                    startElapsedMs = perStart,
+                                    endElapsedMs = perEnd,
+                                )
+                            )
                             if (circuitBreaker.isTripped) notifyBreakerOnce(partialInfo?.sampleError ?: e.message)
                             PageBatchOutcome(p.pageIndex, finalizeBubbles(p.passthrough, seq), partialFailure = partialInfo)
                         } catch (seqErr: TranslationCancelledException) {
@@ -832,6 +946,18 @@ object TranslateUtils {
                         } catch (seqErr: kotlinx.coroutines.CancellationException) {
                             throw seqErr
                         } catch (seqErr: Exception) {
+                            val perEnd = android.os.SystemClock.elapsedRealtime()
+                            onTraceEvent?.invoke(
+                                BatchTraceEvent.PerBubbleFallback(
+                                    pageIndex = p.pageIndex,
+                                    displayPage = p.displayPageNumber,
+                                    bubbleCount = p.prepared.size,
+                                    failedCount = p.prepared.size,
+                                    sampleError = seqErr.message ?: seqErr.javaClass.simpleName,
+                                    startElapsedMs = perStart,
+                                    endElapsedMs = perEnd,
+                                )
+                            )
                             if (circuitBreaker.isTripped) notifyBreakerOnce(seqErr.message)
                             PageBatchOutcome(p.pageIndex, emptyList(), error = seqErr)
                         }
@@ -858,11 +984,13 @@ object TranslateUtils {
                         flat.addAll(p.prepared)
                         ranges += p to (start until flat.size)
                     }
+                    val chunkPagesLabel = chunk.joinToString(",") { "P${it.displayPageNumber}" }
                     LogCollector.d(
                         TAG,
-                        "translateMultiPageBatch: 合并 ${chunk.size} 页 [${chunk.joinToString(",") { "P${it.pageIndex + 1}" }}] " +
+                        "translateMultiPageBatch: 合并 ${chunk.size} 页 [$chunkPagesLabel] " +
                             "共 ${flat.size} 气泡为 1 次 AI 请求 (engine=${translator.effectiveEngineName})"
                     )
+                    val multiStart = android.os.SystemClock.elapsedRealtime()
                     val mergedResult = try {
                         val res = translateBubblesBatch(
                             translator = translator,
@@ -882,7 +1010,17 @@ object TranslateUtils {
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         throw e
                     } catch (e: Exception) {
+                        val multiEnd = android.os.SystemClock.elapsedRealtime()
                         val kind = circuitBreaker.recordFailure(e)
+                        onTraceEvent?.invoke(
+                            BatchTraceEvent.MultiPageError(
+                                pagesLabel = chunkPagesLabel,
+                                kind = kind,
+                                message = e.message ?: e.javaClass.simpleName,
+                                startElapsedMs = multiStart,
+                                endElapsedMs = multiEnd,
+                            )
+                        )
                         if (kind == TranslationCircuitBreaker.ErrorKind.FATAL || circuitBreaker.isTripped) {
                             notifyBreakerOnce(e.message)
                             for (p in chunk) outcomesByPage[p.pageIndex] = PageBatchOutcome(p.pageIndex, emptyList(), error = e)
@@ -896,8 +1034,6 @@ object TranslateUtils {
                             for (p in chunk) outcomesByPage[p.pageIndex] = PageBatchOutcome(p.pageIndex, emptyList(), error = e)
                             continue
                         }
-                        // 多页合批遇任何非致命返回报错：先拆成单页各尝试 1 次，并写日志 + 状态栏提示
-                        // 仅内容审核拦截/编号错位且关闭上下文的云端引擎允许受控 2 并发恢复；限流/超时/5xx/开上下文保持串行防雪崩与乱序
                         val notice = formatDegradeToSinglePageNotice(appContext, chunk.size, e.message)
                         val allowBoundedParallel = !local && !forceContext && chunk.size >= 2 &&
                             (kind == TranslationCircuitBreaker.ErrorKind.CONTENT_FILTER ||
@@ -907,6 +1043,13 @@ object TranslateUtils {
                             "多页合并(${chunk.size}页)请求失败(kind=$kind, reason=${e.message}) → 拆分为单页各重试 1 次" +
                                 if (allowBoundedParallel) "（受控 2 并发）" else "（串行）"
                         )
+                        onTraceEvent?.invoke(
+                            BatchTraceEvent.DegradeToSinglePage(
+                                pagesLabel = chunkPagesLabel,
+                                parallel = allowBoundedParallel,
+                                reason = e.message ?: kind.name,
+                            )
+                        )
                         onDegradeNotice(notice)
                         if (allowBoundedParallel) {
                             val sem = kotlinx.coroutines.sync.Semaphore(2)
@@ -915,7 +1058,7 @@ object TranslateUtils {
                                     async(Dispatchers.IO) {
                                         sem.acquire()
                                         try {
-                                            p.pageIndex to runSinglePageWithFallback(p)
+                                            p.pageIndex to runSinglePageWithFallback(p, isFallbackFromMulti = true)
                                         } finally {
                                             sem.release()
                                         }
@@ -925,7 +1068,7 @@ object TranslateUtils {
                             retryResults.forEach { (pageIndex, outcome) -> outcomesByPage[pageIndex] = outcome }
                         } else {
                             for (p in chunk) {
-                                outcomesByPage[p.pageIndex] = runSinglePageWithFallback(p)
+                                outcomesByPage[p.pageIndex] = runSinglePageWithFallback(p, isFallbackFromMulti = true)
                             }
                         }
                         continue

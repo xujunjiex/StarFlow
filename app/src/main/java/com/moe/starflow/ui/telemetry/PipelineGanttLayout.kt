@@ -9,7 +9,7 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * 纯几何布局引擎（不依赖 Android Canvas，便于单测锁死排布、刻度、缩放与命中检测）。
+ * 纯几何布局引擎（不依赖 Android Canvas，便于单测锁死排布、防碰撞刻度、缩放与命中检测）。
  */
 object PipelineGanttLayout {
     const val MIN_ZOOM = 1f
@@ -19,6 +19,7 @@ object PipelineGanttLayout {
     data class LaneSpec(
         val id: String,
         val defaultTitle: String,
+        val accentColorArgb: Int,
     )
 
     data class PlacedBar(
@@ -59,41 +60,45 @@ object PipelineGanttLayout {
         val lanes: List<PlacedLane>,
         val bars: List<PlacedBar>,
         val ttfpX: Float,
+        val breakerX: Float = -1f,
     )
 
+    /** 2–3 字极简泳道短名 + 语义色条，配合 48dp 极窄左侧栏释放 >85% 竖屏宽度。 */
     fun defaultLanesForModule(module: String): List<LaneSpec> = when (module) {
         PipelineModule.MANGA_FLOATING -> listOf(
-            LaneSpec(TraceLane.SCHEDULE, "截屏 & 判重"),
-            LaneSpec(TraceLane.LOCK, "OcrLock 互斥锁"),
-            LaneSpec(TraceLane.OCR, "OCR 流水线"),
-            LaneSpec(TraceLane.ERASE, "预擦除 / BP"),
-            LaneSpec(TraceLane.API, "翻译 / 网络IO"),
-            LaneSpec(TraceLane.RENDER, "悬浮层 & 历史"),
+            LaneSpec(TraceLane.SCHEDULE, "截屏", 0xFF38BDF8.toInt()),
+            LaneSpec(TraceLane.LOCK, "锁", 0xFF94A3B8.toInt()),
+            LaneSpec(TraceLane.OCR, "OCR", 0xFFF59E0B.toInt()),
+            LaneSpec(TraceLane.ERASE, "擦除", 0xFFFB923C.toInt()),
+            LaneSpec(TraceLane.CACHE, "缓存", 0xFF14B8A6.toInt()),
+            LaneSpec(TraceLane.API, "API", 0xFFA855F7.toInt()),
+            LaneSpec(TraceLane.RENDER, "上屏", 0xFF06B6D4.toInt()),
         )
         PipelineModule.GAME_FLOATING -> listOf(
-            LaneSpec(TraceLane.SCHEDULE, "像素轮询"),
-            LaneSpec(TraceLane.LOCK, "OcrLock 互斥锁"),
-            LaneSpec(TraceLane.OCR, "GameOcr"),
-            LaneSpec(TraceLane.CACHE, "缓存 & 脚本"),
-            LaneSpec(TraceLane.API, "翻译 / SSE"),
-            LaneSpec(TraceLane.RENDER, "浮窗 & 历史"),
+            LaneSpec(TraceLane.SCHEDULE, "轮询", 0xFF38BDF8.toInt()),
+            LaneSpec(TraceLane.LOCK, "锁", 0xFF94A3B8.toInt()),
+            LaneSpec(TraceLane.OCR, "OCR", 0xFFF59E0B.toInt()),
+            LaneSpec(TraceLane.CACHE, "缓存", 0xFF14B8A6.toInt()),
+            LaneSpec(TraceLane.API, "API", 0xFFA855F7.toInt()),
+            LaneSpec(TraceLane.RENDER, "上屏", 0xFF06B6D4.toInt()),
         )
-        PipelineModule.TEXT_PAGE, PipelineModule.NOVEL_READER -> listOf(
-            LaneSpec(TraceLane.SCHEDULE, "防抖 & 调度"),
-            LaneSpec(TraceLane.LOCK, "OcrLock"),
-            LaneSpec(TraceLane.OCR, "插图 OCR"),
-            LaneSpec(TraceLane.API, "翻译 / 并发槽"),
-            LaneSpec(TraceLane.CACHE, "流式刷新"),
-            LaneSpec(TraceLane.RENDER, "Room 落库"),
+        PipelineModule.NOVEL_READER, PipelineModule.TEXT_PAGE -> listOf(
+            LaneSpec(TraceLane.SCHEDULE, "调度", 0xFF38BDF8.toInt()),
+            LaneSpec(TraceLane.LOCK, "锁", 0xFF94A3B8.toInt()),
+            LaneSpec(TraceLane.OCR, "插图", 0xFFF59E0B.toInt()),
+            LaneSpec(TraceLane.API, "API", 0xFFA855F7.toInt()),
+            LaneSpec(TraceLane.CACHE, "缓存", 0xFF14B8A6.toInt()),
+            LaneSpec(TraceLane.RENDER, "落库", 0xFF06B6D4.toInt()),
         )
         else -> listOf(
-            LaneSpec(TraceLane.SCHEDULE, "解码 & 准备"),
-            LaneSpec(TraceLane.LOCK, "OcrLock 互斥锁"),
-            LaneSpec(TraceLane.OCR, "OCR 流水线"),
-            LaneSpec(TraceLane.ERASE, "擦除 / BP"),
-            LaneSpec(TraceLane.API, "翻译 / 网络IO"),
-            LaneSpec(TraceLane.SR, "自动超分 SR"),
-            LaneSpec(TraceLane.RENDER, "上屏 & 落库"),
+            LaneSpec(TraceLane.SCHEDULE, "解码", 0xFF38BDF8.toInt()),
+            LaneSpec(TraceLane.LOCK, "锁", 0xFF94A3B8.toInt()),
+            LaneSpec(TraceLane.OCR, "OCR", 0xFFF59E0B.toInt()),
+            LaneSpec(TraceLane.ERASE, "擦除", 0xFFFB923C.toInt()),
+            LaneSpec(TraceLane.CACHE, "缓存", 0xFF14B8A6.toInt()),
+            LaneSpec(TraceLane.API, "API", 0xFFA855F7.toInt()),
+            LaneSpec(TraceLane.SR, "SR", 0xFFEC4899.toInt()),
+            LaneSpec(TraceLane.RENDER, "上屏", 0xFF06B6D4.toInt()),
         )
     }
 
@@ -137,7 +142,7 @@ object PipelineGanttLayout {
         }
         for (id in presentLaneIds) {
             if (activeLanes.none { it.id == id }) {
-                activeLanes += LaneSpec(id, id.uppercase())
+                activeLanes += LaneSpec(id, id.take(4).uppercase(), 0xFF64748B.toInt())
             }
         }
         if (activeLanes.isEmpty()) {
@@ -200,6 +205,10 @@ object PipelineGanttLayout {
             ((snapshot.ttfpMs.coerceAtMost(maxTimeMs).toFloat() / maxTimeMs.toFloat()) * trackWidth)
         } else -1f
 
+        val breakerX = if (snapshot.breakerMs >= 0L) {
+            ((snapshot.breakerMs.coerceAtMost(maxTimeMs).toFloat() / maxTimeMs.toFloat()) * trackWidth)
+        } else -1f
+
         return Result(
             maxTimeMs = maxTimeMs,
             trackWidthPx = trackWidth,
@@ -209,7 +218,49 @@ object PipelineGanttLayout {
             lanes = placedLanes,
             bars = placedBars,
             ttfpX = ttfpX,
+            breakerX = breakerX,
         )
+    }
+
+    /**
+     * 右侧刻度防碰撞纯几何裁决（根治 15.71s 时 `15s` 与 `16s` 重叠成 `156s`）：
+     * - 始终保留 `0`（首刻度）与 `lastIndex`（右对齐尾刻度）；
+     * - 倒数第二个及更早刻度若距离尾刻度 `< minLabelGapPx` 自动隐藏文字（仍保留网格线）；
+     * - 从左到右再做一次相邻间距检查，保证任意两个可见刻度中心距 `>= minLabelGapPx`。
+     */
+    fun visibleTickIndices(
+        ticksMs: List<Long>,
+        maxTimeMs: Long,
+        trackWidthPx: Float,
+        minLabelGapPx: Float,
+    ): Set<Int> {
+        if (ticksMs.isEmpty()) return emptySet()
+        if (ticksMs.size == 1 || maxTimeMs <= 0L) return setOf(0)
+        val xs = FloatArray(ticksMs.size) { i ->
+            (ticksMs[i].toFloat() / maxTimeMs.toFloat()) * trackWidthPx
+        }
+        val visible = BooleanArray(ticksMs.size) { true }
+        val lastIdx = ticksMs.lastIndex
+        val lastX = xs[lastIdx]
+        for (i in lastIdx - 1 downTo 1) {
+            if (lastX - xs[i] < minLabelGapPx) {
+                visible[i] = false
+            }
+        }
+        var lastShownX = xs[0]
+        for (i in 1 until lastIdx) {
+            if (!visible[i]) continue
+            if (xs[i] - lastShownX < minLabelGapPx) {
+                visible[i] = false
+            } else {
+                lastShownX = xs[i]
+            }
+        }
+        val out = LinkedHashSet<Int>(ticksMs.size)
+        for (i in visible.indices) {
+            if (visible[i]) out += i
+        }
+        return out
     }
 
     /** 以双指焦点为锚点计算缩放后的新横向滚动偏移，防越界与 NaN。 */

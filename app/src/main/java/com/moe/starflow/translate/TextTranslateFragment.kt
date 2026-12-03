@@ -308,13 +308,6 @@ class TextTranslateFragment : Fragment() {
         isTranslating = true
         lastUiUpdate = 0L  // 重置节流计时：上一次翻译的残留时间戳不吞掉本次首段输出
         val tStart = System.currentTimeMillis()
-        val isOpenCc = t.effectiveEngineName.contains("ChineseConversion", ignoreCase = true)
-        val textTrace = com.moe.starflow.telemetry.PipelineTraceRecorder(
-            module = com.moe.starflow.telemetry.PipelineModule.TEXT_PAGE,
-            mode = if (isOpenCc) "OPENCC" else "TEXT_STREAM",
-            title = "文本翻译 · $srcCode→$tgtCode",
-            engineSummary = t.effectiveEngineName,
-        )
         // 内存诊断：确认是否因可用内存不足导致模型堆页被换出（解码极慢）
         logMemory("translate 前")
         LogCollector.d(TAG, "translate: 开始 src=$srcCode→$tgtCode 引擎=${translationapi.TranslatorFactory.engineLabel(requireContext(), CustomPreference.getInstance(requireContext()), srcCode, tgtCode)} (${t.effectiveEngineName}) text='$text'")
@@ -325,13 +318,6 @@ class TextTranslateFragment : Fragment() {
         val translatingText = getString(R.string.text_translate_translating)
         val failedText = getString(R.string.translation_failed, "%s")
         lifecycleScope.launch {
-            val apiSpan = textTrace.beginSpan(
-                com.moe.starflow.telemetry.TraceLane.API,
-                com.moe.starflow.telemetry.TraceSpanKind.API,
-                if (isOpenCc) "OpenCC 简繁转换" else "文本翻译 (${t.effectiveEngineName})",
-                fn = "t.startTranslation()",
-            )
-            if (!isOpenCc) textTrace.incrementApiCalls(1)
             try {
                 val request = TranslationRequestSlot()
                 activeTranslationRequest = request
@@ -348,7 +334,6 @@ class TextTranslateFragment : Fragment() {
                         }
                     },
                     onPartial = { partial ->
-                        if (partial.isNotBlank()) textTrace.markTtfp()
                         val now = android.os.SystemClock.elapsedRealtime()  // 单调时钟：系统改时间/NTP 校准不会冻结输出
                         if (now - lastUiUpdate >= UI_THROTTLE_MS) {
                             lastUiUpdate = now
@@ -358,7 +343,6 @@ class TextTranslateFragment : Fragment() {
                         }
                     },
                     callback = { result ->
-                    apiSpan.end()
                     request.finish()
                     lifecycleScope.launch {
                         if (activeTranslationRequest !== request || forceLeaveCancelled) return@launch
@@ -369,27 +353,20 @@ class TextTranslateFragment : Fragment() {
                         when (result) {
                             is TranslationResult.Success -> {
                                 b.outputText.text = result.translatedText
-                                textTrace.markTtfp()
                                 if (forceLeaveCancelled) {
                                     // 已确认强制切换：不记录
                                 } else if (pendingLeave != null) {
                                     // 切换确认弹窗期间正常完成：正常记录 + 执行待定切换
-                                    saveRecord(text, result.translatedText, srcCode, tgtCode, textTrace)
+                                    saveRecord(text, result.translatedText, srcCode, tgtCode)
                                     val leave = pendingLeave
                                     pendingLeave = null
                                     leaveDialogShowing = false
                                     leave?.invoke()
                                 } else {
-                                    saveRecord(text, result.translatedText, srcCode, tgtCode, textTrace)
+                                    saveRecord(text, result.translatedText, srcCode, tgtCode)
                                 }
                             }
                             is TranslationResult.Error -> {
-                                context?.let { ctx ->
-                                    com.moe.starflow.telemetry.PipelineTraceStore.saveAsync(
-                                        ctx,
-                                        textTrace.buildSnapshot(com.moe.starflow.telemetry.TraceStatus.FAILED),
-                                    )
-                                }
                                 if (!forceLeaveCancelled) {
                                     b.outputText.text = failedText.replace("%s", result.error.message ?: "")
                                 }
@@ -399,13 +376,6 @@ class TextTranslateFragment : Fragment() {
                 }
             ))
             } catch (e: Exception) {
-                apiSpan.end()
-                context?.let { ctx ->
-                    com.moe.starflow.telemetry.PipelineTraceStore.saveAsync(
-                        ctx,
-                        textTrace.buildSnapshot(com.moe.starflow.telemetry.TraceStatus.FAILED),
-                    )
-                }
                 // 引擎同步抛异常（如自定义 API 配置非法、JSON 构建失败）：callback 永远不会触发，
                 // 手动恢复 UI 状态，否则 isTranslating 卡 true、按钮禁用、confirmLeave 无限拦截
                 LogCollector.e(TAG, "translate: 引擎调用异常 ${e.message}", e)
@@ -488,28 +458,13 @@ class TextTranslateFragment : Fragment() {
         translated: String,
         src: String,
         tgt: String,
-        traceRecorder: com.moe.starflow.telemetry.PipelineTraceRecorder? = null,
     ) {
         val ctx = context?.applicationContext ?: return
         val limit = recordLimit()
-        if (limit <= 0) {
-            if (traceRecorder != null) {
-                com.moe.starflow.telemetry.PipelineTraceStore.saveAsync(
-                    ctx,
-                    traceRecorder.buildSnapshot(com.moe.starflow.telemetry.TraceStatus.SUCCESS),
-                )
-            }
-            return
-        }
+        if (limit <= 0) return
         lifecycleScope.launch {
-            val renderSpan = traceRecorder?.beginSpan(
-                com.moe.starflow.telemetry.TraceLane.RENDER,
-                com.moe.starflow.telemetry.TraceSpanKind.RENDER,
-                "Room 落库",
-                fn = "textTranslateRecordDao.insert()",
-            )
             val dao = TranslationHistoryDatabase.getInstance(ctx).textTranslateRecordDao()
-            val recId = dao.insert(TextTranslateRecord(
+            dao.insert(TextTranslateRecord(
                 originalText = original,
                 translatedText = translated,
                 sourceLang = src,
@@ -518,14 +473,6 @@ class TextTranslateFragment : Fragment() {
                 createdAt = System.currentTimeMillis()
             ))
             dao.trimTo(limit)
-            renderSpan?.end()
-            if (traceRecorder != null) {
-                com.moe.starflow.telemetry.PipelineTraceStore.saveAsync(
-                    ctx,
-                    traceRecorder.buildSnapshot(com.moe.starflow.telemetry.TraceStatus.SUCCESS),
-                    if (recId > 0L) listOf(com.moe.starflow.telemetry.PipelineTraceKeys.textRecord(recId)) else emptyList(),
-                )
-            }
             currentPage = 0  // 新记录 → 回第 1 页
             reloadRecent()
         }
@@ -597,13 +544,6 @@ class TextTranslateFragment : Fragment() {
         val dialog = android.app.AlertDialog.Builder(requireContext())
             .setTitle(R.string.text_translate_recent)
             .setView(view)
-            .setNeutralButton(R.string.pipeline_gantt_action) { _, _ ->
-                com.moe.starflow.ui.telemetry.PipelineGanttSheet.showForRecordKey(
-                    requireContext(),
-                    com.moe.starflow.telemetry.PipelineTraceKeys.textRecord(rec.id),
-                    getString(R.string.pipeline_mod_text_page),
-                )
-            }
             .setNegativeButton(R.string.text_translate_detail_close, null)
             .create()
         dialog.show()

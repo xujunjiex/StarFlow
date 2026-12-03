@@ -1060,9 +1060,11 @@ object PPOcrV5Engine {
         }
 
         LogCollector.d(TAG, "det debug: 保留=${filtered.boxes.size}, 丢弃=${discBoxes.size} (连通域=${contours.size})")
-        for (i in discBoxes.indices) {
-            val b = discBoxes[i]
-            LogCollector.d(TAG, "  丢弃[$i]: ${discReasons[i]} [${b[0].toInt()},${b[1].toInt()}→${b[4].toInt()},${b[5].toInt()}]")
+        if (LogCollector.isVerboseDebugEnabled()) {
+            for (i in discBoxes.indices) {
+                val b = discBoxes[i]
+                LogCollector.v(TAG, "  丢弃[$i]: ${discReasons[i]} [${b[0].toInt()},${b[1].toInt()}→${b[4].toInt()},${b[5].toInt()}]")
+            }
         }
 
         return DebugDetResult(

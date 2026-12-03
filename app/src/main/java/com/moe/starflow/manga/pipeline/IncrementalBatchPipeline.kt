@@ -1611,7 +1611,7 @@ class IncrementalBatchPipeline(
                         translation = result.translatedText
                     )
                 )
-                LogCollector.d(
+                LogCollector.v(
                     TAG,
                     "Cached bubble: '${result.originalText.take(20)}' → '${result.translatedText.take(20)}'"
                 )

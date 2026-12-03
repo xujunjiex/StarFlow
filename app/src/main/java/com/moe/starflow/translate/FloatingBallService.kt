@@ -2136,6 +2136,10 @@ class FloatingBallService : LifecycleService() {
                                     title = if (TranslationExecutionMode.isOcrOnly(this)) "游戏自动 · 仅 OCR" else "游戏自动翻译",
                                     engineSummary = translatorText?.effectiveEngineName ?: "OCR",
                                     initialStartElapsedMs = changeStart,
+                                    meta = com.moe.starflow.telemetry.TraceGroupMeta(
+                                        sessionId = sessionId,
+                                        runKind = com.moe.starflow.telemetry.TraceRunKind.GAME,
+                                    ),
                                 )
                                 activeGameTrace = trace
                                 if (ocrStartElapsed > changeStart) {
@@ -2579,6 +2583,10 @@ class FloatingBallService : LifecycleService() {
                 mode = "MANUAL_TRANSLATE",
                 title = "游戏手动翻译",
                 engineSummary = engine.effectiveEngineName,
+                meta = com.moe.starflow.telemetry.TraceGroupMeta(
+                    sessionId = sessionId,
+                    runKind = com.moe.starflow.telemetry.TraceRunKind.GAME,
+                ),
             ).also { activeGameTrace = it }
             trace.engineSummary = engine.effectiveEngineName
             val apiSpan = trace.beginSpan(
@@ -2671,6 +2679,15 @@ class FloatingBallService : LifecycleService() {
                     is TranslationResult.Error -> {
                         val st = if (translationCancelled) com.moe.starflow.telemetry.TraceStatus.CANCELLED
                         else com.moe.starflow.telemetry.TraceStatus.FAILED
+                        if (!translationCancelled) {
+                            trace.recordError(
+                                lane = com.moe.starflow.telemetry.TraceLane.API,
+                                label = "游戏翻译失败",
+                                note = result.error.message ?: result.error.javaClass.simpleName,
+                                fn = "translateByText()",
+                                stage = "API",
+                            )
+                        }
                         com.moe.starflow.telemetry.PipelineTraceStore.saveAsync(
                             this@FloatingBallService,
                             trace.buildSnapshot(st),

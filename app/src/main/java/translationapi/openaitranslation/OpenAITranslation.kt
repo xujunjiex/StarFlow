@@ -274,7 +274,7 @@ class OpenAITranslation(
             contextEnabled = contextEnabled,
             contextHistory = contextHistory,
         )
-        LogCollector.d(TAG, "Request (stream=$stream): $requestBody")
+        LogCollector.v(TAG, "Request (stream=$stream): $requestBody")
 
         val endpoint = if (continuationType == "prefix") {
             if (autoAppendPath) {
@@ -350,7 +350,7 @@ class OpenAITranslation(
                         "OpenAI-compatible API (model=$model)", statusCode, contentType
                     )
                 }
-                LogCollector.d(TAG, "Response: $responseBody")
+                LogCollector.v(TAG, "Response: $responseBody")
                 parseResponse(responseBody)
             }
         } finally {
@@ -381,16 +381,16 @@ class OpenAITranslation(
         val fromLang = CustomLocale.getInstance(from).getDisplayName()
         val toLang = CustomLocale.getInstance(to).getDisplayName()
 
-        LogCollector.d(TAG, "翻译配置: model=$model, from=$from($fromLang), to=$to($toLang), continuationType=$continuationType, context=${if (contextEnabled) "${contextHistory.size}轮" else "关闭"}")
-        LogCollector.d(TAG, "SystemPrompt: $systemPrompt")
-        LogCollector.d(TAG, "UserPrompt模板: $userPrompt")
+        LogCollector.d(TAG, "翻译配置: model=$model, from=$from($fromLang), to=$to($toLang), continuationType=$continuationType, context=${if (contextEnabled) "${contextHistory.size}轮" else "关闭"}, chars=${text.length}")
+        LogCollector.v(TAG, "SystemPrompt: $systemPrompt")
+        LogCollector.v(TAG, "UserPrompt模板: $userPrompt")
 
         val fullUserPrompt = userPrompt
             .replace("usefromlang", fromLang)
             .replace("usetolang", toLang)
             .replace("usesourcetext", text)
 
-        LogCollector.d(TAG, "UserPrompt: $fullUserPrompt")
+        LogCollector.v(TAG, "UserPrompt: $fullUserPrompt")
 
         return fullUserPrompt
     }
@@ -512,7 +512,7 @@ class OpenAITranslation(
             else -> ""
         }
 
-        LogCollector.d(TAG, "翻译结果: $content")
+        LogCollector.v(TAG, "翻译结果: $content")
 
         if (content.isEmpty()) {
             val finishReason = firstChoice.optString("finish_reason", "unknown")
@@ -557,7 +557,7 @@ class OpenAITranslation(
             if (!sawSseData && trimmed.startsWith("{")) {
                 val rest = source.readUtf8()
                 val fullBody = if (rest.isEmpty()) line else "$line\n$rest"
-                LogCollector.d(TAG, "Response (SSE->JSON fallback): $fullBody")
+                LogCollector.v(TAG, "Response (SSE->JSON fallback): $fullBody")
                 return parseResponse(fullBody)
             }
 

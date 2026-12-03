@@ -63,7 +63,8 @@ object BubbleOrientation {
         blocks.count { it.boundingBox?.let { r -> r.height() > r.width() } ?: false } > blocks.size / 2
 
     private fun log(signal: String, strong: Boolean, rect: Rect?, vertical: Boolean) {
-        com.moe.starflow.utils.LogCollector.d(
+        if (!com.moe.starflow.utils.LogCollector.isVerboseDebugEnabled()) return
+        com.moe.starflow.utils.LogCollector.v(
             "BubbleOrientation",
             "signal=${if (strong) "quad" else "aabb"} kind=$signal rect=$rect → vertical=$vertical"
         )

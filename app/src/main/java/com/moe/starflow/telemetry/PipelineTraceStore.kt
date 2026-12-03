@@ -49,7 +49,13 @@ object PipelineTraceStore {
         maxTraces: Int = MAX_TRACES,
     ): Long = runCatching {
         val entity = PipelineTraceCodec.toEntity(snapshot)
-        val id = traceDao.insertTraceWithLinks(entity, recordKeys)
+        val mergedKeys = LinkedHashSet<String>(recordKeys.size + 1).apply {
+            addAll(recordKeys)
+            if (snapshot.runTag.isNotBlank()) {
+                add(PipelineTraceKeys.runTag(snapshot.runTag))
+            }
+        }
+        val id = traceDao.insertTraceWithLinks(entity, mergedKeys)
         if (writesSincePrune.incrementAndGet() >= PRUNE_EVERY_N_WRITES) {
             writesSincePrune.set(0)
             traceDao.pruneAndCleanup(maxTraces)
@@ -99,7 +105,14 @@ object PipelineTraceStore {
             snapshot.droppedSpans + 1
         }
         val newTotal = maxOf(snapshot.totalMs, span.endMs)
-        val newJson = PipelineTraceCodec.encodeSpans(newSpans, dropped)
+        val newJson = PipelineTraceCodec.encodeSpans(
+            spans = newSpans,
+            droppedSpans = dropped,
+            runTag = snapshot.runTag,
+            breakerMs = snapshot.breakerMs,
+            diagSummary = snapshot.diagSummary,
+            meta = snapshot.meta,
+        )
         traceDao.updateTracePayload(
             id = traceId,
             totalMs = newTotal,
@@ -156,6 +169,17 @@ object PipelineTraceStore {
         withContext(Dispatchers.IO) {
             runCatching {
                 dao(context).getTraceById(traceId)?.let { PipelineTraceCodec.fromEntity(it) }
+            }.getOrNull()
+        }
+
+    /** 通过日志行中的 `#r42` 短号 O(1) 反查对应甘特图轨迹。 */
+    suspend fun loadByRunTag(context: Context, runTag: String): PipelineTraceSnapshot? =
+        withContext(Dispatchers.IO) {
+            val key = PipelineTraceKeys.runTag(runTag)
+            runCatching {
+                dao(context).getTracesForRecordKey(key, limit = 1)
+                    .firstOrNull()
+                    ?.let { PipelineTraceCodec.fromEntity(it) }
             }.getOrNull()
         }
 
