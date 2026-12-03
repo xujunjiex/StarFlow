@@ -2435,13 +2435,27 @@ class MangaReaderActivity : AppCompatActivity() {
         }
     }
 
-    /** 翻到失败页时点感叹号：小气泡显示失败原因（不用弹窗）。 */
+    /** 翻到失败页时点感叹号：弹窗展示失败原因，并支持一键跳转查看日志或耗时甘特图。 */
     private fun showFailBubble() {
         val controller = translationController ?: return
-        val reason = controller.failMessageOf(currentPage) ?: getString(R.string.reader_translate_failed)
-        // 走统一出口：浮层画不出来时（开关关掉 / 没悬浮窗权限）至少还有 Toast，
-        // 否则用户点了红色感叹号「什么都没发生」，而失败原因是他唯一能自查的东西
-        notifyUser(getString(R.string.reader_translate_failed_page_hint, displayPageNumber(currentPage), reason))
+        val pageIdx = currentPage
+        val displayPage = displayPageNumber(pageIdx)
+        val reason = controller.failMessageOf(pageIdx) ?: getString(R.string.reader_translate_failed)
+        ReaderDialogs.show(this, isDarkBackground()) {
+            setTitle(getString(R.string.reader_translate_failed_page_hint, displayPage, "").trimEnd('：', ':'))
+            setMessage(reason)
+            setPositiveButton(R.string.log_viewer_title) { _, _ ->
+                com.moe.starflow.ui.telemetry.PipelineTraceExplorerActivity.openLogs(this@MangaReaderActivity)
+            }
+            setNeutralButton(R.string.pipeline_gantt_action) { _, _ ->
+                com.moe.starflow.ui.telemetry.PipelineGanttSheet.showForRecordKey(
+                    this@MangaReaderActivity,
+                    com.moe.starflow.telemetry.PipelineTraceKeys.mangaPage(controller.translationKeyOf(), pageIdx),
+                    "P$displayPage",
+                )
+            }
+            setNegativeButton(R.string.close, null)
+        }
     }
 
     /** 同步翻译浮层组：成功页显示三态按钮、失败页显示感叹号；隐藏态 / Webtoon 整组隐藏。 */

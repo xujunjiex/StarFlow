@@ -648,6 +648,11 @@ class NovelPanelSheet(
 
         view.findViewById<View>(R.id.btn_book_data).setOnClickListener { dismiss(); cb.onBookData() }
         view.findViewById<View>(R.id.btn_settings).setOnClickListener { dismiss(); cb.onSettings() }
+        view.findViewById<View>(R.id.btn_logs).setOnClickListener {
+            val ctx = requireContext()
+            dismiss()
+            com.moe.starflow.ui.telemetry.PipelineTraceExplorerActivity.openLogs(ctx)
+        }
 
         // 连续滚动下没有「翻页动画」这个概念（滚动即翻页）：置灰
         applyModeDependence(view, state.readerMode)
@@ -792,7 +797,7 @@ class NovelPanelSheet(
     private val panelLabelIds = intArrayOf(
         R.id.tv_mode_label, R.id.tv_animation_label, R.id.tv_background_label,
         R.id.tv_translate_mode_label,
-        R.id.tv_rotate_label, R.id.tv_auto_turn_label, R.id.tv_settings_label, R.id.tv_book_data_label, R.id.tv_download_label,
+        R.id.tv_rotate_label, R.id.tv_auto_turn_label, R.id.tv_settings_label, R.id.tv_logs_label, R.id.tv_book_data_label, R.id.tv_download_label,
         R.id.tv_translator_model_row,
         R.id.tv_source_lang_value, R.id.tv_target_lang_value,
         R.id.tv_debounce_label, R.id.tv_ahead_label, R.id.tv_batch_label,

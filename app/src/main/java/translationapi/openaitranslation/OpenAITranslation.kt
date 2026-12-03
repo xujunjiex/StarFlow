@@ -220,7 +220,11 @@ class OpenAITranslation(
                 if (cancelled.get() || !currentCoroutineContext().isActive) {
                     throw CancellationException("OpenAI request cancelled", e)
                 }
-                LogCollector.e(TAG, "Translation error", e)
+                if (e is IOException && !LogCollector.isVerboseDebugEnabled()) {
+                    LogCollector.e(TAG, "Translation error: ${e.message ?: e.javaClass.simpleName}")
+                } else {
+                    LogCollector.e(TAG, "Translation error", e)
+                }
                 withContext(Dispatchers.Main) {
                     callback(TranslationResult.Error(e))
                 }

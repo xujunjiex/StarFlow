@@ -95,6 +95,8 @@ class PipelineTraceRecorder(
 
     fun spanCount(): Int = synchronized(lock) { spans.size }
 
+    fun hasErrorSpan(): Boolean = synchronized(lock) { spans.any { it.kind == TraceSpanKind.ERROR } }
+
     /** 连续流水线 Run Segment 达到安全阈值时返回 true，提示调用方按页界封口并续开下一段。 */
     fun shouldSplitSegment(headroom: Int = 12): Boolean = synchronized(lock) {
         spans.size >= (maxSpans - headroom).coerceAtLeast(16)

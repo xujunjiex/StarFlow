@@ -3439,19 +3439,30 @@ class NovelReaderActivity : AppCompatActivity() {
         showOverlayToast(NovelPanelStyle.displayModeLabel(this, next), error = false)
     }
 
-    /**
-     * 失败页点感叹号：小气泡说明（不弹窗，与漫画一致）。
-     *
-     * ⚠️ 显示**原始失败原因**（`failCode` 里存的就是异常链/模型返回原文），不是一句进度 ——
-     * 具体哪几段失败、都写什么，面板章行展开里有全量明细。
-     */
+    /** 失败章点感叹号：弹窗展示原始失败原因，并支持一键跳转查看日志或本章耗时甘特图。 */
     private fun showFailBubble() {
         val rows = chapterFailures[chapterIndex].orEmpty()
-        val msg = rows.firstOrNull()?.failCode?.take(120)
+        val msg = rows.firstOrNull()?.failCode?.take(240)
             ?: getString(R.string.reader_translate_failed)
-        TranslationStatusOverlay.getInstance(this).show(
-            getString(R.string.reader_translate_failed_page_hint, chapterIndex + 1, msg)
-        )
+        val chIdx = chapterIndex
+        val novelKey = book?.translationKey
+        ReaderDialogs.show(this, NovelPanelStyle.isDarkBackground(bgMode, prefs)) {
+            setTitle(getString(R.string.reader_translate_failed_page_hint, chIdx + 1, "").trimEnd('：', ':'))
+            setMessage(msg)
+            setPositiveButton(R.string.log_viewer_title) { _, _ ->
+                com.moe.starflow.ui.telemetry.PipelineTraceExplorerActivity.openLogs(this@NovelReaderActivity)
+            }
+            if (!novelKey.isNullOrBlank()) {
+                setNeutralButton(R.string.pipeline_gantt_action) { _, _ ->
+                    com.moe.starflow.ui.telemetry.PipelineGanttSheet.showForRecordKey(
+                        this@NovelReaderActivity,
+                        com.moe.starflow.telemetry.PipelineTraceKeys.novelChapter(novelKey, chIdx),
+                        "第 ${chIdx + 1} 章",
+                    )
+                }
+            }
+            setNegativeButton(R.string.close, null)
+        }
     }
 
     /** 观察自动队列状态 → 状态浮层（与漫画同样是「常驻芯片 + 结束即消」）。 */

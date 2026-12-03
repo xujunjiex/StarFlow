@@ -698,7 +698,11 @@ class IncrementalBatchPipeline(
             secondBatch.forEach { if (!it.croppedBitmap.isRecycled) it.croppedBitmap.recycle() }
             throw e
         } catch (e: Exception) {
-            LogCollector.e(TAG, "rtDetrMangaOcr: 失败", e)
+            if (e is java.io.IOException && !LogCollector.isVerboseDebugEnabled()) {
+                LogCollector.w(TAG, "rtDetrMangaOcr: 失败: ${e.message ?: e.javaClass.simpleName}")
+            } else {
+                LogCollector.e(TAG, "rtDetrMangaOcr: 失败", e)
+            }
             cancelAndJoinQuietly(ocrJob)
             // 保底回收识别异常时尚未由 recognizeCroppedBubbles finally 回收的裁剪图。
             firstBatch.forEach { if (!it.croppedBitmap.isRecycled) it.croppedBitmap.recycle() }
@@ -870,7 +874,11 @@ class IncrementalBatchPipeline(
             secondBatch.forEach { if (!it.croppedBitmap.isRecycled) it.croppedBitmap.recycle() }
             throw e
         } catch (e: Exception) {
-            LogCollector.e(TAG, "ppOcrV5: 失败", e)
+            if (e is java.io.IOException && !LogCollector.isVerboseDebugEnabled()) {
+                LogCollector.w(TAG, "ppOcrV5: 失败: ${e.message ?: e.javaClass.simpleName}")
+            } else {
+                LogCollector.e(TAG, "ppOcrV5: 失败", e)
+            }
             // 必须先 join 等第二批 OCR 真正退出，再回收它的裁剪图（见 cancelAndJoinQuietly）
             cancelAndJoinQuietly(ocrJob)
             // 回收未处理的裁剪图片（firstBatch 已在 recognizePpBatchV5 内部回收，跳过）
@@ -1030,7 +1038,11 @@ class IncrementalBatchPipeline(
             secondBatch.forEach { if (!it.croppedBitmap.isRecycled) it.croppedBitmap.recycle() }
             throw e
         } catch (e: Exception) {
-            LogCollector.e(TAG, "ppOcrV6: 失败", e)
+            if (e is java.io.IOException && !LogCollector.isVerboseDebugEnabled()) {
+                LogCollector.w(TAG, "ppOcrV6: 失败: ${e.message ?: e.javaClass.simpleName}")
+            } else {
+                LogCollector.e(TAG, "ppOcrV6: 失败", e)
+            }
             // 必须先 join 等第二批 OCR 真正退出，再回收它的裁剪图（见 cancelAndJoinQuietly）
             cancelAndJoinQuietly(ocrJob)
             secondBatch.forEach { if (!it.croppedBitmap.isRecycled) it.croppedBitmap.recycle() }
@@ -1569,25 +1581,41 @@ class IncrementalBatchPipeline(
             "翻译 API (${needTranslation.size}泡${if (cacheHits > 0) "·缓存$cacheHits" else ""})",
             lockState = if (forceContext) "带上下文" else "无上下文",
             fn = "translateWithCache()",
+            stage = "API",
         )
         host.traceRecorder?.incrementApiCalls(1)
         // 用 translateBubbles 走和手动翻译完全相同的路径，流式增量也按原阅读顺序合并缓存命中项
+        var apiError: Throwable? = null
         val results = try {
-            translateBubbles(
-                needTranslation,
-                forceContext,
-                requestModeOverride,
-                contextHistoryOverride,
-                onPartialBubbles = { partial ->
-                    if (partial.isNotEmpty()) {
-                        host.traceRecorder?.markTtfp()
-                        onPartialBubbles(mergeInReadingOrder(partial))
-                    }
-                },
-                suppressProgress = suppressProgress,
-            )
+            com.moe.starflow.utils.withTraceStage("API") {
+                translateBubbles(
+                    needTranslation,
+                    forceContext,
+                    requestModeOverride,
+                    contextHistoryOverride,
+                    onPartialBubbles = { partial ->
+                        if (partial.isNotEmpty()) {
+                            host.traceRecorder?.markTtfp()
+                            onPartialBubbles(mergeInReadingOrder(partial))
+                        }
+                    },
+                    suppressProgress = suppressProgress,
+                )
+            }
+        } catch (t: Throwable) {
+            apiError = t
+            throw t
         } finally {
-            apiSpan?.end()
+            val err = apiError
+            if (err != null && err !is kotlinx.coroutines.CancellationException && err !is TranslationCancelledException) {
+                apiSpan?.end(
+                    extraNote = err.message ?: err.javaClass.simpleName,
+                    overrideLabel = "API 失败 (${needTranslation.size}泡)",
+                    overrideKind = com.moe.starflow.telemetry.TraceSpanKind.ERROR,
+                )
+            } else {
+                apiSpan?.end()
+            }
         }
         if (results.isNotEmpty()) {
             host.traceRecorder?.markTtfp()

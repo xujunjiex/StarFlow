@@ -3426,6 +3426,19 @@ class ReaderTranslationController(
             title = "P${displayPageNumber(page)} · ${pageRequestModeForTrace.name}",
             meta = traceMetaFor(listOf(page), com.moe.starflow.telemetry.TraceRunKind.SINGLE),
         )
+        withContext(com.moe.starflow.utils.TraceLogContext(runTrace.logScope(com.moe.starflow.utils.LogDomain.MANGA, "OCR"))) {
+            runTranslateWithTrace(page, fromQueue, eraseEpoch, runTrace, shouldRender, phase)
+        }
+    }
+
+    private suspend fun runTranslateWithTrace(
+        page: Int,
+        fromQueue: Boolean,
+        eraseEpoch: Long,
+        runTrace: com.moe.starflow.telemetry.PipelineTraceRecorder,
+        shouldRender: () -> Boolean,
+        phase: (ReaderTranslatePhase, String?) -> Unit,
+    ) {
         // 先在锁外完成与 OCR 单例无关的准备（构建翻译器 + 解码原图），缩小 OcrLock 持锁范围
         val prepSpan = runTrace.beginSpan(
             com.moe.starflow.telemetry.TraceLane.SCHEDULE,
@@ -3935,6 +3948,7 @@ class ReaderTranslationController(
         )
         val pipeline = IncrementalBatchPipeline(host, scope, cfg)
 
+        var pipelineErrorMessage: String? = null
         val outcome = try {
             pipeline.run(bitmap)
         } catch (e: TranslationCancelledException) {
@@ -3946,11 +3960,34 @@ class ReaderTranslationController(
         } catch (e: OcrMemoryException) {
             LogCollector.e(TAG, "pipeline memory limit page=$page: ${e.diagnostic}", e)
             val msg = context.getString(R.string.error_ocr_memory)
+            traceRecorder?.recordError(
+                lane = com.moe.starflow.telemetry.TraceLane.OCR,
+                label = "P${displayPageNumber(page)} 内存不足",
+                note = msg,
+                fn = "pipeline.run()",
+                pageLabel = "P${displayPageNumber(page)}",
+                stage = "OCR",
+            )
             fail(page, "PROCESS_EXCEPTION", msg)
             phase(ReaderTranslatePhase.FAILED, msg)
             return null
         } catch (e: Exception) {
-            LogCollector.e(TAG, "pipeline failed page=$page", e)
+            pipelineErrorMessage = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+            if (e is java.io.IOException && !LogCollector.isVerboseDebugEnabled()) {
+                LogCollector.e(TAG, "pipeline failed page=$page: $pipelineErrorMessage")
+            } else {
+                LogCollector.e(TAG, "pipeline failed page=$page", e)
+            }
+            if (traceRecorder != null && !traceRecorder.hasErrorSpan()) {
+                traceRecorder.recordError(
+                    lane = com.moe.starflow.telemetry.TraceLane.API,
+                    label = "P${displayPageNumber(page)} 管线失败",
+                    note = pipelineErrorMessage.orEmpty(),
+                    fn = "pipeline.run()",
+                    pageLabel = "P${displayPageNumber(page)}",
+                    stage = "API",
+                )
+            }
             null
         }
 
@@ -3961,10 +3998,8 @@ class ReaderTranslationController(
 
         when (outcome) {
             null -> {
-                // 管线抛异常（非取消）：用通用失败文案。**不能**用 reader_translate_ocr_empty ——
-                // 那条文案属于下面的 OCR_EMPTY 分支，而这里记的是 PROCESS_EXCEPTION，
-                // 文案与 failCode 不一致会让翻译面板把它归到「异常」却显示"未识别到文字"。
-                val msg = context.getString(R.string.reader_translate_failed)
+                // 保留真实上游错误原因（如 data_inspection_failed / HTTP 401 / 429），不再被笼统的「翻译失败」抹掉
+                val msg = pipelineErrorMessage ?: context.getString(R.string.reader_translate_failed)
                 fail(page, "PROCESS_EXCEPTION", msg)
                 phase(ReaderTranslatePhase.FAILED, msg)
                 return null

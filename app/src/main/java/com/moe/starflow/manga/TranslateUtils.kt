@@ -497,16 +497,18 @@ object TranslateUtils {
             LogCollector.d(TAG, "上下文已更新: $kept 轮（预算 $currentContextBudget tok）")
         }
 
-        // 输出翻译结果
-        for (i in translations.indices) {
-            val (_, original) = bubbles[i]
-            val translated = translations[i]
-            LogCollector.d(TAG, "翻译结果[$i]: orig='$original' → trans='$translated'")
+        // 输出翻译结果（详细调试日志开启时才逐泡输出，避免刷爆 1500 行缓冲）
+        if (LogCollector.isVerboseDebugEnabled()) {
+            for (i in translations.indices) {
+                val (_, original) = bubbles[i]
+                val translated = translations[i]
+                LogCollector.v(TAG, "翻译结果[$i]: orig='$original' → trans='$translated'")
+            }
         }
 
         bubbles.mapIndexed { index, (bubble, originalText) ->
             if (abs(bubble.angle) > 0.5f) {
-                LogCollector.d(TAG, "TranslatedBubble[$index]: angle=${bubble.angle}, cx=${bubble.centerX}, cy=${bubble.centerY}, text='${originalText.take(15)}'")
+                LogCollector.v(TAG, "TranslatedBubble[$index]: angle=${bubble.angle}, cx=${bubble.centerX}, cy=${bubble.centerY}, text='${originalText.take(15)}'")
             }
             TranslatedBubble(
                 rect = bubble.rect,

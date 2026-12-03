@@ -626,6 +626,11 @@ class ReaderMenuSheet(
         view.findViewById<View>(R.id.btn_download).setOnClickListener { dismiss(); cb.onDownload() }
         view.findViewById<View>(R.id.btn_book_data).setOnClickListener { dismiss(); cb.onBookData() }
         view.findViewById<View>(R.id.btn_settings).setOnClickListener { dismiss(); cb.onSettings() }
+        view.findViewById<View>(R.id.btn_logs).setOnClickListener {
+            val ctx = requireContext()
+            dismiss()
+            com.moe.starflow.ui.telemetry.PipelineTraceExplorerActivity.openLogs(ctx)
+        }
         view.findViewById<View>(R.id.btn_developer).setOnClickListener { dismiss(); cb.onDeveloperSettings() }
 
         val swAutoTurn = view.findViewById<Switch>(R.id.sw_auto_turn)
@@ -1145,7 +1150,7 @@ class ReaderMenuSheet(
         R.id.tv_translate_mode_label,
         R.id.tv_color_title, R.id.tv_color_inverted, R.id.tv_color_grayscale, R.id.tv_color_book,
         R.id.tv_brightness_label, R.id.tv_contrast_label,
-        R.id.tv_rotate_label, R.id.tv_auto_turn_label, R.id.tv_download_label, R.id.tv_settings_label, R.id.tv_developer_label, R.id.tv_book_data_label,
+        R.id.tv_rotate_label, R.id.tv_auto_turn_label, R.id.tv_download_label, R.id.tv_settings_label, R.id.tv_logs_label, R.id.tv_developer_label, R.id.tv_book_data_label,
         // 「页面分隔线」开关行与颜色行（仅连续滚动生效，见 applyModeDependence）
         R.id.tv_page_divider_label, R.id.tv_page_divider_color_label,
         R.id.tv_ocr_model_row, R.id.tv_translator_model_row,
