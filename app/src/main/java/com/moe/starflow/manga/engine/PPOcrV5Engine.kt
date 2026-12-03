@@ -496,16 +496,15 @@ object PPOcrV5Engine {
         srcH: Int,
         srcW: Int
     ): PPOcrDetGeometry.BoxScoreResult {
-        // 1. 阈值化
-        val cBitmap = Bitmap.createBitmap(predW, predH, Bitmap.Config.ARGB_8888)
-        for (i in 0 until predH * predW) {
-            val v = if (pred[i] > DET_THRESH) Color.WHITE else Color.BLACK
-            cBitmap.setPixel(i % predW, i / predW, v)
+        // 1. 阈值化（纯 ByteArray，零 Bitmap/JNI setPixel）
+        val total = predH * predW
+        val mask = ByteArray(total)
+        for (i in 0 until total) {
+            if (pred[i] > DET_THRESH) mask[i] = 1
         }
 
         // 2. BFS 连通域
-        val contours = PPOcrDetGeometry.findContours(cBitmap, predW, predH, DET_MIN_SIZE)
-        cBitmap.recycle()
+        val contours = PPOcrDetGeometry.findContours(mask, predW, predH, DET_MIN_SIZE)
 
         if (contours.isEmpty()) return PPOcrDetGeometry.BoxScoreResult(emptyList(), emptyList())
 
@@ -974,16 +973,15 @@ object PPOcrV5Engine {
         srcH: Int,
         srcW: Int
     ): DebugDetResult {
-        // 1. 阈值化（使用调试阈值 0.05，远低于正常 0.3）
-        val cBitmap = Bitmap.createBitmap(predW, predH, Bitmap.Config.ARGB_8888)
-        for (i in 0 until predH * predW) {
-            val v = if (pred[i] > DET_DEBUG_THRESH) Color.WHITE else Color.BLACK
-            cBitmap.setPixel(i % predW, i / predW, v)
+        // 1. 阈值化（纯 ByteArray，零 Bitmap/JNI setPixel）
+        val total = predH * predW
+        val mask = ByteArray(total)
+        for (i in 0 until total) {
+            if (pred[i] > DET_DEBUG_THRESH) mask[i] = 1
         }
 
         // 2. BFS 连通域
-        val contours = PPOcrDetGeometry.findContours(cBitmap, predW, predH, DET_MIN_SIZE)
-        cBitmap.recycle()
+        val contours = PPOcrDetGeometry.findContours(mask, predW, predH, DET_MIN_SIZE)
 
         if (contours.isEmpty()) return DebugDetResult(emptyList(), emptyList(), emptyList(), emptyList(), emptyList())
 
@@ -1070,7 +1068,9 @@ object PPOcrV5Engine {
      * 运行检测，返回原始坐标系的 box 数组。
      */
     private fun runDet(bitmap: Bitmap, onDetection: ((DebugDetResult) -> Unit)? = null): List<FloatArray> = synchronized(lock) {
+        val t0 = System.currentTimeMillis()
         val (input, detH, detW) = preprocessDet(bitmap)
+        val preMs = System.currentTimeMillis() - t0
         lastDetSize = "${bitmap.width}×${bitmap.height} → ${detW}×${detH}"
         LogCollector.d(TAG, "det input: $lastDetSize")
 
@@ -1080,11 +1080,13 @@ object PPOcrV5Engine {
             longArrayOf(1, 3, detH.toLong(), detW.toLong())
         )
 
+        val tOrt = System.currentTimeMillis()
         val results = try {
             OcrExecution.run(detSession!!, mapOf("x" to inputTensor))
         } finally {
             inputTensor.close()
         }
+        val ortMs = System.currentTimeMillis() - tOrt
 
         try {
             var detOutputTensor: OnnxTensor? = null
@@ -1102,7 +1104,8 @@ object PPOcrV5Engine {
             val predW = outputShape[3].toInt()
             val pred = outputData
 
-            if (onDetection == null) {
+            val tPost = System.currentTimeMillis()
+            val boxes = if (onDetection == null) {
                 postprocessDet(pred, predH, predW, bitmap.height, bitmap.width).boxes
             } else {
                 val debug = postprocessDetDebug(pred, predH, predW, bitmap.height, bitmap.width)
@@ -1111,6 +1114,9 @@ object PPOcrV5Engine {
                 onDetection(debug.copy(keptBoxes = sorted.boxes, keptScores = sorted.scores))
                 sorted.boxes
             }
+            val postMs = System.currentTimeMillis() - tPost
+            LogCollector.d(TAG, "det 耗时: pre=${preMs}ms ort=${ortMs}ms post=${postMs}ms total=${System.currentTimeMillis() - t0}ms boxes=${boxes.size}")
+            boxes
         } finally {
             results.close()
         }

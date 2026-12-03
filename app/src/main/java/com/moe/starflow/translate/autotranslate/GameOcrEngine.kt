@@ -169,10 +169,10 @@ class GameOcrEngine(
     }
 
     private fun initPPOcrV6IfNeeded() {
-        LogCollector.d(TAG, "initPPOcrV6IfNeeded: isInitialized=${PPOcrV6Engine.isInitialized}")
-        if (PPOcrV6Engine.isInitialized) return
+        LogCollector.d(TAG, "initPPOcrV6IfNeeded: isInitialized=${PPOcrV6Engine.isInitialized}, needsReload=${PPOcrV6Engine.needsTierReload(context)}")
+        if (PPOcrV6Engine.isInitialized && !PPOcrV6Engine.needsTierReload(context)) return
         synchronized(PPOcrV6Engine) {
-            if (!PPOcrV6Engine.isInitialized) {
+            if (!PPOcrV6Engine.isInitialized || PPOcrV6Engine.needsTierReload(context)) {
                 LogCollector.d(TAG, "initPPOcrV6IfNeeded: 开始初始化 PP-OCRv6")
                 onMessage?.invoke("PP-OCRv6 识别器初始化中...")
                 PPOcrV6Engine.initialize(context)

@@ -146,6 +146,26 @@ object PPOcrV6Engine {
     var isInitialized = false
         private set
 
+    /** 当前已加载的档位（"small" 或 "medium"），用于检测用户在模型管理页切档后自动重载。 */
+    @Volatile
+    private var loadedTier: String = ""
+
+    /**
+     * 解析当前配置实际应使用的档位（"medium" 仅在配置为 medium 且外部 det 模型存在时生效，否则 "small"）。
+     */
+    fun resolveEffectiveTier(context: Context): String {
+        val prefTier = CustomPreference.getInstance(context).getString("ppocrv6_tier", "small") ?: "small"
+        if (prefTier == "medium") {
+            val detFile = File(PPOcrModelFiles.getV6ModelDir(context), "det_v6_medium.onnx")
+            if (detFile.exists() && detFile.length() > 0) return "medium"
+        }
+        return "small"
+    }
+
+    /** 当前已初始化的档位是否与用户配置不一致（切档后必须重载，避免继续跑旧模型）。 */
+    fun needsTierReload(context: Context): Boolean =
+        isInitialized && loadedTier != resolveEffectiveTier(context)
+
     /** 最近一次 det 的输入尺寸（原图→预处理后），用于调试面板显示 */
     @Volatile var lastRecInputCount: Int = 0
         private set
@@ -170,9 +190,14 @@ object PPOcrV6Engine {
         OcrExecution.checkCancellation()
         PpRecRecognizer.withMemoryGuard(context, TAG, "PP-OCRv6 initialization") {
             synchronized(lock) {
-                if (isInitialized) return
+                val targetTier = resolveEffectiveTier(context)
+                if (isInitialized) {
+                    if (loadedTier == targetTier) return
+                    LogCollector.d(TAG, "PP-OCRv6 档位变更 ($loadedTier → $targetTier)，释放旧会话并重载...")
+                    release()
+                }
                 try {
-                    LogCollector.d(TAG, "开始初始化 PP-OCRv6 引擎...")
+                    LogCollector.d(TAG, "开始初始化 PP-OCRv6 引擎 (tier=$targetTier)...")
                     ortEnv = OrtEnvironment.getEnvironment()
                     val sessionOpts = OrtSession.SessionOptions().apply {
                         setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
@@ -190,8 +215,9 @@ object PPOcrV6Engine {
                     // 字典
                     loadDictionary(context)
 
+                    loadedTier = targetTier
                     isInitialized = true
-                    LogCollector.d(TAG, "PP-OCRv6 引擎初始化完成")
+                    LogCollector.d(TAG, "PP-OCRv6 引擎初始化完成 (loadedDet=$loadedDetModel)")
                 } catch (e: OutOfMemoryError) {
                     release()
                     throw e
@@ -306,6 +332,7 @@ object PPOcrV6Engine {
                 ortEnv = null
                 dictionary = emptyList()
                 loadedDetModel = "unloaded"; loadedRecModel = "unloaded"
+                loadedTier = ""
                 lastDetSize = ""; lastRecInputCount = 0
                 isInitialized = false
             }
@@ -419,25 +446,19 @@ object PPOcrV6Engine {
         srcH: Int,
         srcW: Int
     ): PPOcrDetGeometry.BoxScoreResult {
-        // 1. 阈值化 — 使用可调字段
-        val cBitmap = Bitmap.createBitmap(predW, predH, Bitmap.Config.ARGB_8888)
-        for (i in 0 until predH * predW) {
-            val v = if (pred[i] > detThresh) Color.WHITE else Color.BLACK
-            cBitmap.setPixel(i % predW, i / predW, v)
+        // 1. 阈值化（纯 ByteArray，零 Bitmap 分配与 JNI setPixel）
+        val total = predH * predW
+        val rawMask = ByteArray(total)
+        val thresh = detThresh
+        for (i in 0 until total) {
+            if (pred[i] > thresh) rawMask[i] = 1
         }
 
-        // use_dilation: 形态学膨胀处理
-        // 对应 RapidOCR Det.use_dilation：是否对检测到的文本区域做形态学膨胀处理
-        var maskBitmap = cBitmap
-        if (useDilation) {
-            val dilated = dilateMask(maskBitmap, predW, predH)
-            maskBitmap.recycle()
-            maskBitmap = dilated
-        }
+        // use_dilation: 形态学膨胀处理（对应 RapidOCR Det.use_dilation）
+        val finalMask = if (useDilation) dilateMaskBytes(rawMask, predW, predH) else rawMask
 
         // 2. BFS 连通域
-        val contours = PPOcrDetGeometry.findContours(maskBitmap, predW, predH, DET_MIN_SIZE)
-        maskBitmap.recycle()
+        val contours = PPOcrDetGeometry.findContours(finalMask, predW, predH, DET_MIN_SIZE)
 
         if (contours.isEmpty()) return PPOcrDetGeometry.BoxScoreResult(emptyList(), emptyList())
 
@@ -558,7 +579,7 @@ object PPOcrV6Engine {
             val session = getRecSession(context) ?: return@withMemoryGuard imgList.map { RecResult("", 0f) }
             val started = System.currentTimeMillis()
             val result = PpRecRecognizer.recognize(ortEnv!!, session, imgList, dictionary, recBatchNum, TAG)
-            LogCollector.d(TAG, "recognizeBatch: ${imgList.size} 张, 耗时 ${System.currentTimeMillis() - started}ms")
+            LogCollector.d(TAG, "recognizeBatch: ${imgList.size} 张, 耗时 ${System.currentTimeMillis() - started}ms (model=$loadedRecModel)")
             result
         }
     }
@@ -958,24 +979,19 @@ object PPOcrV6Engine {
         srcH: Int,
         srcW: Int
     ): DebugDetResult {
-        // 1. 与正常检测使用同一可调阈值。
-        val cBitmap = Bitmap.createBitmap(predW, predH, Bitmap.Config.ARGB_8888)
-        for (i in 0 until predH * predW) {
-            val v = if (pred[i] > detThresh) Color.WHITE else Color.BLACK
-            cBitmap.setPixel(i % predW, i / predW, v)
+        // 1. 与正常检测使用同一可调阈值（纯 ByteArray，零 Bitmap/JNI 拷贝）
+        val total = predH * predW
+        val rawMask = ByteArray(total)
+        val thresh = detThresh
+        for (i in 0 until total) {
+            if (pred[i] > thresh) rawMask[i] = 1
         }
 
         // use_dilation: 形态学膨胀处理
-        var maskBitmap = cBitmap
-        if (useDilation) {
-            val dilated = dilateMask(maskBitmap, predW, predH)
-            maskBitmap.recycle()
-            maskBitmap = dilated
-        }
+        val finalMask = if (useDilation) dilateMaskBytes(rawMask, predW, predH) else rawMask
 
         // 2. BFS 连通域
-        val contours = PPOcrDetGeometry.findContours(maskBitmap, predW, predH, DET_MIN_SIZE)
-        maskBitmap.recycle()
+        val contours = PPOcrDetGeometry.findContours(finalMask, predW, predH, DET_MIN_SIZE)
 
         if (contours.isEmpty()) return DebugDetResult(emptyList(), emptyList(), emptyList(), emptyList(), emptyList())
 
@@ -1066,8 +1082,10 @@ object PPOcrV6Engine {
      * 运行检测，返回原始坐标系的 box 数组。
      */
     private fun runDet(bitmap: Bitmap, onDetection: ((DebugDetResult) -> Unit)? = null): List<FloatArray> = synchronized(lock) {
+        val t0 = System.currentTimeMillis()
         val (input, detH, detW) = preprocessDet(bitmap)
-        LogCollector.d(TAG, "det input: ${bitmap.width}x${bitmap.height} → ${detW}x${detH} (limit_side_len=$limitSideLen, $limitType)")
+        val preMs = System.currentTimeMillis() - t0
+        LogCollector.d(TAG, "det input: ${bitmap.width}x${bitmap.height} → ${detW}x${detH} (limit_side_len=$limitSideLen, $limitType, model=$loadedDetModel)")
         lastDetSize = "${bitmap.width}×${bitmap.height} → ${detW}×${detH}"
 
         val buffer = FloatBuffer.wrap(input)
@@ -1076,11 +1094,13 @@ object PPOcrV6Engine {
             longArrayOf(1, 3, detH.toLong(), detW.toLong())
         )
 
+        val tOrt = System.currentTimeMillis()
         val results = try {
             OcrExecution.run(detSession!!, mapOf("x" to inputTensor))
         } finally {
             inputTensor.close()
         }
+        val ortMs = System.currentTimeMillis() - tOrt
 
         try {
             var detOutputTensor: OnnxTensor? = null
@@ -1098,7 +1118,8 @@ object PPOcrV6Engine {
             val predW = outputShape[3].toInt()
             val pred = outputData
 
-            if (onDetection == null) {
+            val tPost = System.currentTimeMillis()
+            val boxes = if (onDetection == null) {
                 postprocessDet(pred, predH, predW, bitmap.height, bitmap.width).boxes
             } else {
                 val debug = postprocessDetDebug(pred, predH, predW, bitmap.height, bitmap.width)
@@ -1107,6 +1128,9 @@ object PPOcrV6Engine {
                 onDetection(debug.copy(keptBoxes = sorted.boxes, keptScores = sorted.scores))
                 sorted.boxes
             }
+            val postMs = System.currentTimeMillis() - tPost
+            LogCollector.d(TAG, "det 耗时: pre=${preMs}ms ort=${ortMs}ms post=${postMs}ms total=${System.currentTimeMillis() - t0}ms boxes=${boxes.size}")
+            boxes
         } finally {
             results.close()
         }
@@ -1154,48 +1178,25 @@ object PPOcrV6Engine {
     // -----------------------------------------------------------------------
 
     /**
-     * 形态学膨胀：对二值 mask 做 3×3 十字核膨胀。
-     * 对应 RapidOCR Det.use_dilation — 是否对检测到的文本区域做形态学膨胀处理。
-     * 白色像素（文字区域）扩展一个邻域，使相邻文字区域合并。
-     *
-     * @param mask 输入二值图（ARGB_8888，仅黑/白）
-     * @param w 宽度
-     * @param h 高度
-     * @return 膨胀后的二值图（新 Bitmap）
+     * 形态学膨胀（纯 ByteArray 4-邻域十字核，与原 Bitmap 版逐像素等价）。
      */
-    private fun dilateMask(mask: Bitmap, w: Int, h: Int): Bitmap {
-        val srcPixels = IntArray(w * h)
-        mask.getPixels(srcPixels, 0, w, 0, 0, w, h)
-
-        val dstPixels = IntArray(w * h)
-        // 4-connected 十字核: 上(-1,0) 下(+1,0) 左(0,-1) 右(0,+1)
-        val dx = intArrayOf(-1, 1, 0, 0)
-        val dy = intArrayOf(0, 0, -1, 1)
-
+    private fun dilateMaskBytes(src: ByteArray, w: Int, h: Int): ByteArray {
+        val dst = ByteArray(w * h)
         for (y in 0 until h) {
+            val row = y * w
             for (x in 0 until w) {
-                val idx = y * w + x
-                // 只要自身或任一邻域是白色，输出就是白色
-                var isWhite = srcPixels[idx] == Color.WHITE
-                if (!isWhite) {
-                    for (d in 0 until 4) {
-                        val nx = x + dx[d]
-                        val ny = y + dy[d]
-                        if (nx in 0 until w && ny in 0 until h) {
-                            if (srcPixels[ny * w + nx] == Color.WHITE) {
-                                isWhite = true
-                                break
-                            }
-                        }
-                    }
+                val idx = row + x
+                if (src[idx].toInt() != 0 ||
+                    (x > 0 && src[idx - 1].toInt() != 0) ||
+                    (x + 1 < w && src[idx + 1].toInt() != 0) ||
+                    (y > 0 && src[idx - w].toInt() != 0) ||
+                    (y + 1 < h && src[idx + w].toInt() != 0)
+                ) {
+                    dst[idx] = 1
                 }
-                dstPixels[idx] = if (isWhite) Color.WHITE else Color.BLACK
             }
         }
-
-        val result = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        result.setPixels(dstPixels, 0, w, 0, 0, w, h)
-        return result
+        return dst
     }
 
     // -----------------------------------------------------------------------

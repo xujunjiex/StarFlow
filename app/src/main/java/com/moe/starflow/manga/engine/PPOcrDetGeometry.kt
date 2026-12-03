@@ -126,28 +126,43 @@ object PPOcrDetGeometry {
      * findContours: BFS 连通域 (对应 cv2.findContours)
      */
     fun findContours(mask: Bitmap, w: Int, h: Int, detMinSize: Int): List<List<Point>> {
-        val visited = BooleanArray(w * h)
-        val contours = mutableListOf<List<Point>>()
         val pixels = IntArray(w * h)
         mask.getPixels(pixels, 0, w, 0, 0, w, h)
+        val bytes = ByteArray(w * h)
+        for (i in pixels.indices) {
+            if (pixels[i] == Color.WHITE) bytes[i] = 1
+        }
+        return findContours(bytes, w, h, detMinSize)
+    }
+
+    /**
+     * findContours（纯 ByteArray 快速路径，零 Bitmap/JNI 拷贝、无装箱 BFS 队列，与 Bitmap 版逐像素等价）。
+     */
+    fun findContours(mask: ByteArray, w: Int, h: Int, detMinSize: Int): List<List<Point>> {
+        val total = w * h
+        val visited = BooleanArray(total)
+        val contours = mutableListOf<List<Point>>()
+        val queue = IntArray(total)
 
         val dx = intArrayOf(0, 1, 1, 1, 0, -1, -1, -1)
         val dy = intArrayOf(-1, -1, 0, 1, 1, 1, 0, -1)
 
         for (y in 0 until h) {
+            val row = y * w
             for (x in 0 until w) {
-                val idx = y * w + x
-                if (visited[idx] || pixels[idx] != Color.WHITE) continue
+                val idx = row + x
+                if (visited[idx] || mask[idx].toInt() == 0) continue
 
-                val component = mutableListOf<Point>()
-                val queue = ArrayDeque<Int>()
-                queue.add(idx)
+                val component = ArrayList<Point>()
+                var head = 0
+                var tail = 0
+                queue[tail++] = idx
                 visited[idx] = true
 
-                while (queue.isNotEmpty()) {
-                    val cur = queue.removeFirst()
+                while (head < tail) {
+                    val cur = queue[head++]
                     val cy = cur / w
-                    val cx = cur % w
+                    val cx = cur - cy * w
                     component.add(Point(cx, cy))
 
                     for (d in 0 until 8) {
@@ -155,9 +170,9 @@ object PPOcrDetGeometry {
                         val ny = cy + dy[d]
                         if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue
                         val nIdx = ny * w + nx
-                        if (!visited[nIdx] && pixels[nIdx] == Color.WHITE) {
+                        if (!visited[nIdx] && mask[nIdx].toInt() != 0) {
                             visited[nIdx] = true
-                            queue.add(nIdx)
+                            queue[tail++] = nIdx
                         }
                     }
                 }

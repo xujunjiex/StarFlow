@@ -653,6 +653,9 @@ class ModelManagementFragment : Fragment() {
             if (isChecked) {
                 PreferenceManager.getDefaultSharedPreferences(requireContext()).edit().putString("ppocrv6_tier", "small").commit()
                 mediumRadio.isChecked = false
+                if (!com.moe.starflow.manga.OcrLock.isRunning) {
+                    com.moe.starflow.manga.engine.PPOcrV6Engine.release()
+                }
                 LogCollector.d(TAG, "PP-OCRv6 tier switched to small")
                 android.widget.Toast.makeText(requireContext(), "PP-OCRv6 已切换到 small 模型", android.widget.Toast.LENGTH_SHORT).show()
             }
@@ -661,6 +664,9 @@ class ModelManagementFragment : Fragment() {
             if (isChecked) {
                 PreferenceManager.getDefaultSharedPreferences(requireContext()).edit().putString("ppocrv6_tier", "medium").commit()
                 smallRadio.isChecked = false
+                if (!com.moe.starflow.manga.OcrLock.isRunning) {
+                    com.moe.starflow.manga.engine.PPOcrV6Engine.release()
+                }
                 LogCollector.d(TAG, "PP-OCRv6 tier switched to medium")
                 android.widget.Toast.makeText(requireContext(), "PP-OCRv6 已切换到 medium 模型", android.widget.Toast.LENGTH_SHORT).show()
             }
