@@ -118,7 +118,7 @@ class MangaEngineManager(
     }
 
     suspend fun initPPOcrV5IfNeeded() {
-        if (PPOcrV5Engine.isInitialized) return
+        if (PPOcrV5Engine.isInitialized && !PPOcrV5Engine.needsReload(context)) return
         try {
             LogCollector.d(TAG, "initPPOcrV5IfNeeded: 开始初始化 PP-OCRv5")
             withContext(Dispatchers.IO) {

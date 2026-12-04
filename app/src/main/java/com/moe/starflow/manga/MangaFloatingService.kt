@@ -2381,7 +2381,7 @@ class MangaFloatingService : LifecycleService() {
         onPreEraseJob: (kotlinx.coroutines.Deferred<com.moe.starflow.manga.render.erase.PrecomputedErasePlan?>) -> Unit = {},
         traceRecorder: com.moe.starflow.telemetry.PipelineTraceRecorder? = null,
     ): IncrementalFlowOutcome {
-        var localPreErase: kotlinx.coroutines.Deferred<com.moe.starflow.manga.render.erase.PrecomputedErasePlan?>? = null
+        val localPreErase = java.util.concurrent.atomic.AtomicReference<kotlinx.coroutines.Deferred<com.moe.starflow.manga.render.erase.PrecomputedErasePlan?>?>(null)
         val preEraseStarted = java.util.concurrent.atomic.AtomicBoolean(false)
         val pipeline = batchPipeline(
             bitmap = bitmap,
@@ -2389,7 +2389,7 @@ class MangaFloatingService : LifecycleService() {
             onAllOcrBubblesReady = { ocrBubbles ->
                 if (!translationCancelled && preEraseStarted.compareAndSet(false, true)) {
                     launchFloatingPreEraseAsync(bitmap, ocrBubbles, traceRecorder)?.let { job ->
-                        localPreErase = job
+                        localPreErase.set(job)
                         onPreEraseJob(job)
                     }
                 }
@@ -2416,7 +2416,7 @@ class MangaFloatingService : LifecycleService() {
                 // 收尾必须留在 try 内：旧实现里 finalizeIncremental 位于三条路线各自的 try 中，
                 // 抛异常 → 被 catch 吞掉 → return false → 回退走普通流程。此处复刻该语义。
                 try {
-                    val precomputed = localPreErase?.await()
+                    val precomputed = localPreErase.get()?.await()
                     finalizeIncremental(bitmap, outcome.translated, pipeline.partialFailureStats, precomputed)
                     IncrementalFlowOutcome.Handled
                 } catch (e: TranslationCancelledException) {

@@ -147,9 +147,14 @@ object PPOcrV5Engine {
         private set
     @Volatile var lastDetSize: String = ""
         private set
-    private val recSessions = EnumMap<RecLang, OrtSession>(RecLang::class.java)
+    private val recSessions = java.util.concurrent.ConcurrentHashMap<RecLang, OrtSession>()
+    @Volatile
+    private var loadedDetStamp: String = ""
+    private val loadedRecStamps = java.util.concurrent.ConcurrentHashMap<RecLang, String>()
+    private val loadedDictStamps = java.util.concurrent.ConcurrentHashMap<RecLang, String>()
 
     // 字典：blank(0) + dict_chars + space(end)
+    @Volatile
     private var dictionary: Map<RecLang, List<String>> = emptyMap()
 
     @Volatile
@@ -157,10 +162,34 @@ object PPOcrV5Engine {
         private set
 
     // rec 会话加载锁
-    private val recLocks = EnumMap<RecLang, Any>(RecLang::class.java)
+    private val recLocks = EnumMap<RecLang, Any>(RecLang::class.java).apply {
+        for (lang in RecLang.entries) put(lang, Any())
+    }
 
     // 初始化/释放锁
     private val lock = Any()
+
+    private fun fileStamp(file: java.io.File): String =
+        if (file.isFile && file.length() > 0L) "${file.length()}:${file.lastModified()}" else "absent"
+
+    private fun detModelFile(context: Context): java.io.File =
+        java.io.File(PPOcrModelFiles.getModelDir(context), "det_v5.onnx")
+
+    private fun recModelFile(context: Context, lang: RecLang): java.io.File? =
+        if (lang == RecLang.ZH || lang == RecLang.JA) {
+            java.io.File(PPOcrModelFiles.getModelDir(context), "rec_zh.onnx")
+        } else {
+            PPOcrModelFiles.getRecModelFile(context, lang.code)
+        }
+
+    private fun dictModelFile(context: Context, lang: RecLang): java.io.File {
+        val dictFileName = if (lang == RecLang.JA) "rec_zh_dict.txt" else "rec_${lang.code}_dict.txt"
+        return java.io.File(PPOcrModelFiles.getModelDir(context), dictFileName)
+    }
+
+    /** 当前已加载的 det 模型是否与磁盘文件不一致（删除或替换后触发热重载）。 */
+    fun needsReload(context: Context): Boolean =
+        isInitialized && loadedDetStamp != fileStamp(detModelFile(context))
 
     // ========================================================================
     // 初始化 / 释放
@@ -174,41 +203,42 @@ object PPOcrV5Engine {
         OcrExecution.checkCancellation()
         PpRecRecognizer.withMemoryGuard(context, TAG, "PP-OCRv5 initialization") {
             synchronized(lock) {
-                if (isInitialized) return
+                val detFile = detModelFile(context)
+                val targetDetStamp = fileStamp(detFile)
+                if (targetDetStamp == "absent") {
+                    if (isInitialized) release()
+                    LogCollector.e(TAG, "v5 det 模型未下载，请先在模型管理中下载")
+                    throw IllegalStateException("PP-OCRv5 检测模型未下载，请在模型管理中下载")
+                }
+                if (isInitialized) {
+                    if (loadedDetStamp == targetDetStamp) return
+                    LogCollector.d(TAG, "PP-OCRv5 det 文件变更 ($loadedDetStamp → $targetDetStamp)，释放旧会话并重载...")
+                    release()
+                }
 
                 try {
                     LogCollector.d(TAG, "开始初始化 PP-OCRv5 引擎...")
 
                     ortEnv = OrtEnvironment.getEnvironment()
 
-                    val sessionOpts = OrtSession.SessionOptions().apply {
-                        setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                        setMemoryPatternOptimization(true)
-                        setCPUArenaAllocator(true)
-                        setIntraOpNumThreads(4)
-                    }
-
                     // det（从 filesDir 加载）
                     LogCollector.d(TAG, "加载 det 模型...")
-                    val detFile = java.io.File(PPOcrModelFiles.getModelDir(context), "det_v5.onnx")
-                    if (!detFile.exists() || detFile.length() == 0L) {
-                        LogCollector.e(TAG, "v5 det 模型未下载，请先在模型管理中下载")
-                        throw IllegalStateException("PP-OCRv5 检测模型未下载，请在模型管理中下载")
-                    }
                     val detBytes = detFile.readBytes()
-                    detSession = ortEnv!!.createSession(detBytes, sessionOpts)
+                    detSession = OrtSession.SessionOptions().use { sessionOpts ->
+                        sessionOpts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                        sessionOpts.setMemoryPatternOptimization(true)
+                        sessionOpts.setCPUArenaAllocator(true)
+                        sessionOpts.setIntraOpNumThreads(4)
+                        ortEnv!!.createSession(detBytes, sessionOpts)
+                    }
                     LogCollector.d(TAG, "det 模型加载完成 (${detBytes.size / 1024}KB)")
 
                     // cls removed — direction classification is no longer used
 
-                    // 初始化 rec 锁
-                    for (lang in RecLang.entries) {
-                        recLocks[lang] = Any()
-                    }
-
                     // 字典
                     loadDictionary(context)
 
+                    loadedDetStamp = targetDetStamp
                     isInitialized = true
                     LogCollector.d(TAG, "PP-OCRv5 引擎初始化完成")
 
@@ -225,45 +255,47 @@ object PPOcrV5Engine {
     }
 
     /**
-     * 懒加载 rec 会话（线程安全）
+     * 懒加载 rec 会话（线程安全，带文件指纹热重载）
      * 所有语言从 filesDir 加载（需用户下载）。
      */
     private fun getRecSession(context: Context, lang: RecLang): OrtSession? {
-        recSessions[lang]?.let { return it }
+        val modelFile = recModelFile(context, lang)
+        val targetStamp = modelFile?.let { fileStamp(it) } ?: "absent"
+        if (targetStamp != "absent" && loadedRecStamps[lang] == targetStamp) {
+            recSessions[lang]?.let { return it }
+        }
 
         synchronized(recLocks[lang]!!) {
-            recSessions[lang]?.let { return it }
+            val currentFile = recModelFile(context, lang)
+            val currentStamp = currentFile?.let { fileStamp(it) } ?: "absent"
+            val cached = recSessions[lang]
+            if (cached != null) {
+                if (currentStamp != "absent" && loadedRecStamps[lang] == currentStamp) {
+                    return cached
+                }
+                LogCollector.d(TAG, "PP-OCRv5 rec 模型变更 (${lang.code}: ${loadedRecStamps[lang]} → $currentStamp)，释放旧会话...")
+                runCatching { cached.close() }
+                recSessions.remove(lang)
+                loadedRecStamps.remove(lang)
+            }
+
+            if (currentFile == null || currentStamp == "absent") {
+                LogCollector.w(TAG, "rec 模型 ${lang.code} 未下载")
+                return null
+            }
 
             return try {
-                LogCollector.d(TAG, "懒加载 rec 模型: ${lang.code}...")
-                val opts = OrtSession.SessionOptions().apply {
-                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                    setMemoryPatternOptimization(true)
-                    setCPUArenaAllocator(true)
-                    setIntraOpNumThreads(4)
+                LogCollector.d(TAG, "懒加载 rec 模型: ${lang.code} ($currentStamp)...")
+                val bytes = currentFile.readBytes()
+                val session = OrtSession.SessionOptions().use { opts ->
+                    opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                    opts.setMemoryPatternOptimization(true)
+                    opts.setCPUArenaAllocator(true)
+                    opts.setIntraOpNumThreads(4)
+                    ortEnv!!.createSession(bytes, opts)
                 }
-
-                val bytes = if (lang == RecLang.ZH || lang == RecLang.JA) {
-                    // 从 filesDir 加载（原内置，现需下载）
-                    val recFile = java.io.File(PPOcrModelFiles.getModelDir(context), "rec_zh.onnx")
-                    if (!recFile.exists() || recFile.length() == 0L) {
-                        LogCollector.w(TAG, "rec_zh 模型未下载")
-                        return null
-                    }
-                    LogCollector.d(TAG, "从 filesDir 加载 rec 模型: ${lang.code}")
-                    recFile.readBytes()
-                } else {
-                    // 可选模型，从 filesDir 加载
-                    val modelFile = PPOcrModelFiles.getRecModelFile(context, lang.code)
-                    if (modelFile == null) {
-                        LogCollector.w(TAG, "rec 模型 ${lang.code} 未下载")
-                        return null
-                    }
-                    LogCollector.d(TAG, "从 filesDir 加载 rec 模型: ${lang.code}")
-                    modelFile.readBytes()
-                }
-                val session = ortEnv!!.createSession(bytes, opts)
                 recSessions[lang] = session
+                loadedRecStamps[lang] = currentStamp
                 LogCollector.d(TAG, "rec 模型 ${lang.code} 加载完成")
                 session
             } catch (e: Exception) {
@@ -273,35 +305,44 @@ object PPOcrV5Engine {
         }
     }
 
-    private fun loadDictionaryForLang(context: Context, lang: RecLang): List<String>? {
+    private fun loadDictionaryForLang(context: Context, lang: RecLang): Pair<List<String>, String>? {
         return try {
-            val modelDir = PPOcrModelFiles.getModelDir(context)
-            val dictFileName = if (lang == RecLang.JA) "rec_zh_dict.txt"
-                else "rec_${lang.code}_dict.txt"
-            val dictFile = java.io.File(modelDir, dictFileName)
-            if (!dictFile.exists() || dictFile.length() == 0L) {
-                LogCollector.w(TAG, "字典 ${lang.code} 未下载，跳过 ($dictFileName)")
+            val dictFile = dictModelFile(context, lang)
+            val stamp = fileStamp(dictFile)
+            if (stamp == "absent") {
+                LogCollector.w(TAG, "字典 ${lang.code} 未下载，跳过 (${dictFile.name})")
                 return null
             }
-            LogCollector.d(TAG, "从 filesDir 加载字典: ${lang.code} ($dictFileName)")
+            LogCollector.d(TAG, "从 filesDir 加载字典: ${lang.code} (${dictFile.name})")
             val lines = dictFile.bufferedReader().readLines().filter { it.isNotEmpty() }
             val dict = mutableListOf<String>()
             dict.add("blank") // index 0
             dict.addAll(lines)
             dict.add(" ")     // end
             LogCollector.d(TAG, "字典 ${lang.code}: ${dict.size} 条 (含 blank+space)")
-            dict
+            dict to stamp
         } catch (e: Exception) {
             LogCollector.e(TAG, "字典 ${lang.code} 加载失败", e)
             null
         }
     }
 
-    /** 按需补载字典：支持运行期在模型管理页新下载 EN/KO/RU 模型后免重启直接生效。 */
+    /** 按需补载/热重载字典：支持运行期在模型管理页下载、替换或删除 EN/KO/RU 模型后免重启生效。 */
     private fun ensureDictionaryForLang(context: Context, lang: RecLang): List<String>? {
-        dictionary[lang]?.let { if (it.isNotEmpty()) return it }
-        val loaded = loadDictionaryForLang(context, lang) ?: return null
+        val currentStamp = fileStamp(dictModelFile(context, lang))
+        if (currentStamp == "absent") {
+            if (dictionary.containsKey(lang)) {
+                dictionary = dictionary - lang
+                loadedDictStamps.remove(lang)
+            }
+            return null
+        }
+        if (loadedDictStamps[lang] == currentStamp) {
+            dictionary[lang]?.let { if (it.isNotEmpty()) return it }
+        }
+        val (loaded, stamp) = loadDictionaryForLang(context, lang) ?: return null
         dictionary = dictionary + (lang to loaded)
+        loadedDictStamps[lang] = stamp
         return loaded
     }
 
@@ -311,8 +352,12 @@ object PPOcrV5Engine {
      */
     private fun loadDictionary(context: Context) {
         val dicts = mutableMapOf<RecLang, List<String>>()
+        loadedDictStamps.clear()
         for (lang in RecLang.entries) {
-            loadDictionaryForLang(context, lang)?.let { dicts[lang] = it }
+            loadDictionaryForLang(context, lang)?.let { (dict, stamp) ->
+                dicts[lang] = dict
+                loadedDictStamps[lang] = stamp
+            }
         }
         dictionary = dicts
     }
@@ -325,12 +370,14 @@ object PPOcrV5Engine {
             try {
                 detSession?.close()
                 recSessions.values.forEach { try { it.close() } catch (_: Exception) {} }
-                ortEnv?.close()
             } catch (e: Exception) {
                 LogCollector.e(TAG, "释放资源失败", e)
             } finally {
                 detSession = null
                 recSessions.clear()
+                loadedDetStamp = ""
+                loadedRecStamps.clear()
+                loadedDictStamps.clear()
                 ortEnv = null
                 dictionary = emptyMap()
                 isInitialized = false

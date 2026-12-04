@@ -605,7 +605,17 @@ class ModelManagementFragment : Fragment() {
             .setTitle(R.string.model_delete)
             .setMessage(getString(R.string.model_delete_confirm, displayName))
             .setPositiveButton(R.string.confirm) { _, _ ->
-                lifecycleScope.launch { repo.deleteDownload(modelKey) }
+                lifecycleScope.launch {
+                    val result = repo.deleteDownload(modelKey)
+                    val ctx = context ?: return@launch
+                    when (result) {
+                        ModelDownloadRepository.DeleteResult.ENGINE_IN_USE ->
+                            UiUtils.showToast(ctx, getString(R.string.model_delete_engine_in_use))
+                        ModelDownloadRepository.DeleteResult.FAILED ->
+                            UiUtils.showToast(ctx, getString(R.string.model_delete_failed))
+                        ModelDownloadRepository.DeleteResult.DELETED -> Unit
+                    }
+                }
             }
             .setNegativeButton(R.string.user_cancel, null)
             .show()

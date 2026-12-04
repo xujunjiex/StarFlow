@@ -309,11 +309,20 @@ class ModelDownloadRepository private constructor(private val context: Context) 
         }
     }
 
-    suspend fun deleteDownload(modelKey: ModelKey) = withContext(Dispatchers.IO) {
+    enum class DeleteResult {
+        DELETED,
+        ENGINE_IN_USE,
+        FAILED,
+    }
+
+    suspend fun deleteDownload(modelKey: ModelKey): DeleteResult = withContext(Dispatchers.IO) {
         stateMutex.withLock {
-            val info = getModelInfo(modelKey) ?: return@withContext
+            val info = getModelInfo(modelKey) ?: return@withContext DeleteResult.FAILED
+            if (!releaseLoadedEngineForModel(modelKey)) {
+                LogCollector.w(TAG, "引擎正在使用中，拒绝删除模型: $modelKey")
+                return@withContext DeleteResult.ENGINE_IN_USE
+            }
             queuedKeys.remove(modelKey)
-            releaseLoadedEngineForModel(modelKey)
             // ⚠️ 必须看 delete() 的返回值：删不掉（文件被占用 / 外部目录异常）却无条件写成 Idle，
             //    结果是「界面说没下载、磁盘上文件还在」—— 超分照样能用（`SrModelManager.isDownloaded`
             //    直接查文件），重进页面 `computeStateFromDisk` 又会把它翻回「已下载」，前后矛盾且零反馈。
@@ -334,16 +343,24 @@ class ModelDownloadRepository private constructor(private val context: Context) 
             // 状态取**磁盘真值**而不是无条件 Idle：真删干净才是 Idle，没删掉就仍是「未下载完整」可重试
             stateMap[modelKey] = computeStateFromDisk(modelKey)
             emitSnapshot()
+            if (failed) DeleteResult.FAILED else DeleteResult.DELETED
         }
     }
 
     /**
      * 删除磁盘模型前释放对应内存单例（OCR 共享单例经 OcrLock.tryRunExclusive 保护，不与在途推理竞争）。
+     * 返回 `false` 表示引擎正持有 OcrLock 正在推理，调用方应拒绝删除磁盘文件，避免磁盘与内存状态分裂。
      */
-    private fun releaseLoadedEngineForModel(modelKey: ModelKey) {
-        when (modelKey) {
-            ModelKey.BUBBLE_POP -> com.moe.starflow.manga.engine.BubblePopMaskDetector.release()
-            ModelKey.ZH_SCRIPT_CC_GROUP -> com.moe.starflow.translate.cc.ChineseScriptConverter.clearCache()
+    private fun releaseLoadedEngineForModel(modelKey: ModelKey): Boolean {
+        return when (modelKey) {
+            ModelKey.BUBBLE_POP -> {
+                com.moe.starflow.manga.engine.BubblePopMaskDetector.release()
+                true
+            }
+            ModelKey.ZH_SCRIPT_CC_GROUP -> {
+                com.moe.starflow.translate.cc.ChineseScriptConverter.clearCache()
+                true
+            }
             ModelKey.RT_DETR_V2 -> com.moe.starflow.manga.OcrLock.tryRunExclusive {
                 com.moe.starflow.manga.engine.ComicBubbleDetector.release()
             }
@@ -364,11 +381,13 @@ class ModelDownloadRepository private constructor(private val context: Context) 
             ModelKey.HY_MT2_GROUP,
             ModelKey.HY_MT2_Q4_KM -> {
                 com.moe.starflow.llamacpp.LlamaCppSharedHolder.releaseIfNotCurrent(null)
+                true
             }
             else -> {
                 if (modelKey.name.startsWith("SR_")) {
                     com.moe.starflow.sr.SuperResolutionEngines.releaseSrModel()
                 }
+                true
             }
         }
     }

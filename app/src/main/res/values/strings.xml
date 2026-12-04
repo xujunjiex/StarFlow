@@ -847,6 +847,7 @@
     <string name="model_delete_confirm">Delete %s model?</string>
     <string name="model_delete_success">Model deleted</string>
     <string name="model_delete_failed">Delete failed</string>
+    <string name="model_delete_engine_in_use">Engine is currently in use. Please pause translation first.</string>
     <string name="model_download_speed">Speed: %.1f MB/s</string>
     <string name="model_missing_hint">Model not downloaded. Go to Settings > Model Management to download.</string>
     <string name="model_built_in">Built-in</string>

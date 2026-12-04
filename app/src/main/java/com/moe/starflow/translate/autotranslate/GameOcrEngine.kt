@@ -113,10 +113,10 @@ class GameOcrEngine(
     }
 
     private fun initPPOcrV5IfNeeded() {
-        LogCollector.d(TAG, "initPPOcrV5IfNeeded: isInitialized=${PPOcrV5Engine.isInitialized}")
-        if (PPOcrV5Engine.isInitialized) return
+        LogCollector.d(TAG, "initPPOcrV5IfNeeded: isInitialized=${PPOcrV5Engine.isInitialized}, needsReload=${PPOcrV5Engine.needsReload(context)}")
+        if (PPOcrV5Engine.isInitialized && !PPOcrV5Engine.needsReload(context)) return
         synchronized(PPOcrV5Engine) {
-            if (!PPOcrV5Engine.isInitialized) {
+            if (!PPOcrV5Engine.isInitialized || PPOcrV5Engine.needsReload(context)) {
                 LogCollector.d(TAG, "initPPOcrV5IfNeeded: 开始初始化 PP-OCRv5")
                 onMessage?.invoke("PP-OCRv5 识别器初始化中...")
                 PPOcrV5Engine.initialize(context)

@@ -87,11 +87,31 @@ class ModelDownloadRepositoryTest {
         targetFile.writeBytes(ByteArray(100))
         partFile.writeBytes(ByteArray(50))
         repo.markDone(ModelKey.RT_DETR_V2)
-        repo.deleteDownload(ModelKey.RT_DETR_V2)
+        assertEquals(ModelDownloadRepository.DeleteResult.DELETED, repo.deleteDownload(ModelKey.RT_DETR_V2))
         assertEquals(DownloadState.Idle, repo.getState(ModelKey.RT_DETR_V2))
         assertTrue("target should be deleted", !targetFile.exists())
         assertTrue("part should be deleted", !partFile.exists())
         assertTrue("folder should be preserved", modelDir.exists())
+    }
+
+    @Test
+    fun `deleteDownload - refuses deleting OCR model while OcrLock is held`() = runTest {
+        val modelDir = File(TestModelRepo.tempDir, "rt_detr")
+        modelDir.mkdirs()
+        val targetFile = File(modelDir, RT_DETR_FILE.fileName)
+        targetFile.writeBytes(ByteArray(100))
+        repo.markDone(ModelKey.RT_DETR_V2)
+
+        val token = com.moe.starflow.manga.OcrLock.acquire(source = "test-busy")
+        assertTrue("lock should be acquired", token != 0L)
+        try {
+            val result = repo.deleteDownload(ModelKey.RT_DETR_V2)
+            assertEquals(ModelDownloadRepository.DeleteResult.ENGINE_IN_USE, result)
+            assertTrue("target should be preserved while engine is in use", targetFile.exists())
+            assertEquals(DownloadState.Done, repo.getState(ModelKey.RT_DETR_V2))
+        } finally {
+            com.moe.starflow.manga.OcrLock.release(token)
+        }
     }
 
     @Test

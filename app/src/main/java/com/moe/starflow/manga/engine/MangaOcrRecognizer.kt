@@ -656,7 +656,6 @@ object MangaOcrRecognizer {
         try {
             encoderSessions.forEach { try { it.close() } catch (_: Exception) {} }
             decoderSessions.forEach { try { it.close() } catch (_: Exception) {} }
-            ortEnv?.close()
         } catch (e: Exception) {
             LogCollector.e(TAG, "释放资源失败", e)
         } finally {

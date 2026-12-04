@@ -3298,7 +3298,7 @@ class ReaderTranslationController(
         ) return null
         return scope.launch(Dispatchers.IO) {
             runCatching { prerequisite.join() }
-            if (!isActive || bitmap.isRecycled) return@launch
+            if (!isActive || prerequisite.isCancelled || bitmap.isRecycled) return@launch
             val srStart = android.os.SystemClock.elapsedRealtime()
             val inner = superResolution.maybeStartAutoSr(page, bitmap) ?: return@launch
             try {
@@ -3877,8 +3877,8 @@ class ReaderTranslationController(
         val srStarted = java.util.concurrent.atomic.AtomicBoolean(false)
         var activeTranslatorRef: TranslationTextAPI? = preCreatedTranslator
         var sourceBitmap: Bitmap? = preLoadedBitmap
-        var preEraseJob: Deferred<com.moe.starflow.manga.render.erase.PrecomputedErasePlan?>? = null
-        var srJob: Job? = null
+        val preEraseJobRef = java.util.concurrent.atomic.AtomicReference<Deferred<com.moe.starflow.manga.render.erase.PrecomputedErasePlan?>?>(null)
+        val srJobRef = java.util.concurrent.atomic.AtomicReference<Job?>(null)
         val runLockSpan = runTrace.beginSpan(
             com.moe.starflow.telemetry.TraceLane.LOCK,
             com.moe.starflow.telemetry.TraceSpanKind.LOCK,
@@ -4020,16 +4020,16 @@ class ReaderTranslationController(
                         //    本地重计算引擎仍先 join 超分退化串行且不并发预擦除。
                         if (!t.isLocalHeavyEngine()) {
                             if (preEraseStarted.compareAndSet(false, true)) {
-                                preEraseJob = launchPreEraseAsync(page, bitmap, ocrBubbles, lockedEraseMode, lockedBubbleModel, runTrace)
+                                preEraseJobRef.set(launchPreEraseAsync(page, bitmap, ocrBubbles, lockedEraseMode, lockedBubbleModel, runTrace))
                             }
                             if (srStarted.compareAndSet(false, true)) {
-                                val job = startAutoSrAfterJob(page, bitmap, preEraseJob, ::onRunSrDone)
-                                srJob = job
+                                val job = startAutoSrAfterJob(page, bitmap, preEraseJobRef.get(), ::onRunSrDone)
+                                srJobRef.set(job)
                                 if (job == null) srStarted.set(false)
                             }
                         } else if (srStarted.compareAndSet(false, true)) {
                             val job = startAutoSrAfterJob(page, bitmap, null, ::onRunSrDone)
-                            srJob = job
+                            srJobRef.set(job)
                             if (job == null) {
                                 srStarted.set(false)
                             } else {
@@ -4049,11 +4049,11 @@ class ReaderTranslationController(
                         // SPLIT_TWO / PER_BUBBLE 所有 OCR 气泡齐备后：云端引擎立刻异步预跑擦除，完成后自动起超分（复用 bitmap）
                         if (!translator.isLocalHeavyEngine() && !cancel.get()) {
                             if (preEraseStarted.compareAndSet(false, true)) {
-                                preEraseJob = launchPreEraseAsync(page, bitmap, ocrBubbles, lockedEraseMode, lockedBubbleModel, runTrace)
+                                preEraseJobRef.set(launchPreEraseAsync(page, bitmap, ocrBubbles, lockedEraseMode, lockedBubbleModel, runTrace))
                             }
                             if (srStarted.compareAndSet(false, true)) {
-                                val job = startAutoSrAfterJob(page, bitmap, preEraseJob, ::onRunSrDone)
-                                srJob = job
+                                val job = startAutoSrAfterJob(page, bitmap, preEraseJobRef.get(), ::onRunSrDone)
+                                srJobRef.set(job)
                                 if (job == null) srStarted.set(false)
                             }
                         }
@@ -4085,7 +4085,7 @@ class ReaderTranslationController(
             val sourceText = PageTranslationCodec.sourceText(allBubbles)
             val translatedText = PageTranslationCodec.translatedText(allBubbles)
             val bubbleRects = PageTranslationCodec.bubbleRects(allBubbles)
-            val precomputedPlan = preEraseJob?.await()
+            val precomputedPlan = preEraseJobRef.get()?.await()
             val commitSpan = runTrace.beginSpan(
                 com.moe.starflow.telemetry.TraceLane.ERASE,
                 com.moe.starflow.telemetry.TraceSpanKind.ERASE,
@@ -4252,17 +4252,24 @@ class ReaderTranslationController(
                     ),
                 )
             )
-            // 等待半成品渲染与预擦除彻底退出再决定源图回收，防止 native use-after-recycle
-            val runningSr = srJob
+            // 等待半成品渲染与预擦除彻底退出再决定源图回收，防止 native use-after-recycle；
+            // 取消路径先停 SR 再取消预擦除，防止 preEraseJob 提前结束唤醒 startAutoSrAfterJob
+            val initialSr = srJobRef.get()
             val stillActive = currentCoroutineContext().isActive
             withContext(NonCancellable) {
                 runCatching { partialJob?.cancelAndJoin() }
-                runCatching { preEraseJob?.cancelAndJoin() }
                 if (!stillActive) {
-                    runningSr?.cancel()
-                    runCatching { runningSr?.join() }
+                    initialSr?.cancel()
+                    runCatching { initialSr?.join() }
+                }
+                runCatching { preEraseJobRef.get()?.cancelAndJoin() }
+                val latestSr = srJobRef.get()
+                if (!stillActive && latestSr != null && latestSr !== initialSr) {
+                    latestSr.cancel()
+                    runCatching { latestSr.join() }
                 }
             }
+            val runningSr = srJobRef.get()
             val bmp = sourceBitmap
             if (bmp != null) {
                 if (stillActive && !cancel.get() && !srStarted.get()) {

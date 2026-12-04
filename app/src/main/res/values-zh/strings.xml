@@ -782,6 +782,7 @@
     <string name="model_delete_confirm">确定删除 %s 模型吗？</string>
     <string name="model_delete_success">模型已删除</string>
     <string name="model_delete_failed">删除失败</string>
+    <string name="model_delete_engine_in_use">引擎正在使用中，请先暂停翻译</string>
     <string name="model_download_speed">速度: %.1f MB/s</string>
     <string name="model_missing_hint">模型未下载，请到设置 > 模型管理 中下载</string>
     <string name="model_built_in">内置</string>

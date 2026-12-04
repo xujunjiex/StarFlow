@@ -214,16 +214,15 @@ object PPOcrV6Engine {
                 try {
                     LogCollector.d(TAG, "开始初始化 PP-OCRv6 引擎 (fp=$targetFp)...")
                     ortEnv = OrtEnvironment.getEnvironment()
-                    val sessionOpts = OrtSession.SessionOptions().apply {
-                        setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                        setMemoryPatternOptimization(true)
-                        setCPUArenaAllocator(true)
-                        setIntraOpNumThreads(4)
-                    }
-
                     // det（tier 感知：medium 外部优先，small assets 兜底）
                     val detBytes = loadDetModelBytes(context)
-                    detSession = ortEnv!!.createSession(detBytes, sessionOpts)
+                    detSession = OrtSession.SessionOptions().use { sessionOpts ->
+                        sessionOpts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                        sessionOpts.setMemoryPatternOptimization(true)
+                        sessionOpts.setCPUArenaAllocator(true)
+                        sessionOpts.setIntraOpNumThreads(4)
+                        ortEnv!!.createSession(detBytes, sessionOpts)
+                    }
 
                     // cls removed — direction classification is no longer used
 
@@ -269,15 +268,15 @@ object PPOcrV6Engine {
             }
             return try {
                 LogCollector.d(TAG, "懒加载 rec 模型 ($targetRecStamp)...")
-                val opts = OrtSession.SessionOptions().apply {
-                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                    setMemoryPatternOptimization(true)
-                    setCPUArenaAllocator(true)
-                    setIntraOpNumThreads(4)
-                }
                 // Try medium first (external), fallback to small (assets)
                 val bytes = loadRecModelBytes(context)
-                val session = ortEnv!!.createSession(bytes, opts)
+                val session = OrtSession.SessionOptions().use { opts ->
+                    opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                    opts.setMemoryPatternOptimization(true)
+                    opts.setCPUArenaAllocator(true)
+                    opts.setIntraOpNumThreads(4)
+                    ortEnv!!.createSession(bytes, opts)
+                }
                 recSession = session
                 loadedRecStamp = targetRecStamp
                 LogCollector.d(TAG, "rec 模型加载完成 ($loadedRecModel)")
@@ -354,7 +353,6 @@ object PPOcrV6Engine {
             try {
                 detSession?.close()
                 recSession?.close()
-                ortEnv?.close()
             } catch (e: Exception) {
                 LogCollector.e(TAG, "释放资源失败", e)
             } finally {

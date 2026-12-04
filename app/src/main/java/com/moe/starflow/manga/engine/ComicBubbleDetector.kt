@@ -84,14 +84,13 @@ object ComicBubbleDetector {
 
                 ortEnv = OrtEnvironment.getEnvironment()
 
-                val sessionOptions = OrtSession.SessionOptions().apply {
-                    setMemoryPatternOptimization(false)
-                    setCPUArenaAllocator(false)
-                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT)
-                }
-
                 LogCollector.d(TAG, "从 filesDir 加载模型: ${modelFile.absolutePath}")
-                session = ortEnv!!.createSession(modelFile.absolutePath, sessionOptions)
+                session = OrtSession.SessionOptions().use { sessionOptions ->
+                    sessionOptions.setMemoryPatternOptimization(false)
+                    sessionOptions.setCPUArenaAllocator(false)
+                    sessionOptions.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT)
+                    ortEnv!!.createSession(modelFile.absolutePath, sessionOptions)
+                }
 
                 loadedModelStamp = stamp
                 isInitialized = true
@@ -385,7 +384,6 @@ object ComicBubbleDetector {
         sessionLock.lock()
         try {
             session?.close()
-            ortEnv?.close()
         } catch (e: Exception) {
             LogCollector.e(TAG, "释放资源失败", e)
         } finally {
