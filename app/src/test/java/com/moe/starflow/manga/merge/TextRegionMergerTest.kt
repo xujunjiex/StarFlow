@@ -816,4 +816,111 @@ class TextRegionMergerTest {
         val brokenGroups = TextRegionMerger.merge(brokenLine)
         assertEquals("正常段落内的单行断裂仍须合并为 1 组", 1, brokenGroups.size)
     }
+
+    @Test
+    fun horizontalTightLinesWithOpenRimNotchInBubbleMask_stayMerged() {
+        // 复现 Asterix P33/P34 紧行手写气泡：末行与前两行上下重叠，气泡掩膜在行间存在通向右侧外部的未封闭缺口
+        // （网格填洞无法填回）；spanA/spanB 均有效，但间隙探针在缺口处返回 null，应视为“证据不足”而非双瓣分离。
+        val w = 360
+        val h = 240
+        val mask = ByteArray(w * h)
+        for (y in 40..195) {
+            for (x in 55..305) {
+                mask[y * w + x] = 1
+            }
+        }
+        // 从气泡右侧外部切入到第 2/3 行交界中段的未封闭字迹/边界缺口（连向外部背景，无法被内部填洞补平）
+        for (y in 115..123) {
+            for (x in 168..305) {
+                mask[y * w + x] = 0
+            }
+        }
+        val regions = listOf(
+            hRegion("AY, AY, AY!", 90, 58, 270, 100),
+            hRegion("AND NO SPARE", 82, 85, 280, 127),
+            hRegion("WHEEL EITHER!", 80, 108, 271, 153)
+        )
+        val groups = TextRegionMerger.merge(regions, bubbleMask = BubbleMaskPage(w, h, mask))
+        assertEquals("通向泡边的未封闭缺口不应误判为双瓣分离", 1, groups.size)
+        assertEquals(listOf("AY, AY, AY!", "AND NO SPARE", "WHEEL EITHER!"), groups[0].texts)
+    }
+
+    @Test
+    fun horizontalTightLinesWithLowVoteRimFragment_doNotFalseRejectAsDistinctBubbles() {
+        // 复现半透明/遮挡气泡边缘碎片：前两行位于主气泡分量，末行主体落出掩膜、仅 2 个采样点碰到独立碎片；
+        // 低于 MIN_LABEL_VOTES(3/9) 的边缘碎片应归为“未知”(0)，不再触发 distinctBubbles 硬否决。
+        val w = 420
+        val h = 260
+        val mask = ByteArray(w * h)
+        // 主气泡仅覆盖前两行（y=35..128，不覆盖末行的 y=131/149/166 采样点）
+        for (y in 35..128) {
+            for (x in 75..345) {
+                mask[y * w + x] = 1
+            }
+        }
+        // 末行右下侧仅擦到一个独立碎片（精准命中 (236,166) 与 (315,166) 共 2/9 票）
+        for (y in 160..190) {
+            for (x in 225..330) {
+                mask[y * w + x] = 1
+            }
+        }
+        val regions = listOf(
+            hRegion("I'M SLOWLY", 138, 61, 337, 114),
+            hRegion("LOSING MY", 138, 92, 337, 145),
+            hRegion("CONSCIOUSNESS...", 78, 114, 394, 184)
+        )
+        val groups = TextRegionMerger.merge(regions, bubbleMask = BubbleMaskPage(w, h, mask))
+        assertEquals("仅占 2/9 票的边缘碎片不应拆开同一气泡的末行", 1, groups.size)
+        assertEquals(listOf("I'M SLOWLY", "LOSING MY", "CONSCIOUSNESS..."), groups[0].texts)
+    }
+
+    @Test
+    fun horizontalTightLinesWithSingleSlicePinchNoise_doNotFalseSplit() {
+        // 单一网格切片上的尖刺噪点（仅 1 个切片变窄，相邻切片正常）不得触发分瓣误切
+        val w = 360
+        val h = 240
+        val mask = ByteArray(w * h)
+        for (y in 35..205) {
+            for (x in 55..305) {
+                mask[y * w + x] = 1
+            }
+        }
+        // 在 y=118 仅 1px 宽的切片上人为制造双侧深凹（宽度仅 60px < 0.45 * 250px）
+        for (x in 55..149) mask[118 * w + x] = 0
+        for (x in 211..305) mask[118 * w + x] = 0
+        val regions = listOf(
+            hRegion("HE MAY BE", 90, 50, 270, 85),
+            hRegion("SEEN THAT FACE", 86, 78, 274, 113),
+            hRegion("SOMEWHERE BEFORE", 80, 122, 280, 163)
+        )
+        val groups = TextRegionMerger.merge(regions, bubbleMask = BubbleMaskPage(w, h, mask))
+        assertEquals("单个切片的缩腰噪点不应拆开同一气泡", 1, groups.size)
+        assertEquals(3, groups[0].texts.size)
+    }
+
+    @Test
+    fun collinearFragmentsWithOpenNotchBetweenThem_stillCoalesce() {
+        // 同行断裂片段之间存在通向泡顶的未封闭缺口（无真实双侧缩腰），同轴续接不应因探针返回 null 而被误拦
+        val w = 380
+        val h = 220
+        val mask = ByteArray(w * h)
+        for (y in 35..185) {
+            for (x in 40..340) {
+                mask[y * w + x] = 1
+            }
+        }
+        // 从气泡上缘切入到两段水平间隙的窄缺口
+        for (y in 35..125) {
+            for (x in 176..182) {
+                mask[y * w + x] = 0
+            }
+        }
+        val regions = listOf(
+            hRegion("DON'T", 100, 96, 174, 126),
+            hRegion("STOP", 184, 96, 250, 126)
+        )
+        val groups = TextRegionMerger.merge(regions, bubbleMask = BubbleMaskPage(w, h, mask))
+        assertEquals("同轴断裂间隙遇到未封闭边缘缺口时仍应正常续接", 1, groups.size)
+        assertEquals(listOf("DON'T", "STOP"), groups[0].texts)
+    }
 }

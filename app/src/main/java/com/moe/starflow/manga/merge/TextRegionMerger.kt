@@ -929,10 +929,11 @@ object TextRegionMerger {
         return result
     }
 
-    // ========== BubblePop 网格连通域（含内部填洞 + 仅保留真实双侧凹腰） ==========
+    // ========== BubblePop 网格连通域（含内部填洞 + 可信标签投票 + 连续探针双侧凹腰） ==========
 
     private class BubbleMaskComponents(
         private val regionLabels: IntArray,
+        private val regionVotes: IntArray,
         private val labels: IntArray,
         private val gw: Int,
         private val gh: Int,
@@ -954,21 +955,39 @@ object TextRegionMerger {
         }
 
         fun labelForIndices(indices: List<Int>): Int {
-            var bestLbl = 0
-            var bestCount = 0
+            if (indices.isEmpty()) return 0
             if (indices.size == 1) return regionLabels[indices[0]]
-            val counts = HashMap<Int, Int>(4)
+            val scores = HashMap<Int, Int>(4)
             for (idx in indices) {
                 val lbl = regionLabels[idx]
                 if (lbl <= 0) continue
-                val c = (counts[lbl] ?: 0) + 1
-                counts[lbl] = c
-                if (c > bestCount) {
-                    bestCount = c
+                val w = regionVotes[idx].coerceAtLeast(1)
+                scores[lbl] = (scores[lbl] ?: 0) + w
+            }
+            var bestLbl = 0
+            var bestScore = 0
+            var secondScore = 0
+            for ((lbl, score) in scores) {
+                if (score > bestScore) {
+                    secondScore = bestScore
+                    bestScore = score
                     bestLbl = lbl
+                } else if (score > secondScore) {
+                    secondScore = score
                 }
             }
-            return bestLbl
+            return if (bestLbl > 0 && bestScore > secondScore) bestLbl else 0
+        }
+
+        fun votesForIndices(indices: List<Int>, targetLabel: Int): Int {
+            if (targetLabel <= 0) return 0
+            var sum = 0
+            for (idx in indices) {
+                if (regionLabels[idx] == targetLabel) {
+                    sum += regionVotes[idx]
+                }
+            }
+            return sum
         }
 
         fun isLineLobeSplit(li: Int, lj: Int, lines: List<LogicalLine>, lineLabels: IntArray): Boolean {
@@ -1037,8 +1056,81 @@ object TextRegionMerger {
         }
 
         /**
+         * 在两段间隙内扫描气泡掩膜跨度，要求连续 [MIN_PINCH_PROBES] 个不同网格切片均命中缩腰才判定分瓣。
+         * 探针种子落空（返回 null，如边缘未封闭字迹缺口或半透明气泡残缺）视为“证据不足”并重置连续计数，
+         * 不再直接短路判为双瓣分离。
+         */
+        private fun hasConsecutiveWaistPinch(
+            lbl: Int,
+            pa: Projection,
+            pb: Projection,
+            spanA: SpanRange,
+            spanB: SpanRange,
+            refSpan: Float,
+            majorMin: Float,
+            majorMax: Float,
+            vertical: Boolean,
+            cosA: Float,
+            sinA: Float,
+            charSize: Float,
+            bilateralWidthRatio: Float,
+            narrowWidthRatio: Float,
+        ): Boolean {
+            val cA = pa.crossCenter
+            val cB = pb.crossCenter
+            val (firstEnd, secondStart) = if (cA <= cB) pa.crossEnd to pb.crossStart else pb.crossEnd to pa.crossStart
+            val scanStart: Float
+            val scanEnd: Float
+            if (secondStart - firstEnd >= step * 1.5f) {
+                scanStart = firstEnd
+                scanEnd = secondStart
+            } else {
+                val loC = min(cA, cB)
+                val hiC = max(cA, cB)
+                scanStart = loC + (hiC - loC) * 0.30f
+                scanEnd = loC + (hiC - loC) * 0.70f
+            }
+
+            val steps = max(4, ((scanEnd - scanStart) / step).toInt().coerceAtMost(20))
+            val maxOuterLo = max(spanA.lo, spanB.lo)
+            val minOuterHi = min(spanA.hi, spanB.hi)
+            val pinchIndent = charSize * 0.25f
+            val stepF = step.toFloat().coerceAtLeast(1f)
+            var consecutiveSlices = 0
+            var lastPinchSlice = Int.MIN_VALUE
+            for (k in 0..steps) {
+                val t = k.toFloat() / steps
+                val c = scanStart + (scanEnd - scanStart) * t
+                val ratio = ((c - cA) / (cB - cA)).coerceIn(0f, 1f)
+                val mSeed = pa.center + (pb.center - pa.center) * ratio
+                val gapRange = maskSpanRangeAt(lbl, c, mSeed, majorMin, majorMax, vertical, cosA, sinA)
+                if (gapRange == null) {
+                    consecutiveSlices = 0
+                    lastPinchSlice = Int.MIN_VALUE
+                    continue
+                }
+                val bilateralPinch = gapRange.lo > maxOuterLo + pinchIndent && gapRange.hi < minOuterHi - pinchIndent
+                val isPinched = (bilateralPinch && gapRange.width < refSpan * bilateralWidthRatio) ||
+                    gapRange.width < refSpan * narrowWidthRatio
+                if (isPinched) {
+                    val slice = kotlin.math.floor(c / stepF).toInt()
+                    if (slice != lastPinchSlice) {
+                        consecutiveSlices++
+                        lastPinchSlice = slice
+                        if (consecutiveSlices >= MIN_PINCH_PROBES) return true
+                    }
+                } else {
+                    consecutiveSlices = 0
+                    lastPinchSlice = Int.MIN_VALUE
+                }
+            }
+            return false
+        }
+
+        /**
          * 仅在两段边界间隙中检测真实双侧凹腰（如花生形连体双瓣泡）：
          * - 网格已先做内部填洞，杜绝粗黑字空洞造成假缩腰；
+         * - 探针落空视为不确定，且要求连续多个独立网格切片缩腰才判分瓣；
          * - 删除旧信号 B（单侧对角探针），避免误切正常椭圆单瓣气泡弧边。
          */
         private fun isLobeSplitRegions(lbl: Int, a: TextRegion, b: TextRegion): Boolean {
@@ -1062,40 +1154,22 @@ object TextRegionMerger {
             val refSpan = min(spanA.width, spanB.width)
             if (refSpan <= charSize * 1.4f) return false
 
-            // 仅在两行/列边界间隙内扫描（若两框紧贴或重叠，则在中心连线中段 30%~70% 扫描）
-            val (firstEnd, secondStart) = if (cA <= cB) pa.crossEnd to pb.crossStart else pb.crossEnd to pa.crossStart
-            val scanStart: Float
-            val scanEnd: Float
-            if (secondStart - firstEnd >= step * 1.5f) {
-                scanStart = firstEnd
-                scanEnd = secondStart
-            } else {
-                val loC = min(cA, cB)
-                val hiC = max(cA, cB)
-                scanStart = loC + (hiC - loC) * 0.30f
-                scanEnd = loC + (hiC - loC) * 0.70f
-            }
-
-            val steps = max(4, ((scanEnd - scanStart) / step).toInt().coerceAtMost(20))
-            val maxOuterLo = max(spanA.lo, spanB.lo)
-            val minOuterHi = min(spanA.hi, spanB.hi)
-            val pinchIndent = charSize * 0.25f
-            for (k in 0..steps) {
-                val t = k.toFloat() / steps
-                val c = scanStart + (scanEnd - scanStart) * t
-                val ratio = ((c - cA) / (cB - cA)).coerceIn(0f, 1f)
-                val mSeed = pa.center + (pb.center - pa.center) * ratio
-                val gapRange = maskSpanRangeAt(lbl, c, mSeed, majorMin, majorMax, vertical, cosA, sinA)
-                    ?: return true
-                val bilateralPinch = gapRange.lo > maxOuterLo + pinchIndent && gapRange.hi < minOuterHi - pinchIndent
-                if (bilateralPinch && gapRange.width < refSpan * 0.62f) {
-                    return true
-                }
-                if (gapRange.width < refSpan * 0.45f) {
-                    return true
-                }
-            }
-            return false
+            return hasConsecutiveWaistPinch(
+                lbl = lbl,
+                pa = pa,
+                pb = pb,
+                spanA = spanA,
+                spanB = spanB,
+                refSpan = refSpan,
+                majorMin = majorMin,
+                majorMax = majorMax,
+                vertical = vertical,
+                cosA = cosA,
+                sinA = sinA,
+                charSize = charSize,
+                bilateralWidthRatio = 0.62f,
+                narrowWidthRatio = 0.45f,
+            )
         }
 
         /**
@@ -1127,42 +1201,30 @@ object TextRegionMerger {
             val refSpan = min(spanA.width, spanB.width)
             if (refSpan <= charSize * 1.8f) return false
 
-            val (firstEnd, secondStart) = if (cA <= cB) pa.crossEnd to pb.crossStart else pb.crossEnd to pa.crossStart
-            val scanStart: Float
-            val scanEnd: Float
-            if (secondStart - firstEnd >= step * 1.5f) {
-                scanStart = firstEnd
-                scanEnd = secondStart
-            } else {
-                val loC = min(cA, cB)
-                val hiC = max(cA, cB)
-                scanStart = loC + (hiC - loC) * 0.30f
-                scanEnd = loC + (hiC - loC) * 0.70f
-            }
-
-            val steps = max(4, ((scanEnd - scanStart) / step).toInt().coerceAtMost(20))
-            val maxOuterLo = max(spanA.lo, spanB.lo)
-            val minOuterHi = min(spanA.hi, spanB.hi)
-            val pinchIndent = charSize * 0.25f
-            for (k in 0..steps) {
-                val t = k.toFloat() / steps
-                val c = scanStart + (scanEnd - scanStart) * t
-                val ratio = ((c - cA) / (cB - cA)).coerceIn(0f, 1f)
-                val mSeed = pa.center + (pb.center - pa.center) * ratio
-                val gapRange = maskSpanRangeAt(lbl, c, mSeed, majorMin, majorMax, scanVertical, cosA, sinA)
-                    ?: return true
-                val bilateralPinch = gapRange.lo > maxOuterLo + pinchIndent && gapRange.hi < minOuterHi - pinchIndent
-                if (bilateralPinch && gapRange.width < refSpan * 0.72f) {
-                    return true
-                }
-                if (gapRange.width < refSpan * 0.50f) {
-                    return true
-                }
-            }
-            return false
+            return hasConsecutiveWaistPinch(
+                lbl = lbl,
+                pa = pa,
+                pb = pb,
+                spanA = spanA,
+                spanB = spanB,
+                refSpan = refSpan,
+                majorMin = majorMin,
+                majorMax = majorMax,
+                vertical = scanVertical,
+                cosA = cosA,
+                sinA = sinA,
+                charSize = charSize,
+                bilateralWidthRatio = 0.72f,
+                narrowWidthRatio = 0.50f,
+            )
         }
 
         companion object {
+            /** 9 点采样至少命中该票数且严格领先次高标签才采信，否则视为“未知”(0)，避免边缘碎片误拒同泡合并。 */
+            private const val MIN_LABEL_VOTES = 3
+            /** 凹腰判定至少连续命中的独立网格切片数，避免单点噪声误拆同瓣。 */
+            private const val MIN_PINCH_PROBES = 2
+
             fun build(regions: List<TextRegion>, bubbleMask: BubbleMaskPage?): BubbleMaskComponents? {
                 if (bubbleMask == null || regions.isEmpty()) return null
                 val w = bubbleMask.width
@@ -1281,14 +1343,13 @@ object TextRegionMerger {
                 }
 
                 val regionLabels = IntArray(regions.size)
+                val regionVotes = IntArray(regions.size)
                 val weights = floatArrayOf(0.25f, 0.5f, 0.75f)
                 val counts = HashMap<Int, Int>(4)
                 for (rIdx in regions.indices) {
                     val pts = regions[rIdx].quad.pts
                     val p0 = pts[0]; val p1 = pts[1]; val p2 = pts[2]; val p3 = pts[3]
                     counts.clear()
-                    var bestLabel = 0
-                    var bestCount = 0
                     for (v in weights) {
                         for (u in weights) {
                             val px = ((1f - u) * (1f - v) * p0.x + u * (1f - v) * p1.x +
@@ -1297,18 +1358,28 @@ object TextRegionMerger {
                                 u * v * p2.y + (1f - u) * v * p3.y).toInt().coerceIn(0, h - 1)
                             val lbl = labels[(py / step).coerceIn(0, gh - 1) * gw + (px / step).coerceIn(0, gw - 1)]
                             if (lbl > 0) {
-                                val c = (counts[lbl] ?: 0) + 1
-                                counts[lbl] = c
-                                if (c > bestCount) {
-                                    bestCount = c
-                                    bestLabel = lbl
-                                }
+                                counts[lbl] = (counts[lbl] ?: 0) + 1
                             }
                         }
                     }
-                    regionLabels[rIdx] = bestLabel
+                    var bestLabel = 0
+                    var bestCount = 0
+                    var secondCount = 0
+                    for ((lbl, c) in counts) {
+                        if (c > bestCount) {
+                            secondCount = bestCount
+                            bestCount = c
+                            bestLabel = lbl
+                        } else if (c > secondCount) {
+                            secondCount = c
+                        }
+                    }
+                    if (bestLabel > 0 && bestCount >= MIN_LABEL_VOTES && bestCount > secondCount) {
+                        regionLabels[rIdx] = bestLabel
+                        regionVotes[rIdx] = bestCount
+                    }
                 }
-                return BubbleMaskComponents(regionLabels, labels, gw, gh, step, w, h)
+                return BubbleMaskComponents(regionLabels, regionVotes, labels, gw, gh, step, w, h)
             }
         }
     }
@@ -1441,10 +1512,30 @@ object TextRegionMerger {
                 val lb = lines[j]
                 if (!passesFastGeoPrefilter(la, lb)) continue
                 // 已明确落在不同 BubblePop 气泡分量的文本列（如跨分镜黑框的「地獄耳！」与左泡）硬拦截
-                if (lineInDistinctBubbles(i, j)) continue
+                if (lineInDistinctBubbles(i, j)) {
+                    if (debugEnabled && lineBubbleLabels != null && bubbleComponents != null) {
+                        val li = lineBubbleLabels[i]
+                        val lj = lineBubbleLabels[j]
+                        val vi = bubbleComponents.votesForIndices(la.bodyIndices, li)
+                        val vj = bubbleComponents.votesForIndices(lb.bodyIndices, lj)
+                        LogCollector.d(
+                            TAG,
+                            "canMerge [${la.bodyIndices.first()}] + [${lb.bodyIndices.first()}] → REJECT distinctBubbles lbl=$li($vi) vs $lj($vj)"
+                        )
+                    }
+                    continue
+                }
 
                 val lobeSplit = lineBubbleLobeSplit(i, j)
-                if (lobeSplit) continue
+                if (lobeSplit) {
+                    if (debugEnabled && lineBubbleLabels != null) {
+                        LogCollector.d(
+                            TAG,
+                            "canMerge [${la.bodyIndices.first()}] + [${lb.bodyIndices.first()}] → REJECT bubbleLobeSplit lbl=${lineBubbleLabels[i]}"
+                        )
+                    }
+                    continue
+                }
                 val sameLobe = lineSameBubble(i, j)
 
                 val directOk = canMergeLine(la, lb, regions, sameLobe, bubbleLobeSplit = false, cleanCorridor = false, params = effParams)
@@ -1502,7 +1593,19 @@ object TextRegionMerger {
             )) {
                 var current = linkedSetOf<Int>()
                 for (lineIdx in segment) {
-                    if (current.any { !lineAllows(it, lineIdx) || lineInDistinctBubbles(it, lineIdx) || lineBubbleLobeSplit(it, lineIdx) }) {
+                    val splitBy = current.firstOrNull { !lineAllows(it, lineIdx) || lineInDistinctBubbles(it, lineIdx) || lineBubbleLobeSplit(it, lineIdx) }
+                    if (splitBy != null) {
+                        if (debugEnabled) {
+                            val reason = when {
+                                !lineAllows(splitBy, lineIdx) -> "barrier"
+                                lineInDistinctBubbles(splitBy, lineIdx) -> "distinctBubbles"
+                                else -> "bubbleLobeSplit"
+                            }
+                            LogCollector.d(
+                                TAG,
+                                "stage2 split [${lines[splitBy].bodyIndices.first()}] / [${lines[lineIdx].bodyIndices.first()}] reason=$reason"
+                            )
+                        }
                         lineGroups += current
                         current = linkedSetOf()
                     }
