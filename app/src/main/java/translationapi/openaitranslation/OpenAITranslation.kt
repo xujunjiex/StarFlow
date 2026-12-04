@@ -68,18 +68,34 @@ class OpenAITranslation(
     /** 思考模式：0=跟随模型默认（不发送 thinking 参数）/ 1=强制关闭 / 2=强制开启（见 OpenAIProviderConfig.THINKING_*） */
     private val thinkingMode: Int = OpenAIProviderConfig.THINKING_DEFAULT,
     /** 仅用于把用户可见的错误文案本地化（模型未选择 / HTTP 错误）。必须是可用的 Context，勿传 null。 */
-    private val appContext: Context
+    private val appContext: Context,
+    /** 漫画模式下收到非编号单条纯文本时切换使用的无编号提示词（为空则沿用 [systemPrompt]）。 */
+    private val singleSystemPrompt: String = "",
+    private val singleUserPrompt: String = "",
 ) : TranslationTextAPI, ContextAwareTranslation {
 
     override val modelName: String get() = model
     override val supportsNumberedBatch: Boolean get() = true
     override val supportsMultiPageBatch: Boolean get() = true
 
+    internal data class PreparedRequest(
+        val endpoint: String,
+        val body: String,
+        val usingPrefill: Boolean,
+        val usingJsonMode: Boolean,
+        val usingSinglePlainMode: Boolean,
+    )
+
     companion object {
         private const val TAG = "OpenAITranslation"
         private const val SOCKET_TIMEOUT = 90L // 90秒，AI接口（尤其第三方代理）冷启动/长文本响应偶尔超过 30s
         /** 列表接口超时：只查元数据，够不到基本就是网络/key 不通，早失败早反馈 */
         private const val MODELS_TIMEOUT = 15L
+        /** 编号批量输入判定：仅当调用方确实传入 `[1] ...` 编号文本时才启用编号续写协议。 */
+        private val NUMBERED_BATCH_INPUT_REGEX = Regex("""^\[1][ \t]""")
+
+        internal fun isNumberedBatchInput(text: String): Boolean =
+            NUMBERED_BATCH_INPUT_REGEX.containsMatchIn(text.trimStart())
     }
 
     // 上下文相关（动态更新，每次翻译前通过 updateContext 设置）
@@ -266,49 +282,19 @@ class OpenAITranslation(
             throw IllegalStateException(appContext.getString(R.string.api_model_not_selected))
         }
 
-        // 构建翻译提示词
-        val toLang = CustomLocale.getInstance(to).getDisplayName()
-        val systemPrompt = buildSystemPrompt(toLang, contextEnabled, contextHistory)
-        val userPrompt = buildUserPrompt(text, from, to, contextEnabled, contextHistory)
-
-        // 构建请求体：按思考模式决定是否发送 thinking 参数（0=不发送，1=强制关闭，2=强制开启）
-        val requestBody = buildRequestBody(
-            systemPrompt, userPrompt, thinkingMode,
+        val prepared = prepareRequest(
+            text = text,
+            from = from,
+            to = to,
             stream = stream,
             contextEnabled = contextEnabled,
             contextHistory = contextHistory,
         )
-        LogCollector.v(TAG, "Request (stream=$stream): $requestBody")
-
-        val endpoint = if (continuationType == "prefix") {
-            if (autoAppendPath) {
-                if (baseUrl.endsWith("/")) {
-                    "${baseUrl}beta/chat/completions"
-                } else {
-                    "$baseUrl/beta/chat/completions"
-                }
-            } else {
-                if (baseUrl.endsWith("/")) {
-                    "${baseUrl}beta"
-                } else {
-                    baseUrl
-                }
-            }
-        } else {
-            if (autoAppendPath) {
-                if (baseUrl.endsWith("/")) {
-                    "${baseUrl}chat/completions"
-                } else {
-                    "$baseUrl/chat/completions"
-                }
-            } else {
-                baseUrl
-            }
-        }
+        LogCollector.v(TAG, "Request (stream=$stream, prefill=${prepared.usingPrefill}, singlePlain=${prepared.usingSinglePlainMode}): ${prepared.body}")
 
         val requestBuilder = Request.Builder()
-            .url(endpoint)
-            .post(requestBody.toRequestBody(JSON))
+            .url(prepared.endpoint)
+            .post(prepared.body.toRequestBody(JSON))
             .addHeader("Authorization", "Bearer $apiKey")
             .addHeader("Content-Type", "application/json")
         if (stream) {
@@ -362,12 +348,87 @@ class OpenAITranslation(
         }
     }
 
-    private fun buildSystemPrompt(
+    /**
+     * 按本次输入形态准备最终 endpoint 与 JSON 请求体：
+     * - 仅当输入本身是 `[1] ...` 编号批量、厂商在支持续写白名单内且未强制开启思考时，才附带 `assistant` 续写前缀
+     *   （DeepSeek 仅在真正发 `prefix: true` 时走 `/beta/chat/completions`，否则走标准 `/chat/completions`）；
+     * - 漫画模式下收到非编号单条纯文本且未自定义漫画提示词时，自动切换为无编号单条提示词并关闭 `json_object` 约束，
+     *   从协议源头避免单气泡页或逐气泡降级时模型输出 `[1] `。
+     */
+    internal fun prepareRequest(
+        text: String,
+        from: String,
+        to: String,
+        stream: Boolean = false,
+        contextEnabled: Boolean = currentContextEnabled,
+        contextHistory: List<Pair<String, String>> = currentContextHistory,
+    ): PreparedRequest {
+        val numberedBatchInput = isNumberedBatchInput(text)
+        val useSinglePlainMode = singleSystemPrompt.isNotBlank() && !numberedBatchInput
+        val activeSystemTemplate = if (useSinglePlainMode) singleSystemPrompt else systemPrompt
+        val activeUserTemplate = if (useSinglePlainMode && singleUserPrompt.isNotBlank()) singleUserPrompt else userPrompt
+        val allowPrefill = prefillContent.isNotEmpty() &&
+            numberedBatchInput &&
+            thinkingMode != OpenAIProviderConfig.THINKING_FORCE_ENABLED &&
+            continuationType in setOf("standard", "partial", "prefix")
+        val allowJsonResponseFormat = continuationType == "json" && !useSinglePlainMode
+
+        val toLang = CustomLocale.getInstance(to).getDisplayName()
+        val builtSystemPrompt = buildSystemPrompt(
+            toLang = toLang,
+            contextEnabled = contextEnabled,
+            contextHistory = contextHistory,
+            template = activeSystemTemplate,
+        )
+        val builtUserPrompt = buildUserPrompt(
+            text = text,
+            from = from,
+            to = to,
+            contextEnabled = contextEnabled,
+            contextHistory = contextHistory,
+            template = activeUserTemplate,
+            systemTemplateForLog = activeSystemTemplate,
+        )
+        val body = buildRequestBody(
+            systemPrompt = builtSystemPrompt,
+            userPrompt = builtUserPrompt,
+            thinkingMode = thinkingMode,
+            stream = stream,
+            contextEnabled = contextEnabled,
+            contextHistory = contextHistory,
+            allowPrefill = allowPrefill,
+            allowJsonResponseFormat = allowJsonResponseFormat,
+        )
+        val usePrefixBetaEndpoint = allowPrefill && continuationType == "prefix"
+        val endpoint = if (usePrefixBetaEndpoint) {
+            if (autoAppendPath) {
+                if (baseUrl.endsWith("/")) "${baseUrl}beta/chat/completions" else "$baseUrl/beta/chat/completions"
+            } else {
+                if (baseUrl.endsWith("/")) "${baseUrl}beta" else baseUrl
+            }
+        } else {
+            if (autoAppendPath) {
+                if (baseUrl.endsWith("/")) "${baseUrl}chat/completions" else "$baseUrl/chat/completions"
+            } else {
+                baseUrl
+            }
+        }
+        return PreparedRequest(
+            endpoint = endpoint,
+            body = body,
+            usingPrefill = allowPrefill,
+            usingJsonMode = allowJsonResponseFormat,
+            usingSinglePlainMode = useSinglePlainMode,
+        )
+    }
+
+    internal fun buildSystemPrompt(
         toLang: String,
         contextEnabled: Boolean = currentContextEnabled,
         contextHistory: List<Pair<String, String>> = currentContextHistory,
+        template: String = systemPrompt,
     ): String {
-        val prompt = systemPrompt.replace("usetolang", toLang)
+        val prompt = template.replace("usetolang", toLang)
         return if (contextEnabled && contextHistory.isNotEmpty()) {
             "根据上下文剧情进行翻译，保持角色语气和用词一致。\n\n$prompt"
         } else {
@@ -375,21 +436,23 @@ class OpenAITranslation(
         }
     }
 
-    private fun buildUserPrompt(
+    internal fun buildUserPrompt(
         text: String,
         from: String,
         to: String,
         contextEnabled: Boolean = currentContextEnabled,
         contextHistory: List<Pair<String, String>> = currentContextHistory,
+        template: String = userPrompt,
+        systemTemplateForLog: String = systemPrompt,
     ): String {
         val fromLang = CustomLocale.getInstance(from).getDisplayName()
         val toLang = CustomLocale.getInstance(to).getDisplayName()
 
         LogCollector.d(TAG, "翻译配置: model=$model, from=$from($fromLang), to=$to($toLang), continuationType=$continuationType, context=${if (contextEnabled) "${contextHistory.size}轮" else "关闭"}, chars=${text.length}")
-        LogCollector.v(TAG, "SystemPrompt: $systemPrompt")
-        LogCollector.v(TAG, "UserPrompt模板: $userPrompt")
+        LogCollector.v(TAG, "SystemPrompt: $systemTemplateForLog")
+        LogCollector.v(TAG, "UserPrompt模板: $template")
 
-        val fullUserPrompt = userPrompt
+        val fullUserPrompt = template
             .replace("usefromlang", fromLang)
             .replace("usetolang", toLang)
             .replace("usesourcetext", text)
@@ -406,6 +469,8 @@ class OpenAITranslation(
         stream: Boolean = false,
         contextEnabled: Boolean = currentContextEnabled,
         contextHistory: List<Pair<String, String>> = currentContextHistory,
+        allowPrefill: Boolean = thinkingMode != OpenAIProviderConfig.THINKING_FORCE_ENABLED,
+        allowJsonResponseFormat: Boolean = true,
     ): String {
         val messages = JSONArray().apply {
             put(JSONObject().apply {
@@ -430,8 +495,8 @@ class OpenAITranslation(
                 put("content", userPrompt)
             })
             // 续写模式：添加 assistant prefill（JSON模式不加，靠 response_format 控制）
-            // 仅对已知支持的续写类型启用，避免未知类型（如用户自定义API空字符串）发送不兼容的 prefill
-            if (prefillContent.isNotEmpty() && continuationType in setOf("standard", "partial", "prefix")) {
+            // 仅对已知支持的续写类型且本次允许续写时启用，避免未知类型、单气泡纯文本或思考模式发送不兼容的 prefill
+            if (allowPrefill && prefillContent.isNotEmpty() && continuationType in setOf("standard", "partial", "prefix")) {
                 put(JSONObject().apply {
                     put("role", "assistant")
                     put("content", prefillContent)
@@ -461,8 +526,8 @@ class OpenAITranslation(
                 OpenAIProviderConfig.THINKING_FORCE_ENABLED ->
                     put("thinking", JSONObject().apply { put("type", "enabled") })
             }
-            // 智谱AI结构化输出：强制JSON格式
-            if (continuationType == "json") {
+            // 智谱AI结构化输出：强制JSON格式（单条纯文本模式不发）
+            if (allowJsonResponseFormat && continuationType == "json") {
                 put("response_format", JSONObject().apply {
                     put("type", "json_object")
                 })

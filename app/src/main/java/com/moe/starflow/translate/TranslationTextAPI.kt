@@ -52,6 +52,16 @@ interface TranslationTextAPI {
     /** 是否支持跨页（2~5 页）合并为单次 AI 请求；本地重计算引擎与纯机器翻译恒为 false。 */
     val supportsMultiPageBatch: Boolean get() = supportsNumberedBatch && !isLocalHeavyEngine()
 
+    /**
+     * 按本次请求的实际语向判定能力（默认沿用静态属性）。
+     * 简繁转换路由器等按单次请求语向动态分流的包装器必须覆写，避免全局语向为繁简时误把外语漫画请求降级成逐气泡且跳过 `[1]` 清理。
+     */
+    fun supportsNumberedBatchFor(sourceLanguage: String, targetLanguage: String): Boolean = supportsNumberedBatch
+
+    fun prefersSingleBatchStreamingFor(sourceLanguage: String, targetLanguage: String): Boolean = prefersSingleBatchStreaming
+
+    fun supportsMultiPageBatchFor(sourceLanguage: String, targetLanguage: String): Boolean = supportsMultiPageBatch
+
     /** 面向日志、历史记录与调试面板的真实底层引擎名（包装器必须穿透转发）。 */
     val effectiveEngineName: String get() = javaClass.simpleName
 

@@ -239,6 +239,16 @@ object TranslatorFactory {
             val effectiveUserPrompt = if (provider.isBuiltin)
                 provider.mangaUserPrompt.ifEmpty { provider.defaultMangaUserPrompt }
             else provider.mangaUserPrompt.ifEmpty { BuiltinProviders.DEFAULT_MANGA_USER_PROMPT }
+            val effectiveSingleSystemPrompt = if (provider.mangaSystemPrompt.isEmpty()) {
+                BuiltinProviders.DEFAULT_MANGA_SINGLE_SYSTEM_PROMPT
+            } else {
+                ""
+            }
+            val effectiveSingleUserPrompt = if (provider.mangaUserPrompt.isEmpty()) {
+                BuiltinProviders.DEFAULT_MANGA_USER_PROMPT
+            } else {
+                ""
+            }
             OpenAITranslation(
                 apiKey = provider.apiKey,
                 baseUrl = provider.baseUrl,
@@ -250,7 +260,9 @@ object TranslatorFactory {
                     effectiveContinuationType != OpenAIProviderConfig.CONTINUATION_JSON) "[1] " else "",
                 autoAppendPath = provider.autoAppendPath,
                 thinkingMode = provider.thinkingMode,
-                appContext = context
+                appContext = context,
+                singleSystemPrompt = effectiveSingleSystemPrompt,
+                singleUserPrompt = effectiveSingleUserPrompt,
             )
         } else {
             // 游戏/文本：纯文本 prompt，无续写（与 FloatingBallService 原逻辑逐行一致）

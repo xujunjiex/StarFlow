@@ -1,6 +1,7 @@
 package com.moe.starflow.manga
 
 import android.graphics.Rect
+import com.moe.starflow.manga.config.MangaPageRequestMode
 import com.moe.starflow.manga.types.BubbleRegion
 import com.moe.starflow.manga.types.TranslatedBubble
 import com.moe.starflow.translate.TranslationResult
@@ -57,7 +58,9 @@ class TranslateUtilsNumberedParseTest {
             BubbleRegion(Rect(150, 0, 250, 300), listOf("source-B"), 16f))
         val partials = mutableListOf<List<TranslatedBubble>>()
         val result = TranslateUtils.translateBubbles(translator, input, "en", "zh",
-            CustomPreference.getInstance(RuntimeEnvironment.getApplication()), onPartialBubbles = { partials.add(it) })
+            CustomPreference.getInstance(RuntimeEnvironment.getApplication()),
+            onPartialBubbles = { partials.add(it) },
+            requestMode = MangaPageRequestMode.WHOLE_PAGE)
         assertEquals(listOf("[1] source-A\n[2] source-B", "[1] source-A", "[1] source-B"), translator.requests)
         assertEquals(input.map { it.rect }, result.map { it.rect })
         assertEquals(listOf("source-A", "source-B"), result.map { it.originalText })
@@ -73,7 +76,9 @@ class TranslateUtilsNumberedParseTest {
             TranslateUtils.translateBubbles(translator, listOf(
                 BubbleRegion(Rect(0, 0, 100, 300), listOf("source-A"), 16f),
                 BubbleRegion(Rect(150, 0, 250, 300), listOf("source-B"), 16f)), "en", "zh",
-                CustomPreference.getInstance(RuntimeEnvironment.getApplication()), isCancelled = { cancelled })
+                CustomPreference.getInstance(RuntimeEnvironment.getApplication()),
+                isCancelled = { cancelled },
+                requestMode = MangaPageRequestMode.WHOLE_PAGE)
             org.junit.Assert.fail("Expected cancellation before retry")
         } catch (_: TranslationCancelledException) {
             assertEquals(1, translator.requests.size)
@@ -81,6 +86,7 @@ class TranslateUtilsNumberedParseTest {
     }
 
     private class CustomNumberedTranslator(val onBatch: () -> Unit = {}) : TranslationTextAPI {
+        override val supportsNumberedBatch: Boolean get() = true
         val requests = mutableListOf<String>()
         override fun getTranslation(text: String, sourceLanguage: String, targetLanguage: String,
             callback: (TranslationResult) -> Unit) {
@@ -195,6 +201,7 @@ class TranslateUtilsNumberedParseTest {
     fun blankNumberedEntryInBatch_triggersPerRegionRetry() = runBlocking {
         val requests = mutableListOf<String>()
         class CustomBlankTranslator : TranslationTextAPI {
+            override val supportsNumberedBatch: Boolean get() = true
             override fun getTranslation(
                 text: String,
                 sourceLanguage: String,
@@ -225,5 +232,58 @@ class TranslateUtilsNumberedParseTest {
         )
         assertEquals(4, requests.size)
         assertEquals(listOf("第一句", "第二句", "第三句"), result.map { it.translatedText })
+    }
+
+    @Test
+    fun stripLeadingNumberPrefix_cleansRepeatedAndFullWidthWhilePreservingOriginalMarkers() {
+        assertEquals("第二天，伊万……", TranslateUtils.stripLeadingNumberPrefix("[1] 第二天，伊万……", 1))
+        assertEquals("第二天，伊万……", TranslateUtils.stripLeadingNumberPrefix("[1] [1] 第二天，伊万……", 1))
+        assertEquals("第二天，伊万……", TranslateUtils.stripLeadingNumberPrefix("【1】第二天，伊万……", 1))
+        assertEquals("第二天，伊万……", TranslateUtils.stripLeadingNumberPrefix("［1］ 第二天，伊万……", 1))
+        assertEquals(
+            "[1] 第1章",
+            TranslateUtils.stripLeadingNumberPrefix("[1] 第1章", expectedNumber = 1, originalText = "[1] Chapter 1"),
+        )
+        assertEquals("330", TranslateUtils.stripLeadingNumberPrefix("330", 1))
+    }
+
+    @Test
+    fun parseJsonTranslations_stripsLeakedIndexPrefixes() {
+        val json = """{"translations":["[1] 第二天，伊万……","【2】你好","[3] 第三章"]}"""
+        assertEquals(
+            listOf("第二天，伊万……", "你好", "[3] 第三章"),
+            TranslateUtils.parseJsonTranslations(json, 3, listOf("The next day, Ivan...", "Hello", "[3] Chapter 3")),
+        )
+    }
+
+    @Test
+    fun singleBubbleSequential_stripsLeakedHalfFullAndJsonPrefixes() = runBlocking {
+        val replies = ArrayDeque(
+            listOf(
+                "[1] [1] 第二天，伊万……",
+                "【1】第二天，伊万……",
+                """{"translations":["[1] 第二天，伊万……"]}""",
+            )
+        )
+        val translator = object : TranslationTextAPI {
+            override val supportsNumberedBatch: Boolean get() = true
+            override fun getTranslation(
+                text: String,
+                sourceLanguage: String,
+                targetLanguage: String,
+                callback: (TranslationResult) -> Unit,
+            ) {
+                callback(TranslationResult.Success(replies.removeFirst()))
+            }
+            override fun cancelTranslation() = Unit
+            override fun release() = Unit
+        }
+        val prefs = CustomPreference.getInstance(RuntimeEnvironment.getApplication())
+        val single = listOf(BubbleRegion(Rect(0, 0, 200, 60), listOf("The next day, Ivan..."), 18f))
+
+        repeat(3) {
+            val out = TranslateUtils.translateBubbles(translator, single, "en", "zh", prefs)
+            assertEquals("第 ${it + 1} 次单气泡回复不应泄漏 [1] 前缀", listOf("第二天，伊万……"), out.map { b -> b.translatedText })
+        }
     }
 }

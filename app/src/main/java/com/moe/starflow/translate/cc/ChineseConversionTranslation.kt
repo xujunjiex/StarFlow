@@ -90,6 +90,38 @@ class ChineseConversionTranslation(
     /** 此刻能否真的用表转换：开关开 + 已下载 + 表可读。 */
     fun convertibleNow(): Boolean = enabled() && ChineseScriptConverter.isAvailable(appContext)
 
+    /** 给定本次请求语向，是否会命中本地简繁转换表。 */
+    private fun isConvertiblePairNow(sourceLanguage: String, targetLanguage: String): Boolean =
+        ScriptVariant.directionOf(sourceLanguage, targetLanguage) != null && convertibleNow()
+
+    private fun delegateSupportsNumberedBatch(): Boolean {
+        delegate?.let { return it.supportsNumberedBatch }
+        val textApi = prefs.getInt("Text_API", com.moe.starflow.utils.Constants.TextApi.BING.id)
+        return when (textApi) {
+            com.moe.starflow.utils.Constants.TextApi.OPENAI.id,
+            com.moe.starflow.utils.Constants.TextApi.CUSTOM_TEXT.id -> true
+            com.moe.starflow.utils.Constants.TextApi.AI.id ->
+                prefs.getInt("Text_AI", com.moe.starflow.utils.Constants.TextAI.NLLB.id) ==
+                    com.moe.starflow.utils.Constants.TextAI.HYMT2.id
+            else -> false
+        }
+    }
+
+    private fun delegatePrefersSingleBatchStreaming(): Boolean {
+        delegate?.let { return it.prefersSingleBatchStreaming }
+        return prefs.getInt("Text_API", com.moe.starflow.utils.Constants.TextApi.BING.id) ==
+            com.moe.starflow.utils.Constants.TextApi.AI.id &&
+            prefs.getInt("Text_AI", com.moe.starflow.utils.Constants.TextAI.NLLB.id) ==
+            com.moe.starflow.utils.Constants.TextAI.HYMT2.id
+    }
+
+    private fun delegateSupportsMultiPageBatch(): Boolean {
+        delegate?.let { return it.supportsMultiPageBatch }
+        val textApi = prefs.getInt("Text_API", com.moe.starflow.utils.Constants.TextApi.BING.id)
+        return textApi == com.moe.starflow.utils.Constants.TextApi.OPENAI.id ||
+            textApi == com.moe.starflow.utils.Constants.TextApi.CUSTOM_TEXT.id
+    }
+
     // ───────────────────────── TranslationTextAPI ─────────────────────────
 
     override val modelName: String
@@ -100,38 +132,28 @@ class ChineseConversionTranslation(
         }
 
     override val supportsNumberedBatch: Boolean
-        get() {
-            if (prefsPairIsConvertible() && convertibleNow()) return false
-            delegate?.let { return it.supportsNumberedBatch }
-            val textApi = prefs.getInt("Text_API", com.moe.starflow.utils.Constants.TextApi.BING.id)
-            return when (textApi) {
-                com.moe.starflow.utils.Constants.TextApi.OPENAI.id,
-                com.moe.starflow.utils.Constants.TextApi.CUSTOM_TEXT.id -> true
-                com.moe.starflow.utils.Constants.TextApi.AI.id ->
-                    prefs.getInt("Text_AI", com.moe.starflow.utils.Constants.TextAI.NLLB.id) ==
-                        com.moe.starflow.utils.Constants.TextAI.HYMT2.id
-                else -> false
-            }
-        }
+        get() = if (prefsPairIsConvertible() && convertibleNow()) false else delegateSupportsNumberedBatch()
 
     override val prefersSingleBatchStreaming: Boolean
-        get() {
-            if (prefsPairIsConvertible() && convertibleNow()) return false
-            delegate?.let { return it.prefersSingleBatchStreaming }
-            return prefs.getInt("Text_API", com.moe.starflow.utils.Constants.TextApi.BING.id) ==
-                com.moe.starflow.utils.Constants.TextApi.AI.id &&
-                prefs.getInt("Text_AI", com.moe.starflow.utils.Constants.TextAI.NLLB.id) ==
-                com.moe.starflow.utils.Constants.TextAI.HYMT2.id
-        }
+        get() = if (prefsPairIsConvertible() && convertibleNow()) false else delegatePrefersSingleBatchStreaming()
 
     override val supportsMultiPageBatch: Boolean
-        get() {
-            if (prefsPairIsConvertible() && convertibleNow()) return false
-            delegate?.let { return it.supportsMultiPageBatch }
-            val textApi = prefs.getInt("Text_API", com.moe.starflow.utils.Constants.TextApi.BING.id)
-            return textApi == com.moe.starflow.utils.Constants.TextApi.OPENAI.id ||
-                textApi == com.moe.starflow.utils.Constants.TextApi.CUSTOM_TEXT.id
-        }
+        get() = if (prefsPairIsConvertible() && convertibleNow()) false else delegateSupportsMultiPageBatch()
+
+    override fun supportsNumberedBatchFor(sourceLanguage: String, targetLanguage: String): Boolean {
+        if (isConvertiblePairNow(sourceLanguage, targetLanguage)) return false
+        return delegate?.supportsNumberedBatchFor(sourceLanguage, targetLanguage) ?: delegateSupportsNumberedBatch()
+    }
+
+    override fun prefersSingleBatchStreamingFor(sourceLanguage: String, targetLanguage: String): Boolean {
+        if (isConvertiblePairNow(sourceLanguage, targetLanguage)) return false
+        return delegate?.prefersSingleBatchStreamingFor(sourceLanguage, targetLanguage) ?: delegatePrefersSingleBatchStreaming()
+    }
+
+    override fun supportsMultiPageBatchFor(sourceLanguage: String, targetLanguage: String): Boolean {
+        if (isConvertiblePairNow(sourceLanguage, targetLanguage)) return false
+        return delegate?.supportsMultiPageBatchFor(sourceLanguage, targetLanguage) ?: delegateSupportsMultiPageBatch()
+    }
 
     override val effectiveEngineName: String
         get() = if (prefsPairIsConvertible() && convertibleNow()) {

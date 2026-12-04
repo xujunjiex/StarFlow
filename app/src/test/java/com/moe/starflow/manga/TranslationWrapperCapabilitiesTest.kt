@@ -201,4 +201,32 @@ class TranslationWrapperCapabilitiesTest {
         )
         assertEquals(listOf("译:P_1", "译:P_2", "译:P_3"), perOut.map { it.translatedText })
     }
+
+    @Test
+    fun wrappedCloudAi_globalZhTwPrefs_stillUsesBatchAndStripsPrefixForForeignManga() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val sp = PreferenceManager.getDefaultSharedPreferences(app)
+        // 全局语向为繁->简，但漫画本身是英文->简体中文
+        sp.edit()
+            .putString("Source_Language", "zh-TW")
+            .putString("Target_Language", "zh")
+            .putInt("Text_API", Constants.TextApi.OPENAI.id)
+            .apply()
+
+        val inner = FakeCloudAiTranslator()
+        val wrapped = ChineseConversionTranslation(app, sp, preloadedDelegate = inner, delegateFactory = { inner })
+
+        assertTrue("外语漫画语向应穿透底层 AI 的编号批量能力", wrapped.supportsNumberedBatchFor("en", "zh"))
+        assertTrue("外语漫画语向应穿透底层 AI 的跨页合并能力", wrapped.supportsMultiPageBatchFor("en", "zh"))
+
+        val singleOut = TranslateUtils.translateBubbles(
+            translator = wrapped,
+            bubbles = listOf(bubble("The next day, Ivan...", 50)),
+            sourceLang = "en",
+            targetLang = "zh",
+            prefs = CustomPreference.getInstance(app),
+            requestMode = MangaPageRequestMode.WHOLE_PAGE,
+        )
+        assertEquals(listOf("译:The next day, Ivan..."), singleOut.map { it.translatedText })
+    }
 }

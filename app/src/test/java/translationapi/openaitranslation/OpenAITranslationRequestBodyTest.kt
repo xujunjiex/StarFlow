@@ -32,23 +32,29 @@ class OpenAITranslationRequestBodyTest {
     private fun api(
         continuationType: String = OpenAIProviderConfig.CONTINUATION_NONE,
         prefillContent: String = "",
-        thinkingMode: Int = OpenAIProviderConfig.THINKING_DEFAULT
+        thinkingMode: Int = OpenAIProviderConfig.THINKING_DEFAULT,
+        baseUrl: String = "https://api.example.com/v1",
+        systemPrompt: String = "SYS usetolang",
+        userPrompt: String = "USR usesourcetext",
+        singleSystemPrompt: String = "",
+        singleUserPrompt: String = "",
     ) = OpenAITranslation(
         apiKey = "test-key",
+        baseUrl = baseUrl,
         model = "test-model",
-        systemPrompt = "SYS usetolang",
-        userPrompt = "USR usesourcetext",
+        systemPrompt = systemPrompt,
+        userPrompt = userPrompt,
         continuationType = continuationType,
         prefillContent = prefillContent,
         thinkingMode = thinkingMode,
         // appContext 只用于把错误文案本地化；Robolectric 下拿应用 Context 即可
-        appContext = RuntimeEnvironment.getApplication()
+        appContext = RuntimeEnvironment.getApplication(),
+        singleSystemPrompt = singleSystemPrompt,
+        singleUserPrompt = singleUserPrompt,
     )
 
     /**
-     * 与生产路径一致：`translate()` 里是 `buildRequestBody(systemPrompt, userPrompt, thinkingMode)`，
-     * 其中 `thinkingMode` 取自**构造字段**。所以这里也反射读同一个字段，
-     * 避免测试自己传一个和构造值不同的参数、把两边读成两回事。
+     * 与生产路径一致：直接调用 `internal` 的 `buildRequestBody`，其中 `thinkingMode` 取自构造字段。
      */
     private fun buildBody(
         api: OpenAITranslation,
@@ -57,12 +63,7 @@ class OpenAITranslationRequestBodyTest {
     ): JSONObject {
         val field = OpenAITranslation::class.java.getDeclaredField("thinkingMode")
         field.isAccessible = true
-        val method = OpenAITranslation::class.java.getDeclaredMethod(
-            "buildRequestBody",
-            String::class.java, String::class.java, Int::class.javaPrimitiveType
-        )
-        method.isAccessible = true
-        val raw = method.invoke(api, systemPrompt, userPrompt, field.getInt(api)) as String
+        val raw = api.buildRequestBody(systemPrompt, userPrompt, field.getInt(api))
         return JSONObject(raw)
     }
 
@@ -261,12 +262,8 @@ class OpenAITranslationRequestBodyTest {
 
     // ── buildSystemPrompt：上下文前缀 ──
 
-    private fun buildSystemPrompt(api: OpenAITranslation, toLang: String): String {
-        val method = OpenAITranslation::class.java
-            .getDeclaredMethod("buildSystemPrompt", String::class.java)
-        method.isAccessible = true
-        return method.invoke(api, toLang) as String
-    }
+    private fun buildSystemPrompt(api: OpenAITranslation, toLang: String): String =
+        api.buildSystemPrompt(toLang)
 
     @Test
     fun systemPromptReplacesTargetLanguagePlaceholder() {
@@ -301,13 +298,8 @@ class OpenAITranslationRequestBodyTest {
 
     // ── buildUserPrompt：占位符替换 ──
 
-    private fun buildUserPrompt(api: OpenAITranslation, text: String, from: String, to: String): String {
-        val method = OpenAITranslation::class.java.getDeclaredMethod(
-            "buildUserPrompt", String::class.java, String::class.java, String::class.java
-        )
-        method.isAccessible = true
-        return method.invoke(api, text, from, to) as String
-    }
+    private fun buildUserPrompt(api: OpenAITranslation, text: String, from: String, to: String): String =
+        api.buildUserPrompt(text, from, to)
 
     @Test
     fun userPromptReplacesSourceTextPlaceholder() {
@@ -334,5 +326,92 @@ class OpenAITranslationRequestBodyTest {
         assertFalse("usetolang 必须被替换", out.contains("usetolang"))
         assertFalse("usesourcetext 必须被替换", out.contains("usesourcetext"))
         assertTrue(out.contains("hello"))
+    }
+
+    // ── prepareRequest：单条纯文本 / 编号批量 / 思考模式精准门控 ──
+
+    @Test
+    fun prepareRequest_deepseekBatchUsesBetaPrefix_singlePlainUsesStandardWithoutPrefill() {
+        val deepseek = api(
+            baseUrl = "https://api.deepseek.com",
+            continuationType = OpenAIProviderConfig.CONTINUATION_PREFIX,
+            prefillContent = "[1] ",
+            thinkingMode = OpenAIProviderConfig.THINKING_FORCE_DISABLED,
+            systemPrompt = "BATCH_PROMPT usetolang [1]",
+            singleSystemPrompt = "SINGLE_PROMPT usetolang",
+        )
+
+        val batch = deepseek.prepareRequest("[1] Hello\n[2] World", "en", "zh")
+        assertEquals("https://api.deepseek.com/beta/chat/completions", batch.endpoint)
+        assertTrue(batch.usingPrefill)
+        assertFalse(batch.usingSinglePlainMode)
+        val batchJson = JSONObject(batch.body)
+        assertEquals(listOf("system", "user", "assistant"), roles(batchJson))
+        assertTrue(assistantMessageOrNull(batchJson)!!.getBoolean("prefix"))
+        assertTrue(messages(batchJson).getJSONObject(0).getString("content").startsWith("BATCH_PROMPT"))
+
+        val single = deepseek.prepareRequest("The next day, Ivan...", "en", "zh")
+        assertEquals("https://api.deepseek.com/chat/completions", single.endpoint)
+        assertFalse(single.usingPrefill)
+        assertTrue(single.usingSinglePlainMode)
+        val singleJson = JSONObject(single.body)
+        assertEquals(listOf("system", "user"), roles(singleJson))
+        assertTrue(messages(singleJson).getJSONObject(0).getString("content").startsWith("SINGLE_PROMPT"))
+    }
+
+    @Test
+    fun prepareRequest_forcedThinkingSuppressesPrefillEvenOnNumberedBatch() {
+        val qwenThinking = api(
+            baseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            continuationType = OpenAIProviderConfig.CONTINUATION_PARTIAL,
+            prefillContent = "[1] ",
+            thinkingMode = OpenAIProviderConfig.THINKING_FORCE_ENABLED,
+            systemPrompt = "BATCH_PROMPT usetolang",
+            singleSystemPrompt = "SINGLE_PROMPT usetolang",
+        )
+
+        val batch = qwenThinking.prepareRequest("[1] Hello\n[2] World", "en", "zh")
+        assertFalse("强制思考模式下不应发送 partial prefill", batch.usingPrefill)
+        val json = JSONObject(batch.body)
+        assertEquals(listOf("system", "user"), roles(json))
+        assertEquals("enabled", json.getJSONObject("thinking").getString("type"))
+    }
+
+    @Test
+    fun prepareRequest_zhipuJsonBatchKeepsResponseFormat_singlePlainOmitsResponseFormat() {
+        val zhipu = api(
+            baseUrl = "https://open.bigmodel.cn/api/paas/v4",
+            continuationType = OpenAIProviderConfig.CONTINUATION_JSON,
+            prefillContent = "",
+            systemPrompt = "JSON_PROMPT usetolang",
+            singleSystemPrompt = "SINGLE_PROMPT usetolang",
+        )
+
+        val batch = zhipu.prepareRequest("[1] Hello\n[2] World", "en", "zh")
+        assertTrue(batch.usingJsonMode)
+        assertEquals("json_object", JSONObject(batch.body).getJSONObject("response_format").getString("type"))
+
+        val single = zhipu.prepareRequest("The next day, Ivan...", "en", "zh")
+        assertFalse(single.usingJsonMode)
+        assertTrue(single.usingSinglePlainMode)
+        assertFalse(JSONObject(single.body).has("response_format"))
+        assertTrue(messages(JSONObject(single.body)).getJSONObject(0).getString("content").startsWith("SINGLE_PROMPT"))
+    }
+
+    @Test
+    fun prepareRequest_customProviderSinglePlainSwitchesPromptAndNeverSendsPrefill() {
+        val custom = api(
+            continuationType = OpenAIProviderConfig.CONTINUATION_NONE,
+            prefillContent = "",
+            systemPrompt = "BATCH_PROMPT usetolang",
+            singleSystemPrompt = "SINGLE_PROMPT usetolang",
+        )
+
+        val single = custom.prepareRequest("The next day, Ivan...", "en", "zh")
+        assertFalse(single.usingPrefill)
+        assertTrue(single.usingSinglePlainMode)
+        val json = JSONObject(single.body)
+        assertEquals(listOf("system", "user"), roles(json))
+        assertTrue(messages(json).getJSONObject(0).getString("content").startsWith("SINGLE_PROMPT"))
     }
 }

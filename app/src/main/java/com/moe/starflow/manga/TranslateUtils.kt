@@ -54,7 +54,7 @@ object TranslateUtils {
      * 2026-09-25 用户日志实测：火山(standard)/DeepSeek(prefix) 三家同一页稳定复现，
      * 智谱(json，按数组下标) 不受影响。裸数字行必须原样保留。
      */
-    private val LINE_MARKER_PREFIX = Regex("""^(?:\[\d+]?|\d+[.、])\s*""")
+    private val LINE_MARKER_PREFIX = Regex("""^(?:\[\d+]?|【\d+】|［\d+］|\d+[.、])\s*""")
 
     // 批量翻译超时策略：
     //  - 网络 API：请求发出起 35s 内必须返回（无响应即超时）
@@ -231,15 +231,17 @@ object TranslateUtils {
             }
             if (preparedBubbles.isEmpty()) return passthroughBubbles
 
-            // 禁止裸写 `is OpenAITranslation` / `is LlamaCppTranslation`：必须读取接口能力属性，
+            // 禁止裸写 `is OpenAITranslation` / `is LlamaCppTranslation`：必须读取按实际语向判定的接口能力，
             // 避免被 ChineseConversionTranslation 等包装器遮蔽而退化成逐气泡单发请求。
+            val supportsBatch = translator.supportsNumberedBatchFor(sourceLang, targetLang)
+            val prefersSingleStreaming = translator.prefersSingleBatchStreamingFor(sourceLang, targetLang)
             val useBatch = requestMode != MangaPageRequestMode.PER_BUBBLE &&
-                translator.supportsNumberedBatch &&
-                (preparedBubbles.size > 1 || translator.prefersSingleBatchStreaming || forceContext)
+                supportsBatch &&
+                (preparedBubbles.size > 1 || prefersSingleStreaming || forceContext)
 
             val translatedResults = if (useBatch) {
                 if (requestMode == MangaPageRequestMode.SPLIT_TWO &&
-                    !translator.prefersSingleBatchStreaming &&
+                    !prefersSingleStreaming &&
                     preparedBubbles.size >= 2
                 ) {
                     // 未走 OCR 分批管线（如 MLKit 或 <=3 气泡）时的分两次请求：
@@ -528,8 +530,9 @@ object TranslateUtils {
         var lastRenderedBubbles = emptyList<TranslatedBubble>()
         var lastPartialRenderNs = 0L
         val lastPartialByNumber = java.util.concurrent.atomic.AtomicReference<Map<Int, String>>(emptyMap())
+        val originalTexts = bubbles.map { it.second }
         val onPartialCallback: (String) -> Unit = { partialText ->
-            val parsedPairs = parseNumberedTranslationsPartial(partialText, bubbles.size)
+            val parsedPairs = parseNumberedTranslationsPartial(partialText, bubbles.size, originalTexts)
             if (parsedPairs.isNotEmpty()) {
                 val map = LinkedHashMap<Int, String>(parsedPairs.size)
                 for ((num, trans) in parsedPairs) map[num] = trans
@@ -626,13 +629,13 @@ object TranslateUtils {
             return@withContext recovered
         }
         val translations = if (result.startsWith("{")) {
-            val parsed = parseJsonTranslations(result, bubbles.size)
+            val parsed = parseJsonTranslations(result, bubbles.size, originalTexts)
             if (!allowAmbiguousAutoRetry && (parsed.size != bubbles.size || parsed.any { it.isBlank() })) {
                 throw IllegalStateException("Invalid JSON batch response (expected ${bubbles.size})")
             }
             parsed
         } else {
-            parseNumberedTranslations(result, bubbles.size)
+            parseNumberedTranslations(result, bubbles.size, originalTexts)
         }
         LogCollector.v(TAG, "translateBubblesBatch: parsed ${translations.size} translations")
 
@@ -716,15 +719,20 @@ object TranslateUtils {
             }
         }
 
-        fun cleanSingleBubbleReply(raw: String): String {
+        val supportsBatchForPair = translator.supportsNumberedBatchFor(sourceLang, targetLang)
+
+        fun cleanSingleBubbleReply(raw: String, originalText: String): String {
             val trimmed = raw.trim()
-            if (!translator.supportsNumberedBatch) return trimmed
+            if (!supportsBatchForPair) return trimmed
             // 智谱等 JSON 模式提供商在单气泡模式下仍可能返回 {"translations":["..."]} 或 ["..."]
             if (trimmed.startsWith("{") || trimmed.startsWith("[\"") || trimmed.startsWith("[{")) {
-                val fromJson = parseJsonTranslations(trimmed, 1).firstOrNull()?.takeIf { it.isNotBlank() }
+                val fromJson = parseJsonTranslations(trimmed, 1, listOf(originalText))
+                    .firstOrNull()
+                    ?.let { stripLeadingNumberPrefix(it, expectedNumber = 1, originalText = originalText) }
+                    ?.takeIf { it.isNotBlank() }
                 if (fromJson != null) return fromJson
             }
-            return trimmed.replaceFirst(Regex("""^\[1]\s*"""), "").trim()
+            return stripLeadingNumberPrefix(trimmed, expectedNumber = 1, originalText = originalText)
         }
 
         suspend fun one(index: Int, item: Pair<BubbleRegion, String>): Pair<TranslatedBubble?, String?> {
@@ -742,7 +750,7 @@ object TranslateUtils {
                 is TranslationResult.Success -> {
                     circuitBreaker?.recordSuccess()
                     val tb = TranslatedBubble(
-                        bubble.rect, text, cleanSingleBubbleReply(response.translatedText),
+                        bubble.rect, text, cleanSingleBubbleReply(response.translatedText, text),
                         Color.TRANSPARENT, bubble.fontSize,
                         bubble.direction, bubble.angle, bubble.centerX, bubble.centerY,
                         originalGeometry = bubble.originalGeometry, balloonRect = bubble.balloonRect
@@ -922,9 +930,13 @@ object TranslateUtils {
                 return pages.map { outcomesByPage[it.pageIndex] ?: PageBatchOutcome(it.pageIndex, emptyList()) }
             }
 
+            val supportsBatchForPair = translator.supportsNumberedBatchFor(sourceLang, targetLang)
+            val prefersSingleStreamingForPair = translator.prefersSingleBatchStreamingFor(sourceLang, targetLang)
+            val supportsMultiPageForPair = translator.supportsMultiPageBatchFor(sourceLang, targetLang)
+
             // 按页边界切分满足单次安全软上限的合批 chunk
             val chunks = mutableListOf<List<PreparedPageData>>()
-            if (!translator.supportsMultiPageBatch) {
+            if (!supportsMultiPageForPair) {
                 needApiPages.forEach { chunks += listOf(it) }
             } else {
                 var cur = mutableListOf<PreparedPageData>()
@@ -971,8 +983,8 @@ object TranslateUtils {
                         ?: IllegalStateException("Circuit breaker tripped")
                     return PageBatchOutcome(p.pageIndex, emptyList(), error = err)
                 }
-                if (!translator.supportsNumberedBatch ||
-                    (p.prepared.size == 1 && !translator.prefersSingleBatchStreaming && !forceContext)
+                if (!supportsBatchForPair ||
+                    (p.prepared.size == 1 && !prefersSingleStreamingForPair && !forceContext)
                 ) {
                     var partialInfo: PartialFailureInfo? = null
                     val seqStart = android.os.SystemClock.elapsedRealtime()
@@ -1202,7 +1214,7 @@ object TranslateUtils {
                     for (p in chunk) outcomesByPage[p.pageIndex] = PageBatchOutcome(p.pageIndex, emptyList(), error = err)
                     continue
                 }
-                if (chunk.size >= 2 && translator.supportsMultiPageBatch) {
+                if (chunk.size >= 2 && supportsMultiPageForPair) {
                     val flat = ArrayList<Pair<BubbleRegion, String>>()
                     val ranges = ArrayList<Pair<PreparedPageData, IntRange>>(chunk.size)
                     for (p in chunk) {
@@ -1367,7 +1379,11 @@ object TranslateUtils {
      *   2. ["译文1", "译文2"]
      *   3. [{"translations": ["译文1"]}, ...] (模型可能返回的混合格式)
      */
-    fun parseJsonTranslations(text: String, expectedCount: Int): List<String> {
+    fun parseJsonTranslations(
+        text: String,
+        expectedCount: Int,
+        originalTexts: List<String> = emptyList(),
+    ): List<String> {
         return try {
             val results = mutableListOf<String>()
 
@@ -1376,7 +1392,13 @@ object TranslateUtils {
                 val jsonObject = org.json.JSONObject(text)
                 val translations = jsonObject.getJSONArray("translations")
                 for (i in 0 until translations.length().coerceAtMost(expectedCount)) {
-                    results.add(translations.getString(i))
+                    results.add(
+                        stripLeadingNumberPrefix(
+                            translations.getString(i),
+                            expectedNumber = i + 1,
+                            originalText = originalTexts.getOrNull(i),
+                        )
+                    )
                 }
             } catch (_: Exception) {
                 // 尝试解析为 JSON 数组
@@ -1384,12 +1406,26 @@ object TranslateUtils {
                 for (i in 0 until jsonArray.length().coerceAtMost(expectedCount)) {
                     val item = jsonArray.get(i)
                     when (item) {
-                        is String -> results.add(item)
+                        is String -> results.add(
+                            stripLeadingNumberPrefix(
+                                item,
+                                expectedNumber = results.size + 1,
+                                originalText = originalTexts.getOrNull(results.size),
+                            )
+                        )
                         is org.json.JSONObject -> {
                             // 处理 {"translations": ["译文"]} 格式的数组元素
                             if (item.has("translations")) {
                                 val arr = item.getJSONArray("translations")
-                                if (arr.length() > 0) results.add(arr.getString(0))
+                                if (arr.length() > 0) {
+                                    results.add(
+                                        stripLeadingNumberPrefix(
+                                            arr.getString(0),
+                                            expectedNumber = results.size + 1,
+                                            originalText = originalTexts.getOrNull(results.size),
+                                        )
+                                    )
+                                }
                             }
                         }
                         // 跳过数字等其他类型（如 [2], [3]）
@@ -1424,11 +1460,15 @@ object TranslateUtils {
      *    编号有跳号时该号留空，由调用方回退原文 —— 也远好于让整批错位。
      * 3. **一个标记都没有**（模型没按格式答）→ 才按行拆，且只用 [LINE_MARKER_PREFIX] 剥真编号。
      */
-    fun parseNumberedTranslations(text: String, expectedCount: Int): List<String> {
+    fun parseNumberedTranslations(
+        text: String,
+        expectedCount: Int,
+        originalTexts: List<String> = emptyList(),
+    ): List<String> {
         if (expectedCount <= 0) return emptyList()
         val normalized = TranslationTextRules.normalizeEllipsis(text)
-        // 单个区域内的换行和编号都是正文；仅剥去批量请求自身的第一个 [1] 前缀。
-        if (expectedCount == 1) return listOf(singleRegionTranslation(normalized))
+        // 单个区域内的换行和编号都是正文；仅剥去批量请求自身开头的 [1] 编号前缀。
+        if (expectedCount == 1) return listOf(singleRegionTranslation(normalized, originalTexts.getOrNull(0)))
         val matches = NUMBERED_TRANSLATION_REGEX.findAll(normalized).toList()
 
         // 有标记 → 按编号对位（包括 prefill 吃掉了 [1] 的情况）。
@@ -1437,9 +1477,15 @@ object TranslateUtils {
             val byNumber = HashMap<Int, String>(expectedCount)
             normalized.substring(0, firstMarker.range.first).trim()
                 .takeIf { it.isNotEmpty() }
-                ?.let { byNumber[1] = it }
+                ?.let { byNumber[1] = stripLeadingNumberPrefix(it, expectedNumber = 1, originalText = originalTexts.getOrNull(0)) }
             matches.forEach { m ->
-                m.groupValues[1].toIntOrNull()?.let { byNumber[it] = m.groupValues[2].trim() }
+                m.groupValues[1].toIntOrNull()?.let { num ->
+                    byNumber[num] = stripLeadingNumberPrefix(
+                        m.groupValues[2],
+                        expectedNumber = num,
+                        originalText = originalTexts.getOrNull(num - 1),
+                    )
+                }
             }
             val out = (1..expectedCount).map { byNumber[it].orEmpty() }
             if (out.any { it.isBlank() }) {
@@ -1484,10 +1530,14 @@ object TranslateUtils {
      *
      * 同 [parseNumberedTranslations]：先归一化点串，避免流式过程中闪出「每行一个点」。
      */
-    fun parseNumberedTranslationsPartial(text: String, expectedCount: Int = Int.MAX_VALUE): List<Pair<Int, String>> {
+    fun parseNumberedTranslationsPartial(
+        text: String,
+        expectedCount: Int = Int.MAX_VALUE,
+        originalTexts: List<String> = emptyList(),
+    ): List<Pair<Int, String>> {
         val normalized = TranslationTextRules.normalizeEllipsis(text)
         if (expectedCount == 1) {
-            val content = singleRegionTranslation(normalized)
+            val content = singleRegionTranslation(normalized, originalTexts.getOrNull(0))
             return if (content.isBlank()) emptyList() else listOf(1 to content)
         }
         val matches = NUMBERED_TRANSLATION_REGEX.findAll(normalized).toList()
@@ -1502,18 +1552,47 @@ object TranslateUtils {
         val prefix = normalized.substring(0, matches[0].range.first).trim()
         if (prefix.isNotEmpty()) {
             if (1 in numbers) return emptyList()
-            results.add(1 to prefix)
+            val cleanedPrefix = stripLeadingNumberPrefix(prefix, expectedNumber = 1, originalText = originalTexts.getOrNull(0))
+            if (cleanedPrefix.isNotBlank()) results.add(1 to cleanedPrefix)
         }
         for (idx in 0 until matches.size - 1) {
             val number = matches[idx].groupValues[1].toIntOrNull()
-            val content = matches[idx].groupValues[2].trim()
+            val content = number?.let {
+                stripLeadingNumberPrefix(matches[idx].groupValues[2], expectedNumber = it, originalText = originalTexts.getOrNull(it - 1))
+            }.orEmpty()
             if (number != null && content.isNotBlank()) results.add(number to content)
         }
         return results
     }
 
-    private fun singleRegionTranslation(text: String): String =
-        text.trim().replaceFirst(Regex("""^\[1][ \t]*"""), "").trim()
+    /**
+     * 剥离译文开头残留的批量编号前缀（`[N]` / `【N】` / `［N］`，兼容模型重复吐出 `[1] [1] ...`）。
+     * - 仅匹配括号编号，绝不触碰正文裸数字（如页码 `330`）；
+     * - 若 [originalText] 自身本就以同编号开头，则原样保留，防止误删正文本身的编号；
+     * - 仅作用于开头连续前缀，正文后续换行中的编号段完整保留。
+     */
+    internal fun stripLeadingNumberPrefix(
+        text: String,
+        expectedNumber: Int = 1,
+        originalText: String? = null,
+    ): String {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty() || expectedNumber <= 0) return trimmed
+        val prefixRegex = Regex("""^(?:\[$expectedNumber]|【$expectedNumber】|［$expectedNumber］)\s*""")
+        if (originalText != null && prefixRegex.containsMatchIn(originalText.trimStart())) {
+            return trimmed
+        }
+        var current = trimmed
+        while (true) {
+            val stripped = prefixRegex.replaceFirst(current, "").trimStart()
+            if (stripped.length == current.length) break
+            current = stripped
+        }
+        return current.trim()
+    }
+
+    private fun singleRegionTranslation(text: String, originalText: String? = null): String =
+        stripLeadingNumberPrefix(text, expectedNumber = 1, originalText = originalText)
 
     /** 多区域结果必须有唯一、完整且均非空的编号；允许服务端续写前缀吞掉第一个 [1]。 */
     private fun hasAmbiguousNumbering(text: String, expectedCount: Int): Boolean {
