@@ -133,8 +133,8 @@ internal object ReaderExport {
         onProgress: (done: Int, total: Int) -> Unit,
         preferSr: Boolean = false,
     ): ExportOutcome {
-        // 已译页取**导出开始那一刻**的快照：用户完全可能在导出过程中删掉某页译文 / 清空本章
-        val translated = controller.translatedPages()
+        // 已译页（含部分完成）取**导出开始那一刻**的快照，与 renderForExport 口径一致
+        val translated = controller.exportableTranslatedPages()
         val exportContext=currentCoroutineContext()
         return exportToZip(
             pageCount = source.size,

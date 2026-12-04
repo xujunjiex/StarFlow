@@ -18,7 +18,11 @@ sealed interface BatchOutcome {
      * `lastTranslatedHash` / 调度下一次自动检测）。[translated] 可能为空列表
      * （如第一批 OCR 未产出文字块，此时旧实现同样会调 finalize）。
      */
-    data class Handled(val translated: List<TranslatedBubble>) : BatchOutcome
+    data class Handled(
+        val translated: List<TranslatedBubble>,
+        /** 完整阅读顺序气泡列表（含 `failed = true` 失败气泡占位）；向后兼容默认等于 [translated]。 */
+        val orderedAll: List<TranslatedBubble> = translated,
+    ) : BatchOutcome
 
     /**
      * 分批路径已处理，但**无结果可收尾**（本页未检测到文字/气泡，已弹过提示）。

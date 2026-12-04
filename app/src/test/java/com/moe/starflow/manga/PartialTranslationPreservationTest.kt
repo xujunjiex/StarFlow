@@ -264,4 +264,151 @@ class PartialTranslationPreservationTest {
         assertEquals("BAD_TEXT", reported!!.failedBubbles[0].originalText)
         assertEquals("", reported!!.failedBubbles[0].translatedText)
     }
+
+    @Test
+    fun splitTwo_secondHalfFails_preservesFirstHalfAndPassthrough() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val translator = object : TranslationTextAPI {
+            override val supportsNumberedBatch: Boolean get() = true
+            override val effectiveEngineName: String get() = "OpenAITranslation"
+            override fun getTranslation(
+                text: String,
+                sourceLanguage: String,
+                targetLanguage: String,
+                callback: (TranslationResult) -> Unit,
+            ) {
+                if (text.contains("BAD_HALF")) {
+                    callback(TranslationResult.Error(IOException("HTTP 400 data_inspection_failed")))
+                } else {
+                    val reply = text.lines().filter { it.isNotBlank() }.mapIndexed { i, line ->
+                        "[${i + 1}] 译:${line.replaceFirst(Regex("""^\[\d+]\s*"""), "")}"
+                    }.joinToString("\n")
+                    callback(TranslationResult.Success(reply))
+                }
+            }
+            override fun cancelTranslation() {}
+            override fun release() {}
+        }
+        val bubbles = listOf(
+            bubble("?!", 0),           // passthrough symbol
+            bubble("First1", 40),
+            bubble("First2", 80),
+            bubble("BAD_HALF1", 120),
+            bubble("BAD_HALF2", 160),
+        )
+
+        var caught: TranslateUtils.PartialTranslationException? = null
+        try {
+            TranslateUtils.translateBubbles(
+                translator = translator,
+                bubbles = bubbles,
+                sourceLang = "en",
+                targetLang = "zh",
+                prefs = CustomPreference.getInstance(app),
+                requestMode = MangaPageRequestMode.SPLIT_TWO,
+            )
+        } catch (e: TranslateUtils.PartialTranslationException) {
+            caught = e
+        }
+
+        assertNotNull("SPLIT_TWO 后半批失败应抛出 PartialTranslationException 保留前半批与直通符号", caught)
+        val ex = caught!!
+        assertEquals(3, ex.succeededBubbles.size)
+        assertTrue(ex.succeededBubbles.any { it.originalText == "?!" && it.translatedText == "?!" })
+        assertTrue(ex.succeededBubbles.any { it.translatedText == "译:First1" })
+        assertTrue(ex.succeededBubbles.any { it.translatedText == "译:First2" })
+        assertEquals(2, ex.failedBubbles.size)
+        assertTrue(ex.failedBubbles.all { it.failed && it.translatedText.isEmpty() })
+        assertEquals(listOf("BAD_HALF1", "BAD_HALF2"), ex.failedBubbles.map { it.originalText })
+    }
+
+    @Test
+    fun singlePageFallback_reusesSseSalvagedAndRetriesOnlyFailed() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val seqCalls = mutableListOf<String>()
+        val translator = object : TranslationTextAPI {
+            override val supportsNumberedBatch: Boolean get() = true
+            override val supportsMultiPageBatch: Boolean get() = true
+            override val effectiveEngineName: String get() = "OpenAITranslation"
+            override fun getTranslation(
+                text: String,
+                sourceLanguage: String,
+                targetLanguage: String,
+                callback: (TranslationResult) -> Unit,
+            ) {
+                seqCalls += text
+                callback(TranslationResult.Error(IOException("HTTP 400 data_inspection_failed")))
+            }
+            override fun getTranslationStreaming(
+                text: String,
+                sourceLanguage: String,
+                targetLanguage: String,
+                onPhase: (String) -> Unit,
+                onPartial: (String) -> Unit,
+                callback: (TranslationResult) -> Unit,
+            ) {
+                // 整页请求流式已吐完 [1][2]，第 [3] 触发审核拦截
+                if (text.contains("[2]")) {
+                    onPartial("[1] 译1\n[2] 译2\n[3] 截断")
+                    callback(TranslationResult.Error(IOException("HTTP 400 data_inspection_failed")))
+                } else {
+                    getTranslation(text, sourceLanguage, targetLanguage, callback)
+                }
+            }
+            override fun cancelTranslation() {}
+            override fun release() {}
+        }
+        val pageInput = TranslateUtils.PageBubbleInput(
+            pageIndex = 0,
+            bubbles = listOf(bubble("A", 0), bubble("B", 40), bubble("BAD", 80)),
+            displayPageNumber = 1,
+        )
+
+        val outcomes = TranslateUtils.translateMultiPageBatch(
+            translator = translator,
+            pages = listOf(pageInput),
+            sourceLang = "en",
+            targetLang = "zh",
+            prefs = CustomPreference.getInstance(app),
+            fallbackMode = com.moe.starflow.manga.config.MangaBatchFallbackMode.PER_BUBBLE,
+        )
+
+        assertEquals("降级逐气泡应只重试失败的 1 个气泡，不重翻已抢救的 2 泡", 1, seqCalls.size)
+        assertTrue(seqCalls[0].contains("BAD"))
+        val out = outcomes.first()
+        assertEquals("即使剩余失败泡降级仍败，SSE 已抢救的 2 泡也必须保留", 2, out.translated.size)
+        assertEquals(listOf("译1", "译2"), out.translated.map { it.translatedText })
+        assertNotNull(out.partialFailure)
+        assertEquals(1, out.partialFailure!!.failedCount)
+        assertEquals("BAD", out.partialFailure!!.failedBubbles.single().originalText)
+    }
+
+    @Test
+    fun multiPageBatch_fallbackOff_salvagesSseCompletedPages() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val translator = StreamingFailingTranslator(
+            chunks = listOf("[1] 页1泡1\n", "[2] 页1泡2\n", "[3] 页2截断"),
+            failure = IOException("HTTP 502 Bad Gateway"),
+        )
+        val p1 = TranslateUtils.PageBubbleInput(0, listOf(bubble("P1A", 0), bubble("P1B", 40)), 1)
+        val p2 = TranslateUtils.PageBubbleInput(1, listOf(bubble("P2A", 80), bubble("P2B", 120)), 2)
+
+        val outcomes = TranslateUtils.translateMultiPageBatch(
+            translator = translator,
+            pages = listOf(p1, p2),
+            sourceLang = "en",
+            targetLang = "zh",
+            prefs = CustomPreference.getInstance(app),
+            fallbackMode = com.moe.starflow.manga.config.MangaBatchFallbackMode.OFF,
+        ).associateBy { it.pageIndex }
+
+        val o1 = outcomes[0]!!
+        assertEquals("第 1 页已完成的 2 个气泡应被完整抢救", 2, o1.translated.size)
+        assertEquals(listOf("页1泡1", "页1泡2"), o1.translated.map { it.translatedText })
+        assertEquals(null, o1.error)
+        assertEquals(null, o1.partialFailure)
+
+        val o2 = outcomes[1]!!
+        assertTrue("第 2 页无完整气泡应标为错误", o2.translated.isEmpty() && o2.error != null)
+    }
 }

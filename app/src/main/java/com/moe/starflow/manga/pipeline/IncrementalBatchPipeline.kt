@@ -186,7 +186,14 @@ class IncrementalBatchPipeline(
             )
         }
 
-    /** 分批翻译结果：译文 + 「有没有识别出任何文字块」（决定空结果算"未检测到文字"还是"翻译没产出"）。 */
+    /** 将含失败占位的完整有序气泡列表封装为 [BatchOutcome.Handled]（对外 `translated` 仍仅含成功泡以兼容旧调用方）。 */
+    private fun handledOutcome(orderedAll: List<TranslatedBubble>): BatchOutcome.Handled =
+        BatchOutcome.Handled(
+            translated = orderedAll.filter { !it.failed },
+            orderedAll = orderedAll,
+        )
+
+    /** 分批翻译结果：按原始阅读顺序排列的完整气泡（含 `failed = true` 占位）+ 「有没有识别出任何文字块」。 */
     private data class BatchTranslationResult(
         val bubbles: List<TranslatedBubble>,
         val recognizedAny: Boolean,
@@ -336,8 +343,9 @@ class IncrementalBatchPipeline(
                             host.onPartialRender(partialBubbles)
                         }
                     }
-                    if (result.isNotEmpty()) {
-                        host.onBatchResult(result)
+                    val liveOk = result.filter { !it.failed }
+                    if (liveOk.isNotEmpty()) {
+                        host.onBatchResult(liveOk)
                     }
                     result
                 } catch (e: TranslationCancelledException) {
@@ -354,7 +362,7 @@ class IncrementalBatchPipeline(
                         regionsToFailedBubbles(firstBubbleRegions)
                     }
                     partialFailureStats.record(TranslateUtils.PartialFailureInfo(failed.size, e.message ?: e.javaClass.simpleName, failed))
-                    emptyList()
+                    failed
                 }
             }
 
@@ -363,6 +371,7 @@ class IncrementalBatchPipeline(
             batchProgress?.onOcrDone()
             LogCollector.d(TAG, "第二批 OCR ${secondTextBlocks.size} 个文字块（注入同页第 1 批上下文后发网）")
             var secondErr: Exception? = null
+            val firstLiveOk = firstTranslated.filter { !it.failed }
             val secondTranslated = if (secondBubbleRegions.isEmpty()) {
                 emptyList()
             } else {
@@ -377,7 +386,7 @@ class IncrementalBatchPipeline(
                         contextHistoryOverride = pageContext,
                     ) { partialBubbles ->
                         if (partialBubbles.isNotEmpty()) {
-                            host.onPartialRender(firstTranslated + partialBubbles)
+                            host.onPartialRender(firstLiveOk + partialBubbles.filter { !it.failed })
                         }
                     }
                 } catch (e: TranslationCancelledException) {
@@ -394,17 +403,17 @@ class IncrementalBatchPipeline(
                         regionsToFailedBubbles(secondBubbleRegions)
                     }
                     partialFailureStats.record(TranslateUtils.PartialFailureInfo(failed.size, e.message ?: e.javaClass.simpleName, failed))
-                    emptyList()
+                    failed
                 }
             }
 
             val merged = firstTranslated + secondTranslated
             val recognizedAny = firstBubbleRegions.isNotEmpty() || secondTextBlocks.isNotEmpty()
-            if (merged.isEmpty() && recognizedAny && (firstErr != null || secondErr != null)) {
+            if (merged.none { !it.failed } && recognizedAny && (firstErr != null || secondErr != null)) {
                 val err = firstErr ?: secondErr!!
                 throw TranslateUtils.PartialTranslationException(
                     succeededBubbles = emptyList(),
-                    failedBubbles = partialFailureStats.failedBubblesSnapshot(),
+                    failedBubbles = merged.filter { it.failed }.ifEmpty { partialFailureStats.failedBubblesSnapshot() },
                     sampleError = err.message ?: err.javaClass.simpleName,
                     cause = err,
                 )
@@ -440,14 +449,16 @@ class IncrementalBatchPipeline(
                         requestModeOverride = MangaPageRequestMode.WHOLE_PAGE,
                         suppressProgress = batchProgress != null,
                     ) { partialBubbles ->
-                        if (partialBubbles.isNotEmpty()) {
-                            synchronized(emitLock) { firstPartial = partialBubbles }
+                        val ok = partialBubbles.filter { !it.failed }
+                        if (ok.isNotEmpty()) {
+                            synchronized(emitLock) { firstPartial = ok }
                             emitMergedPartial()
                         }
                     }
+                    val liveOk = result.filter { !it.failed }
                     val batchSnapshot = synchronized(emitLock) {
-                        firstFinal = result
-                        result + (secondFinal ?: secondPartial)
+                        firstFinal = liveOk
+                        liveOk + (secondFinal ?: secondPartial)
                     }
                     if (batchSnapshot.isNotEmpty() && !host.isCancelled()) {
                         host.onBatchResult(batchSnapshot)
@@ -468,7 +479,7 @@ class IncrementalBatchPipeline(
                     }
                     partialFailureStats.record(TranslateUtils.PartialFailureInfo(failed.size, e.message ?: e.javaClass.simpleName, failed))
                     synchronized(emitLock) { firstFinal = emptyList() }
-                    emptyList()
+                    failed
                 }
             }
 
@@ -488,16 +499,18 @@ class IncrementalBatchPipeline(
                         requestModeOverride = MangaPageRequestMode.WHOLE_PAGE,
                         suppressProgress = batchProgress != null,
                     ) { partialBubbles ->
-                        if (partialBubbles.isNotEmpty()) {
-                            synchronized(emitLock) { secondPartial = partialBubbles }
+                        val ok = partialBubbles.filter { !it.failed }
+                        if (ok.isNotEmpty()) {
+                            synchronized(emitLock) { secondPartial = ok }
                             emitMergedPartial()
                         }
                     }
+                    val liveOk = result.filter { !it.failed }
                     val firstStillPending: Boolean
                     val batchSnapshot = synchronized(emitLock) {
-                        secondFinal = result
+                        secondFinal = liveOk
                         firstStillPending = firstFinal == null
-                        (firstFinal ?: firstPartial) + result
+                        (firstFinal ?: firstPartial) + liveOk
                     }
                     if (firstStillPending && batchSnapshot.isNotEmpty() && !host.isCancelled()) {
                         host.onBatchResult(batchSnapshot)
@@ -518,7 +531,7 @@ class IncrementalBatchPipeline(
                     }
                     partialFailureStats.record(TranslateUtils.PartialFailureInfo(failed.size, e.message ?: e.javaClass.simpleName, failed))
                     synchronized(emitLock) { secondFinal = emptyList() }
-                    emptyList()
+                    failed
                 }
             }
 
@@ -526,11 +539,11 @@ class IncrementalBatchPipeline(
             val merged = firstTranslated + secondTranslated
             val recognizedAny = firstBubbleRegions.isNotEmpty() || secondTextBlocks.isNotEmpty()
             val firstErr = firstErrRef.get()
-            if (merged.isEmpty() && recognizedAny && (firstErr != null || secondErr != null)) {
+            if (merged.none { !it.failed } && recognizedAny && (firstErr != null || secondErr != null)) {
                 val err = firstErr ?: secondErr!!
                 throw TranslateUtils.PartialTranslationException(
                     succeededBubbles = emptyList(),
-                    failedBubbles = partialFailureStats.failedBubblesSnapshot(),
+                    failedBubbles = merged.filter { it.failed }.ifEmpty { partialFailureStats.failedBubblesSnapshot() },
                     sampleError = err.message ?: err.javaClass.simpleName,
                     cause = err,
                 )
@@ -571,10 +584,10 @@ class IncrementalBatchPipeline(
         private fun recordAndEmit(slotId: Int, bubble: TranslatedBubble, forceEmit: Boolean = false) {
             synchronized(emitLock) {
                 completed[slotId] = bubble
-                val ready = completed.entries.sortedBy { it.key }.map { it.value }
+                val ready = completed.entries.sortedBy { it.key }.map { it.value }.filter { !it.failed }
                 val now = System.nanoTime()
                 val isFirst = emittedCount == 0
-                if (isFirst || forceEmit || (ready.size > emittedCount && now - lastEmitNs >= 100_000_000L)) {
+                if (ready.isNotEmpty() && (isFirst || forceEmit || (ready.size > emittedCount && now - lastEmitNs >= 100_000_000L))) {
                     emittedCount = ready.size
                     lastEmitNs = now
                     if (!host.isCancelled()) {
@@ -664,6 +677,7 @@ class IncrementalBatchPipeline(
                         LogCollector.w(TAG, "perBubbleStreaming: 槽位#$slotId 翻译失败，已保留原坐标：$msg")
                         errors += msg
                         val failedItem = bubble.toTranslated("").copy(failed = true)
+                        synchronized(emitLock) { completed[slotId] = failedItem }
                         partialFailureStats.record(TranslateUtils.PartialFailureInfo(1, msg, listOf(failedItem)))
                     }
                 }
@@ -676,11 +690,11 @@ class IncrementalBatchPipeline(
             val ordered = synchronized(emitLock) {
                 completed.entries.sortedBy { it.key }.map { it.value }
             }
-            if (ordered.isEmpty() && errors.isNotEmpty()) {
+            if (ordered.none { !it.failed } && errors.isNotEmpty()) {
                 val msg = "All bubbles failed to translate: ${errors.distinct().joinToString("; ")}"
                 throw TranslateUtils.PartialTranslationException(
                     succeededBubbles = emptyList(),
-                    failedBubbles = partialFailureStats.failedBubblesSnapshot(),
+                    failedBubbles = ordered.filter { it.failed }.ifEmpty { partialFailureStats.failedBubblesSnapshot() },
                     sampleError = msg,
                 )
             }
@@ -806,7 +820,7 @@ class IncrementalBatchPipeline(
                 }
                 return BatchOutcome.HandledEmpty
             }
-            return BatchOutcome.Handled(batch.bubbles)
+            return handledOutcome(batch.bubbles)
         } catch (e: TranslationCancelledException) {
             // 用户停止翻译：重抛让 collector 识别为取消，绝不回退重新 OCR
             cancelAndJoinQuietly(ocrJob)
@@ -983,7 +997,7 @@ class IncrementalBatchPipeline(
                 }
                 return BatchOutcome.HandledEmpty
             }
-            return BatchOutcome.Handled(batch.bubbles)
+            return handledOutcome(batch.bubbles)
         } catch (e: TranslationCancelledException) {
             // 用户停止翻译：重抛让 collector 识别为取消，绝不回退重新 OCR
             cancelAndJoinQuietly(ocrJob)
@@ -1148,7 +1162,7 @@ class IncrementalBatchPipeline(
                 }
                 return BatchOutcome.HandledEmpty
             }
-            return BatchOutcome.Handled(batch.bubbles)
+            return handledOutcome(batch.bubbles)
         } catch (e: TranslationCancelledException) {
             cancelAndJoinQuietly(ocrJob)
             secondBatch.forEach { if (!it.croppedBitmap.isRecycled) it.croppedBitmap.recycle() }
@@ -1243,7 +1257,7 @@ class IncrementalBatchPipeline(
                 }
                 return BatchOutcome.HandledEmpty
             }
-            return BatchOutcome.Handled(batch.bubbles)
+            return handledOutcome(batch.bubbles)
         } catch (e: TranslationCancelledException) {
             sorted.forEach { if (!it.croppedBitmap.isRecycled) it.croppedBitmap.recycle() }
             throw e
@@ -1415,7 +1429,7 @@ class IncrementalBatchPipeline(
                 }
                 return BatchOutcome.HandledEmpty
             }
-            return BatchOutcome.Handled(batch.bubbles)
+            return handledOutcome(batch.bubbles)
         } finally {
             // 取消或中途异常时（含当前正在识别的组内异常），确保所有未回收裁剪图全部释放
             for (group in groups) {
@@ -1441,7 +1455,7 @@ class IncrementalBatchPipeline(
             host.onProgress(R.string.translating_do_not_tap)
             host.onBallState(BallStateManager.State.Translating)
         }
-        return BatchOutcome.Handled(translateWithCache(regions))
+        return handledOutcome(translateWithCache(regions))
     }
 
     // ========== 单批识别（PP-OCRv5 / v6）==========
@@ -1644,23 +1658,30 @@ class IncrementalBatchPipeline(
         fun mergeInReadingOrder(fresh: List<TranslatedBubble>): List<TranslatedBubble> {
             val ordered = arrayOfNulls<TranslatedBubble>(candidates)
             for ((idx, tb) in cachedBySlot) ordered[idx] = tb
-            if (fresh.size == needApiSlots.size) {
-                for (k in fresh.indices) ordered[needApiSlots[k]] = fresh[k]
-            } else {
-                val matched = BooleanArray(needApiSlots.size)
-                for (tb in fresh) {
-                    var targetK = -1
+            val matched = BooleanArray(needApiSlots.size)
+            for (tb in fresh) {
+                var targetK = -1
+                // 优先按 originalGeometry 引用精确匹配，避免同页同尺寸矩形/乱序拼接错位
+                if (tb.originalGeometry != null) {
+                    for (k in needApiSlots.indices) {
+                        if (!matched[k] && needTranslation[k].originalGeometry === tb.originalGeometry) {
+                            targetK = k
+                            break
+                        }
+                    }
+                }
+                if (targetK < 0) {
                     for (k in needApiSlots.indices) {
                         if (!matched[k] && needTranslation[k].rect == tb.rect) {
                             targetK = k
                             break
                         }
                     }
-                    if (targetK < 0) targetK = matched.indexOfFirst { !it }
-                    if (targetK >= 0) {
-                        matched[targetK] = true
-                        ordered[needApiSlots[targetK]] = tb
-                    }
+                }
+                if (targetK < 0) targetK = matched.indexOfFirst { !it }
+                if (targetK >= 0) {
+                    matched[targetK] = true
+                    ordered[needApiSlots[targetK]] = tb
                 }
             }
             return ordered.filterNotNull()
@@ -1715,6 +1736,7 @@ class IncrementalBatchPipeline(
         // 用 translateBubbles 走和手动翻译完全相同的路径，流式增量也按原阅读顺序合并缓存命中项
         var apiError: Throwable? = null
         var partialSalvage: TranslateUtils.PartialTranslationException? = null
+        val callFailedBubbles = java.util.Collections.synchronizedList(mutableListOf<TranslatedBubble>())
         val results = try {
             com.moe.starflow.utils.withTraceStage("API") {
                 translateBubbles(
@@ -1729,16 +1751,18 @@ class IncrementalBatchPipeline(
                         }
                     },
                     suppressProgress = suppressProgress,
+                    onCallPartialFailure = { info -> callFailedBubbles.addAll(info.failedBubbles) },
                 )
             }
         } catch (e: TranslateUtils.PartialTranslationException) {
             apiError = e
             partialSalvage = e
-            partialFailureStats.record(TranslateUtils.PartialFailureInfo(e.failedBubbles.size, e.sampleError, e.failedBubbles))
             if (e.succeededBubbles.isEmpty() && cachedBySlot.isEmpty()) {
+                // 仅在真正吞掉异常返回抢救/缓存结果时记账，避免重抛给外层 translateFirstThenSecondBatch 后重复记账 2 次
                 throw e
             }
-            e.succeededBubbles
+            partialFailureStats.record(TranslateUtils.PartialFailureInfo(e.failedBubbles.size, e.sampleError, e.failedBubbles))
+            e.succeededBubbles + e.failedBubbles
         } catch (e: TranslationCancelledException) {
             apiError = e
             throw e
@@ -1751,7 +1775,7 @@ class IncrementalBatchPipeline(
             val errMsg = e.message ?: e.javaClass.simpleName
             if (cachedBySlot.isNotEmpty()) {
                 partialFailureStats.record(TranslateUtils.PartialFailureInfo(failed.size, errMsg, failed))
-                emptyList()
+                failed
             } else {
                 throw TranslateUtils.PartialTranslationException(
                     succeededBubbles = emptyList(),
@@ -1779,13 +1803,15 @@ class IncrementalBatchPipeline(
                 apiSpan?.end()
             }
         }
-        if (results.isNotEmpty()) {
+        val combinedResults = if (callFailedBubbles.isNotEmpty()) results + callFailedBubbles else results
+        if (combinedResults.any { !it.failed }) {
             host.traceRecorder?.markTtfp()
         }
 
-        // 缓存翻译结果
+        // 缓存翻译结果（仅缓存成功气泡）
         synchronized(pipelineCacheLock) {
-            for (result in results) {
+            for (result in combinedResults) {
+                if (result.failed) continue
                 // ⚠️ 空译文**绝不入缓存**：解析错位/模型漏给产生的 "" 一旦写进缓存，同一阅读会话里
                 // 相同（精确）或相似（模糊）的文本会直接命中、连 API 都不调 —— 表现为「换 API 也没用、
                 // 同一句反复漏翻」。2026-09-25 日志实证：'NO, NO, NO,THAT'S NO' → '' 被缓存后一直复用。
@@ -1809,7 +1835,7 @@ class IncrementalBatchPipeline(
             cacheStats.candidates += candidates
             cacheStats.hits += cacheHits
         }
-        return mergeInReadingOrder(results)
+        return mergeInReadingOrder(combinedResults)
     }
 
     /** 调底层翻译（原 `MangaFloatingService.translateBubbles` 包装）。 */
@@ -1820,6 +1846,7 @@ class IncrementalBatchPipeline(
         contextHistoryOverride: java.util.LinkedList<Pair<String, String>>? = null,
         onPartialBubbles: (List<TranslatedBubble>) -> Unit = {},
         suppressProgress: Boolean = false,
+        onCallPartialFailure: (TranslateUtils.PartialFailureInfo) -> Unit = {},
     ): List<TranslatedBubble> {
         val translator = host.translator ?: throw RuntimeException("Translation API not initialized")
         val phaseCb: (String) -> Unit = if (suppressProgress) {
@@ -1838,7 +1865,10 @@ class IncrementalBatchPipeline(
             onPhase = phaseCb,
             onPartialBubbles = onPartialBubbles,
             isCancelled = { host.isCancelled() },  // 用户停止翻译 → waitForResult 立即解除等待，不再卡 35s
-            onPartialFailure = { partialFailureStats.record(it) },
+            onPartialFailure = {
+                partialFailureStats.record(it)
+                onCallPartialFailure(it)
+            },
             requestMode = requestModeOverride ?: config.pageRequestMode,
         )
     }

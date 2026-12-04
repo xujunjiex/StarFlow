@@ -159,6 +159,12 @@ interface ImportedPageTranslationDao {
      * state 字面量 0/1 与 [ImportedPageTranslation.STATE_IDLE] / [STATE_TRANSLATING] 对应
      * —— @Query 里不能引用 Kotlin 常量，改这两个值时必须同步改这里。
      */
+    @Query(
+        "SELECT * FROM imported_page_translation " +
+            "WHERE mangaId = :mangaId AND (mangaKey = :mangaKey OR mangaKey IS NULL) AND state = 1"
+    )
+    suspend fun translatingRows(mangaId: Long, mangaKey: String): List<ImportedPageTranslation>
+
     @Query("UPDATE imported_page_translation SET state = CASE WHEN sourceText IS NOT NULL AND trim(sourceText) <> '' THEN 4 ELSE 0 END WHERE mangaId = :mangaId AND mangaKey = :mangaKey AND state = 1")
     suspend fun resetTranslating(mangaId: Long, mangaKey: String)
 }

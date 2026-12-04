@@ -27,6 +27,7 @@ sealed interface TranslateRow {
         val chapterIndex: Int,
         val label: String,
         val success: Int,
+        val partial: Int = 0,
         val pageCount: Int,
         val expanded: Boolean,
         val selected: Boolean,
@@ -216,18 +217,24 @@ class ReaderPageStateAdapter(
     private fun buildRows(): List<TranslateRow.Header> {
         if (chapters.isEmpty()) return emptyList()
         val successByChapter = HashMap<Int, Int>()
+        val partialByChapter = HashMap<Int, Int>()
         for (r in records) {
+            val idx = chapterIndexFor(r.pageIndex)
+            if (idx < 0) continue
             val complete = if (ocrOnly) hasOcrPayload(r)
             else r.state == ImportedPageTranslation.STATE_SUCCESS
-            if (!complete) continue
-            val idx = chapterIndexFor(r.pageIndex)
-            if (idx >= 0) successByChapter[idx] = (successByChapter[idx] ?: 0) + 1
+            if (complete) {
+                successByChapter[idx] = (successByChapter[idx] ?: 0) + 1
+            } else if (!ocrOnly && r.state == ImportedPageTranslation.STATE_PARTIAL) {
+                partialByChapter[idx] = (partialByChapter[idx] ?: 0) + 1
+            }
         }
         return chapters.mapIndexed { index, chapter ->
             TranslateRow.Header(
                 chapterIndex = index,
                 label = chapterLabelOf(chapter),
                 success = successByChapter[index] ?: 0,
+                partial = partialByChapter[index] ?: 0,
                 pageCount = chapter.pageCount,
                 expanded = index in expanded,
                 selected = index == selectedChapter,
@@ -367,6 +374,10 @@ class ReaderPageStateAdapter(
                 allDone -> ctx.getString(
                     if (ocrOnly) R.string.reader_ocr_chapter_done else R.string.reader_translate_chapter_done
                 )
+                !ocrOnly && row.partial > 0 -> ctx.getString(
+                    R.string.reader_chapter_badge_with_partial,
+                    row.success, row.pageCount, row.partial
+                )
                 else -> ctx.getString(
                     if (ocrOnly) R.string.reader_ocr_chapter_badge else R.string.reader_chapter_badge,
                     row.success, row.pageCount
@@ -377,7 +388,7 @@ class ReaderPageStateAdapter(
                     running -> accent
                     paused -> amber
                     allDone -> 0xFF34C759.toInt()
-                    row.success > 0 -> amber
+                    row.success > 0 || row.partial > 0 -> amber
                     else -> if (dark) 0xFF6E6E73.toInt() else 0xFF888888.toInt()
                 }
             )
@@ -493,8 +504,9 @@ class ReaderPageStateAdapter(
             row.waiting -> CardBackdrop.Tone.WAITING
             row.stage == ChapterTaskStage.OCR -> CardBackdrop.Tone.OCR
             row.stage == ChapterTaskStage.TRANSLATE ||
-                page.state == ImportedPageTranslation.STATE_TRANSLATING -> CardBackdrop.Tone.ACTIVE
-            ImportedPageTranslation.isFailedOrPartial(page.state) -> CardBackdrop.Tone.FAILED
+                page.state == ImportedPageTranslation.STATE_TRANSLATING ||
+                page.state == ImportedPageTranslation.STATE_PARTIAL -> CardBackdrop.Tone.ACTIVE
+            page.state == ImportedPageTranslation.STATE_FAILED -> CardBackdrop.Tone.FAILED
             else -> null
         }
         // ⚠️ 子行必须走 `applyNested`（方角 + 左侧 3dp 竖线 + 上下零间距）：
@@ -540,7 +552,7 @@ class ReaderPageStateAdapter(
                     page.state == ImportedPageTranslation.STATE_SUCCESS ->
                         R.drawable.bg_state_success
                     page.state == ImportedPageTranslation.STATE_PARTIAL ->
-                        R.drawable.bg_state_translating
+                        R.drawable.bg_state_partial
                     page.state == ImportedPageTranslation.STATE_FAILED ->
                         R.drawable.bg_state_failed
                     page.state == ImportedPageTranslation.STATE_TRANSLATING ->
@@ -639,13 +651,23 @@ class ReaderPageStateAdapter(
 
         val (originals, translations) = TranslationCacheUtils.readBubbleTexts(
             row.sourceText, row.translatedText, row.bubbleRects)
+        val entries = TranslationCacheUtils.parseBubbleEntriesJson(row.bubbleRects, 16f)
+        val failColor = 0xFFEF5350.toInt()
+        val failedPlaceholder = item.context.getString(R.string.reader_detail_bubble_failed)
         val sb = SpannableStringBuilder()
         for (i in originals.indices) {
             sb.append("[${i + 1}] ")
             sb.append(originals[i], ForegroundColorSpan(subColor), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             if (!ocrOnly) {
                 sb.append("\n[${i + 1}] ")
-                sb.append(translations.getOrNull(i).orEmpty(), ForegroundColorSpan(labelColor), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                val trans = translations.getOrNull(i).orEmpty()
+                val isFailedBubble = entries.getOrNull(i)?.failed == true ||
+                    (row.state == ImportedPageTranslation.STATE_PARTIAL && trans.isBlank())
+                if (isFailedBubble) {
+                    sb.append(failedPlaceholder, ForegroundColorSpan(failColor), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                } else {
+                    sb.append(trans, ForegroundColorSpan(labelColor), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
             }
             if (i < originals.size - 1) sb.append("\n\n")
         }

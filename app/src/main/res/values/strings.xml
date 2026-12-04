@@ -2386,4 +2386,26 @@
     <string name="reader_retry_full_reocr">Re-OCR &amp; retranslate whole page</string>
     <string name="reader_chapter_include_failed_check">Include failed &amp; partial pages (%1$d)</string>
     <string name="reader_chapter_only_failed_bubbles_check">Only retry failed bubbles for partial/OCR pages (skip OCR)</string>
+    <string name="reader_partial_fail_msg_with_reason">Saved %1$d/%2$d bubbles, %3$d failed: %4$s</string>
+    <string name="reader_partial_fail_msg">Saved %1$d/%2$d bubbles, %3$d failed</string>
+    <string name="reader_retry_only_failed_title">Retry failed bubbles only</string>
+    <string name="reader_retry_only_failed_desc">Keep translated bubbles and skip OCR for %1$d failed bubbles</string>
+    <string name="reader_retry_skip_ocr_title">Skip OCR and retranslate</string>
+    <string name="reader_retry_skip_ocr_desc">Reuse saved OCR text and coordinates to retranslate</string>
+    <string name="reader_retry_full_reocr_title">Re-OCR and retranslate page</string>
+    <string name="reader_retry_full_reocr_desc">Re-detect all bubbles and overwrite existing results</string>
+    <string name="reader_chapter_action_pending_title">Translate pending pages (%1$d)</string>
+    <string name="reader_chapter_action_pending_desc">Follow options above and keep fully translated pages</string>
+    <string name="reader_chapter_action_overwrite_title">Re-OCR and overwrite chapter (%1$d)</string>
+    <string name="reader_chapter_action_overwrite_desc">Ignore existing translations and OCR cache</string>
+    <string name="reader_chapter_confirm_summary_partial">%1$d pages: %2$d untranslated, %3$d partial, %4$d failed, %5$d done</string>
+    <string name="reader_partial_page_title">Page %1$d partially translated</string>
+    <string name="reader_failed_page_title">Page %1$d translation failed</string>
+    <string name="reader_fail_action_retry_partial_desc">Skip OCR and retry only failed bubbles</string>
+    <string name="reader_fail_action_retry_ocr_desc">Reuse saved OCR results to retry this page</string>
+    <string name="reader_fail_action_logs_desc">Inspect error details and filtered logs</string>
+    <string name="reader_fail_action_gantt_desc">Inspect pipeline timeline and fallback trace</string>
+    <string name="reader_translate_partial_badge_desc">Partially translated, tap for details</string>
+    <string name="reader_detail_bubble_failed">[Translation failed]</string>
+    <string name="reader_chapter_badge_with_partial">%1$d/%2$d · %3$d partial</string>
 </resources>

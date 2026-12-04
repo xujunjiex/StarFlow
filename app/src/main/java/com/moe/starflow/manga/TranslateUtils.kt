@@ -248,23 +248,48 @@ object TranslateUtils {
                     val firstHalf = preparedBubbles.subList(0, mid)
                     val secondHalf = preparedBubbles.subList(mid, preparedBubbles.size)
                     val splitWithContext = forceContext || prefs.getBoolean("game_context_enabled", false) || local
+                    fun pairsToFailed(pairs: List<Pair<BubbleRegion, String>>): List<TranslatedBubble> =
+                        pairs.map { (b, orig) ->
+                            TranslatedBubble(
+                                b.rect, orig, "", Color.TRANSPARENT, b.fontSize, b.direction,
+                                b.angle, b.centerX, b.centerY,
+                                originalGeometry = b.originalGeometry, balloonRect = b.balloonRect,
+                                failed = true,
+                            )
+                        }
                     if (splitWithContext) {
                         val splitContext = LinkedList<Pair<String, String>>()
                         val firstPartialCb: (List<TranslatedBubble>) -> Unit =
                             if (onPartialBubbles === NOOP_PARTIAL_BUBBLES) NOOP_PARTIAL_BUBBLES
                             else { partial -> if (partial.isNotEmpty()) onPartialBubbles(passthroughBubbles + partial) }
-                        val firstResults = translateBubblesBatch(
-                            translator = translator,
-                            bubbles = firstHalf,
-                            sourceLang = sourceLang,
-                            targetLang = targetLang,
-                            prefs = prefs,
-                            contextHistory = splitContext,
-                            forceContext = true,
-                            onPhase = onPhase,
-                            onPartialBubbles = firstPartialCb,
-                            isCancelled = isCancelled,
-                        )
+                        var firstErr: Exception? = null
+                        var firstFailed: List<TranslatedBubble> = emptyList()
+                        val firstResults = try {
+                            translateBubblesBatch(
+                                translator = translator,
+                                bubbles = firstHalf,
+                                sourceLang = sourceLang,
+                                targetLang = targetLang,
+                                prefs = prefs,
+                                contextHistory = splitContext,
+                                forceContext = true,
+                                onPhase = onPhase,
+                                onPartialBubbles = firstPartialCb,
+                                isCancelled = isCancelled,
+                            )
+                        } catch (e: TranslationCancelledException) {
+                            throw e
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (e: PartialTranslationException) {
+                            firstErr = e
+                            firstFailed = e.failedBubbles
+                            e.succeededBubbles
+                        } catch (e: Exception) {
+                            firstErr = e
+                            firstFailed = pairsToFailed(firstHalf)
+                            emptyList()
+                        }
                         if (firstResults.isNotEmpty() && onPartialBubbles !== NOOP_PARTIAL_BUBBLES) {
                             onPartialBubbles(passthroughBubbles + firstResults)
                         }
@@ -272,18 +297,44 @@ object TranslateUtils {
                         val secondPartialCb: (List<TranslatedBubble>) -> Unit =
                             if (onPartialBubbles === NOOP_PARTIAL_BUBBLES) NOOP_PARTIAL_BUBBLES
                             else { partial -> if (partial.isNotEmpty()) onPartialBubbles(passthroughBubbles + firstResults + partial) }
-                        val secondResults = translateBubblesBatch(
-                            translator = translator,
-                            bubbles = secondHalf,
-                            sourceLang = sourceLang,
-                            targetLang = targetLang,
-                            prefs = prefs,
-                            contextHistory = splitContext,
-                            forceContext = true,
-                            onPhase = onPhase,
-                            onPartialBubbles = secondPartialCb,
-                            isCancelled = isCancelled,
-                        )
+                        var secondErr: Exception? = null
+                        var secondFailed: List<TranslatedBubble> = emptyList()
+                        val secondResults = try {
+                            translateBubblesBatch(
+                                translator = translator,
+                                bubbles = secondHalf,
+                                sourceLang = sourceLang,
+                                targetLang = targetLang,
+                                prefs = prefs,
+                                contextHistory = splitContext,
+                                forceContext = true,
+                                onPhase = onPhase,
+                                onPartialBubbles = secondPartialCb,
+                                isCancelled = isCancelled,
+                            )
+                        } catch (e: TranslationCancelledException) {
+                            throw e
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (e: PartialTranslationException) {
+                            secondErr = e
+                            secondFailed = e.failedBubbles
+                            e.succeededBubbles
+                        } catch (e: Exception) {
+                            secondErr = e
+                            secondFailed = pairsToFailed(secondHalf)
+                            emptyList()
+                        }
+                        val allFailed = firstFailed + secondFailed
+                        if (allFailed.isNotEmpty()) {
+                            val err = firstErr ?: secondErr!!
+                            throw PartialTranslationException(
+                                succeededBubbles = passthroughBubbles + firstResults + secondResults,
+                                failedBubbles = allFailed,
+                                sampleError = err.message ?: err.javaClass.simpleName,
+                                cause = err,
+                            )
+                        }
                         firstResults + secondResults
                     } else {
                         coroutineScope {
@@ -297,45 +348,82 @@ object TranslateUtils {
                                     onPartialBubbles(merged)
                                 }
                             }
+                            data class HalfOutcome(
+                                val ok: List<TranslatedBubble>,
+                                val failed: List<TranslatedBubble>,
+                                val error: Exception?,
+                            )
                             val d1 = async(Dispatchers.IO) {
-                                translateBubblesBatch(
-                                    translator = translator,
-                                    bubbles = firstHalf,
-                                    sourceLang = sourceLang,
-                                    targetLang = targetLang,
-                                    prefs = prefs,
-                                    forceContext = false,
-                                    onPhase = onPhase,
-                                    onPartialBubbles = if (onPartialBubbles === NOOP_PARTIAL_BUBBLES) NOOP_PARTIAL_BUBBLES else { p ->
-                                        synchronized(emitLock) { firstBuf = p }
-                                        emitCombined()
-                                    },
-                                    isCancelled = isCancelled,
-                                ).also { res ->
+                                try {
+                                    val res = translateBubblesBatch(
+                                        translator = translator,
+                                        bubbles = firstHalf,
+                                        sourceLang = sourceLang,
+                                        targetLang = targetLang,
+                                        prefs = prefs,
+                                        forceContext = false,
+                                        onPhase = onPhase,
+                                        onPartialBubbles = if (onPartialBubbles === NOOP_PARTIAL_BUBBLES) NOOP_PARTIAL_BUBBLES else { p ->
+                                            synchronized(emitLock) { firstBuf = p }
+                                            emitCombined()
+                                        },
+                                        isCancelled = isCancelled,
+                                    )
                                     synchronized(emitLock) { firstBuf = res }
                                     emitCombined()
+                                    HalfOutcome(res, emptyList(), null)
+                                } catch (e: TranslationCancelledException) {
+                                    throw e
+                                } catch (e: kotlinx.coroutines.CancellationException) {
+                                    throw e
+                                } catch (e: PartialTranslationException) {
+                                    HalfOutcome(e.succeededBubbles, e.failedBubbles, e)
+                                } catch (e: Exception) {
+                                    HalfOutcome(emptyList(), pairsToFailed(firstHalf), e)
                                 }
                             }
                             val d2 = async(Dispatchers.IO) {
-                                translateBubblesBatch(
-                                    translator = translator,
-                                    bubbles = secondHalf,
-                                    sourceLang = sourceLang,
-                                    targetLang = targetLang,
-                                    prefs = prefs,
-                                    forceContext = false,
-                                    onPhase = onPhase,
-                                    onPartialBubbles = if (onPartialBubbles === NOOP_PARTIAL_BUBBLES) NOOP_PARTIAL_BUBBLES else { p ->
-                                        synchronized(emitLock) { secondBuf = p }
-                                        emitCombined()
-                                    },
-                                    isCancelled = isCancelled,
-                                ).also { res ->
+                                try {
+                                    val res = translateBubblesBatch(
+                                        translator = translator,
+                                        bubbles = secondHalf,
+                                        sourceLang = sourceLang,
+                                        targetLang = targetLang,
+                                        prefs = prefs,
+                                        forceContext = false,
+                                        onPhase = onPhase,
+                                        onPartialBubbles = if (onPartialBubbles === NOOP_PARTIAL_BUBBLES) NOOP_PARTIAL_BUBBLES else { p ->
+                                            synchronized(emitLock) { secondBuf = p }
+                                            emitCombined()
+                                        },
+                                        isCancelled = isCancelled,
+                                    )
                                     synchronized(emitLock) { secondBuf = res }
                                     emitCombined()
+                                    HalfOutcome(res, emptyList(), null)
+                                } catch (e: TranslationCancelledException) {
+                                    throw e
+                                } catch (e: kotlinx.coroutines.CancellationException) {
+                                    throw e
+                                } catch (e: PartialTranslationException) {
+                                    HalfOutcome(e.succeededBubbles, e.failedBubbles, e)
+                                } catch (e: Exception) {
+                                    HalfOutcome(emptyList(), pairsToFailed(secondHalf), e)
                                 }
                             }
-                            d1.await() + d2.await()
+                            val h1 = d1.await()
+                            val h2 = d2.await()
+                            val allFailed = h1.failed + h2.failed
+                            if (allFailed.isNotEmpty()) {
+                                val err = h1.error ?: h2.error!!
+                                throw PartialTranslationException(
+                                    succeededBubbles = passthroughBubbles + h1.ok + h2.ok,
+                                    failedBubbles = allFailed,
+                                    sampleError = err.message ?: err.javaClass.simpleName,
+                                    cause = err,
+                                )
+                            }
+                            h1.ok + h2.ok
                         }
                     }
                 } else {
@@ -343,18 +431,30 @@ object TranslateUtils {
                     val singlePartialCb: (List<TranslatedBubble>) -> Unit =
                         if (onPartialBubbles === NOOP_PARTIAL_BUBBLES) NOOP_PARTIAL_BUBBLES
                         else { partial -> if (partial.isNotEmpty()) onPartialBubbles(passthroughBubbles + partial) }
-                    translateBubblesBatch(
-                        translator = translator,
-                        bubbles = preparedBubbles,
-                        sourceLang = sourceLang,
-                        targetLang = targetLang,
-                        prefs = prefs,
-                        contextHistory = contextHistory,
-                        forceContext = forceContext,
-                        onPhase = onPhase,
-                        onPartialBubbles = singlePartialCb,
-                        isCancelled = isCancelled,
-                    )
+                    try {
+                        translateBubblesBatch(
+                            translator = translator,
+                            bubbles = preparedBubbles,
+                            sourceLang = sourceLang,
+                            targetLang = targetLang,
+                            prefs = prefs,
+                            contextHistory = contextHistory,
+                            forceContext = forceContext,
+                            onPhase = onPhase,
+                            onPartialBubbles = singlePartialCb,
+                            isCancelled = isCancelled,
+                        )
+                    } catch (e: PartialTranslationException) {
+                        if (passthroughBubbles.isNotEmpty()) {
+                            throw PartialTranslationException(
+                                succeededBubbles = passthroughBubbles + e.succeededBubbles,
+                                failedBubbles = e.failedBubbles,
+                                sampleError = e.sampleError,
+                                cause = e.cause,
+                            )
+                        }
+                        throw e
+                    }
                 }
             } else {
                 translateBubblesSequential(
@@ -966,9 +1066,19 @@ object TranslateUtils {
                             isFallback = isFallbackFromMulti,
                         )
                     )
+                    val sseOk = (e as? PartialTranslationException)?.succeededBubbles.orEmpty()
+                    val sseFailed = (e as? PartialTranslationException)?.failedBubbles.orEmpty()
                     if (circuitBreaker.isTripped) {
                         notifyBreakerOnce(e.message)
-                        return PageBatchOutcome(p.pageIndex, emptyList(), error = e)
+                        return if (sseOk.isNotEmpty()) {
+                            PageBatchOutcome(
+                                p.pageIndex,
+                                finalizeBubbles(p.passthrough, sseOk),
+                                partialFailure = PartialFailureInfo(sseFailed.size, e.message, sseFailed),
+                            )
+                        } else {
+                            PageBatchOutcome(p.pageIndex, emptyList(), error = e)
+                        }
                     }
                     // 仅在启用「先单页再逐气泡」降级且为审核拦截/编号错位时拆逐气泡各试 1 次；超时/5xx 不拆防雪崩
                     if (fallbackMode == MangaBatchFallbackMode.PER_BUBBLE &&
@@ -976,15 +1086,37 @@ object TranslateUtils {
                             kind == TranslationCircuitBreaker.ErrorKind.FORMAT_OR_NUMBERING) &&
                         p.prepared.size > 1
                     ) {
+                        // 若 SSE 流已抢救部分完整气泡，仅对剩余失败气泡做逐气泡补翻，不重复消耗已成功泡
+                        val retryPrepared = if (sseOk.isNotEmpty() && sseFailed.isNotEmpty()) {
+                            val okUsed = BooleanArray(sseOk.size)
+                            p.prepared.filter { (region, _) ->
+                                val idx = sseOk.indices.firstOrNull { i ->
+                                    !okUsed[i] && (
+                                        (region.originalGeometry != null && sseOk[i].originalGeometry === region.originalGeometry) ||
+                                            sseOk[i].rect == region.rect
+                                    )
+                                }
+                                if (idx != null) {
+                                    okUsed[idx] = true
+                                    false
+                                } else true
+                            }.ifEmpty { p.prepared }
+                        } else {
+                            p.prepared
+                        }
+                        val reusingSseOk = sseOk.isNotEmpty() && retryPrepared.size < p.prepared.size
                         val notice = formatDegradeToPerBubbleNotice(appContext, p.displayPageNumber, e.message)
-                        LogCollector.w(TAG, "单页降级拆气泡：page=${p.pageIndex + 1}, kind=$kind, reason=${e.message}")
+                        LogCollector.w(
+                            TAG,
+                            "单页降级拆气泡：page=${p.pageIndex + 1}, kind=$kind, retry=${retryPrepared.size}/${p.prepared.size}, reason=${e.message}"
+                        )
                         onDegradeNotice(notice)
                         var partialInfo: PartialFailureInfo? = null
                         val perStart = android.os.SystemClock.elapsedRealtime()
                         try {
                             val seq = translateBubblesSequential(
                                 translator = translator,
-                                bubbles = p.prepared,
+                                bubbles = retryPrepared,
                                 sourceLang = sourceLang,
                                 targetLang = targetLang,
                                 isCancelled = isCancelled,
@@ -996,7 +1128,7 @@ object TranslateUtils {
                                 BatchTraceEvent.PerBubbleFallback(
                                     pageIndex = p.pageIndex,
                                     displayPage = p.displayPageNumber,
-                                    bubbleCount = p.prepared.size,
+                                    bubbleCount = retryPrepared.size,
                                     failedCount = partialInfo?.failedCount ?: 0,
                                     sampleError = partialInfo?.sampleError.orEmpty(),
                                     startElapsedMs = perStart,
@@ -1004,7 +1136,8 @@ object TranslateUtils {
                                 )
                             )
                             if (circuitBreaker.isTripped) notifyBreakerOnce(partialInfo?.sampleError ?: e.message)
-                            PageBatchOutcome(p.pageIndex, finalizeBubbles(p.passthrough, seq), partialFailure = partialInfo)
+                            val mergedSeq = if (reusingSseOk) sseOk + seq else seq
+                            PageBatchOutcome(p.pageIndex, finalizeBubbles(p.passthrough, mergedSeq), partialFailure = partialInfo)
                         } catch (seqErr: TranslationCancelledException) {
                             throw seqErr
                         } catch (seqErr: kotlinx.coroutines.CancellationException) {
@@ -1015,22 +1148,44 @@ object TranslateUtils {
                                 BatchTraceEvent.PerBubbleFallback(
                                     pageIndex = p.pageIndex,
                                     displayPage = p.displayPageNumber,
-                                    bubbleCount = p.prepared.size,
-                                    failedCount = p.prepared.size,
+                                    bubbleCount = retryPrepared.size,
+                                    failedCount = retryPrepared.size,
                                     sampleError = seqErr.message ?: seqErr.javaClass.simpleName,
                                     startElapsedMs = perStart,
                                     endElapsedMs = perEnd,
                                 )
                             )
                             if (circuitBreaker.isTripped) notifyBreakerOnce(seqErr.message)
-                            PageBatchOutcome(p.pageIndex, emptyList(), error = seqErr)
+                            if (sseOk.isNotEmpty()) {
+                                val preservedFailed = sseFailed.ifEmpty {
+                                    retryPrepared.map { (b, orig) ->
+                                        TranslatedBubble(
+                                            b.rect, orig, "", Color.TRANSPARENT, b.fontSize, b.direction,
+                                            b.angle, b.centerX, b.centerY,
+                                            originalGeometry = b.originalGeometry, balloonRect = b.balloonRect,
+                                            failed = true,
+                                        )
+                                    }
+                                }
+                                PageBatchOutcome(
+                                    p.pageIndex,
+                                    finalizeBubbles(p.passthrough, sseOk),
+                                    partialFailure = PartialFailureInfo(
+                                        preservedFailed.size,
+                                        seqErr.message ?: e.message,
+                                        preservedFailed,
+                                    ),
+                                )
+                            } else {
+                                PageBatchOutcome(p.pageIndex, emptyList(), error = seqErr)
+                            }
                         }
-                    } else if (e is PartialTranslationException && e.succeededBubbles.isNotEmpty()) {
-                        LogCollector.w(TAG, "单页翻译中途失败，保留已抢救 ${e.succeededBubbles.size} 泡：page=${p.pageIndex + 1}, kind=$kind, reason=${e.sampleError}")
+                    } else if (sseOk.isNotEmpty()) {
+                        LogCollector.w(TAG, "单页翻译中途失败，保留已抢救 ${sseOk.size} 泡：page=${p.pageIndex + 1}, kind=$kind, reason=${e.message}")
                         PageBatchOutcome(
                             p.pageIndex,
-                            finalizeBubbles(p.passthrough, e.succeededBubbles),
-                            partialFailure = PartialFailureInfo(e.failedBubbles.size, e.sampleError, e.failedBubbles),
+                            finalizeBubbles(p.passthrough, sseOk),
+                            partialFailure = PartialFailureInfo(sseFailed.size, e.message, sseFailed),
                         )
                     } else {
                         LogCollector.w(TAG, "单页翻译失败(不拆气泡)：page=${p.pageIndex + 1}, kind=$kind, reason=${e.message}")
@@ -1092,17 +1247,59 @@ object TranslateUtils {
                                 endElapsedMs = multiEnd,
                             )
                         )
+                        fun salvageMultiPageBatch(err: Exception) {
+                            val partialEx = err as? PartialTranslationException
+                            if (partialEx == null || partialEx.succeededBubbles.isEmpty()) {
+                                for (p in chunk) outcomesByPage[p.pageIndex] = PageBatchOutcome(p.pageIndex, emptyList(), error = err)
+                                return
+                            }
+                            val okUsed = BooleanArray(partialEx.succeededBubbles.size)
+                            for ((p, _) in ranges) {
+                                val pageOk = ArrayList<TranslatedBubble>()
+                                val pageFailed = ArrayList<TranslatedBubble>()
+                                for ((region, orig) in p.prepared) {
+                                    val okIdx = partialEx.succeededBubbles.indices.firstOrNull { i ->
+                                        !okUsed[i] && (
+                                            (region.originalGeometry != null && partialEx.succeededBubbles[i].originalGeometry === region.originalGeometry) ||
+                                                partialEx.succeededBubbles[i].rect == region.rect
+                                        )
+                                    }
+                                    if (okIdx != null) {
+                                        okUsed[okIdx] = true
+                                        pageOk += partialEx.succeededBubbles[okIdx]
+                                    } else {
+                                        pageFailed += TranslatedBubble(
+                                            region.rect, orig, "", Color.TRANSPARENT, region.fontSize, region.direction,
+                                            region.angle, region.centerX, region.centerY,
+                                            originalGeometry = region.originalGeometry, balloonRect = region.balloonRect,
+                                            failed = true,
+                                        )
+                                    }
+                                }
+                                outcomesByPage[p.pageIndex] = if (pageOk.isNotEmpty()) {
+                                    PageBatchOutcome(
+                                        pageIndex = p.pageIndex,
+                                        translated = finalizeBubbles(p.passthrough, pageOk),
+                                        partialFailure = if (pageFailed.isNotEmpty()) {
+                                            PartialFailureInfo(pageFailed.size, partialEx.sampleError, pageFailed)
+                                        } else null,
+                                    )
+                                } else {
+                                    PageBatchOutcome(p.pageIndex, emptyList(), error = err)
+                                }
+                            }
+                        }
                         if (kind == TranslationCircuitBreaker.ErrorKind.FATAL || circuitBreaker.isTripped) {
                             notifyBreakerOnce(e.message)
-                            for (p in chunk) outcomesByPage[p.pageIndex] = PageBatchOutcome(p.pageIndex, emptyList(), error = e)
+                            salvageMultiPageBatch(e)
                             continue
                         }
                         if (fallbackMode == MangaBatchFallbackMode.OFF) {
                             LogCollector.w(
                                 TAG,
-                                "多页合并(${chunk.size}页)请求失败且自动降级已关闭(kind=$kind, reason=${e.message}) → 直接返回失败"
+                                "多页合并(${chunk.size}页)请求失败且自动降级已关闭(kind=$kind, reason=${e.message}) → 保留已抢救译文并结束"
                             )
-                            for (p in chunk) outcomesByPage[p.pageIndex] = PageBatchOutcome(p.pageIndex, emptyList(), error = e)
+                            salvageMultiPageBatch(e)
                             continue
                         }
                         val notice = formatDegradeToSinglePageNotice(appContext, chunk.size, e.message)

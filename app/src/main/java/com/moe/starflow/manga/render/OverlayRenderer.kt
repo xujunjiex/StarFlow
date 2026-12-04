@@ -327,7 +327,7 @@ object OverlayRenderer {
             val maskSuffix=bubbleMask?.let { "|${it.version}:${it.width}x${it.height}:${it.mask.contentHashCode()}" } ?: ""
             val frameKey=effectiveRegions.joinToString(";") {
                 val geo=it.originalGeometry
-                "${geo?.source?.frameId}:${geo?.groupId}:${geo?.memberIds}:${it.translatedText.isNotBlank()}"
+                "${geo?.source?.frameId}:${geo?.groupId}:${geo?.memberIds}:${!it.failed && it.translatedText.isNotBlank()}"
             }+"|"+ErasePlanCache.POLICY_VERSION+maskSuffix
             val read:(BoundaryRoi)->IntArray={ roi ->
                 IntArray(roi.area).also { context.source.getPixels(it,0,roi.width,roi.left,roi.top,roi.width,roi.height) }

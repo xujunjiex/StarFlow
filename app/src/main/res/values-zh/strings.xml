@@ -2383,4 +2383,26 @@
     <string name="reader_retry_full_reocr">重新 OCR 并整页重翻</string>
     <string name="reader_chapter_include_failed_check">包含翻译失败页（含部分完成，共 %1$d 页）</string>
     <string name="reader_chapter_only_failed_bubbles_check">已有译文/OCR 的页仅补翻失败部分（免重跑 OCR）</string>
+    <string name="reader_partial_fail_msg_with_reason">已保留 %1$d/%2$d 个气泡译文，%3$d 个失败：%4$s</string>
+    <string name="reader_partial_fail_msg">已保留 %1$d/%2$d 个气泡译文，%3$d 个失败</string>
+    <string name="reader_retry_only_failed_title">仅重试失败气泡</string>
+    <string name="reader_retry_only_failed_desc">保留已有译文并跳过 OCR，仅补翻 %1$d 个失败气泡</string>
+    <string name="reader_retry_skip_ocr_title">跳过 OCR 直接重翻</string>
+    <string name="reader_retry_skip_ocr_desc">直接复用已保存的 OCR 坐标与原文再次翻译</string>
+    <string name="reader_retry_full_reocr_title">重新 OCR 并整页重翻</string>
+    <string name="reader_retry_full_reocr_desc">重新检测识别全页气泡并覆盖已有结果</string>
+    <string name="reader_chapter_action_pending_title">仅翻译未完成页（共 %1$d 页）</string>
+    <string name="reader_chapter_action_pending_desc">按上方勾选项处理未翻译与失败页，保留已完整译页</string>
+    <string name="reader_chapter_action_overwrite_title">重新 OCR 并覆盖整章（共 %1$d 页）</string>
+    <string name="reader_chapter_action_overwrite_desc">无视已有译文与 OCR 缓存，全部重新识别翻译</string>
+    <string name="reader_chapter_confirm_summary_partial">共 %1$d 页：未翻译 %2$d 页、部分完成 %3$d 页、失败 %4$d 页、已完成 %5$d 页</string>
+    <string name="reader_partial_page_title">第 %1$d 页部分完成</string>
+    <string name="reader_failed_page_title">第 %1$d 页翻译失败</string>
+    <string name="reader_fail_action_retry_partial_desc">跳过 OCR，仅补翻本页失败的气泡</string>
+    <string name="reader_fail_action_retry_ocr_desc">复用已有 OCR 结果重新翻译本页</string>
+    <string name="reader_fail_action_logs_desc">查看本次翻译的错误明细与过滤日志</string>
+    <string name="reader_fail_action_gantt_desc">查看本页流水线耗时与降级重试轨迹</string>
+    <string name="reader_translate_partial_badge_desc">部分完成，点击查看详情</string>
+    <string name="reader_detail_bubble_failed">[翻译失败]</string>
+    <string name="reader_chapter_badge_with_partial">已译 %1$d/%2$d · 部分 %3$d</string>
 </resources>
