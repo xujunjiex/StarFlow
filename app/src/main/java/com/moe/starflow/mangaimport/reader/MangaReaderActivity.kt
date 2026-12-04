@@ -1999,16 +1999,25 @@ class MangaReaderActivity : AppCompatActivity() {
         val finished: (Int, Int, Int, Boolean) -> Unit = { _, ok, total, cancelled ->
             runOnUiThread {
                 if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return@runOnUiThread
-                TranslationStatusOverlay.getInstance(this@MangaReaderActivity).dismiss()
-                // 整章翻完是「结果」，走统一出口（浮层不可用时退 Toast），不能静默
-                if (!cancelled) {
-                    notifyUser(
-                        getString(
-                            if (controller.isOcrOnlyMode()) R.string.reader_ocr_chapter_finished
-                            else R.string.reader_translate_chapter_finished,
-                            ok, total,
+                val allJobs = controller.chapterJobs.value
+                val hasMoreRunning = allJobs.any {
+                    it.state == ChapterJobState.RUNNING || it.state == ChapterJobState.QUEUED
+                }
+                // 多章连续跑批期间不提前闪灭下一章的进度浮层，也不每章刷屏弹 Toast；全部队列收尾后再汇总播报
+                if (!hasMoreRunning) {
+                    TranslationStatusOverlay.getInstance(this@MangaReaderActivity).dismiss()
+                    if (!cancelled) {
+                        val doneJobs = allJobs.filter { it.state == ChapterJobState.DONE }
+                        val sumOk = if (doneJobs.size > 1) doneJobs.sumOf { it.ok } else ok
+                        val sumTotal = if (doneJobs.size > 1) doneJobs.sumOf { it.total } else total
+                        notifyUser(
+                            getString(
+                                if (controller.isOcrOnlyMode()) R.string.reader_ocr_chapter_finished
+                                else R.string.reader_translate_chapter_finished,
+                                sumOk, sumTotal,
+                            )
                         )
-                    )
+                    }
                 }
                 refreshProgressTranslation()
                 refreshTranslationChrome()
@@ -2062,6 +2071,8 @@ class MangaReaderActivity : AppCompatActivity() {
     private fun chapterStageText(
         inFlight: List<InFlightTask>,
     ): String {
+        val controller = translationController
+        fun pageLabel(pageIndex: Int): String = "P${controller?.displayPageNumber(pageIndex) ?: (pageIndex + 1)}"
         fun pages(stage: ChapterTaskStage) =
             inFlight.filter { it.stage == stage }.map { it.page }.sorted().distinct()
         val entries = ArrayList<String>(2)
@@ -2069,14 +2080,14 @@ class MangaReaderActivity : AppCompatActivity() {
             entries += getString(
                 R.string.reader_translate_stage_entry,
                 getString(R.string.reader_translate_state_ocr),
-                ps.joinToString(", ") { "P${it + 1}" },
+                ps.joinToString(", ", transform = ::pageLabel),
             )
         }
         if (!TranslationExecutionMode.isOcrOnly(this)) pages(ChapterTaskStage.TRANSLATE).takeIf { it.isNotEmpty() }?.let { ps ->
             entries += getString(
                 R.string.reader_translate_stage_entry,
                 getString(R.string.reader_translate_state_translating),
-                ps.joinToString(", ") { "P${it + 1}" },
+                ps.joinToString(", ", transform = ::pageLabel),
             )
         }
         return entries.joinToString(" · ")
@@ -2320,7 +2331,9 @@ class MangaReaderActivity : AppCompatActivity() {
         val idleAndOcrPages = if (ocrOnly) allPages.filterNot(controller::hasOcr)
         else allPages.filter {
             val s = controller.stateOf(it)
-            s == ImportedPageTranslation.STATE_IDLE || s == ImportedPageTranslation.STATE_OCR
+            s == ImportedPageTranslation.STATE_IDLE ||
+                s == ImportedPageTranslation.STATE_OCR ||
+                s == ImportedPageTranslation.STATE_TRANSLATING
         }
         val partialPages = if (ocrOnly) emptyList()
         else allPages.filter { controller.stateOf(it) == ImportedPageTranslation.STATE_PARTIAL }

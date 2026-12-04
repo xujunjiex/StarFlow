@@ -1653,8 +1653,18 @@ class ReaderTranslationController(
         )
         for (t in cleaned) {
             t.pages.forEach { pageRetryPolicies[it] = policy }
-            chapterRunner.submit(t.chapterIndex, t.pages, t.label, t.startPage)
         }
+        chapterRunner.submitAll(
+            cleaned.map { t ->
+                ChapterJobRunner.SubmitSpec(
+                    chapterIndex = t.chapterIndex,
+                    pages = t.pages,
+                    label = t.label,
+                    startPage = t.startPage,
+                )
+            },
+            pruneTerminal = true,
+        )
         return true
     }
 
@@ -1668,18 +1678,17 @@ class ReaderTranslationController(
         chapterRunner.resume(chapterIndex)
     }
 
-    /** 暂停当前全部运行中/排队中的章节任务。 */
+    /** 原子暂停当前全部运行中/排队中的章节任务（防止逐章暂停时下一章抢先升格偷跑）。 */
     fun pauseAllChapterJobs() {
-        chapterRunner.jobs.value
-            .filter { it.state == ChapterJobState.RUNNING || it.state == ChapterJobState.QUEUED }
-            .forEach { pauseChapterJob(it.chapterIndex) }
+        val paused = chapterRunner.pauseAll()
+        paused.forEach { ch ->
+            sealChapterSegment(ch, forcedStatus = com.moe.starflow.telemetry.TraceStatus.PAUSED)
+        }
     }
 
-    /** 恢复当前全部已暂停的章节任务。 */
+    /** 原子恢复当前全部已暂停的章节任务。 */
     fun resumeAllChapterJobs() {
-        chapterRunner.jobs.value
-            .filter { it.state == ChapterJobState.PAUSED }
-            .forEach { resumeChapterJob(it.chapterIndex) }
+        chapterRunner.resumeAll()
     }
 
     /** 取消：丢掉该章还没开始翻的页，**已翻好的译文保留**（用户口径）。 */

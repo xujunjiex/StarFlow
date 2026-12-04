@@ -990,4 +990,129 @@ class ChapterJobRunnerTest {
             scope.cancel()
         }
     }
+
+    // ===== 14. 整部多章原子提交 / 原子全部暂停与恢复 / 重提同章取消旧在途 =====
+
+    @Test
+    fun pauseAll_atomicallyPausesRunningAndQueuedWithoutPromotingNextChapter() = runBlocking {
+        val scope = newScope()
+        try {
+            val ch0FirstPageStarted = CompletableDeferred<Unit>()
+            val releaseCh0 = CompletableDeferred<Unit>()
+            val startedPages = Collections.synchronizedList(mutableListOf<Int>())
+            val runner = ChapterJobRunner(
+                scope = scope,
+                concurrency = { 1 },
+                ocr = { page ->
+                    startedPages += page
+                    if (page == 0) {
+                        ch0FirstPageStarted.complete(Unit)
+                        releaseCh0.await()
+                    }
+                    page
+                },
+                translate = { _, _ -> true },
+            )
+            runner.submitAll(
+                listOf(
+                    ChapterJobRunner.SubmitSpec(0, listOf(0, 1)),
+                    ChapterJobRunner.SubmitSpec(1, listOf(10, 11)),
+                    ChapterJobRunner.SubmitSpec(2, listOf(20, 21)),
+                )
+            )
+            withTimeout(3_000) { ch0FirstPageStarted.await() }
+            val paused = runner.pauseAll()
+            assertEquals(listOf(0, 1, 2), paused)
+            assertEquals(ChapterJobState.PAUSED, runner.stateOf(0))
+            assertEquals(ChapterJobState.PAUSED, runner.stateOf(1))
+            assertEquals(ChapterJobState.PAUSED, runner.stateOf(2))
+
+            releaseCh0.complete(Unit)
+            delay(200)
+            assertTrue(
+                "全部暂停后第 1/2 章不得偷跑任何页，实际=$startedPages",
+                startedPages.none { it >= 10 },
+            )
+
+            val resumed = runner.resumeAll()
+            assertEquals(listOf(0, 1, 2), resumed)
+            withTimeout(4_000) { awaitIdle(runner) }
+            assertEquals(ChapterJobState.DONE, runner.stateOf(0))
+            assertEquals(ChapterJobState.DONE, runner.stateOf(1))
+            assertEquals(ChapterJobState.DONE, runner.stateOf(2))
+            assertTrue(startedPages.containsAll(listOf(0, 1, 10, 11, 20, 21)))
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun submitAll_prunesPreviousTerminalChaptersForFreshWholeBookBatch() = runBlocking {
+        val scope = newScope()
+        try {
+            val runner = ChapterJobRunner(
+                scope = scope,
+                concurrency = { 1 },
+                ocr = { page -> page },
+                translate = { _, _ -> true },
+            )
+            runner.submit(0, listOf(0, 1))
+            withTimeout(3_000) { awaitIdle(runner) }
+            assertEquals(ChapterJobState.DONE, runner.stateOf(0))
+
+            runner.submitAll(
+                listOf(
+                    ChapterJobRunner.SubmitSpec(1, listOf(10)),
+                    ChapterJobRunner.SubmitSpec(2, listOf(20)),
+                ),
+                pruneTerminal = true,
+            )
+            assertEquals("新一轮整部提交应清理旧已完成章，避免混入进度分母", null, runner.stateOf(0))
+            withTimeout(3_000) { awaitIdle(runner) }
+            assertEquals(listOf(1, 2), runner.jobs.value.map { it.chapterIndex })
+            assertTrue(runner.jobs.value.all { it.state == ChapterJobState.DONE })
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun resubmitSameChapter_cancelsOldInFlightTask() = runBlocking {
+        val scope = newScope()
+        try {
+            val firstStarted = CompletableDeferred<Unit>()
+            val oldTaskCancelled = CompletableDeferred<Unit>()
+            var attempt = 0
+            val runner = ChapterJobRunner(
+                scope = scope,
+                concurrency = { 1 },
+                ocr = { page -> page },
+                translate = { _, _ ->
+                    val runNo = ++attempt
+                    if (runNo == 1) {
+                        firstStarted.complete(Unit)
+                        try {
+                            delay(60_000)
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            oldTaskCancelled.complete(Unit)
+                            throw e
+                        }
+                    }
+                    true
+                },
+            )
+            runner.submit(0, listOf(5))
+            withTimeout(3_000) { firstStarted.await() }
+
+            // 覆盖重提同一章：旧在途协程必须被取消，新任务顺利完成
+            runner.submit(0, listOf(6))
+            withTimeout(3_000) { oldTaskCancelled.await() }
+            withTimeout(4_000) { awaitIdle(runner) }
+            assertEquals(ChapterJobState.DONE, runner.stateOf(0))
+            assertEquals(1, runner.jobOf(0)?.ok)
+            assertEquals(1, runner.jobOf(0)?.total)
+        } finally {
+            scope.cancel()
+        }
+    }
 }

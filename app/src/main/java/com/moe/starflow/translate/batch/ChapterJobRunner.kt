@@ -267,27 +267,63 @@ class ChapterJobRunner<T>(
     /** 通道是否已被关掉（关掉就作废，下次提交必须换一对新的）。 */
     private var channelsClosed = false
 
+    /** 批量提交章节任务的描述项（供 [submitAll] 原子入队多章使用）。 */
+    data class SubmitSpec(
+        val chapterIndex: Int,
+        val pages: List<Int>,
+        val label: String = "",
+        val startPage: Int = 0,
+        val initiallyPaused: Boolean = false,
+    )
+
     // ===== 对外 API =====
 
     /**
      * 提交（或替换）某一章的任务。[pages] 是要翻的页（调用方已按状态筛过）。
-     * 同一章重复提交 = 重新排队（旧队列丢掉）。
+     * 同一章重复提交 = 重新排队（旧队列丢掉并强制取消该章仍在途的旧任务）。
      */
     fun submit(chapterIndex: Int, pages: List<Int>, label: String = "", startPage: Int = 0, initiallyPaused: Boolean = false) {
-        if (pages.isEmpty()) return
+        submitAll(listOf(SubmitSpec(chapterIndex, pages, label, startPage, initiallyPaused)), pruneTerminal = false)
+    }
+
+    /**
+     * 在单次加锁内原子提交多章任务（整部漫画批量翻译用）：
+     * - 只发一次 `publish()` 与 `ensureStarted()`，避免 N 章循环触发 N 次通知重算和 UI 刷新；
+     * - 替换已有章节时，一并标记并取消该章仍在途的旧任务，避免老协程继续跑完写库覆盖新任务；
+     * - [pruneTerminal] 为 true 且当前已无其它活动章节时，清理上一批残留的 `DONE`/`CANCELLED` 记录，
+     *   让本批整部进度（`DONE + RUNNING + QUEUED + PAUSED`）从 0/总页数 单调递增，不混入历史旧批次。
+     */
+    fun submitAll(specs: List<SubmitSpec>, pruneTerminal: Boolean = true) {
+        val valid = specs.filter { it.pages.isNotEmpty() }
+        if (valid.isEmpty()) return
+        val toCancel = ArrayList<Deferred<*>>()
         synchronized(lock) {
-            runtimes.removeAll { it.chapterIndex == chapterIndex }
-            runtimes += Runtime(
-                chapterIndex = chapterIndex,
-                queue = ArrayDeque(pages),
-                state = if (initiallyPaused) ChapterJobState.PAUSED else ChapterJobState.QUEUED,
-                total = pages.size,
-                done = 0,
-                ok = 0,
-                label = label,
-                startPage = startPage,
-            )
+            if (pruneTerminal && runtimes.none { it.isActive }) {
+                runtimes.removeAll { !it.isActive }
+            }
+            for (spec in valid) {
+                val oldInFlight = inFlight.values.filter { it.chapterIndex == spec.chapterIndex }
+                oldInFlight.forEach { task ->
+                    task.cancelled = true
+                    taskJobs[task.id]?.let { toCancel += it }
+                }
+                runtimes.removeAll { it.chapterIndex == spec.chapterIndex }
+                runtimes += Runtime(
+                    chapterIndex = spec.chapterIndex,
+                    queue = ArrayDeque(spec.pages),
+                    state = if (spec.initiallyPaused) ChapterJobState.PAUSED else ChapterJobState.QUEUED,
+                    total = spec.pages.size,
+                    done = 0,
+                    ok = 0,
+                    label = spec.label,
+                    startPage = spec.startPage,
+                )
+            }
             publish()
+        }
+        if (toCancel.isNotEmpty()) {
+            toCancel.forEach { it.cancel() }
+            ocrWakeSignal.trySend(Unit)
         }
         ensureStarted()
     }
@@ -297,9 +333,43 @@ class ChapterJobRunner<T>(
         ocrWakeSignal.trySend(Unit)
     }
 
+    /**
+     * 原子暂停全部 `RUNNING`/`QUEUED` 章节，返回本次被暂停的章节下标列表。
+     *
+     * ⚠️ 必须在单次加锁内改完所有章后再 `publish()`：若逐章调 `pause()`，
+     * 暂停第 1 章后的 `publish()` 会瞬间把第 2 章升格为 `RUNNING`，`pumpLoop` 抢在循环暂停下一章前
+     * 就能抽出第 2 章的第 1 页启动 OCR/API。
+     */
+    fun pauseAll(): List<Int> {
+        val paused = synchronized(lock) {
+            val targets = runtimes.filter {
+                it.state == ChapterJobState.RUNNING || it.state == ChapterJobState.QUEUED
+            }
+            if (targets.isEmpty()) return emptyList()
+            targets.forEach { it.state = ChapterJobState.PAUSED }
+            publish()
+            targets.map { it.chapterIndex }
+        }
+        ocrWakeSignal.trySend(Unit)
+        return paused
+    }
+
     fun resume(chapterIndex: Int) {
         setState(chapterIndex, ChapterJobState.QUEUED)
         ensureStarted()
+    }
+
+    /** 原子恢复全部已暂停章节（单锁批量切回 `QUEUED` + 一次 `publish()` + 一次 `ensureStarted()`）。 */
+    fun resumeAll(): List<Int> {
+        val resumed = synchronized(lock) {
+            val targets = runtimes.filter { it.state == ChapterJobState.PAUSED }
+            if (targets.isEmpty()) return emptyList()
+            targets.forEach { it.state = ChapterJobState.QUEUED }
+            publish()
+            targets.map { it.chapterIndex }
+        }
+        ensureStarted()
+        return resumed
     }
 
     /**

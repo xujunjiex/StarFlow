@@ -1523,45 +1523,55 @@ class ReaderMenuSheet(
     /** 刷新「整部漫画」快捷批量操作卡的文案、徽章状态与按钮可用性。 */
     private fun refreshWholeBookCard(root: View) {
         val card = root.findViewById<View>(R.id.card_translate_whole_book) ?: return
-        if (chapters.isEmpty()) {
+        // 单章漫画下方已有单章操作卡，无需重复展示「整部漫画」快捷卡
+        if (chapters.size <= 1) {
             card.visibility = View.GONE
             return
         }
         card.visibility = View.VISIBLE
         CardBackdrop.apply(card, CardBackdrop.Tone.CARD, darkPanel)
 
-        val totalPages = chapters.sumOf { it.pageCount }
+        val validPages = HashSet<Int>()
+        for (ch in chapters) {
+            for (p in ch.startPage..ch.endPage) validPages.add(p)
+        }
+        val totalPages = validPages.size
         val donePages = currentRecords.count { r ->
-            if (ocrOnly) !r.sourceText.isNullOrBlank() && !r.bubbleRects.isNullOrBlank()
-            else r.state == ImportedPageTranslation.STATE_SUCCESS
+            r.pageIndex in validPages && if (ocrOnly) {
+                !r.sourceText.isNullOrBlank() && !r.bubbleRects.isNullOrBlank()
+            } else {
+                r.state == ImportedPageTranslation.STATE_SUCCESS
+            }
         }
         val partialPages = if (ocrOnly) 0 else currentRecords.count {
-            it.state == ImportedPageTranslation.STATE_PARTIAL
+            it.pageIndex in validPages && it.state == ImportedPageTranslation.STATE_PARTIAL
         }
         val runningJobs = jobs.filterValues {
             it == ChapterJobState.RUNNING || it == ChapterJobState.QUEUED
         }
         val pausedJobs = jobs.filterValues { it == ChapterJobState.PAUSED }
+        val doneJobs = jobs.filterValues { it == ChapterJobState.DONE }
         val anyRunning = runningJobs.isNotEmpty()
         val anyPaused = !anyRunning && pausedJobs.isNotEmpty()
-        val activeChapters = runningJobs.keys + pausedJobs.keys
-        val activeDone = activeChapters.sumOf { jobDone[it] ?: 0 }
-        val activeTotal = activeChapters.sumOf { jobTotal[it] ?: 0 }
+        // 本批次已 DONE 的章一并计入分子与分母，避免前章刚完成就从进度里被踢出导致「19/200 → 0/180」倒退
+        val batchChapters = runningJobs.keys + pausedJobs.keys + doneJobs.keys
+        val batchDone = batchChapters.sumOf { jobDone[it] ?: 0 }
+        val batchTotal = batchChapters.sumOf { jobTotal[it] ?: 0 }
         val allDone = totalPages > 0 && donePages >= totalPages
 
         val subView = root.findViewById<TextView>(R.id.tv_whole_book_sub)
         subView.text = when {
             anyRunning -> getString(
                 R.string.reader_whole_book_sub_running,
-                activeDone,
-                if (activeTotal > 0) activeTotal else totalPages,
-                activeChapters.size,
+                batchDone,
+                if (batchTotal > 0) batchTotal else totalPages,
+                batchChapters.size,
             )
             anyPaused -> getString(
                 R.string.reader_whole_book_sub_paused,
-                activeDone,
-                if (activeTotal > 0) activeTotal else totalPages,
-                activeChapters.size,
+                batchDone,
+                if (batchTotal > 0) batchTotal else totalPages,
+                batchChapters.size,
             )
             ocrOnly -> getString(R.string.reader_whole_book_sub_ocr, chapters.size, donePages, totalPages)
             partialPages > 0 -> getString(
@@ -1588,18 +1598,19 @@ class ReaderMenuSheet(
             ocrOnly -> getString(R.string.reader_whole_book_ocr)
             else -> getString(R.string.reader_whole_book_translate)
         }
-        btnPrimary.isEnabled = !idleAndDone
+        // 即使全书已翻完也保持可点击，允许用户打开弹窗执行「重新 OCR 并覆盖整部」
+        btnPrimary.isEnabled = true
         btnPrimary.setTextColor(
             when {
                 anyRunning || anyPaused -> amber
-                idleAndDone -> if (darkPanel) 0xFF6E6E73.toInt() else 0xFFAAAAAA.toInt()
+                idleAndDone -> 0xFF34C759.toInt()
                 else -> accent
             }
         )
         btnPrimary.background = pillBg(
             when {
                 anyRunning || anyPaused -> if (darkPanel) 0x33FF9F0A else 0x1AFF9F0A
-                idleAndDone -> if (darkPanel) 0x14FFFFFF else 0x0A000000
+                idleAndDone -> if (darkPanel) 0x2634C759 else 0x1834C759
                 else -> if (darkPanel) 0x332E86C9 else 0x1A2E86C9
             }
         )
