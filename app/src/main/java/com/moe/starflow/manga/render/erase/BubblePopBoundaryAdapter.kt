@@ -109,7 +109,9 @@ internal object BubblePopBoundaryAdapter {
         val w = maskPage.width
         val h = maskPage.height
         if (w <= 0 || h <= 0) return null
-        val step = max(1, max(w, h) / 512)
+        val areaStep = kotlin.math.ceil(kotlin.math.sqrt(w.toDouble() * h.toDouble() / 262_144.0)).toInt()
+        val maxCellStep = kotlin.math.ceil(kotlin.math.sqrt(w.toDouble() * h.toDouble() / 1_000_000.0)).toInt()
+        val step = max(maxCellStep, min(areaStep, max(1, min(w, h) / 256))).coerceAtLeast(1)
         val gw = (w + step - 1) / step
         val gh = (h + step - 1) / step
         val count = gw * gh

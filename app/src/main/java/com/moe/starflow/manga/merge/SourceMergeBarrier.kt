@@ -63,9 +63,9 @@ internal class SourceMergeBarrier(private val source: Bitmap, private val region
     private fun separated(a: Rect, b: Rect): Boolean {
         val overlapX = min(a.right, b.right) - max(a.left, b.left)
         val overlapY = min(a.bottom, b.bottom) - max(a.top, b.top)
-        // 紧缝或轻度 unclip 重叠：检测两侧底色突变与中缝黑线（修复黄旁白紧贴白泡误粘）
-        val tightH = overlapY > 0 && overlapX in -(min(a.width(), b.width()) / 4)..2
-        val tightV = overlapX > 0 && overlapY in -(min(a.height(), b.height()) / 4)..2
+        // 紧缝或轻度 unclip 重叠：overlap > 0 表示重叠像素，overlap < 0 表示间隙像素（修复黄旁白紧贴白泡误粘）
+        val tightH = overlapY > 0 && overlapX in -2..(min(a.width(), b.width()) / 4)
+        val tightV = overlapX > 0 && overlapY in -2..(min(a.height(), b.height()) / 4)
         if (tightH || tightV) {
             val isH = if (tightH && tightV) {
                 overlapY.toFloat() / max(1, min(a.height(), b.height())) >=
@@ -143,21 +143,19 @@ internal class SourceMergeBarrier(private val source: Bitmap, private val region
         val first = if (horizontal) { if (a.centerX() <= b.centerX()) a else b } else { if (a.centerY() <= b.centerY()) a else b }
         val second = if (first === a) b else a
         val edgePad = 8
+        val firstAnchor = if (horizontal) min(first.right, second.left) else min(first.bottom, second.top)
+        val secondAnchor = if (horizontal) max(first.right, second.left) else max(first.bottom, second.top)
         val patch = if (horizontal) {
-            val l = min(first.right, second.left) - edgePad
-            val r = max(first.right, second.left) + edgePad
-            readPatch(l, low, r, high)
+            readPatch(firstAnchor - edgePad, low, secondAnchor + edgePad, high)
         } else {
-            val t = min(first.bottom, second.top) - edgePad
-            val bt = max(first.bottom, second.top) + edgePad
-            readPatch(low, t, high, bt)
+            readPatch(low, firstAnchor - edgePad, high, secondAnchor + edgePad)
         } ?: return false
         var colorJumps = 0
         for (probe in 1..5) {
             OcrExecution.checkCancellation()
             val fixed = low + (high - low) * probe / 6
-            val bg1 = sampleEdgeBackground(patch, first, horizontal, isEndSide = true, fixed = fixed) ?: continue
-            val bg2 = sampleEdgeBackground(patch, second, horizontal, isEndSide = false, fixed = fixed) ?: continue
+            val bg1 = sampleEdgeBackground(patch, first, horizontal, isEndSide = true, fixed = fixed, anchorEdge = firstAnchor) ?: continue
+            val bg2 = sampleEdgeBackground(patch, second, horizontal, isEndSide = false, fixed = fixed, anchorEdge = secondAnchor) ?: continue
             if (maxChannelDiff(bg1, bg2) >= COLOR_JUMP_THRESHOLD) {
                 colorJumps++
             }
@@ -167,24 +165,27 @@ internal class SourceMergeBarrier(private val source: Bitmap, private val region
 
     /**
      * 采样框靠交界一侧的内沿背景代表色（取局部最亮像素以避开深色文字笔画）。
+     * [anchorEdge] 用于重叠场景下将采样锚定在非重叠区域边界，避免落入邻框内部。
      */
     private fun sampleEdgeBackground(
         patch: PixelPatch,
         box: Rect,
         horizontal: Boolean,
         isEndSide: Boolean,
-        fixed: Int
+        fixed: Int,
+        anchorEdge: Int? = null,
     ): Int? {
-        val depth = min(6, max(3, (if (horizontal) box.width() else box.height()) / 3))
+        val boxMin = if (horizontal) box.left else box.top
+        val boxMax = if (horizontal) box.right else box.bottom
+        val edge = anchorEdge ?: if (isEndSide) boxMax else boxMin
+        val avail = if (isEndSide) (edge - boxMin) else (boxMax - edge)
+        if (avail <= 0) return null
+        val depth = min(6, min(avail, max(3, (boxMax - boxMin) / 3)))
         var bestColor = 0
         var bestLuma = -1
         var count = 0
         for (d in 1..depth) {
-            val p = if (horizontal) {
-                if (isEndSide) box.right - d else box.left + d
-            } else {
-                if (isEndSide) box.bottom - d else box.top + d
-            }
+            val p = if (isEndSide) edge - d else edge + d
             val x = if (horizontal) p else fixed
             val y = if (horizontal) fixed else p
             val c = patch.get(x, y) ?: continue

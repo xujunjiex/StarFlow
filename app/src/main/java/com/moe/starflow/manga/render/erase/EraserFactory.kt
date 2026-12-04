@@ -38,7 +38,7 @@ data class EraseEdgeConfig(
  * - 总开关：`Manga_Erase_Enabled`（Boolean，默认 false）
  * - 填充方式：`Manga_Erase_Mode`（String/Int：1 = [MODE_SOLID] 快速，2 = [MODE_MASK] 精细，默认 2）
  * - 气泡掩膜来源：`Manga_Bubble_Mask_Model`（Boolean，默认 false = 纯算法，true = BubblePop 模型）
- * - 上游掩膜阈值：`Manga_Bubble_Mask_Threshold`（Float，[0.10, 0.85]，默认 0.50）
+ * - 上游掩膜阈值：`Manga_Bubble_Mask_Threshold`（Float，[0.10, 0.85]，默认 0.60）
  * - 边缘微调：`Manga_Erase_Expand_Px`（Int，[-10, 16]）、`Manga_Erase_Feather_Px`（Int，[0, 12]）
  *
  * 档位与方法之间**禁止静默自动切换**。

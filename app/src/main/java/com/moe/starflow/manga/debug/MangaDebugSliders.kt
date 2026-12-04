@@ -90,7 +90,7 @@ object MangaDebugSliders {
     private val SCALE_MIN_HEIGHT = LinearScale(10f, 1f, 190)          // 10~200，默认 30 → 20
     private val SCALE_MAX_CANDIDATES = LinearScale(50f, 1f, 1950)     // 50~2000，默认 500 → 450
     // 擦除上游/下游共 3 项
-    private val SCALE_BUBBLE_THRESHOLD = LinearScale(0.10f, 0.05f, 15) // 0.10~0.85，默认 0.50 → 8
+    private val SCALE_BUBBLE_THRESHOLD = LinearScale(0.10f, 0.05f, 15) // 0.10~0.85，默认 0.60 → 10
     private val SCALE_ERASE_EXPAND = LinearScale(-10f, 1f, 26)         // -10~+16，默认 0 → 10
     private val SCALE_ERASE_FEATHER = LinearScale(0f, 1f, 12)          // 0~12，默认 2 → 2
 
@@ -155,7 +155,7 @@ object MangaDebugSliders {
 
     // ── 单参数说明文案（每个参数各自对应独立「?」按钮）──
     private const val HELP_BUBBLE_THRESHOLD =
-        "BubblePop 气泡模型判定气泡内部的概率阈值（0.10~0.85，默认 0.50，仅开启气泡掩膜模型时生效）。调高收缩选区、更保护黑框；调低扩大选区、覆盖更全。改完需点「重新分析」生效。"
+        "BubblePop 气泡模型判定气泡内部的概率阈值（0.10~0.85，默认 0.60，仅开启气泡掩膜模型时生效）。调高收缩选区、更保护黑框；调低扩大选区、覆盖更全。改完需点「重新分析」生效。"
     private const val HELP_ERASE_EXPAND =
         "PS 式擦除选区扩缩（-10~+16px，默认 0px）。正值向外扩大覆盖范围，负值向内收缩保护周边线条。在「擦除预览 / 文字 Mask」拖动实时生效；已翻译旧页需重新翻译。"
     private const val HELP_ERASE_FEATHER =

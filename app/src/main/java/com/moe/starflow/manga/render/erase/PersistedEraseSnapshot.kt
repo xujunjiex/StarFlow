@@ -218,6 +218,12 @@ internal object EraseSnapshotPlanner {
                 entries = emptyList(),
             )
         }
+        // 预计算阶段把全部 OCR 气泡视为“将译文占位”，若终稿存在部分失败/未译气泡，
+        // 共享同一气泡物理内区的兄弟段落可能已在 solidMask 中覆盖该未译区域；
+        // 返回 null 触发快速回算（复用内存中的 BubblePop 掩膜），让 untranslatedOwn 生效保护未译原文。
+        if (regions.any { it.failed || it.translatedText.isBlank() }) {
+            return null
+        }
         val totalPre = precomputed.entries.size
         val used = BooleanArray(totalPre)
         val mapped = ArrayList<PersistedEraseEntry>(regions.size)

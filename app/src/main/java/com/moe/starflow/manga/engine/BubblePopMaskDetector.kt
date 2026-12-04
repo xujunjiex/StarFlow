@@ -43,7 +43,7 @@ sealed class BubblePopDetectResult {
  *
  * - 输入：`image` `1×1024×768×1` FP16，letterbox（白色填充 255），均值 `0.449`、标准差 `0.226`
  * - 输出：`logits` `1×1024×768×3` FP16（通道 0 = mask，通道 1 = boundary，通道 2 = confidence）
- * - 后处理：取 letterbox 有效区通道 0/1 → sigmoid → 双线性插值还原到源图尺寸 → 掩膜默认阈值 `0.50`（可调）、边界阈值 `0.50`
+ * - 后处理：取 letterbox 有效区通道 0/1 → sigmoid → 双线性插值还原到源图尺寸 → 掩膜默认阈值 `0.60`（可调）、边界阈值 `0.50`
  */
 object BubblePopMaskDetector {
 

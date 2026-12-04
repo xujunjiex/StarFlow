@@ -29,13 +29,15 @@ import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
 @Config(shadows=[RecordingCanvasFixture::class])
 class ReaderRenderPayloadTest {
     private suspend fun renderInto(controller:ReaderTranslationController,bubbles:List<TranslatedBubble>,mode:OverlayMode,base:Bitmap) {
+        val payloadClass=Class.forName("com.moe.starflow.mangaimport.translate.ReaderTranslationController\$RenderPayload")
         val method=ReaderTranslationController::class.java.getDeclaredMethod("renderInto",Int::class.javaPrimitiveType,
             List::class.java,OverlayMode::class.java,Bitmap::class.java,TranslationCacheManager.OverlayConfig::class.java,
-            DetEngine::class.java,Continuation::class.java).apply { isAccessible=true }
+            DetEngine::class.java,com.moe.starflow.manga.render.erase.PersistedEraseSnapshot::class.java,
+            String::class.java,payloadClass,Continuation::class.java).apply { isAccessible=true }
         val context=RuntimeEnvironment.getApplication()
         val config=TranslationCacheManager(context).getOverlayConfig(androidx.preference.PreferenceManager.getDefaultSharedPreferences(context))
         suspendCoroutineUninterceptedOrReturn<Unit> { continuation ->
-            method.invoke(controller,0,bubbles,mode,base,config,DetEngine.PP_OCR_V6,continuation)
+            method.invoke(controller,0,bubbles,mode,base,config,DetEngine.PP_OCR_V6,null,null,null,continuation)
         }
     }
     private fun row(separate:Boolean):ImportedPageTranslation {

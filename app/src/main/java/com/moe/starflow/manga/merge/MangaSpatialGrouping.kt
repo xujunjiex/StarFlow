@@ -159,7 +159,9 @@ object MangaSpatialGrouping {
         val w = bubbleMask.width
         val h = bubbleMask.height
         if (w <= 0 || h <= 0 || bubbleMask.mask.size < w * h) return
-        val step = maxOf(1, maxOf(w, h) / 512)
+        val areaStep = kotlin.math.ceil(kotlin.math.sqrt(w.toDouble() * h.toDouble() / 262_144.0)).toInt()
+        val maxCellStep = kotlin.math.ceil(kotlin.math.sqrt(w.toDouble() * h.toDouble() / 1_000_000.0)).toInt()
+        val step = maxOf(maxCellStep, minOf(areaStep, maxOf(1, minOf(w, h) / 256))).coerceAtLeast(1)
         val gw = (w + step - 1) / step
         val gh = (h + step - 1) / step
         val labels = IntArray(gw * gh)
@@ -204,13 +206,34 @@ object MangaSpatialGrouping {
         }
         if (nextLabel == 0) return
         val firstIndexByLabel = HashMap<Int, Int>()
+        val sampleFractions = floatArrayOf(0.25f, 0.50f, 0.75f)
         for (i in rects.indices) {
             val r = rects[i]
-            val cx = r.centerX().coerceIn(0, w - 1)
-            val cy = r.centerY().coerceIn(0, h - 1)
-            val lbl = labels[(cy / step).coerceIn(0, gh - 1) * gw + (cx / step).coerceIn(0, gw - 1)]
-            if (lbl > 0) {
-                val prev = firstIndexByLabel.putIfAbsent(lbl, i)
+            val rw = r.width().coerceAtLeast(1)
+            val rh = r.height().coerceAtLeast(1)
+            var bestLbl = 0
+            var bestCount = 0
+            val counts = HashMap<Int, Int>(4)
+            for (fy in sampleFractions) {
+                val py = (r.top + (rh * fy).toInt()).coerceIn(0, h - 1)
+                val gy = (py / step).coerceIn(0, gh - 1)
+                val gRow = gy * gw
+                for (fx in sampleFractions) {
+                    val px = (r.left + (rw * fx).toInt()).coerceIn(0, w - 1)
+                    val gx = (px / step).coerceIn(0, gw - 1)
+                    val lbl = labels[gRow + gx]
+                    if (lbl > 0) {
+                        val c = (counts[lbl] ?: 0) + 1
+                        counts[lbl] = c
+                        if (c > bestCount) {
+                            bestCount = c
+                            bestLbl = lbl
+                        }
+                    }
+                }
+            }
+            if (bestLbl > 0) {
+                val prev = firstIndexByLabel.putIfAbsent(bestLbl, i)
                 if (prev != null) uf.union(prev, i)
             }
         }

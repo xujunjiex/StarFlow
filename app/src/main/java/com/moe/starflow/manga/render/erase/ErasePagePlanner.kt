@@ -318,20 +318,67 @@ internal object ErasePagePlanner {
                 }
             }
 
-            // BubblePop 分支原图级外沿护边：检测 interior 外侧 rimRadius 环带内被模型过冲包进来的非文字黑框线
+            // BubblePop 分支原图级外沿护边：在 rimRadius 环带内提取 8 连通强暗边分量（排除文字区 allText）；
+            // 仅保留贴近外缘（≤2px）或具备连续轮廓尺度（面积/跨度）的真实黑框线，避免把泡内孤立小标点误冻结为护边墙
             if (enclosed == null) {
                 val origInterior = interior
                 val rimRadius = max(4, ceil(max(pageWidth, pageHeight) / 768f * 2.5f).toInt()).coerceIn(4, 9)
                 val coreInside = erodeInteriorRespectingPageEdge(origInterior, roi, pageWidth, pageHeight, rimRadius, check)
-                val rimWall = ByteArray(roi.area)
-                var hasRimWall = false
+                val insideOuter2 = erodeInteriorRespectingPageEdge(origInterior, roi, pageWidth, pageHeight, min(2, rimRadius - 1).coerceAtLeast(1), check)
+                val rimCand = ByteArray(roi.area)
                 for (i in pixels.indices) {
                     if (i % 4096 == 0) check()
-                    if (origInterior[i].toInt() != 0 && coreInside[i].toInt() == 0 && own[i].toInt() == 0 &&
+                    if (origInterior[i].toInt() != 0 && coreInside[i].toInt() == 0 && allText[i].toInt() == 0 &&
                         distance(pixels[i], bg) >= BoundaryPolicy.STRONG_EDGE
                     ) {
-                        rimWall[i] = 1
-                        wp[i] = 1
+                        rimCand[i] = 1
+                    }
+                }
+                val rimWall = ByteArray(roi.area)
+                val rimVisited = ByteArray(roi.area)
+                val rimQueue = IntArray(roi.area)
+                val minWallPixels = max(12, rimRadius * 3)
+                val minWallSpan = max(8, rimRadius * 2)
+                var hasRimWall = false
+                for (seed in pixels.indices) {
+                    if (seed % 4096 == 0) check()
+                    if (rimCand[seed].toInt() == 0 || rimVisited[seed].toInt() != 0) continue
+                    var head = 0
+                    var tail = 0
+                    rimVisited[seed] = 1
+                    rimQueue[tail++] = seed
+                    var touchesOuter = false
+                    var minX = seed % w
+                    var maxX = minX
+                    var minY = seed / w
+                    var maxY = minY
+                    while (head < tail) {
+                        if (head % 4096 == 0) check()
+                        val cur = rimQueue[head++]
+                        if (insideOuter2[cur].toInt() == 0) touchesOuter = true
+                        val cx = cur % w
+                        val cy = cur / w
+                        if (cx < minX) minX = cx
+                        if (cx > maxX) maxX = cx
+                        if (cy < minY) minY = cy
+                        if (cy > maxY) maxY = cy
+                        for (yy in max(0, cy - 1)..min(h - 1, cy + 1)) {
+                            for (xx in max(0, cx - 1)..min(w - 1, cx + 1)) {
+                                val j = yy * w + xx
+                                if (rimCand[j].toInt() != 0 && rimVisited[j].toInt() == 0) {
+                                    rimVisited[j] = 1
+                                    rimQueue[tail++] = j
+                                }
+                            }
+                        }
+                    }
+                    val span = max(maxX - minX + 1, maxY - minY + 1)
+                    if (touchesOuter || tail >= minWallPixels || span >= minWallSpan) {
+                        for (k in 0 until tail) {
+                            val idx = rimQueue[k]
+                            rimWall[idx] = 1
+                            wp[idx] = 1
+                        }
                         hasRimWall = true
                     }
                 }
@@ -417,7 +464,7 @@ internal object ErasePagePlanner {
             val otherGeo=otherRegion.originalGeometry ?: continue
             if(!otherGeo.isReliable || otherGeo.source.frameId!=geometry.source.frameId) continue
             if(otherGeo.memberIds.any { it in geometry.memberIds }) continue
-            val dst=if(otherRegion.translatedText.isBlank()) untranslatedOwn else otherTranslatedOwn
+            val dst=if(otherRegion.failed || otherRegion.translatedText.isBlank()) untranslatedOwn else otherTranslatedOwn
             for(member in otherGeo.members) raster(member,roi,check) { i -> dst[i]=1 }
         }
         // BubblePop 分支：严格以模型 interior（已由黑框墙线裁边）为安全基准，绝不做跨黑框的几何膨胀；
@@ -776,7 +823,7 @@ internal object ErasePagePlanner {
         val t=floor(members.minOf { m -> m.points.filterIndexed { i,_ -> i%2==1 }.min() }).toInt()-roi.top
         val b=ceil(members.maxOf { m -> m.points.filterIndexed { i,_ -> i%2==1 }.max() }).toInt()-roi.top
         val pad=ceil(members.minOf { it.fontSize }*.25f).toInt().coerceAtLeast(3)
-        if(l-pad<1 || t-pad<1 || r+pad>=roi.width-1 || b+pad>=roi.height-1) return null
+        if(l>=r || t>=b || l-pad<1 || t-pad<1 || r+pad>=roi.width-1 || b+pad>=roi.height-1) return null
         val collars=listOf(BoundaryRoi(l-pad,t-pad,r+pad,t),BoundaryRoi(l-pad,b,r+pad,b+pad),
             BoundaryRoi(l-pad,t,l,b),BoundaryRoi(r,t,r+pad,b))
         val colors=collars.map { band ->

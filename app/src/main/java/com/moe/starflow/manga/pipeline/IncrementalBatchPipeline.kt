@@ -939,27 +939,31 @@ class IncrementalBatchPipeline(
             return translateDetectedPp(blocks)
         }
 
-        val bpEnabled = com.moe.starflow.manga.render.erase.EraserFactory.isBubbleMaskModelEnabled(
-            androidx.preference.PreferenceManager.getDefaultSharedPreferences(host.context)
-        )
-        val bpSpan = if (bpEnabled) {
-            host.traceRecorder?.beginSpan(
-                com.moe.starflow.telemetry.TraceLane.ERASE,
-                com.moe.starflow.telemetry.TraceSpanKind.ERASE,
-                "BubblePop 气泡掩膜",
-                lockState = "OcrLock · 合并辅助",
-                fn = "resolveBubbleMaskForMerge()",
+        val (bubbleMask, firstBatch, secondBatch) = try {
+            val bpEnabled = com.moe.starflow.manga.render.erase.EraserFactory.isBubbleMaskModelEnabled(
+                androidx.preference.PreferenceManager.getDefaultSharedPreferences(host.context)
             )
-        } else null
-        val bubbleMask = try {
-            PPOcrPostProcessing.resolveBubbleMaskForMerge(host.context, bitmap)
-        } finally {
-            bpSpan?.end()
+            val bpSpan = if (bpEnabled) {
+                host.traceRecorder?.beginSpan(
+                    com.moe.starflow.telemetry.TraceLane.ERASE,
+                    com.moe.starflow.telemetry.TraceSpanKind.ERASE,
+                    "BubblePop 气泡掩膜",
+                    lockState = "OcrLock · 合并辅助",
+                    fn = "resolveBubbleMaskForMerge()",
+                )
+            } else null
+            val mask = try {
+                PPOcrPostProcessing.resolveBubbleMaskForMerge(host.context, bitmap)
+            } finally {
+                bpSpan?.end()
+            }
+            val groups = MangaSpatialGrouping.groupByProximity(textLines, { it.rect }, "PP-OCRv5", mask)
+            val (first, second) = MangaSpatialGrouping.splitAtGroupBoundaries(groups, FIRST_BATCH_FRACTION, FIRST_BATCH_DIVISOR)
+            Triple(mask, first, second)
+        } catch (t: Throwable) {
+            textLines.forEach { if (!it.croppedBitmap.isRecycled) it.croppedBitmap.recycle() }
+            throw t
         }
-        val groups = MangaSpatialGrouping.groupByProximity(textLines, { it.rect }, "PP-OCRv5", bubbleMask)
-        val (firstBatch, secondBatch) = MangaSpatialGrouping.splitAtGroupBoundaries(
-            groups, FIRST_BATCH_FRACTION, FIRST_BATCH_DIVISOR
-        )
         if (secondBatch.isEmpty()) {
             LogCollector.d(TAG, "ppOcrV5: 仅 1 个气泡分组，单批识别")
             val singleRecSpan = host.traceRecorder?.beginSpan(
@@ -1105,27 +1109,31 @@ class IncrementalBatchPipeline(
             return translateDetectedPp(blocks)
         }
 
-        val bpEnabled = com.moe.starflow.manga.render.erase.EraserFactory.isBubbleMaskModelEnabled(
-            androidx.preference.PreferenceManager.getDefaultSharedPreferences(host.context)
-        )
-        val bpSpan = if (bpEnabled) {
-            host.traceRecorder?.beginSpan(
-                com.moe.starflow.telemetry.TraceLane.ERASE,
-                com.moe.starflow.telemetry.TraceSpanKind.ERASE,
-                "BubblePop 气泡掩膜",
-                lockState = "OcrLock · 合并辅助",
-                fn = "resolveBubbleMaskForMerge()",
+        val (bubbleMask, firstBatch, secondBatch) = try {
+            val bpEnabled = com.moe.starflow.manga.render.erase.EraserFactory.isBubbleMaskModelEnabled(
+                androidx.preference.PreferenceManager.getDefaultSharedPreferences(host.context)
             )
-        } else null
-        val bubbleMask = try {
-            PPOcrPostProcessing.resolveBubbleMaskForMerge(host.context, bitmap)
-        } finally {
-            bpSpan?.end()
+            val bpSpan = if (bpEnabled) {
+                host.traceRecorder?.beginSpan(
+                    com.moe.starflow.telemetry.TraceLane.ERASE,
+                    com.moe.starflow.telemetry.TraceSpanKind.ERASE,
+                    "BubblePop 气泡掩膜",
+                    lockState = "OcrLock · 合并辅助",
+                    fn = "resolveBubbleMaskForMerge()",
+                )
+            } else null
+            val mask = try {
+                PPOcrPostProcessing.resolveBubbleMaskForMerge(host.context, bitmap)
+            } finally {
+                bpSpan?.end()
+            }
+            val groups = MangaSpatialGrouping.groupByProximity(textLines, { it.rect }, "PP-OCRv6", mask)
+            val (first, second) = MangaSpatialGrouping.splitAtGroupBoundaries(groups, FIRST_BATCH_FRACTION, FIRST_BATCH_DIVISOR)
+            Triple(mask, first, second)
+        } catch (t: Throwable) {
+            textLines.forEach { if (!it.croppedBitmap.isRecycled) it.croppedBitmap.recycle() }
+            throw t
         }
-        val groups = MangaSpatialGrouping.groupByProximity(textLines, { it.rect }, "PP-OCRv6", bubbleMask)
-        val (firstBatch, secondBatch) = MangaSpatialGrouping.splitAtGroupBoundaries(
-            groups, FIRST_BATCH_FRACTION, FIRST_BATCH_DIVISOR
-        )
         if (secondBatch.isEmpty()) {
             LogCollector.d(TAG, "ppOcrV6: 仅 1 个气泡分组，单批识别")
             val singleRecSpan = host.traceRecorder?.beginSpan(

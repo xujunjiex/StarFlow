@@ -339,6 +339,7 @@ class ReaderTranslationController(
      * `webtoonLru.get(p) == null` 挑页 → 这些页会被永久跳过，规则永远不生效。
      * 所以每个渲染任务开工时记下代次，写缓存前比对，代次变了就丢弃结果。
      */
+    @Volatile
     private var renderGeneration = 0L
 
     /**
@@ -468,7 +469,9 @@ class ReaderTranslationController(
     private fun maybeStartSrAfterTranslate(page: Int) { startAutoSr(page) }
 
     private fun evictPageRenders(pageIndex: Int) {
-        renderLru.snapshot().keys.filter { it.page==pageIndex }.forEach { renderLru.remove(it) }
+        renderLru.snapshot().keys.filter { it.page == pageIndex }.forEach { renderLru.remove(it) }
+        webtoonLru.snapshot().keys.filter { it.page == pageIndex }.forEach { webtoonLru.remove(it) }
+        clearWebtoonPartial(pageIndex)
     }
 
     private suspend fun evictAllRendersForChapter() = withContext(Dispatchers.Main) {
@@ -2464,6 +2467,7 @@ class ReaderTranslationController(
                 }
                 upsertState(page, ImportedPageTranslation.STATE_TRANSLATING)
                 renderLru.remove(partialKey(page, baseSig(page)))
+                clearWebtoonPartial(page)
                 validItems += page to prep
             }
             if (validItems.isEmpty()) return results
@@ -4261,8 +4265,8 @@ class ReaderTranslationController(
                 }
                 // 逐气泡明细（rect / 原文 / 译文 / 来源）：阅读器排查时唯一能看清"这页到底翻了什么"的地方
                 logBubbles(page, allBubbles, det, ocr)
-                // 半成品不论是否上屏都要清：用户翻走后整页渲染不执行，那个 PARTIAL 会永久占着
-                // 100MB 渲染缓存（只能靠 LRU 淘汰），且同页重翻时会先闪出旧半成品
+                // 半成品不论是否上屏都要清：先取消在途 partialJob，防旧半成品在清完后回写覆盖
+                partialJob?.cancel()
                 renderLru.remove(partialKey(page, baseSig(page)))
                 clearWebtoonPartial(page)
 
@@ -4383,6 +4387,7 @@ class ReaderTranslationController(
             val stillActive = currentCoroutineContext().isActive
             withContext(NonCancellable) {
                 runCatching { partialJob?.cancelAndJoin() }
+                clearWebtoonPartial(page)
                 if (!stillActive) {
                     initialSr?.cancel()
                     runCatching { initialSr?.join() }
@@ -4861,6 +4866,8 @@ class ReaderTranslationController(
         override suspend fun onBatchResult(bubbles: List<TranslatedBubble>) {
             // ⚠️ 必须写 PARTIAL key（分页）或单槽 webtoonPartial（条漫），不能写正式 renderKey（此时状态仍是 TRANSLATING）。
             if (bubbles.isEmpty()) return
+            // 先取消可能还在跑的旧逐气泡半成品任务，避免旧结果反超覆盖完整第一批译图
+            partialJob?.cancel()
             // 首批已出 → 后续进度就是第二批（管线回调不带批次，只能这样推）
             batchIndex = 2
             val webtoon = isWebtoonActive()
@@ -4874,7 +4881,9 @@ class ReaderTranslationController(
                 val target = webtoonTargetWidth()
                 if (target <= 0) return
                 val out = renderWebtoonPartialBitmap(page, pageBitmap, bubbles, cfg, det, partialSnapshot) ?: return
-                if (sig != baseSig(page) || gen != renderGeneration || target != webtoonTargetWidth()) {
+                if (sig != baseSig(page) || gen != renderGeneration || target != webtoonTargetWidth() ||
+                    stateOf(page) != ImportedPageTranslation.STATE_TRANSLATING
+                ) {
                     out.recycle()
                     return
                 }
@@ -4886,7 +4895,9 @@ class ReaderTranslationController(
                 page, pageBitmap, bubbles, TranslationCacheManager.OverlayMode.TRANSLATED, cfg, det,
                 complete = partialSnapshot != null, eraseSnapshot = partialSnapshot
             )
-            if (sig != baseSig(page) || gen != renderGeneration) {
+            if (sig != baseSig(page) || gen != renderGeneration ||
+                stateOf(page) != ImportedPageTranslation.STATE_TRANSLATING
+            ) {
                 out.recycle()
                 return
             }
@@ -5179,7 +5190,9 @@ class ReaderTranslationController(
                 val target = webtoonTargetWidth()
                 if (target <= 0) return@launch
                 val out = renderWebtoonPartialBitmap(page, bitmap, bubbles, cfg, det, partialSnapshot) ?: return@launch
-                if (gen != renderGeneration || sig != baseSig(page) || target != webtoonTargetWidth()) {
+                if (gen != renderGeneration || sig != baseSig(page) || target != webtoonTargetWidth() ||
+                    stateOf(page) != ImportedPageTranslation.STATE_TRANSLATING
+                ) {
                     out.recycle()
                     return@launch
                 }
@@ -5191,10 +5204,12 @@ class ReaderTranslationController(
                 page, bitmap, bubbles, TranslationCacheManager.OverlayMode.TRANSLATED, cfg, det,
                 complete = partialSnapshot != null, eraseSnapshot = partialSnapshot
             )
-            // 代次变了 = 期间替换表被改过，这张半成品是旧规则的 → 丢弃（最终整页结果会覆盖）
-            if (gen != renderGeneration || sig != baseSig(page)) {
+            // 代次变了或该页已退出翻译态 → 丢弃旧半成品（避免反超终稿）
+            if (gen != renderGeneration || sig != baseSig(page) ||
+                stateOf(page) != ImportedPageTranslation.STATE_TRANSLATING
+            ) {
                 out.recycle()
-                LogCollector.d(TAG, "showPartial: 替换表已变，丢弃旧规则的半成品 page=$page")
+                LogCollector.d(TAG, "showPartial: 替换表或页面状态已变，丢弃半成品 page=$page")
                 return@launch
             }
             renderLru.put(partialKey(page, sig), out)
@@ -5684,7 +5699,24 @@ class ReaderTranslationController(
             }
         }
         val overlayMode = webtoonOverlayModeFor(pageIndex) ?: return null
-        return webtoonLru.get(webtoonKey(pageIndex, overlayMode, sig, target, payloadOf(pageIndex)))
+        val payload = payloadOf(pageIndex)
+        val exact = webtoonLru.get(webtoonKey(pageIndex, overlayMode, sig, target, payload))
+        if (exact != null) return exact
+        // 捏合缩放提交 / 宽度刚变而新宽度译图仍在后台预热时，临时回退到同页同模式同载荷的最近宽度译图，避免退回原图闪屏
+        val modePrefix = "WEBTOON:${overlayMode.name}:w"
+        var bestBmp: Bitmap? = null
+        var bestDiff = Int.MAX_VALUE
+        for ((k, bmp) in webtoonLru.snapshot()) {
+            if (k.page != pageIndex || k.base != sig || k.payload != payload || !k.variant.startsWith(modePrefix)) continue
+            if (bmp.isRecycled) continue
+            val w = k.variant.removePrefix(modePrefix).toIntOrNull() ?: continue
+            val diff = kotlin.math.abs(w - target)
+            if (diff < bestDiff) {
+                bestDiff = diff
+                bestBmp = bmp
+            }
+        }
+        return bestBmp
     }
 
     /**
@@ -5712,7 +5744,7 @@ class ReaderTranslationController(
         val gen = renderGeneration
         val sig = baseSig(pageIndex)
         val key = webtoonKey(pageIndex, mode, sig, target, payload)
-        if (webtoonLru.get(key) != null) return
+        // 新译文/新擦除快照写入时不短路跳过（与 renderInto 一致），避免同页重翻后沿用旧擦除结果的过期译图
         val src = loader(pageIndex) ?: return
         val fullW = fullSource?.width?.takeIf { it > 0 } ?: widthOf(pageIndex)
         val scale = if (fullW > 0) src.width.toFloat() / fullW else 1f
@@ -5778,6 +5810,11 @@ class ReaderTranslationController(
             LogCollector.d(TAG, "renderWebtoonInto: 渲染代次、底图、宽度或载荷已变，丢弃旧译图 page=$pageIndex")
             return
         }
+        // 清理同页同显示模式下的旧宽度条目，避免重翻后缩放回退命中旧擦除/旧译图
+        val modePrefix = "WEBTOON:${mode.name}:w"
+        webtoonLru.snapshot().keys
+            .filter { it.page == pageIndex && it.variant.startsWith(modePrefix) && it != key }
+            .forEach { webtoonLru.remove(it) }
         webtoonLru.put(key, out)
     }
 

@@ -273,10 +273,32 @@ object OverlayRenderer {
         /** 自动字号模式下的整体相对倍率（默认 1.0f；超框时按气泡采样底色做柔边虚化外扩）。 */
         fontScale: Float = com.moe.starflow.utils.MangaFontSize.DEFAULT_SCALE
     ): Bitmap {
-        val g = if(preserveBaseSize && eraseContext!=null) OverlayCanvasGeometry(
-            eraseContext.source.width,eraseContext.source.height,original.width,original.height,
-            original.width.toFloat()/eraseContext.source.width,false)
-            else solveOverlayCanvas(original.width, original.height, baseScale, renderScale)
+        val g = when {
+            preserveBaseSize && eraseContext != null -> OverlayCanvasGeometry(
+                spaceW = eraseContext.source.width,
+                spaceH = eraseContext.source.height,
+                outW = original.width,
+                outH = original.height,
+                scale = original.width.toFloat() / eraseContext.source.width.coerceAtLeast(1),
+                fillBase = false,
+            )
+            eraseContext != null && baseScale < 0.999f -> {
+                val spaceW = eraseContext.source.width.coerceAtLeast(1)
+                val spaceH = eraseContext.source.height.coerceAtLeast(1)
+                val effScale = renderScale.coerceIn(0.01f, MAX_RENDER_SCALE)
+                val outW = kotlin.math.round(spaceW * effScale).toInt().coerceAtLeast(1)
+                val outH = kotlin.math.round(spaceH * effScale).toInt().coerceAtLeast(1)
+                OverlayCanvasGeometry(
+                    spaceW = spaceW,
+                    spaceH = spaceH,
+                    outW = outW,
+                    outH = outH,
+                    scale = effScale,
+                    fillBase = outW != original.width || outH != original.height,
+                )
+            }
+            else -> solveOverlayCanvas(original.width, original.height, baseScale, renderScale)
+        }
 
         val result: Bitmap = if (!g.fillBase) {
             // 输出尺寸 == 底图尺寸 → 直接复制（底图 1:1 落上去，零重采样）

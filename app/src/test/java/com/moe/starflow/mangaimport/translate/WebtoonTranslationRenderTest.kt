@@ -122,13 +122,15 @@ class WebtoonTranslationRenderTest {
             TranslationCacheManager.OverlayConfig::class.java,
             DetEngine::class.java,
             payloadClass,
+            com.moe.starflow.manga.render.erase.PersistedEraseSnapshot::class.java,
+            String::class.java,
             Continuation::class.java,
         ).apply { isAccessible = true }
         val context = RuntimeEnvironment.getApplication()
         val cfg = TranslationCacheManager(context)
             .getOverlayConfig(PreferenceManager.getDefaultSharedPreferences(context))
         suspendCoroutineUninterceptedOrReturn<Unit> { cont ->
-            method.invoke(controller, page, bubbles, mode, fullSource, cfg, DetEngine.PP_OCR_V6, payload, cont)
+            method.invoke(controller, page, bubbles, mode, fullSource, cfg, DetEngine.PP_OCR_V6, payload, null, null, cont)
         }
     }
 

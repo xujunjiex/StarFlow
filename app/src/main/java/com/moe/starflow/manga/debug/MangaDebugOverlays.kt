@@ -605,7 +605,7 @@ object MangaDebugOverlays {
             val curAlignTol = prefs.getFloat(MergeParams.KEY_ALIGN_TOLERANCE, MergeParams.ALIGN_TOLERANCE_FACTOR_DEFAULT)
             add("合并参数:")
             add("  合并行距 = ${String.format("%.2f", curLineGap)}×字号  对齐宽松度 = ${String.format("%.2f", curAlignTol)}×字号")
-            add("  其他参数: 字号比=2.0/Tilted=0.25  角度差=15°  短框容忍=1.45")
+            add("  其他参数: 字号比=2.0/Tilted=0.65  角度差=15°  短框容忍=1.45")
             add("耗时: det=${String.format("%.2f", ocrResult.elapseList.getOrElse(0) { 0f })}s  " +
                 "cls=${String.format("%.2f", ocrResult.elapseList.getOrElse(2) { 0f })}s  " +
                 "rec=${String.format("%.2f", ocrResult.elapseList.getOrElse(3) { 0f })}s  " +
