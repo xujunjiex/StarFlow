@@ -4,6 +4,8 @@ import com.moe.starflow.utils.LogCollector
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.nio.charset.Charset
+import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.zip.ZipFile
 
@@ -27,6 +29,7 @@ internal object NestedArchiveSupport {
         val pages: List<PageItem>,
         val chapters: List<MangaChapter>,
         val hasNestedArchives: Boolean,
+        val skippedProblems: List<String> = emptyList(),
     )
 
     fun hasNested(entry: String): Boolean = SEPARATOR in entry
@@ -58,8 +61,8 @@ internal object NestedArchiveSupport {
         val nonRootDirs = groups.keys
             .filter { it.isNotEmpty() && it != ROOT_IMAGES_KEY && !it.startsWith("dir:") }
             .map { it.substringBefore(SEPARATOR).replace('\\', '/').trim('/') }
-        val commonPrefix = if (nonRootDirs.isNotEmpty() && groups.keys.none { it == ROOT_IMAGES_KEY }) {
-            commonDirPrefix(nonRootDirs)
+        val commonPrefix = if (nonRootDirs.isNotEmpty()) {
+            MangaSourceIndex.commonWrapperPrefix(nonRootDirs) { false }
         } else ""
         val hasRootChapter = groups.containsKey(ROOT_IMAGES_KEY) && groups.size > 1
         var start = 0
@@ -150,10 +153,10 @@ internal object NestedArchiveSupport {
             )
         }
 
-        // 同时存在子压缩包（以及可能的散图 / 子目录）：统一剥除公共最外层目录后分组分章
+        // 同时存在子压缩包（以及可能的散图 / 子目录）：与目录书共用外壳剥壳规则后分组分章
         val allRaw = images + nestedArchives
-        val stripped = stripCommonRoot(allRaw)
         val imageSet = images.toHashSet()
+        val stripped = stripCommonRoot(allRaw, imageSet)
 
         data class Bucket(
             val key: String,
@@ -195,6 +198,7 @@ internal object NestedArchiveSupport {
         }
 
         var firstNestedError: Exception? = null
+        val skippedProblems = mutableListOf<String>()
         val nestedWorkDir = File(tempRoot, "enum_${UUID.randomUUID()}")
         try {
             for ((orig, rel) in archiveItems) {
@@ -204,6 +208,9 @@ internal object NestedArchiveSupport {
                     nestedWorkDir.mkdirs()
                     if (!extractEntryToFile(archive, kind, orig, staged)) continue
                     val inner = enumerate(staged, nestedWorkDir, depth + 1)
+                    if (inner.skippedProblems.isNotEmpty()) {
+                        skippedProblems += inner.skippedProblems.map { "$orig$SEPARATOR$it" }
+                    }
                     if (inner.pages.isEmpty()) continue
                     if (inner.hasNestedArchives && inner.chapters.size > 1) {
                         val relBase = stripArchiveExtension(rel)
@@ -231,6 +238,7 @@ internal object NestedArchiveSupport {
                     }
                 } catch (e: Exception) {
                     if (firstNestedError == null) firstNestedError = e
+                    skippedProblems += orig
                     LogCollector.w(TAG, "跳过不可读取的子压缩包 $orig: ${e.message}")
                 } finally {
                     staged.delete()
@@ -242,7 +250,7 @@ internal object NestedArchiveSupport {
 
         if (rootImages.isEmpty() && buckets.isEmpty()) {
             firstNestedError?.let { throw it }
-            return EnumeratedArchive(emptyList(), emptyList(), true)
+            return EnumeratedArchive(emptyList(), emptyList(), true, skippedProblems)
         }
 
         val sortedBuckets = buckets.sortedWith(compareBy(natural) { it.sortKey })
@@ -274,7 +282,7 @@ internal object NestedArchiveSupport {
             )
         }
 
-        return EnumeratedArchive(allPages, chapters, hasNestedArchives = true)
+        return EnumeratedArchive(allPages, chapters, hasNestedArchives = true, skippedProblems = skippedProblems)
     }
 
     /** 将归档内指定条目流式写出到目标文件（支持嵌套 `"!/"` 路径）。 */
@@ -350,10 +358,49 @@ internal object NestedArchiveSupport {
         }
     }
 
+    /** 优先严格 UTF-8 打开 ZIP，若含 GBK 本地代码页中文条目名则回退 GBK（与 LibArchiveExtractor 对齐）。 */
+    private fun openZipFile(archive: File): ZipFile {
+        return try {
+            val utf8 = ZipFile(archive, StandardCharsets.UTF_8)
+            try {
+                val entries = utf8.entries()
+                while (entries.hasMoreElements()) {
+                    entries.nextElement()
+                }
+                utf8
+            } catch (e: IllegalArgumentException) {
+                runCatching { utf8.close() }
+                ZipFile(archive, Charset.forName("GBK"))
+            }
+        } catch (e: IllegalArgumentException) {
+            ZipFile(archive, Charset.forName("GBK"))
+        }
+    }
+
+    private fun validateAndNormalizeEntryName(raw: String): String {
+        val normalized = raw.replace('\\', '/')
+        if (normalized.startsWith('/') || normalized.split('/').any { it == ".." || it == "." }) {
+            throw IOException("压缩包包含越界条目：$raw")
+        }
+        return normalized
+    }
+
     private fun listEntryNames(archive: File, kind: ArchiveKind): List<String>? = when (kind) {
-        ArchiveKind.ZIP -> ZipFile(archive).use { zip ->
+        ArchiveKind.ZIP -> openZipFile(archive).use { zip ->
             if (zip.getEntry("META-INF/container.xml") != null) return null
-            zip.entries().asSequence().filter { !it.isDirectory }.map { it.name.replace('\\', '/') }.toList()
+            val seen = HashSet<String>()
+            val out = mutableListOf<String>()
+            val entries = zip.entries()
+            while (entries.hasMoreElements()) {
+                val entry = entries.nextElement()
+                if (entry.isDirectory) continue
+                val normalized = validateAndNormalizeEntryName(entry.name)
+                if (!seen.add(normalized)) {
+                    throw IOException("压缩包包含重名条目：${entry.name}")
+                }
+                out += normalized
+            }
+            out
         }
         ArchiveKind.RAR, ArchiveKind.SEVEN_ZIP -> LibraryArchiveReader.acquire(archive).use { lease ->
             lease.reader.entries.filter { !it.endsWith("/") }.map { it.replace('\\', '/') }
@@ -363,7 +410,7 @@ internal object NestedArchiveSupport {
 
     private fun openDirectEntry(archive: File, kind: ArchiveKind, entryName: String): InputStream? = when (kind) {
         ArchiveKind.ZIP -> {
-            val zip = ZipFile(archive)
+            val zip = openZipFile(archive)
             val entry = zip.getEntry(entryName)
                 ?: zip.entries().asSequence().firstOrNull { it.name.replace('\\', '/') == entryName }
             if (entry == null) {
@@ -395,7 +442,7 @@ internal object NestedArchiveSupport {
     fun extractEntryToFile(archive: File, kind: ArchiveKind, entryName: String, target: File): Boolean {
         target.parentFile?.mkdirs()
         return when (kind) {
-            ArchiveKind.ZIP -> ZipFile(archive).use { zip ->
+            ArchiveKind.ZIP -> openZipFile(archive).use { zip ->
                 val entry = zip.getEntry(entryName)
                     ?: zip.entries().asSequence().firstOrNull { it.name.replace('\\', '/') == entryName }
                     ?: return false
@@ -414,18 +461,16 @@ internal object NestedArchiveSupport {
         }
     }
 
-    private fun stripCommonRoot(paths: List<String>): List<Pair<String, String>> {
-        val normalized = paths.map { it to it.replace('\\', '/').trim('/') }
-        var entries = normalized
-        while (true) {
-            val relatives = entries.map { it.second }
-            val dirs = relatives.map { it.substringBeforeLast('/', "") }
-            if (dirs.any { it.isEmpty() }) break
-            val tops = dirs.map { it.substringBefore('/') }.toSet()
-            if (tops.size != 1) break
-            val root = tops.first()
-            entries = entries.map { it.first to it.second.removePrefix("$root/") }
+    private fun stripCommonRoot(paths: List<String>, imageSet: Set<String>): List<Pair<String, String>> {
+        val normalized = paths.map { it.replace('\\', '/').trim('/') }
+        val prefix = MangaSourceIndex.commonWrapperPrefix(normalized) { paths[it] in imageSet }
+        return paths.indices.map { i ->
+            val rel = if (prefix.isNotEmpty() && normalized[i].startsWith(prefix)) {
+                normalized[i].removePrefix(prefix)
+            } else {
+                normalized[i]
+            }
+            paths[i] to rel
         }
-        return entries
     }
 }

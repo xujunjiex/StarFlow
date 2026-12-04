@@ -202,6 +202,7 @@ internal object ChapterMetadataEditor {
             }
         }
         if (activity.isFinishing || activity.isDestroyed) return
+        activity.trackDialog(dialog)
         dialog.show()
         dialog.window?.setBackgroundDrawableResource(R.drawable.dialog_background)
     }
@@ -232,7 +233,9 @@ internal object ChapterDeletionDialogs {
                     BookRecordExport.start(activity, ref)
                 }
             }
+            if (activity.isFinishing || activity.isDestroyed) return
             builder.create().also {
+                activity.trackDialog(it)
                 it.show()
                 it.window?.setBackgroundDrawableResource(R.drawable.dialog_background)
             }
@@ -252,7 +255,9 @@ internal object ChapterDeletionDialogs {
                 .setNeutralButton(R.string.book_chapter_delete_whole_book) { _, _ ->
                     deleteWholeBook(activity, scope, ref) { onMutated(true) }
                 }
+            if (activity.isFinishing || activity.isDestroyed) return
             builder.create().also {
+                activity.trackDialog(it)
                 it.show()
                 it.window?.setBackgroundDrawableResource(R.drawable.dialog_background)
             }
@@ -299,7 +304,9 @@ internal object ChapterDeletionDialogs {
                 BookRecordExport.start(activity, ref)
             }
         }
+        if (activity.isFinishing || activity.isDestroyed) return
         builder.create().also {
+            activity.trackDialog(it)
             it.show()
             it.window?.setBackgroundDrawableResource(R.drawable.dialog_background)
         }
@@ -318,25 +325,31 @@ internal object ChapterDeletionDialogs {
             .setPositiveButton(R.string.confirm) { _, _ ->
                 scope.launch {
                     try {
-                        MangaChapterManager.cleanMissingPagesInChapter(activity, ref, inspection.chapter)
-                        AppNotice.show(activity, activity.getString(R.string.book_chapter_missing_pages_cleaned))
-                        onMutated()
+                        MangaChapterManager.cleanMissingPagesInChapter(activity.applicationContext, ref, inspection.chapter)
+                        if (!activity.isFinishing && !activity.isDestroyed) {
+                            AppNotice.show(activity, activity.getString(R.string.book_chapter_missing_pages_cleaned))
+                            onMutated()
+                        }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        AppNotice.show(activity, e.message ?: activity.getString(R.string.book_data_load_failed), AppNotice.Style.ERROR)
+                        if (!activity.isFinishing && !activity.isDestroyed) {
+                            AppNotice.show(activity, e.message ?: activity.getString(R.string.book_data_load_failed), AppNotice.Style.ERROR)
+                        }
                     }
                 }
             }
             .setNegativeButton(R.string.cancel, null)
+        if (activity.isFinishing || activity.isDestroyed) return
         builder.create().also {
+            activity.trackDialog(it)
             it.show()
             it.window?.setBackgroundDrawableResource(R.drawable.dialog_background)
         }
     }
 
     private fun performChapterMutation(
-        activity: Context,
+        activity: BookDataActivity,
         scope: LifecycleCoroutineScope,
         ref: BookRef,
         chapter: MangaChapter,
@@ -346,13 +359,17 @@ internal object ChapterDeletionDialogs {
     ) {
         scope.launch {
             try {
-                MangaChapterManager.deleteOrCleanChapter(activity, ref, chapter, clearOnly)
-                AppNotice.show(activity, activity.getString(successRes))
-                onDone()
+                MangaChapterManager.deleteOrCleanChapter(activity.applicationContext, ref, chapter, clearOnly)
+                if (!activity.isFinishing && !activity.isDestroyed) {
+                    AppNotice.show(activity, activity.getString(successRes))
+                    onDone()
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                AppNotice.show(activity, e.message ?: activity.getString(R.string.book_data_load_failed), AppNotice.Style.ERROR)
+                if (!activity.isFinishing && !activity.isDestroyed) {
+                    AppNotice.show(activity, e.message ?: activity.getString(R.string.book_data_load_failed), AppNotice.Style.ERROR)
+                }
             }
         }
     }

@@ -206,4 +206,86 @@ class NestedArchiveMangaTest {
             reader.close()
         }
     }
+
+    @Test
+    fun standaloneNestedArchiveStripsWrapperDirEvenWithRootCoverAndBonusArchive() = runBlocking {
+        val mainZip = File(root, "manga_import/CoveredNested.zip")
+        LibraryScanFixtures.zip(
+            mainZip,
+            "cover.png" to LibraryScanFixtures.png(),
+            "Series/ch1/001.png" to LibraryScanFixtures.png(),
+            "Series/ch2/001.png" to LibraryScanFixtures.png(),
+            "Series/ch3.cbz" to zipBytes("001.png" to LibraryScanFixtures.png()),
+        )
+        val scan = LibraryScanner.scan(app, "manga")
+        assertEquals(scan.failures.joinToString(), 1, scan.added)
+        val book = ImportedMangaStore.load(app).single()
+        assertEquals(listOf("", "ch1", "ch2", "ch3"), book.chapters.map { it.title })
+        assertEquals(listOf(1, 1, 1, 1), book.chapters.map { it.pageCount })
+    }
+
+    @Test
+    fun nestedArchiveRejectsZipSlipAndNormalizedDuplicateEntries() {
+        val slipZip = File(root, "slip.zip")
+        LibraryScanFixtures.zip(
+            slipZip,
+            "../evil.png" to LibraryScanFixtures.png(),
+            "ch1.cbz" to zipBytes("001.png" to LibraryScanFixtures.png()),
+        )
+        try {
+            NestedArchiveSupport.enumerate(slipZip, File(root, "tmp_slip"))
+            fail("Expected IOException for Zip Slip entry")
+        } catch (_: java.io.IOException) {
+            // expected
+        }
+
+        val dupZip = File(root, "dup.zip")
+        LibraryScanFixtures.zip(
+            dupZip,
+            "a\\001.png" to LibraryScanFixtures.png(),
+            "a/001.png" to LibraryScanFixtures.png(),
+        )
+        try {
+            NestedArchiveSupport.enumerate(dupZip, File(root, "tmp_dup"))
+            fail("Expected IOException for normalized duplicate entry")
+        } catch (_: java.io.IOException) {
+            // expected
+        }
+    }
+
+    @Test
+    fun deletingExclusiveNestedArchiveChapterRemovesContainerFromDiskWithoutResurrection() = runBlocking {
+        val dir = File(root, "manga_import/DirNestedDelete").apply { mkdirs() }
+        val ch1Zip = File(dir, "ch1.zip")
+        val ch2Zip = File(dir, "ch2.zip")
+        LibraryScanFixtures.zip(
+            ch1Zip,
+            "inner.cbz" to zipBytes("001.png" to LibraryScanFixtures.png()),
+        )
+        LibraryScanFixtures.zip(
+            ch2Zip,
+            "inner2.cbz" to zipBytes("001.png" to LibraryScanFixtures.png()),
+        )
+
+        LibraryScanner.scan(app, "manga")
+        val book = ImportedMangaStore.load(app).single()
+        val ref = com.moe.starflow.library.BookRef(book.libraryLocationId, "manga", book.bookUuid)
+        assertEquals(2, book.chapters.size)
+
+        val inspection = com.moe.starflow.library.MangaChapterManager.inspectChapter(app, ref, book.chapters[0])
+        assertEquals(com.moe.starflow.library.ChapterDeleteMode.DELETE_DIRECTORY_CHAPTER, inspection.mode)
+
+        com.moe.starflow.library.MangaChapterManager.deleteOrCleanChapter(app, ref, book.chapters[0])
+        assertFalse("exclusive nested archive container must be deleted on disk", ch1Zip.exists())
+        assertTrue("remaining chapter container must stay intact", ch2Zip.exists())
+
+        val reloaded = ImportedMangaStore.load(app).single()
+        assertEquals(1, reloaded.chapters.size)
+        assertEquals(1, reloaded.pageCount)
+
+        // Rescanning must not resurrect the deleted chapter
+        LibraryScanner.scan(app, "manga")
+        val afterRescan = ImportedMangaStore.load(app).single()
+        assertEquals(1, afterRescan.chapters.size)
+    }
 }

@@ -271,12 +271,16 @@ class MangaReaderActivity : AppCompatActivity() {
     private var adjacentPrewarmJob: Job? = null
     @Volatile private var pendingProgressPage = -1
     private var progressSaveJob: Job? = null
-    private var progressFlushJob: Job? = null
+    @Volatile private var progressFlushJob: Job? = null
     @Volatile private var needsSourceReload = false
 
-    internal fun prepareForExternalSourceMutation() {
+    internal fun prepareForExternalSourceMutation(): Job? {
         needsSourceReload = true
+        pendingProgressPage = -1
+        progressSaveJob?.cancel()
+        progressSaveJob = null
         if (::source.isInitialized) source.close()
+        return progressFlushJob
     }
 
     private val libraryUse by lazy { com.moe.starflow.library.LibrarySessions.use() }
@@ -3385,7 +3389,7 @@ class MangaReaderActivity : AppCompatActivity() {
         val appCtx = applicationContext
         val book = manga
         val prevFlush = progressFlushJob
-        progressFlushJob = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO).launch {
+        progressFlushJob = ReaderActivityRegistry.progressFlushScope.launch {
             prevFlush?.join()
             runCatching {
                 ImportedMangaStore.patch(appCtx, book) {

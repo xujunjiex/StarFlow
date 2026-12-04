@@ -212,7 +212,17 @@ class BookDataActivity : BaseActivity() {
         super.onStop()
     }
 
+    private val activeDialogs = mutableListOf<android.app.Dialog>()
+
+    internal fun trackDialog(dialog: android.app.Dialog) {
+        activeDialogs.removeAll { !it.isShowing }
+        activeDialogs += dialog
+        dialog.setOnDismissListener { activeDialogs.remove(dialog) }
+    }
+
     override fun onDestroy() {
+        activeDialogs.toList().forEach { runCatching { if (it.isShowing) it.dismiss() } }
+        activeDialogs.clear()
         detailSheet?.dismiss()
         detailSheet = null
         super.onDestroy()
@@ -653,16 +663,19 @@ class BookDataActivity : BaseActivity() {
         val isArchive = book.optBoolean("isArchive")
         val isPdf = book.optBoolean("isPdf")
         val isDirectoryBook = !isArchive && !isPdf && index != null && !index.standalone
-        val sharesNested = isDirectoryBook && pages.any { page ->
-            NestedArchiveSupport.hasNested(page.entry) &&
-                index!!.pages.withIndex().any { (idx, other) -> idx !in chapter.startPage..chapter.endPage && other.path == page.path }
-        }
+        val deleteMode = MangaChapterManager.classifyDeleteMode(
+            isDirectoryBook = isDirectoryBook,
+            index = index,
+            range = chapter.startPage..chapter.endPage,
+            chapterPages = pages,
+            allMissing = allMissing,
+        )
 
         binding.btnChapterDelete.setText(
-            when {
-                allMissing && index != null -> R.string.book_data_chapter_remove_placeholder
-                isDirectoryBook && !sharesNested -> R.string.book_data_chapter_delete
-                else -> R.string.book_data_chapter_clear_records
+            when (deleteMode) {
+                ChapterDeleteMode.REMOVE_MISSING_PLACEHOLDER -> R.string.book_data_chapter_remove_placeholder
+                ChapterDeleteMode.DELETE_DIRECTORY_CHAPTER -> R.string.book_data_chapter_delete
+                ChapterDeleteMode.CLEAR_RECORDS_ONLY -> R.string.book_data_chapter_clear_records
             }
         )
 

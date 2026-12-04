@@ -60,6 +60,19 @@ data class MangaSourceIndex(val pages: List<MangaPageRef>, val problems: List<St
         return path
     }
     companion object {
+        fun pruneOldFiles(session: LibrarySession, uuid: String, keepPath: String) {
+            val keepName = keepPath.substringAfterLast('/')
+            if (keepName.isBlank()) return
+            val dirRel = ".starflow/books/$uuid/source-index"
+            listOf(session.recordArchive(dirRel), session.local(dirRel)).forEach { dir ->
+                dir.listFiles()?.forEach { file ->
+                    if (file.isFile && file.name.endsWith(".json") && file.name != keepName) {
+                        runCatching { file.delete() }
+                    }
+                }
+            }
+        }
+
         const val VERSION = 1
         fun parse(text: String): MangaSourceIndex {
             val json = JSONObject(text)
@@ -135,6 +148,9 @@ data class MangaSourceIndex(val pages: List<MangaPageRef>, val problems: List<St
                             val tempRoot = File(located?.first?.app?.cacheDir
                                 ?: File(System.getProperty("java.io.tmpdir") ?: local.parent ?: "."), "nested_index")
                             val enumerated = NestedArchiveSupport.enumerate(local, tempRoot)
+                            if (enumerated.skippedProblems.isNotEmpty()) {
+                                problems += path
+                            }
                             val entrySet = enumerated.pages.mapTo(HashSet()) { it.entry }
                             enumerated.pages.forEach { item ->
                                 val chap = if (onlyPath != null) {
@@ -194,9 +210,14 @@ data class MangaSourceIndex(val pages: List<MangaPageRef>, val problems: List<St
          *
          * 必须在排序前调用：章分组同时决定页序与章区间。
          */
-        internal fun directoryWrapperPrefix(pages: List<MangaPageRef>): String {
-            if (pages.isEmpty()) return ""
-            var current = pages.map { it.path.replace('\\', '/') }
+        /**
+         * 共享外壳剥壳规则（目录书与独立嵌套压缩包同源）：
+         * 当所有子目录项共享同一顶层目录 `top` 时，即使根目录存在封面图或附属文件，
+         * 只要剥壳不会把散图掉入根目录且 `top/` 内含 ≥2 个子章，就继续剥除 `top/`。
+         */
+        internal fun commonWrapperPrefix(paths: List<String>, isImageAt: (Int) -> Boolean): String {
+            if (paths.isEmpty()) return ""
+            var current = paths.map { it.replace('\\', '/').trim('/') }
             var prefix = ""
             while (true) {
                 val dirIndices = current.indices.filter { '/' in current[it] }
@@ -205,12 +226,9 @@ data class MangaSourceIndex(val pages: List<MangaPageRef>, val problems: List<St
                 if (dirIndices.any { current[it].substringBefore('/') != top }) break
                 val hasRoot = dirIndices.size < current.size
                 if (hasRoot) {
-                    // 根页已存在时（例如 `cover.png`），仅当该目录明显是「多个子章」的外壳时剥掉它：
-                    // · 目录内的散图不能剥进根 ""（会和封面并进第0章）
-                    // · 唯一章/单容器包装（如 `cover.png + Series/vol1.cbz`）保持目录名，避免覆写章标题
                     val dropsImageToRoot = dirIndices.any { i ->
                         val next = current[i].removePrefix("$top/")
-                        pages[i].kind == "IMAGE" && '/' !in next
+                        isImageAt(i) && '/' !in next
                     }
                     if (dropsImageToRoot) break
                     val innerChapters = dirIndices.mapTo(LinkedHashSet()) { i ->
@@ -224,6 +242,9 @@ data class MangaSourceIndex(val pages: List<MangaPageRef>, val problems: List<St
             }
             return prefix
         }
+
+        internal fun directoryWrapperPrefix(pages: List<MangaPageRef>): String =
+            commonWrapperPrefix(pages.map { it.path }) { pages[it].kind == "IMAGE" }
 
         private fun applyDirectoryChapterKeys(pages: MutableList<MangaPageRef>) {
             val normalized = pages.map { it.path.replace('\\', '/') }
