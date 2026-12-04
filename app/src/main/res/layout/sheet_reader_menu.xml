@@ -352,13 +352,16 @@
                         android:layout_height="wrap_content" android:orientation="horizontal" android:layout_marginTop="2dp">
                         <RadioButton android:id="@+id/rb_req_split_2" android:layout_width="0dp" android:layout_weight="1"
                             android:layout_height="wrap_content" android:text="@string/manga_page_request_mode_split_2_short"
-                            android:textSize="12sp" android:minHeight="36dp"/>
+                            android:textSize="12sp" android:minHeight="36dp" android:minWidth="0dp"
+                            android:maxLines="1" android:ellipsize="end" android:paddingStart="2dp" android:paddingEnd="2dp"/>
                         <RadioButton android:id="@+id/rb_req_whole_page" android:layout_width="0dp" android:layout_weight="1"
                             android:layout_height="wrap_content" android:text="@string/manga_page_request_mode_whole_page_short"
-                            android:textSize="12sp" android:minHeight="36dp"/>
+                            android:textSize="12sp" android:minHeight="36dp" android:minWidth="0dp"
+                            android:maxLines="1" android:ellipsize="end" android:paddingStart="2dp" android:paddingEnd="2dp"/>
                         <RadioButton android:id="@+id/rb_req_per_bubble" android:layout_width="0dp" android:layout_weight="1"
                             android:layout_height="wrap_content" android:text="@string/manga_page_request_mode_per_bubble_short"
-                            android:textSize="12sp" android:minHeight="36dp"/>
+                            android:textSize="12sp" android:minHeight="36dp" android:minWidth="0dp"
+                            android:maxLines="1" android:ellipsize="end" android:paddingStart="2dp" android:paddingEnd="2dp"/>
                     </RadioGroup>
                     <TextView android:id="@+id/tv_page_request_mode_hint" android:layout_width="match_parent"
                         android:layout_height="wrap_content" android:textSize="11sp" android:textColor="#888888"
@@ -413,13 +416,16 @@
                         android:layout_height="wrap_content" android:orientation="horizontal" android:layout_marginTop="2dp">
                         <RadioButton android:id="@+id/rb_fallback_off" android:layout_width="0dp" android:layout_weight="1"
                             android:layout_height="wrap_content" android:text="@string/manga_batch_fallback_off_short"
-                            android:textSize="12sp" android:minHeight="36dp"/>
+                            android:textSize="12sp" android:minHeight="36dp" android:minWidth="0dp"
+                            android:maxLines="1" android:ellipsize="end" android:paddingStart="2dp" android:paddingEnd="2dp"/>
                         <RadioButton android:id="@+id/rb_fallback_single" android:layout_width="0dp" android:layout_weight="1"
                             android:layout_height="wrap_content" android:text="@string/manga_batch_fallback_single_page_short"
-                            android:textSize="12sp" android:minHeight="36dp"/>
+                            android:textSize="12sp" android:minHeight="36dp" android:minWidth="0dp"
+                            android:maxLines="1" android:ellipsize="end" android:paddingStart="2dp" android:paddingEnd="2dp"/>
                         <RadioButton android:id="@+id/rb_fallback_per_bubble" android:layout_width="0dp" android:layout_weight="1.35"
                             android:layout_height="wrap_content" android:text="@string/manga_batch_fallback_per_bubble_short"
-                            android:textSize="12sp" android:minHeight="36dp"/>
+                            android:textSize="12sp" android:minHeight="36dp" android:minWidth="0dp"
+                            android:maxLines="1" android:ellipsize="end" android:paddingStart="2dp" android:paddingEnd="2dp"/>
                     </RadioGroup>
                     <TextView android:id="@+id/tv_batch_fallback_hint" android:layout_width="match_parent"
                         android:layout_height="wrap_content" android:textSize="11sp" android:textColor="#888888"
@@ -494,10 +500,12 @@
                         android:id="@+id/btn_whole_book_primary"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
+                        android:minHeight="40dp"
+                        android:gravity="center"
                         android:paddingStart="12dp"
                         android:paddingEnd="12dp"
-                        android:paddingTop="6dp"
-                        android:paddingBottom="6dp"
+                        android:paddingTop="8dp"
+                        android:paddingBottom="8dp"
                         android:text="@string/reader_whole_book_translate"
                         android:textSize="12.5sp"
                         android:textStyle="bold"
@@ -508,11 +516,13 @@
                         android:id="@+id/btn_whole_book_cancel"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:layout_marginStart="6dp"
-                        android:paddingStart="10dp"
-                        android:paddingEnd="10dp"
-                        android:paddingTop="6dp"
-                        android:paddingBottom="6dp"
+                        android:minHeight="40dp"
+                        android:gravity="center"
+                        android:layout_marginStart="10dp"
+                        android:paddingStart="12dp"
+                        android:paddingEnd="12dp"
+                        android:paddingTop="8dp"
+                        android:paddingBottom="8dp"
                         android:text="@string/reader_whole_book_cancel_all"
                         android:textSize="12.5sp"
                         android:clickable="true"

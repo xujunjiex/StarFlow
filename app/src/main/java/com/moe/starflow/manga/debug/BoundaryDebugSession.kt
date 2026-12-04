@@ -20,8 +20,32 @@ internal data class BoundaryDebugLayers(
     val markerCount: Int get() = listOf(ocr, merge, interior, protection, textMask).count { it }
 
     companion object {
+        const val PREF_KEY_LAYERS = "Manga_Boundary_Debug_Layers"
         val NONE = BoundaryDebugLayers()
         val DEFAULT = BoundaryDebugLayers(ocr = true, merge = true, interior = true, protection = true)
+
+        fun load(prefs: android.content.SharedPreferences): BoundaryDebugLayers {
+            val mask = prefs.getInt(PREF_KEY_LAYERS, -1)
+            if (mask < 0) return DEFAULT
+            return BoundaryDebugLayers(
+                ocr = (mask and 1) != 0,
+                merge = (mask and 2) != 0,
+                interior = (mask and 4) != 0,
+                protection = (mask and 8) != 0,
+                textMask = (mask and 16) != 0,
+                erasePreview = (mask and 32) != 0,
+            )
+        }
+
+        fun save(prefs: android.content.SharedPreferences, layers: BoundaryDebugLayers) {
+            val mask = (if (layers.ocr) 1 else 0) or
+                (if (layers.merge) 2 else 0) or
+                (if (layers.interior) 4 else 0) or
+                (if (layers.protection) 8 else 0) or
+                (if (layers.textMask) 16 else 0) or
+                (if (layers.erasePreview) 32 else 0)
+            prefs.edit().putInt(PREF_KEY_LAYERS, mask).apply()
+        }
     }
 }
 
@@ -90,7 +114,8 @@ internal class BoundaryDebugSession<D, T> private constructor(
         suspend fun <D, T> start(scope: CoroutineScope, enabled: Boolean, isCurrent: () -> Boolean,
                                 prepare: suspend () -> D, render: suspend (D, BoundaryDebugLayers) -> T,
                                 publish: (T) -> Unit, discard: (T) -> Unit = {}, dispose: (D) -> Unit = {},
-                                onFailure: (Exception) -> Unit = {}): BoundaryDebugSession<D, T>? {
+                                onFailure: (Exception) -> Unit = {},
+                                initialLayers: BoundaryDebugLayers = BoundaryDebugLayers.DEFAULT): BoundaryDebugSession<D, T>? {
             if (!enabled || !isCurrent()) return null
             var prepared: D? = null
             var transferred = false
@@ -101,7 +126,7 @@ internal class BoundaryDebugSession<D, T> private constructor(
                 @Suppress("UNCHECKED_CAST")
                 val session = BoundaryDebugSession(scope, prepared as D, isCurrent, render, publish, discard, onFailure, dispose)
                 transferred = true
-                session.select(BoundaryDebugLayers.DEFAULT)
+                session.select(initialLayers)
                 return session
             } finally {
                 if (!transferred) prepared?.let(dispose)

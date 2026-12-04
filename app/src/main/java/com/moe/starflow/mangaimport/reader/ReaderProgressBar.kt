@@ -68,6 +68,22 @@ class ReaderProgressBar @JvmOverloads constructor(
 
     init {
         isClickable = true
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
+    }
+
+    private fun updateAccessibilityDescription() {
+        if (pageCount > 0) {
+            contentDescription = context.getString(
+                com.moe.starflow.R.string.reader_progress_bar_cd,
+                (currentPage + 1).coerceIn(1, pageCount),
+                pageCount,
+            )
+        }
+    }
+
+    override fun performClick(): Boolean {
+        super.performClick()
+        return true
     }
 
     private var pageCount = 0
@@ -159,13 +175,22 @@ class ReaderProgressBar @JvmOverloads constructor(
                 }
                 return true
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+            MotionEvent.ACTION_UP -> {
                 if (tracking) {
                     removeCallbacks(longPressCallback)
                     if (!longPressTriggered) {
                         updateFromX(event.x)
+                        if (!dragging) performClick()
                         onSeek?.invoke(currentPage)
                     }
+                    tracking = false
+                    dragging = false
+                }
+                return true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                if (tracking) {
+                    removeCallbacks(longPressCallback)
                     tracking = false
                     dragging = false
                 }
@@ -178,11 +203,13 @@ class ReaderProgressBar @JvmOverloads constructor(
     private fun updateFromX(x: Float) {
         if (pageCount <= 1) {
             currentPage = 0
+            updateAccessibilityDescription()
             invalidate()
             return
         }
         val fraction = (x / width).coerceIn(0f, 1f)
         currentPage = (fraction * (pageCount - 1)).roundToInt()
+        updateAccessibilityDescription()
         invalidate()
     }
 
@@ -194,6 +221,7 @@ class ReaderProgressBar @JvmOverloads constructor(
             translatedRuns = computeTranslatedRuns(translatedPages, total)
             srRuns = computeTranslatedRuns(srPages, total)
         }
+        updateAccessibilityDescription()
         invalidate()
     }
 

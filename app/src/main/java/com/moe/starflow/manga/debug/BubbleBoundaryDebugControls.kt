@@ -23,10 +23,11 @@ internal class BubbleBoundaryDebugControls(
     context: Context,
     private val page: BoundaryPage,
     private val onSelection: (BoundaryDebugLayers, BoundaryDebugOptions) -> Unit,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    initialLayers: BoundaryDebugLayers = BoundaryDebugLayers.DEFAULT,
 ) : LinearLayout(context) {
-    private var markers = BoundaryDebugLayers.DEFAULT
-    private var preview = false
+    private var markers = if (initialLayers.erasePreview) BoundaryDebugLayers.DEFAULT else initialLayers
+    private var preview = initialLayers.erasePreview
     private var selected: Int? = null
     private var rejected = false
     private val layersButton = TextView(context)

@@ -523,7 +523,7 @@ class PersonalizationConfig : PreferenceFragmentCompat() {
             isChecked = MangaRequestPolicy.isStreamOutputEnabled(sp)
         }
         findPreference<SeekBarPreference>(MangaRequestPolicy.KEY_BATCH_PAGES)?.apply {
-            val supports = MangaRequestPolicy.supportsMultiPageFromPrefs(sp)
+            val supports = MangaRequestPolicy.supportsMultiPageFromPrefs(sp, context)
             val pages = MangaRequestPolicy.batchPages(sp)
             // 临时切到不支持多页的引擎时只调整 UI 展示值，关闭持久化避免覆写 SharedPreferences 中已保存的多页配置
             isPersistent = false
@@ -537,7 +537,7 @@ class PersonalizationConfig : PreferenceFragmentCompat() {
             }
         }
         findPreference<ListPreference>(MangaRequestPolicy.KEY_BATCH_FALLBACK_MODE)?.apply {
-            val configurable = MangaRequestPolicy.isBatchFallbackConfigurableFromPrefs(sp)
+            val configurable = MangaRequestPolicy.isBatchFallbackConfigurableFromPrefs(sp, context)
             val current = MangaRequestPolicy.batchFallbackMode(sp)
             isPersistent = false
             value = current.prefValue

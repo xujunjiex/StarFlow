@@ -1024,7 +1024,7 @@ class ReaderTranslationController(
     /** 当前对增量/整章生效的多页合并页数（图片模式/仅OCR/本地模型/纯机器翻译自动锁定为 1 页）。 */
     private fun configuredBatchPages(): Int {
         if (isImageMode() || isOcrOnlyMode()) return MangaRequestPolicy.MIN_BATCH_PAGES
-        if (!MangaRequestPolicy.supportsMultiPageFromPrefs(appPrefs)) return MangaRequestPolicy.MIN_BATCH_PAGES
+        if (!MangaRequestPolicy.supportsMultiPageFromPrefs(appPrefs, context)) return MangaRequestPolicy.MIN_BATCH_PAGES
         return MangaRequestPolicy.batchPages(appPrefs)
     }
 
@@ -1346,9 +1346,21 @@ class ReaderTranslationController(
     private fun formatPageRange(pages: Collection<Int>): String {
         val sorted = pages.distinct().sorted()
         if (sorted.isEmpty()) return ""
-        val first = displayPageNumber(sorted.first())
-        val last = displayPageNumber(sorted.last())
-        return if (first == last) "P$first" else "P$first–P$last"
+        val byChapter = LinkedHashMap<Int, MutableList<Int>>()
+        for (p in sorted) {
+            byChapter.getOrPut(chapterIndexForPage(p)) { mutableListOf() }.add(p)
+        }
+        if (byChapter.size == 1) {
+            val first = displayPageNumber(sorted.first())
+            val last = displayPageNumber(sorted.last())
+            return if (first == last) "P$first" else "P$first–P$last"
+        }
+        return byChapter.entries.joinToString(", ") { (chIdx, chPages) ->
+            val first = displayPageNumber(chPages.first())
+            val last = displayPageNumber(chPages.last())
+            val rangeStr = if (first == last) "P$first" else "P$first–P$last"
+            "Ch${chIdx + 1} $rangeStr"
+        }
     }
 
     private fun traceMetaFor(
@@ -1356,16 +1368,24 @@ class ReaderTranslationController(
         runKind: String,
         chapterIndexOverride: Int? = null,
     ): com.moe.starflow.telemetry.TraceGroupMeta {
-        val samplePage = pages.firstOrNull() ?: 0
-        val chIdx = chapterIndexOverride ?: chapterIndexForPage(samplePage)
-        val chLabel = chapterLabel(chIdx).ifBlank { "第 ${chIdx + 1} 话" }
+        val sorted = pages.distinct().sorted()
+        val distinctChapters = sorted.map { chapterIndexForPage(it) }.distinct()
+        val samplePage = sorted.firstOrNull() ?: 0
+        val chIdx = chapterIndexOverride ?: distinctChapters.firstOrNull() ?: chapterIndexForPage(samplePage)
+        val chLabel = if (chapterIndexOverride == null && distinctChapters.size > 1) {
+            val firstLabel = chapterLabel(distinctChapters.first()).ifBlank { "第 ${distinctChapters.first() + 1} 话" }
+            val lastLabel = chapterLabel(distinctChapters.last()).ifBlank { "第 ${distinctChapters.last() + 1} 话" }
+            "$firstLabel ~ $lastLabel"
+        } else {
+            chapterLabel(chIdx).ifBlank { "第 ${chIdx + 1} 话" }
+        }
         return com.moe.starflow.telemetry.TraceGroupMeta(
             bookKey = mangaKey,
             bookTitle = manga.title.ifBlank { mangaKey },
             chapterIndex = chIdx,
             chapterLabel = chLabel,
             runKind = runKind,
-            pageRange = formatPageRange(pages),
+            pageRange = formatPageRange(sorted),
         )
     }
 
@@ -1598,9 +1618,12 @@ class ReaderTranslationController(
     ) {
         val targets = pages.filter { it >= 0 }
         if (targets.isEmpty()) return
-        // **互斥**（用户口径 2026-10）：超分本章在跑时不许再开翻译本章。宿主在点击入口
-        // 已经拦过并给了提示，这里是第二道（防止别的调用点绕过 —— 例如通知栏/未来的入口）。
+        // **互斥**（用户口径 2026-10）：超分本章在跑或调试模式开启时不许再开翻译本章。
         if (translateBatchBlockedBySr()) return
+        if (debugBlocksBatch()) {
+            AppNotice.show(context, context.getString(R.string.manga_debug_requires_off))
+            return
+        }
         cancelEverything()
         val policy = PageRetryPolicy(
             forceReOcr = forceReOcr,
@@ -1646,6 +1669,10 @@ class ReaderTranslationController(
         }
         if (cleaned.isEmpty()) return false
         if (translateBatchBlockedBySr()) return false
+        if (debugBlocksBatch()) {
+            AppNotice.show(context, context.getString(R.string.manga_debug_requires_off))
+            return false
+        }
         cancelEverything()
         val policy = PageRetryPolicy(
             forceReOcr = forceReOcr,
@@ -1668,6 +1695,12 @@ class ReaderTranslationController(
         return true
     }
 
+    /** 开发者调试模式开启时禁止启动或恢复章节批量翻译（统一守卫，拦截通知栏继续等所有入口）。 */
+    fun debugBlocksBatch(): Boolean {
+        val engine = com.moe.starflow.utils.OcrEngineManager.getOcrEngineGroup(appPrefs).mangaDet
+        return com.moe.starflow.manga.debug.MangaPageDebugRunner.enabled(appPrefs, engine)
+    }
+
     fun pauseChapterJob(chapterIndex: Int) {
         chapterRunner.pause(chapterIndex)
         // 立即封口当前整章连续段（独立 0ms 时间轴），数小时后再点继续时新开下一段绝不拉长空白死区
@@ -1675,19 +1708,28 @@ class ReaderTranslationController(
     }
 
     fun resumeChapterJob(chapterIndex: Int) {
+        if (debugBlocksBatch()) {
+            AppNotice.show(context, context.getString(R.string.manga_debug_requires_off))
+            return
+        }
         chapterRunner.resume(chapterIndex)
     }
 
-    /** 原子暂停当前全部运行中/排队中的章节任务（防止逐章暂停时下一章抢先升格偷跑）。 */
-    fun pauseAllChapterJobs() {
+    /** 原子暂停当前全部运行中/排队中的章节任务（防止逐章暂停时下一章抢先升格偷跑）；返回实际暂停的章节数。 */
+    fun pauseAllChapterJobs(): Int {
         val paused = chapterRunner.pauseAll()
         paused.forEach { ch ->
             sealChapterSegment(ch, forcedStatus = com.moe.starflow.telemetry.TraceStatus.PAUSED)
         }
+        return paused.size
     }
 
     /** 原子恢复当前全部已暂停的章节任务。 */
     fun resumeAllChapterJobs() {
+        if (debugBlocksBatch()) {
+            AppNotice.show(context, context.getString(R.string.manga_debug_requires_off))
+            return
+        }
         chapterRunner.resumeAll()
     }
 
@@ -2689,7 +2731,7 @@ class ReaderTranslationController(
                 val isPartial = apiFailedWithError || failedBubbles.isNotEmpty() || (outcome?.partialFailure?.failedCount ?: 0) > 0
                 outcome?.partialFailure?.let { pf ->
                     val notice = TranslateUtils.formatPartialFailureNotice(context, pf.failedCount, pf.sampleError)
-                    LogCollector.w(TAG, "$label page=${page + 1} $notice")
+                    LogCollector.w(TAG, "$label P${displayPageNumber(page)} (idx=$page) $notice")
                     if (uiAttached) AppNotice.show(context, "P${displayPageNumber(page)} $notice", AppNotice.Style.BRIEF_ERROR)
                 }
                 val sourceText = PageTranslationCodec.sourceText(allBubbles)
@@ -3059,7 +3101,7 @@ class ReaderTranslationController(
             val isPartial = apiFailedWithError || failedBubbles.isNotEmpty() || (pageOutcome?.partialFailure?.failedCount ?: 0) > 0
             pageOutcome?.partialFailure?.let { pf ->
                 val notice = TranslateUtils.formatPartialFailureNotice(context, pf.failedCount, pf.sampleError)
-                LogCollector.w(TAG, "$label page=${page + 1} $notice")
+                LogCollector.w(TAG, "$label P${displayPageNumber(page)} (idx=$page) $notice")
                 if (uiAttached) AppNotice.show(context, "P${displayPageNumber(page)} $notice", AppNotice.Style.BRIEF_ERROR)
             }
             currentCoroutineContext().ensureActive()

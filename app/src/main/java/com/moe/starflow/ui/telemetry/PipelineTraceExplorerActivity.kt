@@ -91,6 +91,8 @@ class PipelineTraceExplorerActivity : BaseActivity() {
     private var logSearchQuery: String = ""
     private var searchExpanded: Boolean = false
     private val expandedOverrides = HashMap<String, Boolean>()
+    private var loadTracesJob: kotlinx.coroutines.Job? = null
+    private var refreshLogsJob: kotlinx.coroutines.Job? = null
 
     private lateinit var tabLogsBtn: TextView
     private lateinit var tabGanttBtn: TextView
@@ -159,6 +161,10 @@ class PipelineTraceExplorerActivity : BaseActivity() {
         val backBtn = TextView(this).apply {
             text = "←"
             textSize = 20f
+            gravity = Gravity.CENTER
+            minWidth = dp(44)
+            minHeight = dp(44)
+            contentDescription = getString(R.string.log_center_back_cd)
             setTextColor(color(R.color.text_primary))
             setPadding(dp(8), dp(4), dp(10), dp(4))
             setOnClickListener { finish() }
@@ -172,6 +178,10 @@ class PipelineTraceExplorerActivity : BaseActivity() {
         searchIconBtn = TextView(this).apply {
             text = "🔍"
             textSize = 16f
+            gravity = Gravity.CENTER
+            minWidth = dp(44)
+            minHeight = dp(44)
+            contentDescription = getString(R.string.log_center_search_cd)
             setPadding(dp(10), dp(6), dp(10), dp(6))
             setOnClickListener {
                 searchExpanded = !searchExpanded
@@ -181,6 +191,10 @@ class PipelineTraceExplorerActivity : BaseActivity() {
         moreIconBtn = TextView(this).apply {
             text = "⋮"
             textSize = 20f
+            gravity = Gravity.CENTER
+            minWidth = dp(44)
+            minHeight = dp(44)
+            contentDescription = getString(R.string.log_center_more_cd)
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(color(R.color.text_primary))
             setPadding(dp(10), dp(4), dp(10), dp(4))
@@ -248,7 +262,7 @@ class PipelineTraceExplorerActivity : BaseActivity() {
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
                 override fun afterTextChanged(s: Editable?) {
                     logSearchQuery = s?.toString().orEmpty()
-                    refreshLogs()
+                    refreshLogs(debounceMs = 150L)
                 }
             })
         }
@@ -488,19 +502,27 @@ class PipelineTraceExplorerActivity : BaseActivity() {
                     true
                 }
                 2 -> {
-                    val text = logBlockAdapter.formattedSanitizedText()
+                    val raw = logBlockAdapter.formattedSanitizedText()
+                    val text = if (raw.length > 256_000) raw.take(256_000) + "\n...[truncated]" else raw
                     val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                    cm?.setPrimaryClip(ClipData.newPlainText("starflow_filtered_logs", text))
-                    UiUtils.showToast(this, getString(R.string.log_copied))
+                    runCatching { cm?.setPrimaryClip(ClipData.newPlainText("starflow_filtered_logs", text)) }
+                        .onSuccess { UiUtils.showToast(this, getString(R.string.log_copied)) }
+                        .onFailure { UiUtils.showToast(this, getString(R.string.log_export_failed_details)) }
                     true
                 }
                 3 -> {
                     lifecycleScope.launch {
                         try {
                             val exported = withContext(Dispatchers.IO) { LogExporter.export(applicationContext) }
-                            UiUtils.showToast(this@PipelineTraceExplorerActivity, getString(R.string.log_exported, exported.location))
+                            if (!isFinishing && !isDestroyed) {
+                                UiUtils.showToast(this@PipelineTraceExplorerActivity, getString(R.string.log_exported, exported.location))
+                            }
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
                         } catch (_: Exception) {
-                            UiUtils.showToast(this@PipelineTraceExplorerActivity, getString(R.string.log_export_failed_details))
+                            if (!isFinishing && !isDestroyed) {
+                                UiUtils.showToast(this@PipelineTraceExplorerActivity, getString(R.string.log_export_failed_details))
+                            }
                         }
                     }
                     true
@@ -534,14 +556,15 @@ class PipelineTraceExplorerActivity : BaseActivity() {
 
     private fun showLogDomainMenu(anchor: View) {
         val options: List<Pair<LogDomain?, String>> = listOf(
-            null to "全部模块",
-            LogDomain.MANGA to "导入漫画",
-            LogDomain.NOVEL to "导入小说",
-            LogDomain.SCREENSHOT to "漫画截屏",
-            LogDomain.GAME to "游戏悬浮",
-            LogDomain.MODEL to "模型管理",
-            LogDomain.NETWORK to "网络接口",
-            LogDomain.CRASH to "崩溃记录",
+            null to getString(R.string.log_domain_all),
+            LogDomain.MANGA to LogBlockGrouper.domainDisplayName(LogDomain.MANGA, this),
+            LogDomain.NOVEL to LogBlockGrouper.domainDisplayName(LogDomain.NOVEL, this),
+            LogDomain.SCREENSHOT to LogBlockGrouper.domainDisplayName(LogDomain.SCREENSHOT, this),
+            LogDomain.GAME to LogBlockGrouper.domainDisplayName(LogDomain.GAME, this),
+            LogDomain.MODEL to LogBlockGrouper.domainDisplayName(LogDomain.MODEL, this),
+            LogDomain.NETWORK to LogBlockGrouper.domainDisplayName(LogDomain.NETWORK, this),
+            LogDomain.CRASH to LogBlockGrouper.domainDisplayName(LogDomain.CRASH, this),
+            LogDomain.SYSTEM to LogBlockGrouper.domainDisplayName(LogDomain.SYSTEM, this),
         )
         val menu = PopupMenu(this, anchor)
         options.forEachIndexed { i, (_, label) -> menu.menu.add(0, i, i, label) }
@@ -584,35 +607,50 @@ class PipelineTraceExplorerActivity : BaseActivity() {
         stylePillButton(ganttOnlyIssueBtn, active = ganttOnlyIssues, danger = true)
     }
 
-    private fun refreshLogs() {
+    private fun refreshLogs(debounceMs: Long = 0L) {
         val verboseOn = LogCollector.isVerboseDebugEnabled()
         verboseNoticeBar.visibility = if (verboseOn) View.VISIBLE else View.GONE
 
         stylePillButton(logOnlyIssueBtn, active = logOnlyIssues, danger = true)
-        val domLabel = selectedLogDomain?.let { LogBlockGrouper.domainDisplayName(it) } ?: "全部模块"
+        val domLabel = selectedLogDomain?.let { LogBlockGrouper.domainDisplayName(it, this) }
+            ?: getString(R.string.log_domain_all)
         logDomainDropBtn.text = "$domLabel ▾"
         stylePillButton(logDomainDropBtn, active = selectedLogDomain != null)
 
-        val entries = LogCollector.queryLogs(
-            levels = if (logOnlyIssues) setOf("W", "E") else null,
-            domains = selectedLogDomain?.let { setOf(it) },
-            keyword = logSearchQuery,
-            includeVerbose = verboseOn,
-        )
-        val blocks = LogBlockGrouper.group(entries)
-        logBlockAdapter.submit(blocks)
-        logStatsTv.text = "${blocks.size} 组 · ${entries.size} 条"
-        logEmptyView.visibility = if (blocks.isEmpty()) View.VISIBLE else View.GONE
-        logRecycler.visibility = if (blocks.isEmpty()) View.GONE else View.VISIBLE
+        val onlyIssuesSnap = logOnlyIssues
+        val domainSnap = selectedLogDomain
+        val keywordSnap = logSearchQuery
+        refreshLogsJob?.cancel()
+        refreshLogsJob = lifecycleScope.launch {
+            if (debounceMs > 0L) kotlinx.coroutines.delay(debounceMs)
+            val (entries, blocks) = withContext(Dispatchers.Default) {
+                val queried = LogCollector.queryLogs(
+                    levels = if (onlyIssuesSnap) setOf("W", "E") else null,
+                    domains = domainSnap?.let { setOf(it) },
+                    keyword = keywordSnap,
+                    includeVerbose = verboseOn,
+                )
+                queried to LogBlockGrouper.group(queried, this@PipelineTraceExplorerActivity)
+            }
+            if (isFinishing || isDestroyed) return@launch
+            logBlockAdapter.submit(blocks)
+            logStatsTv.text = getString(R.string.log_stats_format, blocks.size, entries.size)
+            logEmptyView.visibility = if (blocks.isEmpty()) View.VISIBLE else View.GONE
+            logRecycler.visibility = if (blocks.isEmpty()) View.GONE else View.VISIBLE
+        }
     }
 
     private fun loadTraces() {
-        lifecycleScope.launch {
-            val raw = PipelineTraceStore.loadRecent(this@PipelineTraceExplorerActivity, selectedModule, limit = 300)
-            val filtered = if (ganttOnlyIssues) raw.filter { TraceStatus.isIssue(it.status) } else raw
-            val rows = buildGroupedRows(selectedModule, filtered)
+        val moduleSnap = selectedModule
+        val onlyIssuesSnap = ganttOnlyIssues
+        loadTracesJob?.cancel()
+        loadTracesJob = lifecycleScope.launch {
+            val raw = PipelineTraceStore.loadRecent(this@PipelineTraceExplorerActivity, moduleSnap, limit = 300)
+            if (isFinishing || isDestroyed) return@launch
+            val filtered = if (onlyIssuesSnap) raw.filter { TraceStatus.isIssue(it.status) } else raw
+            val rows = buildGroupedRows(moduleSnap, filtered)
             ganttAdapter.submit(rows)
-            ganttCountTv.text = "${filtered.size} 条轨迹"
+            ganttCountTv.text = getString(R.string.gantt_count_format, filtered.size)
             ganttEmptyView.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
             ganttRecycler.visibility = if (rows.isEmpty()) View.GONE else View.VISIBLE
         }
@@ -621,6 +659,7 @@ class PipelineTraceExplorerActivity : BaseActivity() {
     private fun jumpFromLogToGantt(runTag: String, stage: String?) {
         lifecycleScope.launch {
             val found = PipelineTraceStore.loadByRunTag(this@PipelineTraceExplorerActivity, runTag)
+            if (isFinishing || isDestroyed) return@launch
             if (found != null) {
                 PipelineGanttSheet.showSnapshot(this@PipelineTraceExplorerActivity, found, focusStage = stage)
             } else {
@@ -697,7 +736,7 @@ class PipelineTraceExplorerActivity : BaseActivity() {
             titleBox.addView(metaTv)
 
             val ganttBtn = TextView(parent.context).apply {
-                text = "甘特图 ↗"
+                text = getString(R.string.log_block_gantt_btn)
                 textSize = 11f
                 setTypeface(typeface, Typeface.BOLD)
                 setPadding(dp(8), dp(4), dp(8), dp(4))
@@ -773,10 +812,10 @@ class PipelineTraceExplorerActivity : BaseActivity() {
 
             val timePart = headerTimeFmt.format(Date(block.lastTimestamp))
             val issuePart = buildList {
-                if (block.errorCount > 0) add("${block.errorCount}错")
-                if (block.warnCount > 0) add("${block.warnCount}警")
+                if (block.errorCount > 0) add(getString(R.string.log_block_err_count, block.errorCount))
+                if (block.warnCount > 0) add(getString(R.string.log_block_warn_count, block.warnCount))
             }.joinToString(" ")
-            holder.metaTv.text = listOf(timePart, "${block.entries.size}条", issuePart)
+            holder.metaTv.text = listOf(timePart, getString(R.string.log_block_entry_count, block.entries.size), issuePart)
                 .filter { it.isNotBlank() }
                 .joinToString(" · ")
 
@@ -796,7 +835,8 @@ class PipelineTraceExplorerActivity : BaseActivity() {
 
             holder.headerRow.setOnClickListener {
                 val p = holder.adapterPosition
-                onToggleExpand(block, if (p >= 0) p else position)
+                if (p == RecyclerView.NO_POSITION) return@setOnClickListener
+                onToggleExpand(block, p)
             }
 
             if (!expanded) {
@@ -811,7 +851,8 @@ class PipelineTraceExplorerActivity : BaseActivity() {
                 )
                 holder.summaryTv.setOnClickListener {
                     val p = holder.adapterPosition
-                    onToggleExpand(block, if (p >= 0) p else position)
+                    if (p == RecyclerView.NO_POSITION) return@setOnClickListener
+                    onToggleExpand(block, p)
                 }
                 holder.divider.visibility = View.GONE
                 holder.bodyTv.visibility = View.GONE
@@ -832,6 +873,10 @@ class PipelineTraceExplorerActivity : BaseActivity() {
                 val stagePart = if (!e.stage.isNullOrBlank()) "[${e.stage}] " else ""
                 val msg = LogCollector.sanitize(e.message)
                 ssb.append(ts).append(' ').append(e.level).append('/').append(e.tag).append(": ").append(stagePart).append(msg)
+                if (e.throwable != null) {
+                    val stack = LogCollector.sanitize(android.util.Log.getStackTraceString(e.throwable).trimEnd())
+                    if (stack.isNotBlank()) ssb.append('\n').append(stack)
+                }
                 val lineColor = when (e.level) {
                     "E" -> if (dark) 0xFFFCA5A5.toInt() else 0xFFB91C1C.toInt()
                     "W" -> if (dark) 0xFFFDE68A.toInt() else 0xFFB45309.toInt()
@@ -860,17 +905,19 @@ class PipelineTraceExplorerActivity : BaseActivity() {
         val g1Map = LinkedHashMap<String, LinkedHashMap<String, MutableList<PipelineTraceSnapshot>>>()
         for (item in list) {
             val g1 = if (isReader) {
-                item.meta.bookTitle.ifBlank { "未分组作品（旧记录）" }
+                item.meta.bookTitle.ifBlank { getString(R.string.gantt_group_ungrouped_book) }
             } else {
                 dayFmt.format(Date(item.createdAt))
             }
             val g2 = if (isReader) {
                 item.meta.chapterLabel.ifBlank {
-                    if (item.meta.chapterIndex >= 0) "第 ${item.meta.chapterIndex + 1} 章" else "未分章节"
+                    if (item.meta.chapterIndex >= 0) getString(R.string.gantt_group_chapter_fallback, item.meta.chapterIndex + 1)
+                    else getString(R.string.gantt_group_unchaptered)
                 }
             } else {
                 val sid = item.meta.sessionId
-                if (sid.isNotBlank()) "会话 #${sid.take(8)}" else "默认会话（旧记录）"
+                if (sid.isNotBlank()) getString(R.string.gantt_group_session_fmt, sid.take(8))
+                else getString(R.string.gantt_group_default_session)
             }
             val subMap = g1Map.getOrPut(g1) { LinkedHashMap() }
             subMap.getOrPut(g2) { mutableListOf() }.add(item)

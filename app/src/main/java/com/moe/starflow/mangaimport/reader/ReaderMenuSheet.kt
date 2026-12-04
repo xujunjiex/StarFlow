@@ -1671,14 +1671,15 @@ class ReaderMenuSheet(
             if (com.moe.starflow.manga.config.MangaRequestPolicy.batchFallbackMode(sp) != mode) {
                 com.moe.starflow.manga.config.MangaRequestPolicy.setBatchFallbackMode(sp, mode)
             }
-            val configurable = com.moe.starflow.manga.config.MangaRequestPolicy.isBatchFallbackConfigurableFromPrefs(sp)
+            val configurable = com.moe.starflow.manga.config.MangaRequestPolicy.isBatchFallbackConfigurableFromPrefs(sp, requireContext())
             view.findViewById<TextView>(R.id.tv_batch_fallback_hint).text =
                 if (configurable) batchFallbackSummary(mode) else getString(R.string.manga_batch_fallback_disabled_single)
         }
     }
 
     private fun refreshRequestPolicyRows(view: View) {
-        val sp = PreferenceManager.getDefaultSharedPreferences(requireContext())
+        val ctx = requireContext()
+        val sp = PreferenceManager.getDefaultSharedPreferences(ctx)
         val mode = com.moe.starflow.manga.config.MangaRequestPolicy.pageRequestMode(sp)
         val rg = view.findViewById<android.widget.RadioGroup>(R.id.rg_page_request_mode)
         val wantId = when (mode) {
@@ -1692,7 +1693,7 @@ class ReaderMenuSheet(
         val streamOn = com.moe.starflow.manga.config.MangaRequestPolicy.isStreamOutputEnabled(sp)
         if (swStream.isChecked != streamOn) swStream.isChecked = streamOn
 
-        val supports = com.moe.starflow.manga.config.MangaRequestPolicy.supportsMultiPageFromPrefs(sp)
+        val supports = com.moe.starflow.manga.config.MangaRequestPolicy.supportsMultiPageFromPrefs(sp, ctx)
         val pages = com.moe.starflow.manga.config.MangaRequestPolicy.batchPages(sp)
         val effective = if (supports) pages else com.moe.starflow.manga.config.MangaRequestPolicy.MIN_BATCH_PAGES
         val sbBatch = view.findViewById<SeekBar>(R.id.sb_batch_pages)
@@ -1709,7 +1710,7 @@ class ReaderMenuSheet(
             else -> getString(R.string.manga_batch_pages_locked_mt)
         }
 
-        val fallbackConfigurable = com.moe.starflow.manga.config.MangaRequestPolicy.isBatchFallbackConfigurableFromPrefs(sp)
+        val fallbackConfigurable = com.moe.starflow.manga.config.MangaRequestPolicy.isBatchFallbackConfigurableFromPrefs(sp, ctx)
         val fallbackMode = com.moe.starflow.manga.config.MangaRequestPolicy.batchFallbackMode(sp)
         val rgFallback = view.findViewById<android.widget.RadioGroup>(R.id.rg_batch_fallback)
         val wantFallbackId = when (fallbackMode) {

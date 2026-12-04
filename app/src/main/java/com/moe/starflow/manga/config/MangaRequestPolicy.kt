@@ -123,8 +123,8 @@ object MangaRequestPolicy {
     }
 
     /** UI 层判定「多页自动降级策略」当前是否可操作（需云端 AI 支持多页且滑块 > 1 页）。 */
-    fun isBatchFallbackConfigurableFromPrefs(prefs: SharedPreferences): Boolean =
-        supportsMultiPageFromPrefs(prefs) && batchPages(prefs) > MIN_BATCH_PAGES
+    fun isBatchFallbackConfigurableFromPrefs(prefs: SharedPreferences, context: android.content.Context? = null): Boolean =
+        supportsMultiPageFromPrefs(prefs, context) && batchPages(prefs) > MIN_BATCH_PAGES
 
     /**
      * 实际生效的多页合并页数：
@@ -138,9 +138,19 @@ object MangaRequestPolicy {
 
     /**
      * UI 层轻量判定当前选中的文本引擎是否支持多页合并（不触发引擎实例化）。
-     * 与 [TranslationTextAPI.supportsMultiPageBatch] 保持同源口径：仅 OpenAI 兼容 / 自定义文本 API 支持。
+     * 与 [TranslationTextAPI.supportsMultiPageBatch] 保持同源口径：仅 OpenAI 兼容 / 自定义文本 API 支持，
+     * 且当简繁离线转换表接管当前简繁语向时禁用多页合批。
      */
-    fun supportsMultiPageFromPrefs(prefs: SharedPreferences): Boolean {
+    fun supportsMultiPageFromPrefs(prefs: SharedPreferences, context: android.content.Context? = null): Boolean {
+        if (com.moe.starflow.translate.cc.CcPack.enabled(prefs) &&
+            com.moe.starflow.translate.cc.ScriptVariant.directionOf(
+                prefs.getString("Source_Language", "ja"),
+                prefs.getString("Target_Language", "zh"),
+            ) != null &&
+            (context == null || com.moe.starflow.translate.cc.CcPack.isAvailable(context))
+        ) {
+            return false
+        }
         val textApi = prefs.getInt("Text_API", Constants.TextApi.BING.id)
         return textApi == Constants.TextApi.OPENAI.id || textApi == Constants.TextApi.CUSTOM_TEXT.id
     }

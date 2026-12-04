@@ -4677,7 +4677,7 @@ class MangaFloatingService : LifecycleService() {
                 if (shown) debugPanel.replacePreparedBitmap(display) else {
                     debugPanel.showDebugOverlay(display, null, screen, false, "Bubble boundary", preparedDisplay = true,
                         dismissExisting = false, onDismiss = ::dismissBoundaryDebug) { container ->
-                        var currentLayers = BoundaryDebugLayers.DEFAULT
+                        var currentLayers = BoundaryDebugLayers.load(prefs.getSharedPreferences())
                         val eraseSliders = MangaDebugSliders.createEraseParamSlidersView(
                             prefs = prefs,
                             context = this,
@@ -4715,9 +4715,10 @@ class MangaFloatingService : LifecycleService() {
                         val controls = com.moe.starflow.manga.debug.BubbleBoundaryDebugControls(this, page!!,
                             onSelection = { layers, selected ->
                                 currentLayers = layers
+                                BoundaryDebugLayers.save(prefs.getSharedPreferences(), layers)
                                 options.set(selected)
                                 boundaryDebugSession?.select(layers)
-                            }, onClose = { dismissResultOverlay() })
+                            }, onClose = { dismissResultOverlay() }, initialLayers = currentLayers)
                         container.addView(controls, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT).apply { gravity = Gravity.BOTTOM })
                         controls
                     }
@@ -4735,7 +4736,8 @@ class MangaFloatingService : LifecycleService() {
                     UiUtils.showToast(this@MangaFloatingService, failure.message!!)
                 }
                 debugPanel.dismiss()
-            }
+            },
+            initialLayers = BoundaryDebugLayers.load(prefs.getSharedPreferences())
         )
     }
 

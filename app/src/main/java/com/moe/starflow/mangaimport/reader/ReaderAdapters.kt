@@ -95,7 +95,8 @@ private fun loadTo(
                 img.setImageBitmap(null)
                 error?.apply {
                     visibility = View.VISIBLE
-                    text = context.getString(R.string.manga_source_page_placeholder, slot + 1, shared.source.pageError(slot).orEmpty())
+                    val pageNum = com.moe.starflow.mangaimport.data.chapterPageNumber(shared.source.chapters, slot)
+                    text = context.getString(R.string.manga_source_page_placeholder, pageNum, shared.source.pageError(slot).orEmpty())
                 }
             }
         }
@@ -145,7 +146,8 @@ class ReaderPageAdapter(
         holder.itemView.tag = position
         holder.binding.sourcePageError.apply {
             visibility = if (source.pageAvailable(position)) View.GONE else View.VISIBLE
-            text = context.getString(R.string.manga_source_page_placeholder, position + 1, source.pageError(position).orEmpty())
+            val pageNum = com.moe.starflow.mangaimport.data.chapterPageNumber(source.chapters, position)
+            text = context.getString(R.string.manga_source_page_placeholder, pageNum, source.pageError(position).orEmpty())
         }
         bindImageCommon(holder.binding.zoomableImage, shared, position) {
             holder.adapterPosition == position
@@ -280,7 +282,8 @@ class WebtoonAdapter(
             loading.visibility = View.GONE
             holder.binding.sourcePageError.apply {
                 visibility = View.VISIBLE
-                text = context.getString(R.string.manga_source_page_placeholder, page + 1, source.pageError(page).orEmpty())
+                val pageNum = com.moe.starflow.mangaimport.data.chapterPageNumber(source.chapters, page)
+                text = context.getString(R.string.manga_source_page_placeholder, pageNum, source.pageError(page).orEmpty())
             }
             return
         }
@@ -346,7 +349,8 @@ class WebtoonAdapter(
                     img.layoutParams = img.layoutParams.apply { height = (240 * img.resources.displayMetrics.density).toInt() }
                     holder.binding.sourcePageError.apply {
                         visibility = View.VISIBLE
-                        text = context.getString(R.string.manga_source_page_placeholder, page + 1, source.pageError(page).orEmpty())
+                        val pageNum = com.moe.starflow.mangaimport.data.chapterPageNumber(source.chapters, page)
+                        text = context.getString(R.string.manga_source_page_placeholder, pageNum, source.pageError(page).orEmpty())
                     }
                 }
                 loading.visibility = View.GONE

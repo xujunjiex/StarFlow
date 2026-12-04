@@ -31,7 +31,8 @@ internal class ReaderMangaDebugController(
     private val loadPage: suspend (Int) -> Bitmap?,
     private val currentPage: () -> Int,
     private val dark: () -> Boolean,
-    private val notice: (String, Boolean) -> Unit
+    private val notice: (String, Boolean) -> Unit,
+    private val displayPageNumber: (Int) -> Int = { it + 1 },
 ) {
     private val generation = AtomicLong()
     private var job: Job? = null
@@ -113,9 +114,10 @@ internal class ReaderMangaDebugController(
                     onFailure = { failure ->
                         LogCollector.e("ReaderDebug","Composition failed",failure)
                         close(); notice(failure.message.orEmpty(),true)
-                    })
+                    },
+                    initialLayers = BoundaryDebugLayers.load(prefs))
                 frame?.let { prepared ->
-                    LogCollector.d("ReaderDebug", "=== Debug frame page=${target + 1} engine=$engine ===")
+                    LogCollector.d("ReaderDebug", "=== Debug frame page=P${displayPageNumber(target)} (idx=$target) engine=$engine ===")
                     prepared.info.take(5).forEach { line -> LogCollector.d("ReaderDebug", line) }
                     prepared.boundary?.let { boundary ->
                         BubbleBoundaryDebugOverlay.details(boundary, prepared.boundaryMethodLabel).forEach { line ->
@@ -160,7 +162,7 @@ internal class ReaderMangaDebugController(
         root.addView(image,FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.MATCH_PARENT))
         // 顶部不透明标题条，避免浅色漫画内容透出导致文字看不清
         root.addView(TextView(context).apply {
-            text = activity.getString(R.string.reader_debug_title,target+1); textSize = 15f
+            text = activity.getString(R.string.reader_debug_title, displayPageNumber(target)); textSize = 15f
             setBackgroundColor(dockBg)
             elevation = dp(2).toFloat()
             setPadding(dp(16), dp(12), dp(16), dp(12))
@@ -179,7 +181,8 @@ internal class ReaderMangaDebugController(
             setBackgroundColor(dividerColor)
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1).coerceAtLeast(1)))
 
-        var boundaryLayers=BoundaryDebugLayers.DEFAULT
+        val defaultPrefs = PreferenceManager.getDefaultSharedPreferences(activity)
+        var boundaryLayers = BoundaryDebugLayers.load(defaultPrefs)
         val tools=LinearLayout(context).apply {
             gravity=Gravity.CENTER_VERTICAL
             setPadding(dp(8), dp(2), dp(8), dp(6))
@@ -269,8 +272,9 @@ internal class ReaderMangaDebugController(
                 BubbleBoundaryDebugControls(context, data.boundary,
                     { layers, selected ->
                         boundaryLayers = layers
+                        BoundaryDebugLayers.save(defaultPrefs, layers)
                         options.set(selected); session?.select(layers)
-                    }, ::close),
+                    }, ::close, initialLayers = boundaryLayers),
                 LinearLayout.LayoutParams(maxControlWidth, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     topMargin = dp(4)
                     marginStart = dp(8); marginEnd = dp(8)

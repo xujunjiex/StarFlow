@@ -516,8 +516,9 @@ class ReaderPageStateAdapter(
         // 都是方角 + 左侧竖线"，不会出现带状态的方角行与无状态的透明行混排。
         CardBackdrop.applyNested(item, tone ?: CardBackdrop.Tone.PLAIN, dark)
 
+        val displayPage = com.moe.starflow.mangaimport.data.chapterPageNumber(chapters, page.pageIndex)
         item.findViewById<TextView>(R.id.tv_page_label).apply {
-            text = "P${page.pageIndex + 1}"
+            text = "P$displayPage"
             setTextColor(labelColor)
         }
         val badge = item.findViewById<TextView>(R.id.tv_state_badge)
@@ -696,10 +697,11 @@ class ReaderPageStateAdapter(
                 btn.visibility = View.VISIBLE
                 btn.setTextColor(accent)
                 btn.setOnClickListener {
+                    val pageNum = com.moe.starflow.mangaimport.data.chapterPageNumber(chapters, row.pageIndex)
                     com.moe.starflow.ui.telemetry.PipelineGanttSheet.showForRecordKey(
                         item.context,
                         com.moe.starflow.telemetry.PipelineTraceKeys.mangaPage(mk, row.pageIndex),
-                        "P${row.pageIndex + 1}",
+                        "P$pageNum",
                     )
                 }
             } else {

@@ -300,4 +300,26 @@
     <string-array name="manga_ocr_version_values">
         <item>FULL</item>
     </string-array>
+
+    <string-array name="manga_erase_mode_entries">
+        <item>@string/manga_erase_mode_fast</item>
+        <item>@string/manga_erase_mode_fine</item>
+    </string-array>
+
+    <string-array name="manga_erase_mode_values">
+        <item>1</item>
+        <item>2</item>
+    </string-array>
+
+    <string-array name="manga_horizontal_align_entries">
+        <item>@string/manga_horizontal_align_left</item>
+        <item>@string/manga_horizontal_align_center</item>
+        <item>@string/manga_horizontal_align_right</item>
+    </string-array>
+
+    <string-array name="manga_horizontal_align_values">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+    </string-array>
 </resources>

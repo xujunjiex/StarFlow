@@ -323,11 +323,12 @@ class ReaderSrStateAdapter(
         }
         CardBackdrop.applyNested(item, tone, dark)
 
+        val displayPage = com.moe.starflow.mangaimport.data.chapterPageNumber(chapters, page.pageIndex)
         item.findViewById<TextView>(R.id.tv_page_label).apply {
             val info=runCatching {JSONObject(page.executionJson ?: "{}")} .getOrNull()
             val ms=info?.optLong("totalMs",-1L)?.takeIf {it>=0} ?: if(page.finishedAtMs>page.startedAtMs && page.startedAtMs>0)page.finishedAtMs-page.startedAtMs else -1L
             val duration=if(ms<0)"—" else String.format(Locale.getDefault(),"%.2f",ms/1000.0)
-            text = "P${page.pageIndex + 1} · "+item.context.getString(R.string.reader_sr_elapsed,duration)
+            text = "P$displayPage · "+item.context.getString(R.string.reader_sr_elapsed,duration)
             setTextColor(labelColor)
         }
         item.findViewById<TextView>(R.id.tv_state_badge).apply {

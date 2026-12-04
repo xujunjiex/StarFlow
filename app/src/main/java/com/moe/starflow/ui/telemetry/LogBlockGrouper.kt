@@ -1,5 +1,7 @@
 package com.moe.starflow.ui.telemetry
 
+import android.content.Context
+import com.moe.starflow.R
 import com.moe.starflow.utils.LogCollector
 import com.moe.starflow.utils.LogDomain
 
@@ -30,7 +32,7 @@ object LogBlockGrouper {
         val hasIssues: Boolean get() = errorCount > 0 || warnCount > 0
     }
 
-    fun group(entries: List<LogCollector.LogEntry>): List<LogBlock> {
+    fun group(entries: List<LogCollector.LogEntry>, context: Context? = null): List<LogBlock> {
         if (entries.isEmpty()) return emptyList()
         val sorted = entries.sortedBy { it.timestamp }
 
@@ -73,7 +75,7 @@ object LogBlockGrouper {
                 key = "run:$runTag",
                 runTag = runTag,
                 domain = dom,
-                title = "#$runTag · ${domainDisplayName(dom)}",
+                title = "#$runTag · ${domainDisplayName(dom, context)}",
                 summary = buildSummary(list),
                 entries = list,
                 errorCount = errCnt,
@@ -84,18 +86,14 @@ object LogBlockGrouper {
             )
         }
 
-        for ((idx, list) in systemChunks.withIndex()) {
+        for (list in systemChunks) {
             val dom = resolvePrimaryDomain(list)
             val errCnt = list.count { it.level == "E" }
             val warnCnt = list.count { it.level == "W" }
-            val title = when {
-                dom == LogDomain.CRASH || list.any { it.domain == LogDomain.CRASH } -> "崩溃与退出记录"
-                dom == LogDomain.MODEL -> "模型加载与管理"
-                dom == LogDomain.NETWORK -> "网络与接口日志"
-                else -> "系统与应用日志"
-            }
+            val title = systemBlockTitle(dom, list, context)
+            val stableKey = "sys:${dom.name}:${list.first().timestamp}:${list.first().tag}"
             blocks += LogBlock(
-                key = "sys:${list.first().timestamp}:$idx",
+                key = stableKey,
                 runTag = null,
                 domain = dom,
                 title = title,
@@ -116,10 +114,19 @@ object LogBlockGrouper {
     fun defaultExpanded(block: LogBlock, indexNewestFirst: Int): Boolean =
         block.hasIssues || indexNewestFirst < 3
 
-    private fun isSameSystemBucket(a: LogDomain, b: LogDomain): Boolean {
-        val aCrash = a == LogDomain.CRASH
-        val bCrash = b == LogDomain.CRASH
-        return aCrash == bCrash
+    private fun isSameSystemBucket(a: LogDomain, b: LogDomain): Boolean = a == b
+
+    private fun systemBlockTitle(dom: LogDomain, list: List<LogCollector.LogEntry>, context: Context?): String = when {
+        dom == LogDomain.CRASH || list.any { it.domain == LogDomain.CRASH } ->
+            context?.getString(R.string.log_block_title_crash) ?: "崩溃与退出记录"
+        dom == LogDomain.MODEL ->
+            context?.getString(R.string.log_block_title_model) ?: "模型加载与管理"
+        dom == LogDomain.NETWORK ->
+            context?.getString(R.string.log_block_title_network) ?: "网络与接口日志"
+        dom == LogDomain.MANGA || dom == LogDomain.NOVEL || dom == LogDomain.SCREENSHOT || dom == LogDomain.GAME ->
+            domainDisplayName(dom, context)
+        else ->
+            context?.getString(R.string.log_block_title_system) ?: "系统与应用日志"
     }
 
     private fun resolvePrimaryDomain(list: List<LogCollector.LogEntry>): LogDomain {
@@ -143,14 +150,28 @@ object LogBlockGrouper {
         return if (clean.length > 96) clean.take(95) + "…" else clean
     }
 
-    fun domainDisplayName(domain: LogDomain): String = when (domain) {
-        LogDomain.MANGA -> "导入漫画"
-        LogDomain.NOVEL -> "导入小说"
-        LogDomain.SCREENSHOT -> "漫画截屏"
-        LogDomain.GAME -> "游戏悬浮"
-        LogDomain.MODEL -> "模型管理"
-        LogDomain.NETWORK -> "网络接口"
-        LogDomain.CRASH -> "崩溃记录"
-        LogDomain.SYSTEM -> "系统"
+    fun domainDisplayName(domain: LogDomain, context: Context? = null): String {
+        if (context != null) {
+            return when (domain) {
+                LogDomain.MANGA -> context.getString(R.string.log_domain_manga)
+                LogDomain.NOVEL -> context.getString(R.string.log_domain_novel)
+                LogDomain.SCREENSHOT -> context.getString(R.string.log_domain_screenshot)
+                LogDomain.GAME -> context.getString(R.string.log_domain_game)
+                LogDomain.MODEL -> context.getString(R.string.log_domain_model)
+                LogDomain.NETWORK -> context.getString(R.string.log_domain_network)
+                LogDomain.CRASH -> context.getString(R.string.log_domain_crash)
+                LogDomain.SYSTEM -> context.getString(R.string.log_domain_system)
+            }
+        }
+        return when (domain) {
+            LogDomain.MANGA -> "导入漫画"
+            LogDomain.NOVEL -> "导入小说"
+            LogDomain.SCREENSHOT -> "漫画截屏"
+            LogDomain.GAME -> "游戏悬浮"
+            LogDomain.MODEL -> "模型管理"
+            LogDomain.NETWORK -> "网络接口"
+            LogDomain.CRASH -> "崩溃记录"
+            LogDomain.SYSTEM -> "系统"
+        }
     }
 }

@@ -107,7 +107,8 @@ class MangaReaderActivity : AppCompatActivity() {
         cancelPendingManualTranslateClick()
         val debug = pageDebug ?: ReaderMangaDebugController(this,lifecycleScope,
             { source.loadFull(it) },{ currentPage },::isDarkBackground,
-            { text,error -> notifyUser(text,if(error) AppNotice.Style.ERROR else AppNotice.Style.PROGRESS) }).also { pageDebug = it }
+            { text,error -> notifyUser(text,if(error) AppNotice.Style.ERROR else AppNotice.Style.PROGRESS) },
+            { displayPageNumber(it) }).also { pageDebug = it }
         debug.toggle(currentPage,engine)
         return true
     }
@@ -518,12 +519,13 @@ class MangaReaderActivity : AppCompatActivity() {
         refreshTranslationChrome()
         (supportFragmentManager.findFragmentByTag(ReaderMenuSheet.TAG) as? ReaderMenuSheet)?.notifySrChanged()
         if (activeDebugEngine() != null) {
-            // 从设置开调试返回 / 后台恢复时，自动/增量已被强制回手动；不能静默，给一次提示
+            // 从设置开调试返回 / 后台恢复时，自动/增量及章节批量任务均强制回退/暂停；不能静默，给一次提示
             val wasBatch = translationController?.translateMode?.value != ReaderTranslationController.MODE_MANUAL
             translationController?.setMode(ReaderTranslationController.MODE_MANUAL)
+            val pausedChapters = translationController?.pauseAllChapterJobs() ?: 0
             (supportFragmentManager.findFragmentByTag(ReaderMenuSheet.TAG) as? ReaderMenuSheet)
                 ?.setTranslateMode(ReaderTranslationController.MODE_MANUAL)
-            if (wasBatch) notifyUser(getString(R.string.manga_debug_requires_off))
+            if (wasBatch || pausedChapters > 0) notifyUser(getString(R.string.manga_debug_requires_off))
         }
         translationController?.resumeFromBackground()
         if (TranslationJobService.hasActiveJobs()) TranslationJobService.start(applicationContext)
@@ -1627,15 +1629,29 @@ class MangaReaderActivity : AppCompatActivity() {
                     android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
                     (1 * dp).toInt().coerceAtLeast(1),
                 )
-                setBackgroundColor(0xFFF0F0F0.toInt())
+                setBackgroundColor(if (dark) ReaderDialogs.DIVIDER_DARK else ReaderDialogs.DIVIDER_LIGHT)
             }
             root.addView(div)
+        }
+
+        val maxScrollHeight = (resources.displayMetrics.heightPixels * 0.72f).toInt().coerceAtLeast((240 * dp).toInt())
+        val scrollWrap = object : android.widget.ScrollView(themed) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val capped = View.MeasureSpec.makeMeasureSpec(maxScrollHeight, View.MeasureSpec.AT_MOST)
+                super.onMeasure(widthMeasureSpec, capped)
+            }
+        }.apply {
+            isVerticalScrollBarEnabled = true
+            addView(
+                root,
+                ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+            )
         }
 
         val rippleAttr = android.util.TypedValue()
         themed.theme.resolveAttribute(android.R.attr.selectableItemBackground, rippleAttr, true)
         val dialog = AlertDialog.Builder(themed)
-            .setView(root)
+            .setView(scrollWrap)
             .setNegativeButton(cancelTextRes, null)
             .create()
 
@@ -2362,7 +2378,11 @@ class MangaReaderActivity : AppCompatActivity() {
             }
 
         val summaryMsg = when {
-            ocrOnly || partialPages.isEmpty() -> getString(
+            ocrOnly -> getString(
+                R.string.reader_whole_book_ocr_summary,
+                chapters.size, totalPages, idleAndOcrPages.size, failedOnlyPages.size, done
+            )
+            partialPages.isEmpty() -> getString(
                 R.string.reader_whole_book_summary,
                 chapters.size, totalPages, idleAndOcrPages.size, failedOnlyPages.size, done
             )
@@ -2381,7 +2401,7 @@ class MangaReaderActivity : AppCompatActivity() {
                 options = listOf(
                     ReaderActionOption(
                         title = getString(R.string.reader_ocr_chapter_only_pending),
-                        subtitle = getString(R.string.reader_whole_book_action_pending_title, idleAndOcrPages.size, pendingTargets.size),
+                        subtitle = getString(R.string.reader_whole_book_ocr_action_pending_sub, idleAndOcrPages.size, pendingTargets.size),
                         accent = true,
                         enabled = pendingTargets.isNotEmpty(),
                     ) {
@@ -2389,7 +2409,7 @@ class MangaReaderActivity : AppCompatActivity() {
                     },
                     ReaderActionOption(
                         title = getString(R.string.reader_ocr_chapter_overwrite),
-                        subtitle = getString(R.string.reader_whole_book_action_overwrite_title, totalPages, allTargets.size),
+                        subtitle = getString(R.string.reader_whole_book_ocr_action_overwrite_sub, totalPages, allTargets.size),
                     ) {
                         startWholeBookBatch(allTargets, forceReOcr = true, onlyFailedBubblesForPartial = false)
                     },
@@ -2490,14 +2510,25 @@ class MangaReaderActivity : AppCompatActivity() {
         )
     }
 
-    /** 面板「整部漫画」取消按钮：停掉全部排队/运行中的章节翻译任务，已译内容保留。 */
+    /** 面板「整部漫画」取消按钮：二次确认后停掉全部排队/运行中的章节翻译任务，已译内容保留。 */
     private fun onWholeBookCancelClicked() {
         val controller = translationController ?: return
-        controller.cancelAllChapterJobs()
-        TranslationStatusOverlay.getInstance(this).dismiss()
-        showForceStoppedNotice(toManual = false)
-        refreshProgressTranslation()
-        pushPanelNow()
+        val dark = isDarkBackground()
+        val themed = ReaderDialogs.context(this, dark)
+        val dialog = AlertDialog.Builder(themed)
+            .setTitle(R.string.reader_whole_book_cancel_confirm_title)
+            .setMessage(R.string.reader_whole_book_cancel_confirm_msg)
+            .setPositiveButton(R.string.confirm) { _, _ ->
+                controller.cancelAllChapterJobs()
+                TranslationStatusOverlay.getInstance(this).dismiss()
+                showForceStoppedNotice(toManual = false)
+                refreshProgressTranslation()
+                pushPanelNow()
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .create()
+        dialog.show()
+        ReaderDialogs.style(dialog, dark)
     }
 
     private fun startWholeBookBatch(
