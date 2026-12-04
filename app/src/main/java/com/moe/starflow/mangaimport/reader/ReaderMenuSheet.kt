@@ -147,6 +147,10 @@ class ReaderMenuCallbacks(
     val onChapterPrimary: (Int) -> Unit = {},
     /** 点章卡片次按钮：没有任务 = 清除本章译文（宿主负责二次确认）；有任务 = 取消该章任务。 */
     val onChapterSecondary: (Int) -> Unit = {},
+    /** 整部漫画主按钮：空闲 = 翻译整部；有任务跑着 = 全部暂停；全部暂停 = 全部继续。 */
+    val onWholeBookPrimary: () -> Unit = {},
+    /** 整部漫画取消按钮：取消当前全部章节翻译任务（已翻译文保留）。 */
+    val onWholeBookCancel: () -> Unit = {},
     /** 删除某一页的翻译数据（面板行内「删除」）。 */
     val onDeletePage: (Int) -> Unit = {},
     /** 点章卡片空白处 = 跳到该章（切章只从记录里切，面板不再有左右切章组件）。 */
@@ -1165,6 +1169,7 @@ class ReaderMenuSheet(
         R.id.tv_stream_output_label,
         R.id.tv_batch_pages_label,
         R.id.tv_batch_fallback_label,
+        R.id.tv_whole_book_title,
     )
     // PANEL_THEME_LABEL_IDS_END
 
@@ -1191,6 +1196,7 @@ class ReaderMenuSheet(
         R.id.tv_font_size_value, R.id.tv_font_size_hint,
         // 启动延迟的说明行
         R.id.tv_debounce_hint,
+        R.id.tv_whole_book_sub,
     )
     // PANEL_THEME_SUB_IDS_END
 
@@ -1210,6 +1216,7 @@ class ReaderMenuSheet(
         // 每页状态列表行内配色（元数据/原文译文/复制）随面板深浅
         pageAdapter.dark = darkPanel
         srAdapter.dark = darkPanel
+        refreshWholeBookCard(view)
         // 调色/更多面板 Switch 配色（避免与面板背景重叠/看不清）
         val swTrack = if (dark) 0xFF3A4046.toInt() else 0xFFCFD8DC.toInt()
         listOf(
@@ -1503,6 +1510,7 @@ class ReaderMenuSheet(
             translatingPages = translatingPages,
             ocrOnly = ocrOnly,
         )
+        view?.let(::refreshWholeBookCard)
         // 超分那一路同源推送（两个适配器共用章表与选中章，只是记录与任务不同）
         srAdapter.submit(
             chapters = chapters,
@@ -1510,6 +1518,98 @@ class ReaderMenuSheet(
             selectedChapter = selectedChapter,
             jobs = currentSrJobs,
         )
+    }
+
+    /** 刷新「整部漫画」快捷批量操作卡的文案、徽章状态与按钮可用性。 */
+    private fun refreshWholeBookCard(root: View) {
+        val card = root.findViewById<View>(R.id.card_translate_whole_book) ?: return
+        if (chapters.isEmpty()) {
+            card.visibility = View.GONE
+            return
+        }
+        card.visibility = View.VISIBLE
+        CardBackdrop.apply(card, CardBackdrop.Tone.CARD, darkPanel)
+
+        val totalPages = chapters.sumOf { it.pageCount }
+        val donePages = currentRecords.count { r ->
+            if (ocrOnly) !r.sourceText.isNullOrBlank() && !r.bubbleRects.isNullOrBlank()
+            else r.state == ImportedPageTranslation.STATE_SUCCESS
+        }
+        val partialPages = if (ocrOnly) 0 else currentRecords.count {
+            it.state == ImportedPageTranslation.STATE_PARTIAL
+        }
+        val runningJobs = jobs.filterValues {
+            it == ChapterJobState.RUNNING || it == ChapterJobState.QUEUED
+        }
+        val pausedJobs = jobs.filterValues { it == ChapterJobState.PAUSED }
+        val anyRunning = runningJobs.isNotEmpty()
+        val anyPaused = !anyRunning && pausedJobs.isNotEmpty()
+        val activeChapters = runningJobs.keys + pausedJobs.keys
+        val activeDone = activeChapters.sumOf { jobDone[it] ?: 0 }
+        val activeTotal = activeChapters.sumOf { jobTotal[it] ?: 0 }
+        val allDone = totalPages > 0 && donePages >= totalPages
+
+        val subView = root.findViewById<TextView>(R.id.tv_whole_book_sub)
+        subView.text = when {
+            anyRunning -> getString(
+                R.string.reader_whole_book_sub_running,
+                activeDone,
+                if (activeTotal > 0) activeTotal else totalPages,
+                activeChapters.size,
+            )
+            anyPaused -> getString(
+                R.string.reader_whole_book_sub_paused,
+                activeDone,
+                if (activeTotal > 0) activeTotal else totalPages,
+                activeChapters.size,
+            )
+            ocrOnly -> getString(R.string.reader_whole_book_sub_ocr, chapters.size, donePages, totalPages)
+            partialPages > 0 -> getString(
+                R.string.reader_whole_book_sub_idle_partial,
+                chapters.size, donePages, totalPages, partialPages,
+            )
+            else -> getString(R.string.reader_whole_book_sub_idle, chapters.size, donePages, totalPages)
+        }
+
+        val density = resources.displayMetrics.density
+        fun pillBg(argb: Int) = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 8f * density
+            setColor(argb)
+        }
+        val accent = 0xFF55AEEA.toInt()
+        val amber = 0xFFFF9F0A.toInt()
+        val btnPrimary = root.findViewById<TextView>(R.id.btn_whole_book_primary)
+        val idleAndDone = !anyRunning && !anyPaused && allDone
+        btnPrimary.text = when {
+            anyRunning -> getString(R.string.reader_whole_book_pause_all)
+            anyPaused -> getString(R.string.reader_whole_book_resume_all)
+            idleAndDone -> getString(R.string.reader_whole_book_done)
+            ocrOnly -> getString(R.string.reader_whole_book_ocr)
+            else -> getString(R.string.reader_whole_book_translate)
+        }
+        btnPrimary.isEnabled = !idleAndDone
+        btnPrimary.setTextColor(
+            when {
+                anyRunning || anyPaused -> amber
+                idleAndDone -> if (darkPanel) 0xFF6E6E73.toInt() else 0xFFAAAAAA.toInt()
+                else -> accent
+            }
+        )
+        btnPrimary.background = pillBg(
+            when {
+                anyRunning || anyPaused -> if (darkPanel) 0x33FF9F0A else 0x1AFF9F0A
+                idleAndDone -> if (darkPanel) 0x14FFFFFF else 0x0A000000
+                else -> if (darkPanel) 0x332E86C9 else 0x1A2E86C9
+            }
+        )
+        btnPrimary.setOnClickListener { cb.onWholeBookPrimary() }
+
+        val btnCancel = root.findViewById<TextView>(R.id.btn_whole_book_cancel)
+        btnCancel.visibility = if (anyRunning || anyPaused) View.VISIBLE else View.GONE
+        btnCancel.setTextColor(0xFFCC5555.toInt())
+        btnCancel.background = pillBg(if (darkPanel) 0x33CC5555 else 0x14CC5555)
+        btnCancel.setOnClickListener { cb.onWholeBookCancel() }
     }
 
     /** 「单页请求方式（3 态）」与「多页合并请求数（1~5 页）」双入口同步控件。 */

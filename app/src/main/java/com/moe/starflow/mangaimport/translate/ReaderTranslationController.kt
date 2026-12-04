@@ -1623,6 +1623,41 @@ class ReaderTranslationController(
         chapterRunner.submit(chapterIndex, targets, label, startPage)
     }
 
+    /** 整部多章批量提交项（每章独立入队、按序执行、按章隔离上下文与暂停/取消）。 */
+    data class ChapterBatchTarget(
+        val chapterIndex: Int,
+        val pages: List<Int>,
+        val label: String = "",
+        val startPage: Int = 0,
+    )
+
+    /**
+     * 一次提交多章（整部漫画）批量翻译：只调用一次 [cancelEverything]，随后按章节顺序逐章入队至
+     * [chapterRunner]（支持后台通知栏进度、按章隔离上下文、随时整体暂停/继续/取消）。
+     */
+    fun startChaptersBatch(
+        targets: List<ChapterBatchTarget>,
+        forceReOcr: Boolean = false,
+        onlyFailedBubblesForPartial: Boolean = true,
+    ): Boolean {
+        val cleaned = targets.mapNotNull { t ->
+            val pages = t.pages.filter { it >= 0 }
+            if (pages.isEmpty()) null else t.copy(pages = pages)
+        }
+        if (cleaned.isEmpty()) return false
+        if (translateBatchBlockedBySr()) return false
+        cancelEverything()
+        val policy = PageRetryPolicy(
+            forceReOcr = forceReOcr,
+            onlyFailedBubbles = onlyFailedBubblesForPartial,
+        )
+        for (t in cleaned) {
+            t.pages.forEach { pageRetryPolicies[it] = policy }
+            chapterRunner.submit(t.chapterIndex, t.pages, t.label, t.startPage)
+        }
+        return true
+    }
+
     fun pauseChapterJob(chapterIndex: Int) {
         chapterRunner.pause(chapterIndex)
         // 立即封口当前整章连续段（独立 0ms 时间轴），数小时后再点继续时新开下一段绝不拉长空白死区
@@ -1631,6 +1666,20 @@ class ReaderTranslationController(
 
     fun resumeChapterJob(chapterIndex: Int) {
         chapterRunner.resume(chapterIndex)
+    }
+
+    /** 暂停当前全部运行中/排队中的章节任务。 */
+    fun pauseAllChapterJobs() {
+        chapterRunner.jobs.value
+            .filter { it.state == ChapterJobState.RUNNING || it.state == ChapterJobState.QUEUED }
+            .forEach { pauseChapterJob(it.chapterIndex) }
+    }
+
+    /** 恢复当前全部已暂停的章节任务。 */
+    fun resumeAllChapterJobs() {
+        chapterRunner.jobs.value
+            .filter { it.state == ChapterJobState.PAUSED }
+            .forEach { resumeChapterJob(it.chapterIndex) }
     }
 
     /** 取消：丢掉该章还没开始翻的页，**已翻好的译文保留**（用户口径）。 */

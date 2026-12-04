@@ -2408,4 +2408,25 @@
     <string name="reader_translate_partial_badge_desc">Partially translated, tap for details</string>
     <string name="reader_detail_bubble_failed">[Translation failed]</string>
     <string name="reader_chapter_badge_with_partial">%1$d/%2$d · %3$d partial</string>
+    <string name="reader_whole_book_title">Entire Manga</string>
+    <string name="reader_whole_book_translate">Translate all</string>
+    <string name="reader_whole_book_ocr">OCR all</string>
+    <string name="reader_whole_book_pause_all">Pause all</string>
+    <string name="reader_whole_book_resume_all">Resume all</string>
+    <string name="reader_whole_book_cancel_all">Cancel</string>
+    <string name="reader_whole_book_done">All done</string>
+    <string name="reader_whole_book_sub_idle">%1$d ch · %2$d/%3$d done</string>
+    <string name="reader_whole_book_sub_idle_partial">%1$d ch · %2$d/%3$d · %4$d partial</string>
+    <string name="reader_whole_book_sub_ocr">%1$d ch · %2$d/%3$d OCR</string>
+    <string name="reader_whole_book_sub_running">Running %1$d/%2$d (%3$d ch)</string>
+    <string name="reader_whole_book_sub_paused">Paused %1$d/%2$d (%3$d ch)</string>
+    <string name="reader_whole_book_confirm_title">Translate Entire Manga</string>
+    <string name="reader_whole_book_ocr_confirm_title">OCR Entire Manga</string>
+    <string name="reader_whole_book_summary">%1$d ch (%2$d pages): %3$d untranslated, %4$d failed, %5$d done</string>
+    <string name="reader_whole_book_summary_partial">%1$d ch (%2$d pages): %3$d untranslated, %4$d partial, %5$d failed, %6$d done</string>
+    <string name="reader_whole_book_action_pending_title">Translate pending (%1$d pages · %2$d ch)</string>
+    <string name="reader_whole_book_action_pending_desc">Queue chapters in order and keep completed pages</string>
+    <string name="reader_whole_book_action_overwrite_title">Re-OCR &amp; overwrite all (%1$d pages · %2$d ch)</string>
+    <string name="reader_whole_book_action_overwrite_desc">Ignore existing translations and OCR cache across all chapters</string>
+    <string name="reader_whole_book_nothing">All pages are already translated</string>
 </resources>

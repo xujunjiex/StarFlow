@@ -2405,4 +2405,25 @@
     <string name="reader_translate_partial_badge_desc">部分完成，点击查看详情</string>
     <string name="reader_detail_bubble_failed">[翻译失败]</string>
     <string name="reader_chapter_badge_with_partial">已译 %1$d/%2$d · 部分 %3$d</string>
+    <string name="reader_whole_book_title">整部漫画</string>
+    <string name="reader_whole_book_translate">翻译整部</string>
+    <string name="reader_whole_book_ocr">识别整部</string>
+    <string name="reader_whole_book_pause_all">全部暂停</string>
+    <string name="reader_whole_book_resume_all">全部继续</string>
+    <string name="reader_whole_book_cancel_all">取消</string>
+    <string name="reader_whole_book_done">已全部完成</string>
+    <string name="reader_whole_book_sub_idle">共 %1$d 章 · 已译 %2$d/%3$d 页</string>
+    <string name="reader_whole_book_sub_idle_partial">共 %1$d 章 · 已译 %2$d/%3$d 页 · 部分 %4$d</string>
+    <string name="reader_whole_book_sub_ocr">共 %1$d 章 · 已识别 %2$d/%3$d 页</string>
+    <string name="reader_whole_book_sub_running">进行中 %1$d/%2$d 页（共 %3$d 章）</string>
+    <string name="reader_whole_book_sub_paused">已暂停 %1$d/%2$d 页（共 %3$d 章）</string>
+    <string name="reader_whole_book_confirm_title">翻译整部漫画</string>
+    <string name="reader_whole_book_ocr_confirm_title">识别整部漫画</string>
+    <string name="reader_whole_book_summary">共 %1$d 章 %2$d 页：未翻译 %3$d 页、失败 %4$d 页、已完成 %5$d 页</string>
+    <string name="reader_whole_book_summary_partial">共 %1$d 章 %2$d 页：未翻译 %3$d 页、部分完成 %4$d 页、失败 %5$d 页、已完成 %6$d 页</string>
+    <string name="reader_whole_book_action_pending_title">仅翻译未完成页（共 %1$d 页 · %2$d 章）</string>
+    <string name="reader_whole_book_action_pending_desc">按上方勾选项逐章排队后台翻译，保留已完整译页</string>
+    <string name="reader_whole_book_action_overwrite_title">重新 OCR 并覆盖整部（共 %1$d 页 · %2$d 章）</string>
+    <string name="reader_whole_book_action_overwrite_desc">无视已有译文与 OCR 缓存，整部逐章重新识别翻译</string>
+    <string name="reader_whole_book_nothing">整部漫画已全部翻译完成</string>
 </resources>

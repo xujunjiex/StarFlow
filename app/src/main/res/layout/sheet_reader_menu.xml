@@ -454,6 +454,72 @@
                         android:text="@string/reader_translate_concurrency_hint"/>
                 </LinearLayout>
 
+                <!-- 整部漫画批量翻译卡片：一键逐章排队翻译整部，支持全部暂停 / 继续 / 取消 -->
+                <LinearLayout
+                    android:id="@+id/card_translate_whole_book"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="12dp"
+                    android:paddingTop="10dp"
+                    android:paddingBottom="10dp"
+                    android:layout_marginBottom="8dp">
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_weight="1"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:paddingEnd="8dp">
+                        <TextView
+                            android:id="@+id/tv_whole_book_title"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="@string/reader_whole_book_title"
+                            android:textSize="14sp"
+                            android:textStyle="bold"
+                            android:textColor="#333333"/>
+                        <TextView
+                            android:id="@+id/tv_whole_book_sub"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:textSize="11.5sp"
+                            android:textColor="#888888"/>
+                    </LinearLayout>
+
+                    <TextView
+                        android:id="@+id/btn_whole_book_primary"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:paddingStart="12dp"
+                        android:paddingEnd="12dp"
+                        android:paddingTop="6dp"
+                        android:paddingBottom="6dp"
+                        android:text="@string/reader_whole_book_translate"
+                        android:textSize="12.5sp"
+                        android:textStyle="bold"
+                        android:clickable="true"
+                        android:focusable="true"/>
+
+                    <TextView
+                        android:id="@+id/btn_whole_book_cancel"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="6dp"
+                        android:paddingStart="10dp"
+                        android:paddingEnd="10dp"
+                        android:paddingTop="6dp"
+                        android:paddingBottom="6dp"
+                        android:text="@string/reader_whole_book_cancel_all"
+                        android:textSize="12.5sp"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:visibility="gone"/>
+                </LinearLayout>
+
                 <HorizontalScrollView android:layout_width="match_parent" android:layout_height="wrap_content" android:scrollbars="none">
                     <LinearLayout android:id="@+id/translate_filter_row" android:layout_width="wrap_content" android:layout_height="wrap_content"
                         android:orientation="horizontal"/>

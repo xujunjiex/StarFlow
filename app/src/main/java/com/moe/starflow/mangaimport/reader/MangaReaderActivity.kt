@@ -2286,6 +2286,245 @@ class MangaReaderActivity : AppCompatActivity() {
         confirmClearChapter(chapterIndex)
     }
 
+    /** 面板「整部漫画」主按钮：空闲 = 弹整部确认弹窗；运行中 = 全部暂停；已暂停 = 全部继续。 */
+    private fun onWholeBookPrimaryClicked() {
+        val controller = translationController ?: return
+        if (chapters.isEmpty()) return
+        val jobs = controller.chapterJobs.value
+        val anyRunning = jobs.any { it.state == ChapterJobState.RUNNING || it.state == ChapterJobState.QUEUED }
+        val anyPaused = !anyRunning && jobs.any { it.state == ChapterJobState.PAUSED }
+        if (anyRunning) {
+            controller.pauseAllChapterJobs()
+            refreshProgressTranslation()
+            pushPanelNow()
+            return
+        }
+        if (anyPaused) {
+            if (activeDebugEngine() != null) {
+                notifyUser(getString(R.string.manga_debug_requires_off))
+                return
+            }
+            controller.resumeAllChapterJobs()
+            TranslationJobService.start(applicationContext)
+            chapterNotificationAccess.ensureForTask()
+            refreshProgressTranslation()
+            pushPanelNow()
+            return
+        }
+        if (activeDebugEngine() != null) {
+            notifyUser(getString(R.string.manga_debug_requires_off))
+            return
+        }
+        val ocrOnly = controller.isOcrOnlyMode()
+        val allPages = chapters.flatMap { (it.startPage..it.endPage).toList() }
+        val idleAndOcrPages = if (ocrOnly) allPages.filterNot(controller::hasOcr)
+        else allPages.filter {
+            val s = controller.stateOf(it)
+            s == ImportedPageTranslation.STATE_IDLE || s == ImportedPageTranslation.STATE_OCR
+        }
+        val partialPages = if (ocrOnly) emptyList()
+        else allPages.filter { controller.stateOf(it) == ImportedPageTranslation.STATE_PARTIAL }
+        val failedOnlyPages = if (ocrOnly) allPages.filter {
+            controller.stateOf(it) == ImportedPageTranslation.STATE_FAILED && !controller.hasOcr(it)
+        } else allPages.filter { controller.stateOf(it) == ImportedPageTranslation.STATE_FAILED }
+        val failedOrPartialPages = (partialPages + failedOnlyPages).distinct().sorted()
+        val totalPages = allPages.size
+        val done = if (ocrOnly) allPages.count(controller::hasOcr)
+        else allPages.count { controller.stateOf(it) == ImportedPageTranslation.STATE_SUCCESS }
+
+        fun buildTargets(chosenSet: Set<Int>): List<ReaderTranslationController.ChapterBatchTarget> =
+            chapters.mapIndexedNotNull { idx, ch ->
+                val chPages = (ch.startPage..ch.endPage).filter { it in chosenSet }
+                if (chPages.isEmpty()) null
+                else ReaderTranslationController.ChapterBatchTarget(
+                    chapterIndex = idx,
+                    pages = chPages,
+                    label = mangaChapterLabel(this, ch),
+                    startPage = ch.startPage,
+                )
+            }
+
+        val summaryMsg = when {
+            ocrOnly || partialPages.isEmpty() -> getString(
+                R.string.reader_whole_book_summary,
+                chapters.size, totalPages, idleAndOcrPages.size, failedOnlyPages.size, done
+            )
+            else -> getString(
+                R.string.reader_whole_book_summary_partial,
+                chapters.size, totalPages, idleAndOcrPages.size, partialPages.size, failedOnlyPages.size, done
+            )
+        }
+
+        if (ocrOnly) {
+            val pendingTargets = buildTargets(idleAndOcrPages.toSet())
+            val allTargets = buildTargets(allPages.toSet())
+            showReaderActionSheet(
+                title = getString(R.string.reader_whole_book_ocr_confirm_title),
+                message = summaryMsg,
+                options = listOf(
+                    ReaderActionOption(
+                        title = getString(R.string.reader_ocr_chapter_only_pending),
+                        subtitle = getString(R.string.reader_whole_book_action_pending_title, idleAndOcrPages.size, pendingTargets.size),
+                        accent = true,
+                        enabled = pendingTargets.isNotEmpty(),
+                    ) {
+                        startWholeBookBatch(pendingTargets, forceReOcr = false, onlyFailedBubblesForPartial = false)
+                    },
+                    ReaderActionOption(
+                        title = getString(R.string.reader_ocr_chapter_overwrite),
+                        subtitle = getString(R.string.reader_whole_book_action_overwrite_title, totalPages, allTargets.size),
+                    ) {
+                        startWholeBookBatch(allTargets, forceReOcr = true, onlyFailedBubblesForPartial = false)
+                    },
+                ),
+            )
+            return
+        }
+
+        val hasFailedOrPartial = failedOrPartialPages.isNotEmpty()
+        val hasReusableCache = controller.hasReusableOcrOrPartial(allPages)
+        var includeFailedCheck: android.widget.CheckBox? = null
+        var reuseCacheCheck: android.widget.CheckBox? = null
+        fun currentPendingPages(): List<Int> =
+            if (includeFailedCheck?.isChecked != false) {
+                (idleAndOcrPages + failedOrPartialPages).distinct().sorted()
+            } else {
+                idleAndOcrPages
+            }
+        val initialPending = (idleAndOcrPages + failedOrPartialPages).distinct()
+        val initialTargets = buildTargets(initialPending.toSet())
+        val allTargets = buildTargets(allPages.toSet())
+
+        showReaderActionSheet(
+            title = getString(R.string.reader_whole_book_confirm_title),
+            message = summaryMsg,
+            extraHeaderView = if (hasFailedOrPartial || hasReusableCache) { themed, root ->
+                val dp = resources.displayMetrics.density
+                if (hasFailedOrPartial) {
+                    includeFailedCheck = android.widget.CheckBox(themed).apply {
+                        text = getString(R.string.reader_chapter_include_failed_check, failedOrPartialPages.size)
+                        isChecked = true
+                        textSize = 13.5f
+                        setTextColor(ReaderDialogs.LABEL_LIGHT)
+                    }
+                    root.addView(includeFailedCheck)
+                }
+                if (hasReusableCache) {
+                    reuseCacheCheck = android.widget.CheckBox(themed).apply {
+                        text = getString(R.string.reader_chapter_only_failed_bubbles_check)
+                        isChecked = true
+                        textSize = 13.5f
+                        setTextColor(ReaderDialogs.LABEL_LIGHT)
+                        setPadding(paddingLeft, paddingTop, paddingRight, (6 * dp).toInt())
+                    }
+                    root.addView(reuseCacheCheck)
+                }
+            } else null,
+            options = listOf(
+                ReaderActionOption(
+                    title = getString(R.string.reader_whole_book_action_pending_title, initialPending.size, initialTargets.size),
+                    subtitle = getString(R.string.reader_whole_book_action_pending_desc),
+                    accent = true,
+                    enabled = initialTargets.isNotEmpty(),
+                ) {
+                    val chosen = currentPendingPages()
+                    val reuseCache = reuseCacheCheck?.let { it.isEnabled && it.isChecked } ?: true
+                    startWholeBookBatch(
+                        targets = buildTargets(chosen.toSet()),
+                        forceReOcr = !reuseCache,
+                        onlyFailedBubblesForPartial = reuseCache,
+                    )
+                },
+                ReaderActionOption(
+                    title = getString(R.string.reader_whole_book_action_overwrite_title, totalPages, allTargets.size),
+                    subtitle = getString(R.string.reader_whole_book_action_overwrite_desc),
+                ) {
+                    startWholeBookBatch(
+                        targets = allTargets,
+                        forceReOcr = true,
+                        onlyFailedBubblesForPartial = false,
+                    )
+                },
+            ),
+            onBuildComplete = { _, rows ->
+                val pendingRow = rows.firstOrNull()
+                val pendingTitle = pendingRow?.getChildAt(0) as? android.widget.TextView
+                fun syncCheckboxes() {
+                    val chosen = currentPendingPages()
+                    val targetsNow = buildTargets(chosen.toSet())
+                    val canReuse = controller.hasReusableOcrOrPartial(chosen)
+                    reuseCacheCheck?.apply {
+                        isEnabled = canReuse
+                        alpha = if (canReuse) 1f else 0.42f
+                    }
+                    pendingTitle?.text = getString(
+                        R.string.reader_whole_book_action_pending_title,
+                        chosen.size,
+                        targetsNow.size,
+                    )
+                    pendingRow?.apply {
+                        isEnabled = targetsNow.isNotEmpty()
+                        alpha = if (targetsNow.isNotEmpty()) 1f else 0.42f
+                    }
+                }
+                includeFailedCheck?.setOnCheckedChangeListener { _, _ -> syncCheckboxes() }
+                syncCheckboxes()
+            },
+        )
+    }
+
+    /** 面板「整部漫画」取消按钮：停掉全部排队/运行中的章节翻译任务，已译内容保留。 */
+    private fun onWholeBookCancelClicked() {
+        val controller = translationController ?: return
+        controller.cancelAllChapterJobs()
+        TranslationStatusOverlay.getInstance(this).dismiss()
+        showForceStoppedNotice(toManual = false)
+        refreshProgressTranslation()
+        pushPanelNow()
+    }
+
+    private fun startWholeBookBatch(
+        targets: List<ReaderTranslationController.ChapterBatchTarget>,
+        forceReOcr: Boolean = false,
+        onlyFailedBubblesForPartial: Boolean = true,
+    ) {
+        if (activeDebugEngine() != null) {
+            notifyUser(getString(R.string.manga_debug_requires_off))
+            return
+        }
+        val controller = translationController ?: return
+        if (targets.isEmpty()) {
+            notifyUser(
+                getString(
+                    if (controller.isOcrOnlyMode()) R.string.reader_ocr_chapter_nothing
+                    else R.string.reader_whole_book_nothing
+                )
+            )
+            return
+        }
+        if (controller.translateBatchBlockedBySr()) {
+            notifyUser(
+                getString(
+                    if (controller.isOcrOnlyMode()) R.string.reader_ocr_blocked_by_sr
+                    else R.string.reader_translate_blocked_by_sr
+                ),
+                AppNotice.Style.ERROR,
+            )
+            return
+        }
+        if (controller.startChaptersBatch(
+                targets = targets,
+                forceReOcr = forceReOcr,
+                onlyFailedBubblesForPartial = onlyFailedBubblesForPartial,
+            )
+        ) {
+            TranslationJobService.start(applicationContext)
+            chapterNotificationAccess.ensureForTask()
+            refreshProgressTranslation()
+            pushPanelNow()
+        }
+    }
+
     // ========== 超分本章（面板「超分」记录页签） ==========
 
     /**
@@ -3462,6 +3701,8 @@ class MangaReaderActivity : AppCompatActivity() {
                 onSrDeletePage = { page -> confirmDeleteSrPage(page) },
                 onChapterPrimary = { index -> onChapterPrimaryClicked(index) },
                 onChapterSecondary = { index -> onChapterSecondaryClicked(index) },
+                onWholeBookPrimary = { onWholeBookPrimaryClicked() },
+                onWholeBookCancel = { onWholeBookCancelClicked() },
                 // 面板行内「删除」与右下角清除图标共用同一个确认流程
                 onDeletePage = { page -> confirmClearPage(page) },
                 currentChapterState = { chapterPanelState() },
