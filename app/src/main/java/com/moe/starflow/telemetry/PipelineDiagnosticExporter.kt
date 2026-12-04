@@ -59,6 +59,9 @@ object PipelineDiagnosticExporter {
         }
     }
 
+    private const val MAX_BUNDLE_LOG_LINES = 200
+    private const val MAX_BUNDLE_CHARS = 240_000
+
     fun buildFeedbackBundle(
         snapshot: PipelineTraceSnapshot,
         appVersion: String = "StarFlow",
@@ -67,7 +70,11 @@ object PipelineDiagnosticExporter {
     ): String {
         val dateStr = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(snapshot.createdAt))
         val diag = buildDiagnosisSummary(snapshot)
-        val logs = customLogs ?: resolveCorrelatedLogs(snapshot, includeVerboseLogs)
+        val (logs, isExactRunTag) = if (customLogs != null) {
+            customLogs to snapshot.runTag.isNotBlank()
+        } else {
+            resolveCorrelatedLogsWithMode(snapshot, includeVerboseLogs)
+        }
 
         val sb = StringBuilder(2048)
         sb.appendLine("# StarFlow 诊断反馈包${if (snapshot.runTag.isNotBlank()) " (#${snapshot.runTag})" else ""}")
@@ -110,24 +117,31 @@ object PipelineDiagnosticExporter {
         sb.appendLine("| 起止(ms) | 耗时 | 泳道 | 类型 | 标签 | 源码入口 | 说明 |")
         sb.appendLine("|---|---:|---|---|---|---|---|")
         for (s in snapshot.spans) {
-            val cleanNote = s.note.replace("\n", " ").replace("|", "/")
-            val cleanLabel = s.label.replace("|", "/")
+            val cleanNote = s.note.replace("\r", " ").replace("\n", " ").replace("|", "/")
+            val cleanLabel = s.label.replace("\r", " ").replace("\n", " ").replace("|", "/")
             sb.appendLine("| ${s.startMs}→${s.endMs} | ${s.durationMs}ms | ${s.lane} | ${s.kind.code} | $cleanLabel | `${s.fn.ifBlank { "-" }}` | ${cleanNote.ifBlank { "-" }} |")
         }
 
         sb.appendLine()
-        val logScopeTitle = if (snapshot.runTag.isNotBlank()) {
-            "## 4. 精确关联日志 [#${snapshot.runTag}] (${logs.size} 条，已脱敏)"
+        val displayLogs = if (logs.size > MAX_BUNDLE_LOG_LINES) logs.takeLast(MAX_BUNDLE_LOG_LINES) else logs
+        val truncHint = if (logs.size > displayLogs.size) "，已截取最近 ${displayLogs.size} 条" else ""
+        val logScopeTitle = if (isExactRunTag && snapshot.runTag.isNotBlank()) {
+            "## 4. 精确关联日志 [#${snapshot.runTag}] (${logs.size} 条$truncHint，已脱敏)"
         } else {
-            "## 4. 时间窗关联日志 (${logs.size} 条，已脱敏)"
+            "## 4. 时间窗回退关联日志 (${logs.size} 条$truncHint，已脱敏)"
         }
         sb.appendLine(logScopeTitle)
         sb.appendLine("```log")
-        if (logs.isEmpty()) {
+        if (displayLogs.isEmpty()) {
             sb.appendLine("(当前日志缓冲中无匹配条目)")
         } else {
-            for (entry in logs) {
-                sb.appendLine(entry.format())
+            for (entry in displayLogs) {
+                val formatted = entry.format()
+                if (sb.length + formatted.length > MAX_BUNDLE_CHARS) {
+                    sb.appendLine("... (超出诊断包安全长度限制，已截断剩余日志)")
+                    break
+                }
+                sb.appendLine(formatted)
             }
         }
         sb.appendLine("```")
@@ -139,7 +153,14 @@ object PipelineDiagnosticExporter {
         snapshot: PipelineTraceSnapshot,
         includeVerbose: Boolean = false,
         stageFilter: String? = null,
-    ): List<LogCollector.LogEntry> {
+    ): List<LogCollector.LogEntry> =
+        resolveCorrelatedLogsWithMode(snapshot, includeVerbose, stageFilter).first
+
+    fun resolveCorrelatedLogsWithMode(
+        snapshot: PipelineTraceSnapshot,
+        includeVerbose: Boolean = false,
+        stageFilter: String? = null,
+    ): Pair<List<LogCollector.LogEntry>, Boolean> {
         if (snapshot.runTag.isNotBlank()) {
             val byTag = LogCollector.queryLogs(
                 runTag = snapshot.runTag,
@@ -147,13 +168,13 @@ object PipelineDiagnosticExporter {
                 includeVerbose = includeVerbose,
             )
             if (byTag.isNotEmpty() || !stageFilter.isNullOrBlank()) {
-                return byTag
+                return byTag to true
             }
         }
-        // 兼容老轨迹（无 runTag）：按时间窗回退切片
+        // 兼容老轨迹（无 runTag）或重启后 runTag 缓冲已滚出：按时间窗回退切片
         val start = (snapshot.createdAt - 2_000L).coerceAtLeast(0L)
         val end = snapshot.createdAt + snapshot.totalMs + 2_000L
-        return LogCollector.queryByTimeWindow(start, end, maxLines = 80)
+        return LogCollector.queryByTimeWindow(start, end, maxLines = 80) to false
     }
 
     private fun formatSec(ms: Long): String =

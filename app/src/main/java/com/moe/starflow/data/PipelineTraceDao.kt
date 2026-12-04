@@ -54,14 +54,29 @@ interface PipelineTraceDao {
         traceJson: String,
     )
 
-    @Query("SELECT * FROM pipeline_trace_link WHERE record_key LIKE :prefix || '%'")
+    @Query("SELECT * FROM pipeline_trace_link WHERE substr(record_key, 1, length(:prefix)) = :prefix")
     suspend fun getLinksByPrefix(prefix: String): List<PipelineTraceLinkEntity>
 
-    @Query("DELETE FROM pipeline_trace_link WHERE record_key LIKE :prefix || '%'")
+    @Query("DELETE FROM pipeline_trace_link WHERE substr(record_key, 1, length(:prefix)) = :prefix")
     suspend fun deleteLinksByPrefix(prefix: String)
 
     @Transaction
     suspend fun replacePrefixLinks(prefix: String, newLinks: List<PipelineTraceLinkEntity>) {
+        deleteLinksByPrefix(prefix)
+        if (newLinks.isNotEmpty()) {
+            insertLinks(newLinks)
+        }
+    }
+
+    @Transaction
+    suspend fun rekeyPrefixLinks(prefix: String, remap: (String) -> String?) {
+        val oldLinks = getLinksByPrefix(prefix)
+        if (oldLinks.isEmpty()) return
+        val newLinks = ArrayList<PipelineTraceLinkEntity>(oldLinks.size)
+        for (link in oldLinks) {
+            val nextKey = remap(link.recordKey) ?: continue
+            newLinks += PipelineTraceLinkEntity(recordKey = nextKey, traceId = link.traceId)
+        }
         deleteLinksByPrefix(prefix)
         if (newLinks.isNotEmpty()) {
             insertLinks(newLinks)

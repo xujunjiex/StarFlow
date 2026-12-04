@@ -114,7 +114,8 @@ object LogBlockGrouper {
     fun defaultExpanded(block: LogBlock, indexNewestFirst: Int): Boolean =
         block.hasIssues || indexNewestFirst < 3
 
-    private fun isSameSystemBucket(a: LogDomain, b: LogDomain): Boolean = a == b
+    private fun isSameSystemBucket(a: LogDomain, b: LogDomain): Boolean =
+        (a == LogDomain.CRASH) == (b == LogDomain.CRASH)
 
     private fun systemBlockTitle(dom: LogDomain, list: List<LogCollector.LogEntry>, context: Context?): String = when {
         dom == LogDomain.CRASH || list.any { it.domain == LogDomain.CRASH } ->

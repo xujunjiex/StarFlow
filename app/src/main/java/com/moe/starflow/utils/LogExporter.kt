@@ -63,7 +63,7 @@ object LogExporter {
         if (file != null) {
             try {
                 synchronized(file) {
-                    if (file.exists() && file.length() > 0L) return file.readText()
+                    if (file.exists() && file.length() > 0L) return LogCollector.sanitize(file.readText())
                 }
             } catch (e: Exception) {
                 LogCollector.e(TAG, "Cannot read persisted log; exporting current memory buffer", e)

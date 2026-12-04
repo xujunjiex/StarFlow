@@ -198,7 +198,17 @@ object PipelineGanttSheet {
                 setOnClickListener { onClick() }
             }
 
+        var previewDialog: AlertDialog? = null
+        fun safeCopyToClipboard(label: String, raw: String, toastRes: Int) {
+            val safeText = if (raw.length > 256_000) raw.take(256_000) + "\n...[truncated]" else raw
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            runCatching { cm?.setPrimaryClip(ClipData.newPlainText(label, safeText)) }
+                .onSuccess { UiUtils.showToast(context, context.getString(toastRes)) }
+                .onFailure { UiUtils.showToast(context, context.getString(R.string.log_export_failed_details)) }
+        }
+
         fun showPreviewDialog(title: String, body: String) {
+            previewDialog?.dismiss()
             val tv = TextView(context).apply {
                 text = body
                 textSize = 11f
@@ -208,16 +218,19 @@ object PipelineGanttSheet {
                 setTextIsSelectable(true)
             }
             val sv = ScrollView(context).apply { addView(tv) }
-            AlertDialog.Builder(context)
+            previewDialog = AlertDialog.Builder(context)
                 .setTitle(title)
                 .setView(sv)
                 .setPositiveButton(R.string.log_copy) { _, _ ->
-                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                    cm?.setPrimaryClip(ClipData.newPlainText("starflow_diag", body))
-                    UiUtils.showToast(context, context.getString(R.string.pipeline_gantt_bundle_copied))
+                    safeCopyToClipboard("starflow_diag", body, R.string.pipeline_gantt_bundle_copied)
                 }
                 .setNegativeButton(R.string.close, null)
-                .show()
+                .create().also { it.show() }
+        }
+
+        dialog.setOnDismissListener {
+            previewDialog?.dismiss()
+            previewDialog = null
         }
 
         val actionBar = LinearLayout(context).apply {
@@ -227,9 +240,7 @@ object PipelineGanttSheet {
                 makeActionButton(context.getString(R.string.pipeline_gantt_copy_bundle), primary = true) {
                     val snap = activeSnapshot ?: return@makeActionButton
                     val bundle = PipelineDiagnosticExporter.buildFeedbackBundle(snap, appVersion = appVersion)
-                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                    cm?.setPrimaryClip(ClipData.newPlainText("starflow_diagnostic_bundle", bundle))
-                    UiUtils.showToast(context, context.getString(R.string.pipeline_gantt_bundle_copied))
+                    safeCopyToClipboard("starflow_diagnostic_bundle", bundle, R.string.pipeline_gantt_bundle_copied)
                 },
                 LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.55f),
             )
@@ -245,9 +256,7 @@ object PipelineGanttSheet {
                 makeActionButton("JSON", primary = false) {
                     val snap = activeSnapshot ?: return@makeActionButton
                     val json = PipelineTraceCodec.toPrettyExportJson(snap)
-                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                    cm?.setPrimaryClip(ClipData.newPlainText("starflow_pipeline_trace", json))
-                    UiUtils.showToast(context, context.getString(R.string.pipeline_gantt_json_copied))
+                    safeCopyToClipboard("starflow_pipeline_trace", json, R.string.pipeline_gantt_json_copied)
                 },
                 LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.75f).apply { marginStart = dp(6) },
             )
@@ -461,6 +470,8 @@ object PipelineGanttSheet {
         fun refreshLinkedLogs() {
             val snap = activeSnapshot ?: return
             linkedLogsBox.visibility = View.VISIBLE
+            val hasStage = !selectedStage.isNullOrBlank()
+            if (!hasStage) filterLogsBySelectedStage = false
             val stageQuery = if (filterLogsBySelectedStage) selectedStage else null
             val entries = PipelineDiagnosticExporter.resolveCorrelatedLogs(
                 snapshot = snap,
@@ -468,18 +479,21 @@ object PipelineGanttSheet {
                 stageFilter = stageQuery,
             )
             val tagPart = if (snap.runTag.isNotBlank()) " #${snap.runTag}" else ""
-            linkedLogsTitle.text = "${context.getString(R.string.pipeline_gantt_linked_logs)}$tagPart (${entries.size})"
+            val countPart = if (entries.size > 40) "40/${entries.size}" else "${entries.size}"
+            linkedLogsTitle.text = "${context.getString(R.string.pipeline_gantt_linked_logs)}$tagPart ($countPart)"
 
-            linkedLogsScopeBtn.text = if (filterLogsBySelectedStage && !selectedStage.isNullOrBlank()) {
+            linkedLogsScopeBtn.isEnabled = hasStage
+            linkedLogsScopeBtn.alpha = if (hasStage) 1f else 0.45f
+            linkedLogsScopeBtn.text = if (filterLogsBySelectedStage && hasStage) {
                 "${context.getString(R.string.pipeline_gantt_linked_logs_stage)} ($selectedStage)"
             } else {
                 context.getString(R.string.pipeline_gantt_linked_logs_all)
             }
             linkedLogsScopeBtn.background = GradientDrawable().apply {
-                setColor(if (filterLogsBySelectedStage) color(R.color.primary) else if (dark) 0xFF1F2937.toInt() else 0xFFE2E8F0.toInt())
+                setColor(if (filterLogsBySelectedStage && hasStage) color(R.color.primary) else if (dark) 0xFF1F2937.toInt() else 0xFFE2E8F0.toInt())
                 cornerRadius = dp(12).toFloat()
             }
-            linkedLogsScopeBtn.setTextColor(if (filterLogsBySelectedStage) Color.WHITE else color(R.color.text_primary))
+            linkedLogsScopeBtn.setTextColor(if (filterLogsBySelectedStage && hasStage) Color.WHITE else color(R.color.text_primary))
 
             if (entries.isEmpty()) {
                 linkedLogsContent.text = context.getString(R.string.pipeline_gantt_linked_logs_empty)
@@ -502,6 +516,7 @@ object PipelineGanttSheet {
         }
 
         linkedLogsScopeBtn.setOnClickListener {
+            if (selectedStage.isNullOrBlank()) return@setOnClickListener
             filterLogsBySelectedStage = !filterLogsBySelectedStage
             refreshLinkedLogs()
         }
@@ -597,6 +612,8 @@ object PipelineGanttSheet {
         fun bindSnapshot(snap: PipelineTraceSnapshot, focusStage: String? = null) {
             activeSnapshot = snap
             activePageFocus = null
+            selectedStage = focusStage
+            if (focusStage.isNullOrBlank()) filterLogsBySelectedStage = false
             titleView.text = snap.title.ifBlank { initialTitle }
             val (badgeBg, badgeFg, badgeLabel) = statusStyle(snap.status)
             statusBadge.visibility = View.VISIBLE

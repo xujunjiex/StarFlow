@@ -431,9 +431,12 @@ class NovelChapterTranslator(
         // 批内的请求是**串行**的：插图 OCR 是单例引擎（`OcrLock`），文本与插图也没必要抢带宽。
         // 跨批的并发仍由队列的「最大同时请求数」管 —— 所以同时飞出去的请求数**不会**因为拆请求而变多。
         var imageDone = 0
+        var batchCancelled = false
+        var batchFatalError: Throwable? = null
         val traceScopeCtx = batchTrace?.let {
             com.moe.starflow.utils.TraceLogContext(it.logScope(com.moe.starflow.utils.LogDomain.NOVEL, "API"))
         } ?: kotlin.coroutines.EmptyCoroutineContext
+        try {
         kotlinx.coroutines.withContext(traceScopeCtx) {
         for (run in runs) {
             if (!run.isImage) {
@@ -469,16 +472,19 @@ class NovelChapterTranslator(
                     fn = "dao.upsertAll()",
                     stage = "RENDER",
                 )
-                persist(
-                    book = book,
-                    chapterIndex = chapterIndex,
-                    paragraphs = paragraphs,
-                    translations = result.translations,
-                    translatorName = translatorName,
-                    sourceLang = sourceLang,
-                    targetLang = targetLang,
-                )
-                persistSpan?.end()
+                try {
+                    persist(
+                        book = book,
+                        chapterIndex = chapterIndex,
+                        paragraphs = paragraphs,
+                        translations = result.translations,
+                        translatorName = translatorName,
+                        sourceLang = sourceLang,
+                        targetLang = targetLang,
+                    )
+                } finally {
+                    persistSpan?.end()
+                }
                 if (result.translations.isNotEmpty()) {
                     batchTrace?.markTtfp()
                     onUnitSettled?.invoke(chapterIndex, result.translations.keys.sorted())
@@ -495,11 +501,11 @@ class NovelChapterTranslator(
                     fn = "NovelImagePipeline.translate()",
                     stage = "OCR",
                 )
-                batchTrace?.incrementApiCalls(1)
                 val one = try {
                     com.moe.starflow.utils.withTraceStage("OCR") {
                         translateOneImage(
                             book, chapterIndex, para, host!!, sourceLang, targetLang, translatorName,
+                            onApiCall = { batchTrace?.incrementApiCalls(1) },
                         )
                     }
                 } finally {
@@ -527,8 +533,6 @@ class NovelChapterTranslator(
             }
         }
         }
-        // 这一批的插图跑完了（或本来就没有）→ 清掉"第 i/N 张"的提示，别让它挂到下一批
-        if (imageRuns.isNotEmpty()) onImageProgress?.invoke(chapterIndex, 0, imageRuns.size)
 
         val missed = (textIndexes + imageRuns.map { it.paraIndexes.first() })
             // 用户主动取消的那一半文本**不标失败**（保持 IDLE，改大阈值就能重来）
@@ -547,23 +551,45 @@ class NovelChapterTranslator(
             )
             LogCollector.w(TAG, "第 $chapterIndex 章有 ${missed.size} 段没拿到译文：$error")
         }
-        if (batchTrace != null && traceContext != null) {
-            val st = when {
-                got.isNotEmpty() && missed.isEmpty() -> com.moe.starflow.telemetry.TraceStatus.SUCCESS
-                got.isNotEmpty() -> com.moe.starflow.telemetry.TraceStatus.PARTIAL
-                else -> com.moe.starflow.telemetry.TraceStatus.FAILED
-            }
-            val keys = buildList {
-                add(com.moe.starflow.telemetry.PipelineTraceKeys.novelChapter(book.translationKey, chapterIndex))
-                addAll(imageTraceKeys)
-            }
-            com.moe.starflow.telemetry.PipelineTraceStore.saveAsync(
-                traceContext,
-                batchTrace.buildSnapshot(st),
-                keys,
-            )
-        }
         return NovelBatchResult(got, error)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            batchCancelled = true
+            throw e
+        } catch (e: Exception) {
+            batchFatalError = e
+            batchTrace?.recordError(
+                lane = com.moe.starflow.telemetry.TraceLane.API,
+                label = "小说批次异常",
+                note = e.message ?: e.javaClass.simpleName,
+                fn = "NovelChapterTranslator.translateBatch()",
+                stage = "API",
+            )
+            throw e
+        } finally {
+            // 这一批的插图跑完了或异常中止 → 始终清掉"第 i/N 张"的提示，别让它挂到下一批
+            if (imageRuns.isNotEmpty()) onImageProgress?.invoke(chapterIndex, 0, imageRuns.size)
+            val skipDeclinedOnly = textDeclined && imageRuns.isEmpty() && !batchCancelled && batchFatalError == null
+            if (batchTrace != null && traceContext != null && !skipDeclinedOnly) {
+                val missedCount = (textIndexes + imageRuns.map { it.paraIndexes.first() })
+                    .count { it !in got && !(textDeclined && it in textIndexes) }
+                val st = when {
+                    batchCancelled -> com.moe.starflow.telemetry.TraceStatus.CANCELLED
+                    batchFatalError != null -> com.moe.starflow.telemetry.TraceStatus.FAILED
+                    got.isNotEmpty() && missedCount == 0 -> com.moe.starflow.telemetry.TraceStatus.SUCCESS
+                    got.isNotEmpty() -> com.moe.starflow.telemetry.TraceStatus.PARTIAL
+                    else -> com.moe.starflow.telemetry.TraceStatus.FAILED
+                }
+                val keys = buildList {
+                    add(com.moe.starflow.telemetry.PipelineTraceKeys.novelChapter(book.translationKey, chapterIndex))
+                    addAll(imageTraceKeys)
+                }
+                com.moe.starflow.telemetry.PipelineTraceStore.saveAsync(
+                    traceContext,
+                    batchTrace.buildSnapshot(st),
+                    keys,
+                )
+            }
+        }
     }
 
     /**
@@ -585,12 +611,24 @@ class NovelChapterTranslator(
         sourceLang: String,
         targetLang: String,
         translatorName: String,
+        onApiCall: () -> Unit = {},
     ): Pair<String?, String?> {
-        val file = runCatching { host.fileOf(book, chapterIndex, para.index) }.getOrNull()
-            ?: return null to "这一段没有可用的插图"
-        val outcome = runCatching { host.translate(file, sourceLang, targetLang) }
-            .onFailure { LogCollector.e(TAG, "第 $chapterIndex 章插图（段 ${para.index}）翻译失败", it) }
-            .getOrElse { e -> NovelImageOutcome(null, "${e.javaClass.simpleName}: ${e.message.orEmpty()}") }
+        val file = try {
+            host.fileOf(book, chapterIndex, para.index)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        } ?: return null to "这一段没有可用的插图"
+        onApiCall()
+        val outcome = try {
+            host.translate(file, sourceLang, targetLang)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            LogCollector.e(TAG, "第 $chapterIndex 章插图（段 ${para.index}）翻译失败", e)
+            NovelImageOutcome(null, "${e.javaClass.simpleName}: ${e.message.orEmpty()}")
+        }
         val payload = outcome.payload
         if (payload == null) {
             // error == null 表示"用户取消/中止" —— 不标失败，让下一轮重挑

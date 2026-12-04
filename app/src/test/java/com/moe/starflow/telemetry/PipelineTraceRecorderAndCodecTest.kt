@@ -161,4 +161,65 @@ class PipelineTraceRecorderAndCodecTest {
         assertEquals(0, dao.getTracesForRecordKey(PipelineTraceKeys.mangaPage("bookA", 1)).size)
         assertEquals(1, dao.getTracesForRecordKey(PipelineTraceKeys.mangaPage("bookA", 4)).size)
     }
+
+    @Test
+    fun recorder_autoClosesUnclosedSpansAndAllowsZeroTtfp() {
+        val fakeClock = AtomicLong(2000L)
+        val recorder = PipelineTraceRecorder(
+            module = PipelineModule.MANGA_READER,
+            mode = "WHOLE_PAGE",
+            title = "P1",
+            engineSummary = "PP-OCRv6",
+            monotonicClockMs = { fakeClock.get() },
+            wallClockMs = { 1_700_000_000_000L },
+        )
+        recorder.beginSpan(TraceLane.ERASE, TraceSpanKind.ERASE, "unclosed-erase")
+        recorder.markTtfp(0L)
+        fakeClock.addAndGet(350L)
+
+        val snap = recorder.buildSnapshot(TraceStatus.CANCELLED)
+        assertEquals("0ms TTFP must be preserved", 0L, snap.ttfpMs)
+        assertEquals("Unclosed span must be auto-closed into snapshot", 1, snap.spans.size)
+        assertEquals("unclosed-erase", snap.spans[0].label)
+        assertEquals(350L, snap.spans[0].endMs)
+    }
+
+    @Test
+    fun store_rekeyPrefixIsExactAndSegmentLateSpanRespects240Cap() = runBlocking {
+        val dao = db.pipelineTraceDao()
+        val recorder = PipelineTraceRecorder(
+            module = PipelineModule.MANGA_READER,
+            mode = "CHAPTER_SEG",
+            title = "Seg #1",
+            engineSummary = "PP-OCRv6",
+            maxSpans = PipelineTraceRecorder.MAX_SEGMENT_SPANS,
+            meta = TraceGroupMeta(runKind = TraceRunKind.CHAPTER_SEGMENT),
+        )
+        repeat(150) { i ->
+            recorder.recordSpan(TraceLane.API, TraceSpanKind.API, "s$i", startMs = i * 10L, endMs = i * 10L + 5L)
+        }
+        val traceId = PipelineTraceStore.saveNow(
+            dao,
+            recorder.buildSnapshot(TraceStatus.SUCCESS),
+            listOf("manga:internal_default:book1:p0", "manga:internalXdefault:book1:p0"),
+        )
+        // Late append into a 150-span CHAPTER_SEGMENT must succeed (cap is 240, not 120)
+        assertTrue(
+            PipelineTraceStore.appendLateSpanNow(
+                dao,
+                traceId,
+                TraceSpan(TraceLane.SR, TraceSpanKind.SR, "late-sr", startMs = 2000L, endMs = 2500L),
+            )
+        )
+        val reloaded = PipelineTraceCodec.fromEntity(dao.getTraceById(traceId)!!)!!
+        assertEquals(151, reloaded.spans.size)
+
+        // Exact prefix rekey must NOT treat '_' as SQL LIKE wildcard
+        dao.rekeyPrefixLinks("manga:internal_default:") {
+            it.replaceFirst("manga:internal_default:", "manga:external_usb:")
+        }
+        assertEquals(1, dao.getTracesForRecordKey("manga:external_usb:book1:p0").size)
+        assertEquals(1, dao.getTracesForRecordKey("manga:internalXdefault:book1:p0").size)
+        assertEquals(0, dao.getTracesForRecordKey("manga:internal_default:book1:p0").size)
+    }
 }

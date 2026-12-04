@@ -201,4 +201,34 @@ class PipelineDiagnosticAndLogCorrelationTest {
         assertTrue("Older block with E/W must default to expanded", com.moe.starflow.ui.telemetry.LogBlockGrouper.defaultExpanded(blocks[3], 3))
         assertFalse("Older normal block should default to collapsed", com.moe.starflow.ui.telemetry.LogBlockGrouper.defaultExpanded(blocks[4], 4))
     }
+
+    @Test
+    fun redaction_coversJsonKeysNonBearerAuthUrlCredsAndPrettyExport() {
+        val raw = """
+            {"api_key": "jsonSecret111", "secretKey": "compoundSecret222", "password": "pw333"}
+            Authorization: DeepL-Auth-Key deeplKey444
+            Proxy-Authorization: Basic dXNlcjpwYXNz555
+            https://alice:proxyPass666@example.com/v1?key=AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz12345
+            Ocp-Apim-Subscription-Key: azureKey777
+        """.trimIndent()
+        val redacted = LogCollector.sanitize(raw)
+        assertFalse(redacted.contains("jsonSecret111"))
+        assertFalse(redacted.contains("compoundSecret222"))
+        assertFalse(redacted.contains("pw333"))
+        assertFalse(redacted.contains("deeplKey444"))
+        assertFalse(redacted.contains("dXNlcjpwYXNz555"))
+        assertFalse(redacted.contains("proxyPass666"))
+        assertFalse(redacted.contains("AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz12345"))
+        assertFalse(redacted.contains("azureKey777"))
+
+        val recorder = PipelineTraceRecorder(
+            module = PipelineModule.MANGA_READER,
+            mode = "WHOLE_PAGE",
+            title = "P1",
+            engineSummary = "PP-OCRv6",
+        )
+        recorder.recordError(TraceLane.API, "err", note = """{"api_key": "exportLeak999"}""")
+        val pretty = PipelineTraceCodec.toPrettyExportJson(recorder.buildSnapshot(TraceStatus.FAILED))
+        assertFalse("Pretty export JSON must sanitize notes", pretty.contains("exportLeak999"))
+    }
 }

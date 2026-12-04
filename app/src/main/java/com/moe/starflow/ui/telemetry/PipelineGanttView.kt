@@ -120,12 +120,29 @@ class PipelineGanttView @JvmOverloads constructor(
         color = 0xFFFFFFFF.toInt()
     }
 
+    private var wasScaling = false
+    private var downX = 0f
+    private var downY = 0f
+
+    private fun Paint.setColorWithAlphaFactor(argb: Int, factorAlpha: Int) {
+        color = argb
+        val baseAlpha = (argb ushr 24) and 0xFF
+        alpha = (baseAlpha * factorAlpha.coerceIn(0, 255)) / 255
+    }
+
     private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+            wasScaling = true
+            return true
+        }
+
         override fun onScale(detector: ScaleGestureDetector): Boolean {
             val w = width.toFloat()
             if (w <= metrics.laneLabelWidthPx) return false
+            val factor = detector.scaleFactor
+            if (!factor.isFinite() || factor <= 0f) return false
             val oldZoom = zoom
-            val nextZoom = (zoom * detector.scaleFactor).coerceIn(PipelineGanttLayout.MIN_ZOOM, PipelineGanttLayout.MAX_ZOOM)
+            val nextZoom = (zoom * factor).coerceIn(PipelineGanttLayout.MIN_ZOOM, PipelineGanttLayout.MAX_ZOOM)
             if (abs(nextZoom - oldZoom) < 0.005f) return false
             val baseTrack = max(120f, w - metrics.laneLabelWidthPx)
             scrollXOffset = PipelineGanttLayout.zoomScrollX(
@@ -309,13 +326,42 @@ class PipelineGanttView @JvmOverloads constructor(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_DOWN || event.pointerCount > 1) {
-            parent?.requestDisallowInterceptTouchEvent(true)
-        } else if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
-            parent?.requestDisallowInterceptTouchEvent(false)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                wasScaling = false
+                downX = event.x
+                downY = event.y
+                parent?.requestDisallowInterceptTouchEvent(maxScrollX() > 0f || maxScrollY() > 0f)
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                wasScaling = true
+                parent?.requestDisallowInterceptTouchEvent(true)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (event.pointerCount > 1) {
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                } else if (!wasScaling) {
+                    val dx = event.x - downX
+                    val dy = event.y - downY
+                    val horizontal = abs(dx) > abs(dy)
+                    val canScroll = if (horizontal) {
+                        maxScrollX() > 0f
+                    } else {
+                        maxScrollY() > 0f && ((dy > 0f && scrollYOffset > 0f) || (dy < 0f && scrollYOffset < maxScrollY()))
+                    }
+                    parent?.requestDisallowInterceptTouchEvent(canScroll)
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                parent?.requestDisallowInterceptTouchEvent(false)
+            }
         }
         val scaled = scaleDetector.onTouchEvent(event)
-        val gestured = if (!scaleDetector.isInProgress) gestureDetector.onTouchEvent(event) else true
+        val skipGesture = scaleDetector.isInProgress || wasScaling
+        val gestured = if (!skipGesture) gestureDetector.onTouchEvent(event) else true
+        if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+            wasScaling = false
+        }
         return scaled || gestured || super.onTouchEvent(event)
     }
 
@@ -359,46 +405,37 @@ class PipelineGanttView @JvmOverloads constructor(
 
             when (bar.span.kind) {
                 TraceSpanKind.WAIT -> {
-                    barPaint.color = if (darkMode) 0x22FFFFFF else 0x16000000
-                    barPaint.alpha = alpha
+                    barPaint.setColorWithAlphaFactor(if (darkMode) 0x22FFFFFF else 0x16000000, alpha)
                     canvas.drawRoundRect(rectF, radius, radius, barPaint)
-                    drawDiagonalHatch(canvas, rectF, hatchPaint)
-                    barStrokePaint.color = if (darkMode) 0x669EA7B3 else 0x6659636E
-                    barStrokePaint.alpha = alpha
+                    drawDiagonalHatch(canvas, rectF, hatchPaint, scrollXOffset, scrollXOffset + viewW - labelW)
+                    barStrokePaint.setColorWithAlphaFactor(if (darkMode) 0x669EA7B3 else 0x6659636E, alpha)
                     canvas.drawRoundRect(rectF, radius, radius, barStrokePaint)
                     barTextPaint.color = if (darkMode) 0xFFE6EDF3.toInt() else 0xFF1F2328.toInt()
                 }
                 TraceSpanKind.LOCK -> {
-                    barPaint.color = if (darkMode) 0x3A8B949E else 0x2A6E7781
-                    barPaint.alpha = alpha
+                    barPaint.setColorWithAlphaFactor(if (darkMode) 0x3A8B949E else 0x2A6E7781, alpha)
                     canvas.drawRoundRect(rectF, radius, radius, barPaint)
-                    barStrokePaint.color = if (darkMode) 0x888B949E.toInt() else 0x886E7781.toInt()
-                    barStrokePaint.alpha = alpha
+                    barStrokePaint.setColorWithAlphaFactor(if (darkMode) 0x888B949E.toInt() else 0x886E7781.toInt(), alpha)
                     canvas.drawRoundRect(rectF, radius, radius, barStrokePaint)
                     barTextPaint.color = if (darkMode) 0xFFE6EDF3.toInt() else 0xFF1F2328.toInt()
                 }
                 TraceSpanKind.ERROR -> {
-                    barPaint.color = 0xFFDC2626.toInt()
-                    barPaint.alpha = alpha
+                    barPaint.setColorWithAlphaFactor(0xFFDC2626.toInt(), alpha)
                     canvas.drawRoundRect(rectF, radius, radius, barPaint)
-                    drawDiagonalHatch(canvas, rectF, errorHatchPaint)
-                    barStrokePaint.color = 0xFFFCA5A5.toInt()
-                    barStrokePaint.alpha = alpha
+                    drawDiagonalHatch(canvas, rectF, errorHatchPaint, scrollXOffset, scrollXOffset + viewW - labelW)
+                    barStrokePaint.setColorWithAlphaFactor(0xFFFCA5A5.toInt(), alpha)
                     canvas.drawRoundRect(rectF, radius, radius, barStrokePaint)
                     barTextPaint.color = 0xFFFFFFFF.toInt()
                 }
                 TraceSpanKind.FALLBACK -> {
-                    barPaint.color = 0xFFEA580C.toInt()
-                    barPaint.alpha = alpha
+                    barPaint.setColorWithAlphaFactor(0xFFEA580C.toInt(), alpha)
                     canvas.drawRoundRect(rectF, radius, radius, barPaint)
-                    fallbackStrokePaint.color = 0xFFFDE68A.toInt()
-                    fallbackStrokePaint.alpha = alpha
+                    fallbackStrokePaint.setColorWithAlphaFactor(0xFFFDE68A.toInt(), alpha)
                     canvas.drawRoundRect(rectF, radius, radius, fallbackStrokePaint)
                     barTextPaint.color = 0xFFFFFFFF.toInt()
                 }
                 else -> {
-                    barPaint.color = colorForKind(bar.span.kind)
-                    barPaint.alpha = alpha
+                    barPaint.setColorWithAlphaFactor(colorForKind(bar.span.kind), alpha)
                     canvas.drawRoundRect(rectF, radius, radius, barPaint)
                     barTextPaint.color = 0xFFFFFFFF.toInt()
                 }
@@ -511,13 +548,18 @@ class PipelineGanttView @JvmOverloads constructor(
         canvas.drawLine(labelW, 0f, labelW, viewH, dividerPaint)
     }
 
-    private fun drawDiagonalHatch(canvas: Canvas, bounds: RectF, paint: Paint) {
+    private fun drawDiagonalHatch(canvas: Canvas, bounds: RectF, paint: Paint, visLeft: Float, visRight: Float) {
+        val clippedLeft = max(bounds.left, visLeft)
+        val clippedRight = kotlin.math.min(bounds.right, visRight)
+        if (clippedRight <= clippedLeft) return
         canvas.save()
-        canvas.clipRect(bounds)
-        var hx = bounds.left - bounds.height()
+        canvas.clipRect(clippedLeft, bounds.top, clippedRight, bounds.bottom)
         val step = dp(7f)
-        while (hx < bounds.right) {
-            canvas.drawLine(hx, bounds.bottom, hx + bounds.height(), bounds.top, paint)
+        val h = bounds.height()
+        val startOffset = max(0f, kotlin.math.floor(((clippedLeft - h - (bounds.left - h)) / step).toDouble()).toFloat() * step)
+        var hx = bounds.left - h + startOffset
+        while (hx < clippedRight) {
+            canvas.drawLine(hx, bounds.bottom, hx + h, bounds.top, paint)
             hx += step
         }
         canvas.restore()

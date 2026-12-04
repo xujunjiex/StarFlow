@@ -65,6 +65,7 @@ object TraceRunTagGenerator {
     private const val KEY_SEQ = "next_run_seq"
 
     private val counter = AtomicLong(0L)
+    private val persistLock = Any()
     @Volatile
     private var appContext: Context? = null
 
@@ -81,11 +82,14 @@ object TraceRunTagGenerator {
     fun next(): String {
         val id = counter.incrementAndGet()
         appContext?.let { ctx ->
-            runCatching {
-                ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-                    .edit()
-                    .putLong(KEY_SEQ, id)
-                    .apply()
+            synchronized(persistLock) {
+                val latest = counter.get()
+                runCatching {
+                    ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                        .edit()
+                        .putLong(KEY_SEQ, latest)
+                        .apply()
+                }
             }
         }
         return "r$id"

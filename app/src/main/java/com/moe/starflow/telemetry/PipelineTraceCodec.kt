@@ -14,6 +14,16 @@ import org.json.JSONObject
  */
 object PipelineTraceCodec {
     const val SCHEMA_VERSION = 2
+    private const val MAX_LABEL_CHARS = 160
+    private const val MAX_NOTE_CHARS = 512
+    private const val MAX_DIAG_CHARS = 512
+    private const val MAX_JSON_CHARS = 240_000
+
+    private fun cleanField(raw: String, maxChars: Int): String {
+        if (raw.isEmpty()) return ""
+        val sanitized = com.moe.starflow.utils.LogCollector.sanitize(raw)
+        return if (sanitized.length <= maxChars) sanitized else sanitized.take(maxChars - 1) + "…"
+    }
 
     fun encodeSpans(
         spans: List<TraceSpan>,
@@ -25,37 +35,49 @@ object PipelineTraceCodec {
     ): String {
         val root = JSONObject()
         root.put("v", SCHEMA_VERSION)
-        if (droppedSpans > 0) root.put("d", droppedSpans)
         if (runTag.isNotEmpty()) root.put("rt", runTag)
         if (breakerMs >= 0L) root.put("bm", breakerMs)
-        if (diagSummary.isNotEmpty()) root.put("dg", diagSummary)
+        val cleanDiag = cleanField(diagSummary, MAX_DIAG_CHARS)
+        if (cleanDiag.isNotEmpty()) root.put("dg", cleanDiag)
         if (!meta.isEmpty()) {
             val mt = JSONObject()
             if (meta.bookKey.isNotEmpty()) mt.put("bk", meta.bookKey)
-            if (meta.bookTitle.isNotEmpty()) mt.put("bt", meta.bookTitle)
+            if (meta.bookTitle.isNotEmpty()) mt.put("bt", cleanField(meta.bookTitle, MAX_LABEL_CHARS))
             if (meta.chapterIndex >= 0) mt.put("ci", meta.chapterIndex)
-            if (meta.chapterLabel.isNotEmpty()) mt.put("cl", meta.chapterLabel)
+            if (meta.chapterLabel.isNotEmpty()) mt.put("cl", cleanField(meta.chapterLabel, MAX_LABEL_CHARS))
             if (meta.sessionId.isNotEmpty()) mt.put("si", meta.sessionId)
             if (meta.runKind.isNotEmpty()) mt.put("rk", meta.runKind)
-            if (meta.pageRange.isNotEmpty()) mt.put("pr", meta.pageRange)
+            if (meta.pageRange.isNotEmpty()) mt.put("pr", cleanField(meta.pageRange, MAX_LABEL_CHARS))
             root.put("mt", mt)
         }
         val arr = JSONArray()
+        var approxChars = 256 + cleanDiag.length
+        var extraDropped = 0
         for (span in spans) {
+            val label = cleanField(span.label, MAX_LABEL_CHARS)
+            val note = cleanField(span.note, MAX_NOTE_CHARS)
+            val est = 96 + label.length + note.length + span.fn.length + span.thread.length
+            if (approxChars + est > MAX_JSON_CHARS && span.kind != TraceSpanKind.ERROR) {
+                extraDropped++
+                continue
+            }
             val obj = JSONObject()
             obj.put("l", span.lane)
             obj.put("k", span.kind.code)
-            obj.put("t", span.label)
+            obj.put("t", label)
             obj.put("a", span.startMs.coerceAtLeast(0L))
             obj.put("b", span.endMs.coerceAtLeast(span.startMs.coerceAtLeast(0L)))
             if (span.thread.isNotEmpty()) obj.put("th", span.thread)
             if (span.lockState.isNotEmpty()) obj.put("lk", span.lockState)
             if (span.fn.isNotEmpty()) obj.put("f", span.fn)
-            if (span.note.isNotEmpty()) obj.put("n", span.note)
+            if (note.isNotEmpty()) obj.put("n", note)
             if (span.pageLabel.isNotEmpty()) obj.put("p", span.pageLabel)
             if (span.stage.isNotEmpty()) obj.put("st", span.stage)
             arr.put(obj)
+            approxChars += est
         }
+        val totalDropped = droppedSpans + extraDropped
+        if (totalDropped > 0) root.put("d", totalDropped)
         root.put("s", arr)
         return root.toString()
     }
@@ -206,14 +228,14 @@ object PipelineTraceCodec {
                 JSONObject()
                     .put("lane", s.lane)
                     .put("kind", s.kind.code)
-                    .put("label", s.label)
+                    .put("label", com.moe.starflow.utils.LogCollector.sanitize(s.label))
                     .put("startMs", s.startMs)
                     .put("endMs", s.endMs)
                     .put("durationMs", s.durationMs)
                     .put("thread", s.thread)
                     .put("lock", s.lockState)
                     .put("fn", s.fn)
-                    .put("note", s.note)
+                    .put("note", com.moe.starflow.utils.LogCollector.sanitize(s.note))
                     .apply {
                         if (s.pageLabel.isNotEmpty()) put("page", s.pageLabel)
                         if (s.stage.isNotEmpty()) put("stage", s.stage)
@@ -221,6 +243,6 @@ object PipelineTraceCodec {
             )
         }
         root.put("spans", arr)
-        return root.toString(2)
+        return com.moe.starflow.utils.LogCollector.sanitize(root.toString(2))
     }
 }

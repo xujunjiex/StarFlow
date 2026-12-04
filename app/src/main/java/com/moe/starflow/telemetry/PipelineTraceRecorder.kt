@@ -38,8 +38,9 @@ class PipelineTraceRecorder(
 
     private val lock = Any()
     private val spans = ArrayList<TraceSpan>(16)
+    private val openHandles = LinkedHashSet<SpanHandle>()
     private var droppedSpans = 0
-    private var ttfpMs = 0L
+    private var ttfpMs = -1L
     private var breakerMs = -1L
     private var diagSummaryOverride = ""
     private var apiCalls = 0
@@ -68,13 +69,28 @@ class PipelineTraceRecorder(
         ) {
             if (!ended.compareAndSet(false, true)) return
             val endOffset = elapsedNowMs().coerceAtLeast(startOffsetMs)
+            finishAt(endOffset, extraNote, overrideLabel, overrideKind)
+        }
+
+        internal fun autoCloseAt(endOffsetMs: Long) {
+            if (!ended.compareAndSet(false, true)) return
+            finishAt(endOffsetMs.coerceAtLeast(startOffsetMs), extraNote = "未显式关闭/中断", overrideLabel = null, overrideKind = null)
+        }
+
+        private fun finishAt(
+            endOffset: Long,
+            extraNote: String?,
+            overrideLabel: String?,
+            overrideKind: TraceSpanKind?,
+        ) {
             val finalNote = when {
                 extraNote.isNullOrBlank() -> baseNote
                 baseNote.isBlank() -> extraNote
                 else -> "$baseNote · $extraNote"
             }
-            addSpanInternal(
-                TraceSpan(
+            synchronized(lock) {
+                openHandles.remove(this)
+                val span = TraceSpan(
                     lane = lane,
                     kind = overrideKind ?: kind,
                     label = overrideLabel?.takeIf { it.isNotBlank() } ?: label,
@@ -87,7 +103,12 @@ class PipelineTraceRecorder(
                     pageLabel = pageLabel,
                     stage = stage,
                 )
-            )
+                if (spans.size < maxSpans) {
+                    spans += span
+                } else {
+                    droppedSpans++
+                }
+            }
         }
     }
 
@@ -123,7 +144,9 @@ class PipelineTraceRecorder(
         baseNote = note,
         pageLabel = pageLabel,
         stage = stage,
-    )
+    ).also { handle ->
+        synchronized(lock) { openHandles.add(handle) }
+    }
 
     fun recordSpan(
         lane: String,
@@ -241,13 +264,11 @@ class PipelineTraceRecorder(
         recordSpan(lane, kind, label, s, e, thread, lockState, fn, note, pageLabel, stage)
     }
 
-    /** 仅记录首次首屏/首包时刻（多次调用保留最早一次）。 */
+    /** 仅记录首次首屏/首包时刻（多次调用保留最早一次，支持 0ms 瞬时命中）。 */
     fun markTtfp(atMs: Long = elapsedNowMs()) {
         val clamped = atMs.coerceAtLeast(0L)
         synchronized(lock) {
-            if (ttfpMs == 0L && clamped > 0L) {
-                ttfpMs = clamped
-            }
+            ttfpMs = if (ttfpMs < 0L) clamped else minOf(ttfpMs, clamped)
         }
     }
 
@@ -258,14 +279,18 @@ class PipelineTraceRecorder(
 
     fun buildSnapshot(status: String): PipelineTraceSnapshot {
         val nowOffset = elapsedNowMs()
+        val dangling = synchronized(lock) { openHandles.toList() }
+        for (handle in dangling) {
+            handle.autoCloseAt(nowOffset)
+        }
         return synchronized(lock) {
             val copy = spans.sortedWith(compareBy<TraceSpan> { it.startMs }.thenBy { it.endMs })
             val maxSpanEnd = copy.maxOfOrNull { it.endMs } ?: 0L
             val total = maxOf(nowOffset, maxSpanEnd, breakerMs.coerceAtLeast(0L))
             val effectiveTtfp = when {
                 status == TraceStatus.FAILED || status == TraceStatus.CIRCUIT_BROKEN ->
-                    if (ttfpMs > 0L) ttfpMs.coerceAtMost(total) else 0L
-                ttfpMs > 0L -> ttfpMs.coerceAtMost(total)
+                    if (ttfpMs >= 0L) ttfpMs.coerceAtMost(total) else 0L
+                ttfpMs >= 0L -> ttfpMs.coerceAtMost(total)
                 else -> total
             }
             val effectiveBreaker = if (breakerMs >= 0L) breakerMs.coerceAtMost(total) else -1L

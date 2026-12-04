@@ -33,6 +33,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelAndJoin
@@ -644,8 +645,20 @@ class IncrementalBatchPipeline(
 
                 ensureTranslatingMarked()
                 tracker?.onTranslateDispatched(1)
-                val job = dispatchScope.async(Dispatchers.IO) {
+                val traceCtx = host.traceRecorder?.let {
+                    com.moe.starflow.utils.TraceLogContext(it.logScope(stage = "API"))
+                } ?: kotlin.coroutines.EmptyCoroutineContext
+                val job = dispatchScope.async(Dispatchers.IO + traceCtx) {
                     if (host.isCancelled()) throw TranslationCancelledException()
+                    val apiSpan = host.traceRecorder?.beginSpan(
+                        com.moe.starflow.telemetry.TraceLane.API,
+                        com.moe.starflow.telemetry.TraceSpanKind.API,
+                        "逐气泡 API #${slotId + 1}",
+                        fn = "PerBubbleStreamingDispatcher.submit()",
+                        stage = "API",
+                    )
+                    host.traceRecorder?.incrementApiCalls(1)
+                    var failMsg: String? = null
                     try {
                         val res = translateBubbles(
                             bubbles = listOf(bubble),
@@ -656,6 +669,7 @@ class IncrementalBatchPipeline(
                         val item = res.firstOrNull()
                         if (item != null) {
                             if (item.translatedText.isNotBlank()) {
+                                host.traceRecorder?.markTtfp()
                                 synchronized(cacheLock) {
                                     cache.add(
                                         RegionCacheManager.TranslatedRegion(
@@ -674,11 +688,22 @@ class IncrementalBatchPipeline(
                         throw e
                     } catch (e: Exception) {
                         val msg = e.message ?: e.javaClass.simpleName
+                        failMsg = msg
                         LogCollector.w(TAG, "perBubbleStreaming: 槽位#$slotId 翻译失败，已保留原坐标：$msg")
                         errors += msg
                         val failedItem = bubble.toTranslated("").copy(failed = true)
                         synchronized(emitLock) { completed[slotId] = failedItem }
                         partialFailureStats.record(TranslateUtils.PartialFailureInfo(1, msg, listOf(failedItem)))
+                    } finally {
+                        if (failMsg != null) {
+                            apiSpan?.end(
+                                extraNote = failMsg,
+                                overrideLabel = "逐气泡 API #${slotId + 1} 失败",
+                                overrideKind = com.moe.starflow.telemetry.TraceSpanKind.ERROR,
+                            )
+                        } else {
+                            apiSpan?.end()
+                        }
                     }
                 }
                 jobs += job
@@ -792,7 +817,8 @@ class IncrementalBatchPipeline(
                 MangaSpatialGrouping.textBlocksToBubbleRegions(firstTextBlocks, config.renderTextDirection)
             }
             batchProgress.onOcrBatch(2)
-            val ocr = scope.async(Dispatchers.IO + com.moe.starflow.manga.engine.OcrExecution.context()) {
+            val traceCtx = currentCoroutineContext()[com.moe.starflow.utils.TraceLogContext] ?: kotlin.coroutines.EmptyCoroutineContext
+            val ocr = scope.async(Dispatchers.IO + com.moe.starflow.manga.engine.OcrExecution.context() + traceCtx) {
                 val rec2Span = host.traceRecorder?.beginSpan(
                     com.moe.starflow.telemetry.TraceLane.OCR,
                     com.moe.starflow.telemetry.TraceSpanKind.OCR,
@@ -835,6 +861,11 @@ class IncrementalBatchPipeline(
             secondBatch.forEach { if (!it.croppedBitmap.isRecycled) it.croppedBitmap.recycle() }
             throw e
         } catch (e: OcrMemoryException) {
+            cancelAndJoinQuietly(ocrJob)
+            firstBatch.forEach { if (!it.croppedBitmap.isRecycled) it.croppedBitmap.recycle() }
+            secondBatch.forEach { if (!it.croppedBitmap.isRecycled) it.croppedBitmap.recycle() }
+            throw e
+        } catch (e: TranslateUtils.PartialTranslationException) {
             cancelAndJoinQuietly(ocrJob)
             firstBatch.forEach { if (!it.croppedBitmap.isRecycled) it.croppedBitmap.recycle() }
             secondBatch.forEach { if (!it.croppedBitmap.isRecycled) it.croppedBitmap.recycle() }
@@ -971,7 +1002,8 @@ class IncrementalBatchPipeline(
                 MangaSpatialGrouping.textBlocksToBubbleRegions(firstTextBlocks, config.textDirection)
             }
             batchProgress.onOcrBatch(2)
-            val ocr = scope.async(Dispatchers.IO + com.moe.starflow.manga.engine.OcrExecution.context()) {
+            val traceCtx = currentCoroutineContext()[com.moe.starflow.utils.TraceLogContext] ?: kotlin.coroutines.EmptyCoroutineContext
+            val ocr = scope.async(Dispatchers.IO + com.moe.starflow.manga.engine.OcrExecution.context() + traceCtx) {
                 val rec2Span = host.traceRecorder?.beginSpan(
                     com.moe.starflow.telemetry.TraceLane.OCR,
                     com.moe.starflow.telemetry.TraceSpanKind.OCR,
@@ -1136,7 +1168,8 @@ class IncrementalBatchPipeline(
                 MangaSpatialGrouping.textBlocksToBubbleRegions(firstTextBlocks, config.textDirection)
             }
             batchProgress.onOcrBatch(2)
-            val ocr = scope.async(Dispatchers.IO + com.moe.starflow.manga.engine.OcrExecution.context()) {
+            val traceCtx = currentCoroutineContext()[com.moe.starflow.utils.TraceLogContext] ?: kotlin.coroutines.EmptyCoroutineContext
+            val ocr = scope.async(Dispatchers.IO + com.moe.starflow.manga.engine.OcrExecution.context() + traceCtx) {
                 val rec2Span = host.traceRecorder?.beginSpan(
                     com.moe.starflow.telemetry.TraceLane.OCR,
                     com.moe.starflow.telemetry.TraceSpanKind.OCR,
@@ -1797,6 +1830,12 @@ class IncrementalBatchPipeline(
                 apiSpan?.end(
                     extraNote = err.message ?: err.javaClass.simpleName,
                     overrideLabel = "API 失败 (${needTranslation.size}泡)",
+                    overrideKind = com.moe.starflow.telemetry.TraceSpanKind.ERROR,
+                )
+            } else if (callFailedBubbles.isNotEmpty()) {
+                apiSpan?.end(
+                    extraNote = "部分气泡失败 (${callFailedBubbles.size}/${needTranslation.size}泡)",
+                    overrideLabel = "API 部分失败 (${callFailedBubbles.size}/${needTranslation.size}泡)",
                     overrideKind = com.moe.starflow.telemetry.TraceSpanKind.ERROR,
                 )
             } else {

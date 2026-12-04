@@ -88,7 +88,8 @@ object LogCollector {
     @Volatile
     private var externalLogFile: File? = null
 
-    private val buffer = CopyOnWriteArrayList<LogEntry>()
+    private val bufferLock = Any()
+    private val buffer = ArrayDeque<LogEntry>(MAX_ENTRIES + 1)
 
     /** 主文件当前行数（只在 synchronized(file) 内读写；-1 = 未知，裁剪时重新数） */
     @Volatile
@@ -145,11 +146,12 @@ object LogCollector {
             fileLineCount = -1
             externalFileLineCount = -1
 
+            // 超限时按保留崩溃头 + 尾部滚动裁剪，避免启动时整文件清空把上次崩溃日志抹掉
             if (primary != null && primary.exists() && primary.length() > MAX_ERROR_REPORT_BYTES) {
-                primary.writeText("")
+                synchronized(primary) { fileLineCount = trimFileToTail(primary) }
             }
             if (mirror != null && mirror.exists() && mirror.length() > MAX_ERROR_REPORT_BYTES) {
-                mirror.writeText("")
+                synchronized(mirror) { externalFileLineCount = trimFileToTail(mirror) }
             }
             // 把文件内容（上次会话，含崩溃）载入缓冲，闪退后查看器仍能看到
             loadTailFromFile(primary, extFile)
@@ -170,50 +172,81 @@ object LogCollector {
         try {
             var lastLevel = "I"
             var lastTag = "History"
-            val allLines = file.readText().split('\n')
+            val anchorDateMs = file.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis()
+            var lastTimestamp = anchorDateMs
+            var lastRunTag: String? = null
+            var lastStage: String? = null
+            val allLines = synchronized(file) { file.readText().split('\n') }
             if (file === logFile) fileLineCount = allLines.size
             val lines = allLines.takeLast(MAX_ENTRIES)
-            buffer.clear()
+            val parsedEntries = ArrayList<LogEntry>(lines.size)
             for (line in lines) {
                 if (line.isBlank()) continue
-                val parsed = parseFileLine(line, lastLevel, lastTag)
+                val parsed = parseFileLine(line, lastLevel, lastTag, lastTimestamp, lastRunTag, lastStage, anchorDateMs)
                 lastLevel = parsed.level
                 lastTag = parsed.tag
-                buffer.add(parsed)
+                lastTimestamp = parsed.timestamp
+                lastRunTag = parsed.runTag
+                lastStage = parsed.stage
+                parsedEntries.add(parsed)
             }
-            while (buffer.size > MAX_ENTRIES) buffer.removeAt(0)
+            synchronized(bufferLock) {
+                buffer.clear()
+                val startIdx = (parsedEntries.size - MAX_ENTRIES).coerceAtLeast(0)
+                for (i in startIdx until parsedEntries.size) {
+                    buffer.addLast(parsedEntries[i])
+                }
+            }
         } catch (_: Exception) {
         }
     }
 
     // 文件行格式（向后兼容旧格式）：
-    // 新：[HH:mm:ss.SSS] L/TAG [#r42·API]: msg  或  [HH:mm:ss.SSS] L/TAG [#r42]: msg
+    // 新：[yyyy-MM-dd HH:mm:ss.SSS] L/TAG [#r42·API]: msg  或  [HH:mm:ss.SSS] L/TAG [#r42·API]: msg
     // 旧：[HH:mm:ss.SSS] L/TAG: msg
     private val FILE_LINE_REGEX = Regex(
-        """^\[(\d{2}:\d{2}:\d{2}\.\d{3})] ([VDIWE])/([^\s:\[]+)(?: \[#([A-Za-z0-9_-]+)(?:·([^\]\s]+))?])?: (.*)$"""
+        """^\[(?:(\d{4}-\d{2}-\d{2}) )?(\d{2}:\d{2}:\d{2}\.\d{3})] ([VDIWE])/([^\s:\[]+)(?: \[#([A-Za-z0-9_-]+)(?:·([^\]\s]+))?])?: (.*)$"""
     )
+
+    private fun parseTimestamp(datePart: String, timePart: String, anchorDateMs: Long): Long {
+        return try {
+            if (datePart.isNotEmpty()) {
+                SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).parse("$datePart $timePart")?.time
+                    ?: anchorDateMs
+            } else {
+                val anchorDay = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(java.util.Date(anchorDateMs))
+                SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).parse("$anchorDay $timePart")?.time
+                    ?: anchorDateMs
+            }
+        } catch (_: Exception) {
+            anchorDateMs
+        }
+    }
 
     /**
      * 把文件里的日志行解析回 [LogEntry]。带标准前缀的按级别还原（E 级继续红色高亮）；
-     * 无前缀的行（多行堆栈的后续行）**继承最近一条的级别/tag**，让 E 级报错堆栈整体保持红色；
-     * 无法识别的崩溃特征行（native 崩溃块）标 E 级醒目。
-     *
-     * @param lastLevel/lastTag 上一条已解析行的级别/tag，用于无前缀堆栈行的继承
+     * 无前缀的行（多行堆栈的后续行）继承最近一条的级别/tag/时间戳/runTag/stage，避免重启后堆栈被撕裂；
+     * 无法识别的崩溃特征行（native 崩溃块）标 E 级醒目并继承时间戳。
      */
-    private fun parseFileLine(line: String, lastLevel: String, lastTag: String): LogEntry {
+    private fun parseFileLine(
+        line: String,
+        lastLevel: String,
+        lastTag: String,
+        lastTimestamp: Long = System.currentTimeMillis(),
+        lastRunTag: String? = null,
+        lastStage: String? = null,
+        anchorDateMs: Long = lastTimestamp,
+    ): LogEntry {
         val m = FILE_LINE_REGEX.matchEntire(line)
         if (m != null) {
-            val level = m.groupValues[2]
-            val tag = m.groupValues[3]
-            val runTag = m.groupValues[4].takeIf { it.isNotBlank() }
-            val stage = m.groupValues[5].takeIf { it.isNotBlank() }
-            val msg = m.groupValues[6]
-            val ts = try {
-                SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault())
-                    .parse(m.groupValues[1])?.time ?: System.currentTimeMillis()
-            } catch (_: Exception) {
-                System.currentTimeMillis()
-            }
+            val datePart = m.groupValues[1]
+            val timePart = m.groupValues[2]
+            val level = m.groupValues[3]
+            val tag = m.groupValues[4]
+            val runTag = m.groupValues[5].takeIf { it.isNotBlank() }
+            val stage = m.groupValues[6].takeIf { it.isNotBlank() }
+            val msg = m.groupValues[7]
+            val ts = parseTimestamp(datePart, timePart, anchorDateMs)
             return LogEntry(
                 level = level,
                 tag = tag,
@@ -227,13 +260,29 @@ object LogCollector {
         }
         if (line.contains("NATIVE CRASH") || line.contains("END CRASH") ||
             line.startsWith("sig=") || line.startsWith("#")) {
-            return LogEntry("E", "NativeCrash", line, domain = LogDomain.CRASH)
+            return LogEntry("E", "NativeCrash", line, timestamp = lastTimestamp, domain = LogDomain.CRASH)
         }
-        // 无前缀行（如 Java 异常堆栈的 \tat ... 后续行）：继承上一条级别，E 级堆栈保持红色
-        if (lastLevel == "E") {
-            return LogEntry("E", lastTag, line, domain = LogDomain.fromTag(lastTag))
+        // 无前缀行（如 Java 异常堆栈的 \tat ... 后续行）：继承上一条级别、时间戳与关联上下文
+        if (lastLevel == "E" || lastLevel == "W") {
+            return LogEntry(
+                level = lastLevel,
+                tag = lastTag,
+                message = line,
+                timestamp = lastTimestamp,
+                runTag = lastRunTag,
+                stage = lastStage,
+                domain = LogDomain.fromTag(lastTag),
+            )
         }
-        return LogEntry("I", "History", line, domain = LogDomain.SYSTEM)
+        return LogEntry(
+            level = "I",
+            tag = "History",
+            message = line,
+            timestamp = lastTimestamp,
+            runTag = lastRunTag,
+            stage = lastStage,
+            domain = LogDomain.SYSTEM,
+        )
     }
 
     /** 统一日志文件路径（Java + native 共用） */
@@ -246,8 +295,11 @@ object LogCollector {
 
     /** 读取文件落盘的全部日志（native 崩溃 backtrace 也在这里） */
     fun readLogFile(): String {
+        val file = logFile ?: return ""
         return try {
-            logFile?.takeIf { it.exists() }?.readText() ?: ""
+            synchronized(file) {
+                if (file.exists()) file.readText() else ""
+            }
         } catch (_: Exception) {
             ""
         }
@@ -264,7 +316,7 @@ object LogCollector {
         val domain: LogDomain = LogDomain.fromTag(tag),
     ) {
         fun format(): String {
-            val time = SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault())
+            val time = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
                 .format(java.util.Date(timestamp))
             val runSuffix = when {
                 runTag.isNullOrBlank() -> ""
@@ -326,20 +378,23 @@ object LogCollector {
         } else {
             scope?.domain ?: tagDomain
         }
+        val sanitizedMsg = sanitize(msg)
         val entry = LogEntry(
             level = level,
             tag = tag,
-            message = msg,
+            message = sanitizedMsg,
             throwable = tr,
             runTag = scope?.runTag?.takeIf { it.isNotBlank() },
             stage = scope?.stage?.takeIf { it.isNotBlank() },
             domain = resolvedDomain,
         )
-        buffer.add(entry)
-        while (buffer.size > MAX_ENTRIES) {
-            buffer.removeAt(0)
+        synchronized(bufferLock) {
+            buffer.addLast(entry)
+            while (buffer.size > MAX_ENTRIES) {
+                buffer.removeFirst()
+            }
         }
-        val formattedLine = entry.format() + "\n"
+        val formattedLine = sanitize(entry.format()) + "\n"
         // 文件持久化（所有入队级别）：追加写入主文件，并在外部镜像可写时同步写入。
         appendToFile(logFile, formattedLine, isPrimary = true)
         appendToFile(externalLogFile, formattedLine, isPrimary = false)
@@ -347,19 +402,20 @@ object LogCollector {
 
     private fun appendToFile(file: File?, line: String, isPrimary: Boolean) {
         if (file == null) return
+        val addedLines = line.count { it == '\n' }.coerceAtLeast(1)
         try {
             synchronized(file) {
                 file.appendText(line)
                 if (isPrimary) {
                     if (fileLineCount < 0) fileLineCount = countLines(file)
-                    fileLineCount++
-                    if (fileLineCount > MAX_ENTRIES + TRIM_SLACK_LINES) {
+                    fileLineCount += addedLines
+                    if (fileLineCount > MAX_ENTRIES + TRIM_SLACK_LINES || file.length() > MAX_ERROR_REPORT_BYTES) {
                         fileLineCount = trimFileToTail(file)
                     }
                 } else {
                     if (externalFileLineCount < 0) externalFileLineCount = countLines(file)
-                    externalFileLineCount++
-                    if (externalFileLineCount > MAX_ENTRIES + TRIM_SLACK_LINES) {
+                    externalFileLineCount += addedLines
+                    if (externalFileLineCount > MAX_ENTRIES + TRIM_SLACK_LINES || file.length() > MAX_ERROR_REPORT_BYTES) {
                         externalFileLineCount = trimFileToTail(file)
                     }
                 }
@@ -418,10 +474,10 @@ object LogCollector {
     }
 
     /**
-     * 获取所有日志（从旧到新）
+     * 获取所有日志（保持写入先后顺序）
      */
-    fun getAllLogs(): List<LogEntry> {
-        return buffer.toList().sortedBy { it.timestamp }
+    fun getAllLogs(): List<LogEntry> = synchronized(bufferLock) {
+        buffer.toList()
     }
 
     /**
@@ -455,6 +511,7 @@ object LogCollector {
                 val hay = buildString {
                     append(e.tag).append(' ')
                     append(e.message).append(' ')
+                    if (e.throwable != null) append(e.throwable.toString()).append(' ')
                     if (!e.runTag.isNullOrBlank()) append('#').append(e.runTag).append(' ')
                     if (!e.stage.isNullOrBlank()) append(e.stage)
                 }.lowercase()
@@ -472,12 +529,29 @@ object LogCollector {
     }
 
     private val REDACT_RULES: List<Pair<Regex, String>> = listOf(
+        // Authorization / Proxy-Authorization headers & JSON (supports Bearer, Basic, DeepL-Auth-Key, TC3-HMAC-SHA256, HMAC-SHA256, ApiKey, Token)
+        Regex(
+            """((?:\\?["'])?(?:proxy-)?authorization(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?(?:(?:Bearer|Basic|DeepL-Auth-Key|ApiKey|Token|HMAC-SHA256|TC3-HMAC-SHA256)\s+)?)[^\r\n"',;{}\\]+""",
+            RegexOption.IGNORE_CASE,
+        ) to "$1***REDACTED***",
         Regex("""(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}""", RegexOption.IGNORE_CASE) to "$1***REDACTED***",
-        Regex("""\bsk-[A-Za-z0-9_-]{6,}\b""") to "sk-***REDACTED***",
-        Regex("""((?:api[_-]?key|token|secret|authorization)\s*[:=]\s*["']?)[^\s"',&;]+""", RegexOption.IGNORE_CASE) to "$1***REDACTED***",
+        // Known provider key prefixes
+        Regex("""\bsk-[A-Za-z0-9._-]{6,}\b""") to "sk-***REDACTED***",
+        Regex("""\bAIza[0-9A-Za-z_-]{20,}\b""") to "AIza***REDACTED***",
+        Regex("""\bgsk_[A-Za-z0-9_-]{10,}\b""") to "gsk_***REDACTED***",
+        Regex("""\b(AKIA|AKID)[A-Za-z0-9]{12,}\b""") to "$1***REDACTED***",
+        // Embedded URL / proxy credentials: scheme://user:pass@host
+        Regex("""((?:https?|socks5h?)://[^:@\s/]+:)[^@\s/]+(@)""", RegexOption.IGNORE_CASE) to "$1***REDACTED***$2",
+        // Query parameters carrying keys/tokens/signatures
+        Regex("""([?&](?:key|api[_-]?key|token|access[_-]?token|secret|sig|signature|auth|password)=)[^&\s#\\]+""", RegexOption.IGNORE_CASE) to "$1***REDACTED***",
+        // Key-value pairs (both plain k=v / k: v and JSON/escaped-JSON "k": "v")
+        Regex(
+            """((?:\\?["'])?(?:x-api-key|ocp-apim-subscription-key|api[_-]?key|access[_-]?token|refresh[_-]?token|secret[_-]?(?:key|id)?|access[_-]?key|app[_-]?key|subscription[_-]?key|password|passwd|pwd|token|secret|set-cookie|cookie)(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?)[^\s"',&;\r\n}\\]+""",
+            RegexOption.IGNORE_CASE,
+        ) to "$1***REDACTED***",
     )
 
-    /** 脱敏日志文本，抹除 API Key / Bearer Token 等敏感凭据。 */
+    /** 脱敏日志文本，抹除 API Key / Bearer Token / 代理口令 / JSON 凭据等敏感信息。 */
     fun sanitize(text: String): String {
         var out = text
         for ((regex, repl) in REDACT_RULES) {
@@ -490,17 +564,19 @@ object LogCollector {
         parseFileLine(line, lastLevel, lastTag)
 
     /**
-     * 获取格式化的日志文本
+     * 获取格式化的脱敏日志文本
      */
     fun getFormattedLogs(): String {
-        return getAllLogs().joinToString("\n") { it.format() }
+        return sanitize(getAllLogs().joinToString("\n") { it.format() })
     }
 
     /**
      * 清空日志（内存缓冲 + 文件）。用户手动清理入口。
      */
     fun clear() {
-        buffer.clear()
+        synchronized(bufferLock) {
+            buffer.clear()
+        }
         suppressedVerboseCounter.set(0L)
         try {
             logFile?.let { synchronized(it) { it.writeText(""); fileLineCount = 0 } }

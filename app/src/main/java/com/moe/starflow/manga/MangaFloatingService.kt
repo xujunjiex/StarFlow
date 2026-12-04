@@ -2318,7 +2318,7 @@ class MangaFloatingService : LifecycleService() {
     private var lastSavedTraceHistoryId: Long = 0L
 
     private sealed interface IncrementalFlowOutcome {
-        data object Handled : IncrementalFlowOutcome
+        data class Handled(val hasPartialFailure: Boolean = false) : IncrementalFlowOutcome
         data object NotApplicable : IncrementalFlowOutcome
         data class ReuseDetected(val bubbles: List<CroppedBubble>) : IncrementalFlowOutcome
     }
@@ -2409,7 +2409,7 @@ class MangaFloatingService : LifecycleService() {
                 // 管线已在各出口 toToast 过「未检测到文字」，但那一条同样会被
                 // processMangaScreenshot 的 finally 清屏吃掉 —— 这里重新登记，由 finally 补发
                 pendingEmptyNoticeRes = R.string.no_text_found
-                IncrementalFlowOutcome.Handled
+                IncrementalFlowOutcome.Handled(hasPartialFailure = false)
             }
 
             is BatchOutcome.Handled -> {
@@ -2418,7 +2418,7 @@ class MangaFloatingService : LifecycleService() {
                 try {
                     val precomputed = localPreErase.get()?.await()
                     finalizeIncremental(bitmap, outcome.translated, pipeline.partialFailureStats, precomputed)
-                    IncrementalFlowOutcome.Handled
+                    IncrementalFlowOutcome.Handled(hasPartialFailure = pipeline.partialFailureStats.failedCount > 0)
                 } catch (e: TranslationCancelledException) {
                     throw e
                 } catch (e: CancellationException) {
@@ -2585,9 +2585,6 @@ class MangaFloatingService : LifecycleService() {
 
 
     private suspend fun processMangaScreenshotCancellable(bitmap: Bitmap, precomputedPHash: Long?, precomputedExtHashes: LongArray?) {
-        TranslationBusyRegistry.enter()
-        lastSavedTraceHistoryId = 0L
-        var activePreEraseJob: kotlinx.coroutines.Deferred<com.moe.starflow.manga.render.erase.PrecomputedErasePlan?>? = null
         val pageModeName = when {
             TranslationExecutionMode.isImage(this) -> "IMAGE"
             TranslationExecutionMode.isOcrOnly(this) -> "OCR_ONLY"
@@ -2606,7 +2603,21 @@ class MangaFloatingService : LifecycleService() {
                 runKind = com.moe.starflow.telemetry.TraceRunKind.SCREENSHOT,
             ),
         )
-        var traceStatus = com.moe.starflow.telemetry.TraceStatus.FAILED
+        withContext(com.moe.starflow.utils.TraceLogContext(trace.logScope(com.moe.starflow.utils.LogDomain.SCREENSHOT, "OCR"))) {
+            processMangaScreenshotBody(bitmap, precomputedPHash, precomputedExtHashes, trace)
+        }
+    }
+
+    private suspend fun processMangaScreenshotBody(
+        bitmap: Bitmap,
+        precomputedPHash: Long?,
+        precomputedExtHashes: LongArray?,
+        trace: com.moe.starflow.telemetry.PipelineTraceRecorder,
+    ) {
+        TranslationBusyRegistry.enter()
+        lastSavedTraceHistoryId = 0L
+        var activePreEraseJob: kotlinx.coroutines.Deferred<com.moe.starflow.manga.render.erase.PrecomputedErasePlan?>? = null
+        var traceStatus: String? = null
         val hashSpan = trace.beginSpan(
             com.moe.starflow.telemetry.TraceLane.SCHEDULE,
             com.moe.starflow.telemetry.TraceSpanKind.POLL,
@@ -2884,6 +2895,15 @@ class MangaFloatingService : LifecycleService() {
                 if (cached != null && cached.resultBitmap != null && sameSource) {
                     LogCollector.d(TAG, "processMangaScreenshot: 缓存命中, historyId=${cached.historyId}")
                     lastCachedHistoryId = cached.historyId
+                    lastSavedTraceHistoryId = cached.historyId
+                    trace.recordSpan(
+                        com.moe.starflow.telemetry.TraceLane.CACHE,
+                        com.moe.starflow.telemetry.TraceSpanKind.CACHE,
+                        "pHash 缓存命中",
+                        startMs = trace.elapsedNowMs(),
+                        endMs = trace.elapsedNowMs(),
+                        fn = "cacheManager.findMangaCache()",
+                    )
                     lastCachedPHash = currentPHash
                     lastCacheBubbleRects = cached.bubbleRects
                     // 解析缓存的原文/译文列表供复制模式使用
@@ -2922,6 +2942,8 @@ class MangaFloatingService : LifecycleService() {
                         if (rendered != null) cached.resultBitmap?.recycle()
                         showResultOverlay(rendered ?: cached.resultBitmap, fromCache = true)
                     }
+                    trace.markTtfp()
+                    traceStatus = com.moe.starflow.telemetry.TraceStatus.CACHE_HIT
                     return
                 }
                 // 压缩后的历史图或相同 pHash 都不足以证明位置一致；重新检测，仍可命中文本译文缓存。
@@ -2967,8 +2989,12 @@ class MangaFloatingService : LifecycleService() {
                         onPreEraseJob = { job -> activePreEraseJob = job },
                         traceRecorder = trace,
                     )) {
-                        IncrementalFlowOutcome.Handled -> {
-                            traceStatus = com.moe.starflow.telemetry.TraceStatus.SUCCESS
+                        is IncrementalFlowOutcome.Handled -> {
+                            traceStatus = if (flowOutcome.hasPartialFailure) {
+                                com.moe.starflow.telemetry.TraceStatus.PARTIAL
+                            } else {
+                                com.moe.starflow.telemetry.TraceStatus.SUCCESS
+                            }
                             LogCollector.d(TAG, "processMangaScreenshot: 分批渲染完成，跳过原有流程")
                             return
                         }
@@ -3136,6 +3162,8 @@ class MangaFloatingService : LifecycleService() {
                 ballStateManager?.setState(BallStateManager.State.Completed)
                 autoTranslateEngine.lastTranslatedHash = currentPHash
                 autoTranslateEngine.lastTranslatedTime = System.currentTimeMillis()
+                trace.markTtfp()
+                traceStatus = com.moe.starflow.telemetry.TraceStatus.OCR_ONLY
                 return
             }
 
@@ -3223,24 +3251,24 @@ class MangaFloatingService : LifecycleService() {
             throw e
         } finally {
             hashSpan.end()
-            val finalTraceStatus = when {
-                translationCancelled -> com.moe.starflow.telemetry.TraceStatus.CANCELLED
-                traceStatus == com.moe.starflow.telemetry.TraceStatus.FAILED && TranslationExecutionMode.isOcrOnly(this) ->
-                    com.moe.starflow.telemetry.TraceStatus.OCR_ONLY
-                else -> traceStatus
-            }
-            val savedId = lastSavedTraceHistoryId
-            com.moe.starflow.telemetry.PipelineTraceStore.saveAsync(
-                this,
-                trace.buildSnapshot(finalTraceStatus),
-                if (savedId > 0L) listOf(com.moe.starflow.telemetry.PipelineTraceKeys.history(savedId)) else emptyList(),
-            )
-            // 等所有流式渲染与异步预擦除协程退出，避免读取已 recycle 的截图 bitmap（在 NonCancellable+Default 上 join）
+            // 先等所有流式渲染与异步预擦除协程退出再生成快照落库，既避免读取已 recycle 的截图 bitmap，也不丢在途 ERASE span
             withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Default) {
                 runCatching { activePreEraseJob?.cancelAndJoin() }
                 synchronized(streamingRenderJobs) { streamingRenderJobs.toList() }.forEach { runCatching { it.join() } }
             }
             streamingRenderJobs.clear()
+            val finalTraceStatus = when {
+                translationCancelled -> com.moe.starflow.telemetry.TraceStatus.CANCELLED
+                else -> traceStatus
+            }
+            if (finalTraceStatus != null) {
+                val savedId = lastSavedTraceHistoryId
+                com.moe.starflow.telemetry.PipelineTraceStore.saveAsync(
+                    this,
+                    trace.buildSnapshot(finalTraceStatus),
+                    if (savedId > 0L) listOf(com.moe.starflow.telemetry.PipelineTraceKeys.history(savedId)) else emptyList(),
+                )
+            }
             bitmap.recycle()
             // 如果有独立的全屏 bitmap（不同于 OCR bitmap），一并释放
             if (pendingFullBitmap != null && pendingFullBitmap !== bitmap) {

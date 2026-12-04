@@ -108,8 +108,9 @@ object PipelineGanttLayout {
         zoom: Float,
         metrics: Metrics,
     ): Result {
-        val clampedZoom = zoom.coerceIn(MIN_ZOOM, MAX_ZOOM)
-        val baseTrack = max(120f, viewportWidthPx - metrics.laneLabelWidthPx)
+        val clampedZoom = if (zoom.isFinite()) zoom.coerceIn(MIN_ZOOM, MAX_ZOOM) else MIN_ZOOM
+        val safeViewportW = if (viewportWidthPx.isFinite()) viewportWidthPx else 360f
+        val baseTrack = max(120f, safeViewportW - metrics.laneLabelWidthPx)
         val trackWidth = baseTrack * clampedZoom
 
         val rawMax = max(snapshot.totalMs, snapshot.spans.maxOfOrNull { it.endMs } ?: 0L)
@@ -272,10 +273,14 @@ object PipelineGanttLayout {
         laneLabelWidthPx: Float,
         baseTrackWidthPx: Float,
     ): Float {
-        if (oldZoom <= 0f || baseTrackWidthPx <= 0f) return 0f
+        if (!oldZoom.isFinite() || !newZoom.isFinite() || !baseTrackWidthPx.isFinite() ||
+            oldZoom <= 0f || baseTrackWidthPx <= 0f
+        ) return 0f
         val clampedNew = newZoom.coerceIn(MIN_ZOOM, MAX_ZOOM)
-        val focalInTrack = (focalScreenX - laneLabelWidthPx).coerceIn(0f, baseTrackWidthPx)
-        val contentX = oldScrollX + focalInTrack
+        val safeOldScroll = if (oldScrollX.isFinite()) oldScrollX else 0f
+        val safeFocal = if (focalScreenX.isFinite()) focalScreenX else laneLabelWidthPx
+        val focalInTrack = (safeFocal - laneLabelWidthPx).coerceIn(0f, baseTrackWidthPx)
+        val contentX = safeOldScroll + focalInTrack
         val ratio = clampedNew / oldZoom
         val newScroll = contentX * ratio - focalInTrack
         val maxScroll = max(0f, baseTrackWidthPx * clampedNew - baseTrackWidthPx)
