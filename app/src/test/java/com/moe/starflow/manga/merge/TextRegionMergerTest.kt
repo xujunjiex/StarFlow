@@ -1063,4 +1063,76 @@ class TextRegionMergerTest {
         assertEquals("3 vs 3 平票成员应归为未知，不得误判为跨泡而拆开", 1, groups.size)
         assertEquals(listOf("TOP LINE", "BOT LINE"), groups[0].texts)
     }
+
+    @Test
+    fun yellowCaptionBoxTouchingWhiteBubbleWithOverlapBorder_staysSeparatedFromSpeechBubble() {
+        // 复现 Asterix P28 右上角：左上角黄底黑边旁白框紧贴下方及右侧 L 形白底气泡，
+        // BubblePop 把两者连成同一分量且 DBNet unclip 造成 >25% 纵向重叠；
+        // 紧缝底色突变 + 连续黑框底边检测必须截断旁白与白泡之间的误粘。
+        val w = 400
+        val h = 240
+        val bmp = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(android.graphics.Color.WHITE)
+        val yellow = android.graphics.Color.rgb(245, 232, 156)
+        val border = android.graphics.Color.rgb(25, 25, 25)
+        for (y in 20..95) {
+            for (x in 20..192) bmp.setPixel(x, y, yellow)
+        }
+        // 黄框下底边与右边黑框线
+        for (x in 20..192) {
+            bmp.setPixel(x, 95, border)
+            bmp.setPixel(x, 96, border)
+        }
+        for (y in 20..96) {
+            bmp.setPixel(191, y, border)
+            bmp.setPixel(192, y, border)
+        }
+        val mask = ByteArray(w * h)
+        for (y in 18..200) for (x in 18..380) mask[y * w + x] = 1
+
+        val regions = listOf(
+            hRegion("NEXT", 30, 26, 150, 62),
+            hRegion("MORNING...", 28, 60, 185, 102),             // unclip 跨过 y=96 与下行重叠 12px (30%)
+            hRegion("IF YOU", 210, 44, 330, 88),
+            hRegion("DON'T GO AND FETCH", 28, 90, 360, 130),
+            hRegion("SOME WATER I'LL GIVE", 28, 124, 360, 164),
+        )
+        try {
+            val groups = TextRegionMerger.merge(regions, source = bmp, bubbleMask = BubbleMaskPage(w, h, mask))
+            assertEquals("黄底旁白框与 L 形白气泡必须拆成 2 组", 2, groups.size)
+            val caption = groups.first { it.texts.any { t -> t.contains("NEXT") } }
+            val speech = groups.first { it.texts.any { t -> t.contains("FETCH") } }
+            assertEquals(listOf("NEXT", "MORNING..."), caption.texts)
+            assertEquals(listOf("IF YOU", "DON'T GO AND FETCH", "SOME WATER I'LL GIVE"), speech.texts)
+        } finally {
+            bmp.recycle()
+        }
+    }
+
+    @Test
+    fun normalOverlappingLinesInSameWhiteBubbleWithLetterStrokes_doNotFalseSplit() {
+        // 反向回归：同白泡内上下行 unclip 重叠 30% 且重叠区含正常字笔画（有字间距白缝、无连续边框线）时不得误拆
+        val w = 400
+        val h = 200
+        val bmp = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(android.graphics.Color.WHITE)
+        val ink = android.graphics.Color.rgb(20, 20, 20)
+        // 在重叠带 y=92..98 模拟多个离散字母横笔（每 16px 画 8px 黑笔、留 8px 字母间白缝，覆盖率 50% < 85%）
+        for (x in 30 until 350) {
+            if ((x - 30) % 16 < 8) {
+                for (y in 93..96) bmp.setPixel(x, y, ink)
+            }
+        }
+        val regions = listOf(
+            hRegion("DON'T GO AND FETCH", 28, 60, 360, 102),
+            hRegion("SOME WATER I'LL GIVE", 28, 90, 360, 132),
+        )
+        try {
+            val groups = TextRegionMerger.merge(regions, source = bmp)
+            assertEquals("同底色气泡内正常离散笔画不得触发边框线误拆", 1, groups.size)
+            assertEquals(2, groups[0].texts.size)
+        } finally {
+            bmp.recycle()
+        }
+    }
 }

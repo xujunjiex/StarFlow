@@ -32,6 +32,15 @@ internal object OverlayAntiOverlapSolver {
     /** Stage 3 允许挪位模式下的最大位移比例（×气泡自身尺寸）。 */
     internal const val STAGE3_MAX_SHIFT_RATIO = 0.80f
 
+    /** Stage 0 角部嵌套裁剪：小框面积占大框面积上限（仅针对大框包小框的 L 形/角部嵌套场景）。 */
+    private const val NESTED_AREA_RATIO_MAX = 0.45f
+
+    /** Stage 0 角部嵌套裁剪：小框落入大框内部面积占比下限。 */
+    private const val NESTED_CONTAINMENT_MIN = 0.60f
+
+    /** Stage 0 角部嵌套裁剪：裁剪后大框保留面积占比下限，避免被切得过窄无法排字。 */
+    private const val NESTED_REMAINING_AREA_MIN = 0.40f
+
     private const val GROWTH_ROUNDS = 10
     private const val DISPLACE_ROUNDS = 2
     private const val STAGE1_ITERS = 4
@@ -389,6 +398,69 @@ internal object OverlayAntiOverlapSolver {
         val baseFonts = FloatArray(n) { inputs[it].baseFontSize.coerceAtLeast(1f) }
         val targets = FloatArray(n) { inputs[it].targetFontSize.coerceAtLeast(1f) }
 
+        // -------------------- Stage 0: 角部嵌套大框裁剪（如 L 形气泡包住角落旁白框） --------------------
+        // 仅当小框 ≥60% 落在大框内且面积 < 大框 45% 时触发；从大框内部切出避开小框的最大子矩形，
+        // 严格保持在原大框范围内（不越界、不影响并排普通气泡）。
+        val trimmed = BooleanArray(n)
+        val trimGap = min(gap, 4f)
+        repeat(2) {
+            var trimmedAny = false
+            val order = (0 until n).sortedByDescending { cur[it].area }
+            for (big in order) {
+                if (!inputs[big].movable || cur[big].isRotated) continue
+                val bigBox = cur[big]
+                val bigArea = bigBox.area
+                if (bigArea <= EPS) continue
+                val b = bigBox.aabb()
+                var bestSmall = -1
+                var bestOverlap = 0f
+                for (small in 0 until n) {
+                    if (small == big || cur[small].isRotated) continue
+                    val smallArea = cur[small].area
+                    if (smallArea <= EPS || smallArea >= bigArea * NESTED_AREA_RATIO_MAX) continue
+                    val ratio = overlapRatio(bigBox, cur[small])
+                    if (ratio >= NESTED_CONTAINMENT_MIN && ratio > bestOverlap) {
+                        bestOverlap = ratio
+                        bestSmall = small
+                    }
+                }
+                if (bestSmall < 0) continue
+                val s = cur[bestSmall].aabb()
+                val minDim = max(16f, baseFonts[big] * 1.1f)
+                val candidates = arrayOf(
+                    RectF(b.left, max(b.top, s.bottom + trimGap), b.right, b.bottom),   // 下方剩余区
+                    RectF(b.left, b.top, b.right, min(b.bottom, s.top - trimGap)),      // 上方剩余区
+                    RectF(max(b.left, s.right + trimGap), b.top, b.right, b.bottom),    // 右侧剩余区
+                    RectF(b.left, b.top, min(b.right, s.left - trimGap), b.bottom),     // 左侧剩余区
+                )
+                var bestCand: OrientedBox? = null
+                var bestArea = 0f
+                for (r in candidates) {
+                    val w = r.width()
+                    val h = r.height()
+                    if (w < minDim || h < minDim) continue
+                    val area = w * h
+                    if (area < bigArea * NESTED_REMAINING_AREA_MIN) continue
+                    if (area > bestArea) {
+                        bestArea = area
+                        bestCand = OrientedBox(
+                            cx = (r.left + r.right) * 0.5f,
+                            cy = (r.top + r.bottom) * 0.5f,
+                            halfW = w * 0.5f,
+                            halfH = h * 0.5f,
+                            angleDeg = 0f,
+                        )
+                    }
+                }
+                if (bestCand != null) {
+                    cur[big] = bestCand
+                    trimmed[big] = true
+                    trimmedAny = true
+                }
+            }
+            if (!trimmedAny) return@repeat
+        }
+
         // -------------------- Stage 1: 轻度叠角分级弹开 --------------------
         val stage1ShiftX = FloatArray(n)
         val stage1ShiftY = FloatArray(n)
@@ -564,7 +636,11 @@ internal object OverlayAntiOverlapSolver {
         }
 
         val currentFit = FloatArray(n) { i ->
-            if (inputs[i].needExpand && inputs[i].movable && stage1Moved[i]) inputs[i].fitFont(cur[i]) else baseFonts[i]
+            if (trimmed[i] || (inputs[i].needExpand && inputs[i].movable && stage1Moved[i])) {
+                inputs[i].fitFont(cur[i])
+            } else {
+                baseFonts[i]
+            }
         }
         val active = BooleanArray(n) { i ->
             inputs[i].needExpand && inputs[i].movable && currentFit[i] < targets[i] - FONT_EPS
@@ -878,12 +954,14 @@ internal object OverlayAntiOverlapSolver {
         return List(n) { i ->
             val inp = inputs[i]
             val finalBox = cur[i]
+            // 仅 Stage 0 向内裁剪（仍完整位于原框内）不视为越界外扩，避免给已擦除原气泡额外叠柔边底托
+            val refBox = if (trimmed[i]) anchorBoxes[i] else inp.baseBox
             val movedOrExpanded =
-                abs(finalBox.cx - inp.baseBox.cx) > 0.5f ||
-                    abs(finalBox.cy - inp.baseBox.cy) > 0.5f ||
-                    abs(finalBox.halfW - inp.baseBox.halfW) > 0.5f ||
-                    abs(finalBox.halfH - inp.baseBox.halfH) > 0.5f
-            val effectiveSize = if (inp.needExpand && inp.movable) {
+                abs(finalBox.cx - refBox.cx) > 0.5f ||
+                    abs(finalBox.cy - refBox.cy) > 0.5f ||
+                    abs(finalBox.halfW - refBox.halfW) > 0.5f ||
+                    abs(finalBox.halfH - refBox.halfH) > 0.5f
+            val effectiveSize = if ((inp.needExpand || trimmed[i]) && inp.movable) {
                 val ceiling = currentFit[i].coerceAtLeast(1f)
                 // 严格不超过目标字号，且不超过当前无碰撞框的实际容纳上限（不溢出、不截断、不过大）
                 min(inp.targetFontSize, ceiling).coerceAtLeast(1f)

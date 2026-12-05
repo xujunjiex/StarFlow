@@ -63,9 +63,15 @@ internal class SourceMergeBarrier(private val source: Bitmap, private val region
     private fun separated(a: Rect, b: Rect): Boolean {
         val overlapX = min(a.right, b.right) - max(a.left, b.left)
         val overlapY = min(a.bottom, b.bottom) - max(a.top, b.top)
-        // 紧缝或轻度 unclip 重叠：overlap > 0 表示重叠像素，overlap < 0 表示间隙像素（修复黄旁白紧贴白泡误粘）
-        val tightH = overlapY > 0 && overlapX in -2..(min(a.width(), b.width()) / 4)
-        val tightV = overlapX > 0 && overlapY in -2..(min(a.height(), b.height()) / 4)
+        // 紧缝或轻度/中度 unclip 重叠：overlap > 0 表示重叠像素，overlap < 0 表示间隙像素。
+        // 放宽重叠上限至 45%（同时要求中心有明确偏移，排除同框重合），避免 DBNet unclip 1.6×
+        // 膨大超 25% 时直接跳过黄底旁白框紧贴白底气泡或黑边框分隔检测。
+        val maxTightOverlapX = (min(a.width(), b.width()) * TIGHT_OVERLAP_MAX_RATIO).toInt().coerceAtLeast(2)
+        val maxTightOverlapY = (min(a.height(), b.height()) * TIGHT_OVERLAP_MAX_RATIO).toInt().coerceAtLeast(2)
+        val tightH = overlapY > 0 && overlapX in -2..maxTightOverlapX &&
+            abs(a.centerX() - b.centerX()) >= min(a.width(), b.width()) / 2
+        val tightV = overlapX > 0 && overlapY in -2..maxTightOverlapY &&
+            abs(a.centerY() - b.centerY()) >= min(a.height(), b.height()) / 2
         if (tightH || tightV) {
             val isH = if (tightH && tightV) {
                 overlapY.toFloat() / max(1, min(a.height(), b.height())) >=
@@ -133,8 +139,9 @@ internal class SourceMergeBarrier(private val source: Bitmap, private val region
     }
 
     /**
-     * 紧缝/微重叠（间隙 < 2px 或轻微重叠）分隔检测：
-     * 在两框交界两侧各自内侧采样高亮背景色，捕获异色框粘连（如黄底旁白框 + 白底气泡）或压线暗边。
+     * 紧缝/微重叠（间隙 < 2px 或 unclip 重叠）分隔检测：
+     * 1) 在两框交界两侧各自内侧采样高亮背景色，捕获异色框粘连（如黄底旁白框 + 白底气泡）；
+     * 2) 扫描交界带内是否存在贯穿共享宽度/高度 ≥ 85% 的连续暗色边框线（普通文字行有字间距白缝不会触发）。
      */
     private fun tightSeamSeparated(a: Rect, b: Rect, horizontal: Boolean): Boolean {
         val low = if (horizontal) max(a.top, b.top) else max(a.left, b.left)
@@ -142,7 +149,7 @@ internal class SourceMergeBarrier(private val source: Bitmap, private val region
         if (high - low < 4) return false
         val first = if (horizontal) { if (a.centerX() <= b.centerX()) a else b } else { if (a.centerY() <= b.centerY()) a else b }
         val second = if (first === a) b else a
-        val edgePad = 8
+        val edgePad = 10
         val firstAnchor = if (horizontal) min(first.right, second.left) else min(first.bottom, second.top)
         val secondAnchor = if (horizontal) max(first.right, second.left) else max(first.bottom, second.top)
         val patch = if (horizontal) {
@@ -151,16 +158,79 @@ internal class SourceMergeBarrier(private val source: Bitmap, private val region
             readPatch(low, firstAnchor - edgePad, high, secondAnchor + edgePad)
         } ?: return false
         var colorJumps = 0
+        var maxBgLuma = 0
+        var bgSamples = 0
         for (probe in 1..5) {
             OcrExecution.checkCancellation()
             val fixed = low + (high - low) * probe / 6
-            val bg1 = sampleEdgeBackground(patch, first, horizontal, isEndSide = true, fixed = fixed, anchorEdge = firstAnchor) ?: continue
-            val bg2 = sampleEdgeBackground(patch, second, horizontal, isEndSide = false, fixed = fixed, anchorEdge = secondAnchor) ?: continue
-            if (maxChannelDiff(bg1, bg2) >= COLOR_JUMP_THRESHOLD) {
+            val bg1 = sampleEdgeBackground(patch, first, horizontal, isEndSide = true, fixed = fixed, anchorEdge = firstAnchor)
+            val bg2 = sampleEdgeBackground(patch, second, horizontal, isEndSide = false, fixed = fixed, anchorEdge = secondAnchor)
+            if (bg1 != null) {
+                maxBgLuma = max(maxBgLuma, luma(bg1))
+                bgSamples++
+            }
+            if (bg2 != null) {
+                maxBgLuma = max(maxBgLuma, luma(bg2))
+                bgSamples++
+            }
+            if (bg1 != null && bg2 != null && maxChannelDiff(bg1, bg2) >= COLOR_JUMP_THRESHOLD) {
                 colorJumps++
             }
         }
-        return colorJumps >= 3
+        if (colorJumps >= 3) return true
+
+        // 连续贯穿边框线检测：要求共享跨度至少大于 24px 且 ≥ 1.4× 较窄框的跨轴字高，
+        // 避免单字汉字（如「一」）或短横线误判；普通多字行必有字间距白缝，无法满足 ≥ 85% 连续暗像素覆盖。
+        val minCross = if (horizontal) min(first.width(), second.width()) else min(first.height(), second.height())
+        val inset = if (high - low >= 16) 2 else 0
+        val spanLow = low + inset
+        val spanHigh = high - inset
+        val spanLen = spanHigh - spanLow
+        if (bgSamples > 0 && maxBgLuma >= 120 && spanLen >= max(24, (minCross * 1.4f).toInt())) {
+            val darkThresh = min(BORDER_DARK_LUMA_MAX, maxBgLuma - BORDER_LUMA_DROP)
+            val scanStart = (firstAnchor - 2).coerceAtLeast(if (horizontal) first.left + 1 else first.top + 1)
+            val scanEnd = (secondAnchor + 2).coerceAtMost(if (horizontal) second.right - 2 else second.bottom - 2)
+            if (hasContinuousBorderLine(patch, horizontal, scanStart, scanEnd, spanLow, spanHigh, darkThresh)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * 在交界扫描带 `scanStart..scanEnd` 中查找沿共享跨度 `spanLow until spanHigh` 连续贯穿的暗色边框线。
+     * 允许 ±1px 垂直/水平抖动以兼容轻度扫描倾斜与抗锯齿。
+     */
+    private fun hasContinuousBorderLine(
+        patch: PixelPatch,
+        horizontal: Boolean,
+        scanStart: Int,
+        scanEnd: Int,
+        spanLow: Int,
+        spanHigh: Int,
+        darkThresh: Int,
+    ): Boolean {
+        val spanLen = spanHigh - spanLow
+        if (spanLen <= 0 || scanEnd < scanStart) return false
+        val requiredDark = (spanLen * BORDER_LINE_COVERAGE_MIN).toInt()
+        for (p in scanStart..scanEnd) {
+            OcrExecution.checkCancellation()
+            var darkCount = 0
+            for (s in spanLow until spanHigh) {
+                var isDark = false
+                for (dp in -1..1) {
+                    val pp = p + dp
+                    val px = if (horizontal) patch.get(pp, s) else patch.get(s, pp)
+                    if (px != null && luma(px) <= darkThresh) {
+                        isDark = true
+                        break
+                    }
+                }
+                if (isDark) darkCount++
+            }
+            if (darkCount >= requiredDark) return true
+        }
+        return false
     }
 
     /**
@@ -180,7 +250,7 @@ internal class SourceMergeBarrier(private val source: Bitmap, private val region
         val edge = anchorEdge ?: if (isEndSide) boxMax else boxMin
         val avail = if (isEndSide) (edge - boxMin) else (boxMax - edge)
         if (avail <= 0) return null
-        val depth = min(6, min(avail, max(3, (boxMax - boxMin) / 3)))
+        val depth = min(8, min(avail, max(3, (boxMax - boxMin) / 3)))
         var bestColor = 0
         var bestLuma = -1
         var count = 0
@@ -313,5 +383,9 @@ internal class SourceMergeBarrier(private val source: Bitmap, private val region
         private const val CLEAN_CORRIDOR_COLOR_DIFF = 22
         private const val CLEAN_CORRIDOR_EDGE_TOL = 40
         private const val MAX_DIAGONAL_STEPS = 256
+        private const val TIGHT_OVERLAP_MAX_RATIO = 0.45f
+        private const val BORDER_LUMA_DROP = 50
+        private const val BORDER_DARK_LUMA_MAX = 155
+        private const val BORDER_LINE_COVERAGE_MIN = 0.85f
     }
 }

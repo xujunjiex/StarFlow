@@ -320,4 +320,73 @@ class OverlayAntiOverlapSolverTest {
         assertEquals("合并块(movable=false)中心Y严禁位移", merged.cy, out[0].box.cy, 0.01f)
         assertNull("可移动邻泡应主动弹开以消除重叠", OverlayAntiOverlapSolver.satOverlap(out[0].box, out[1].box, 0f))
     }
+
+    @Test
+    fun nestedCornerCaptionInsideLShapedBubble_trimsLargeBoxToNonOverlappingSubRect() {
+        val lShapedBubble = OrientedBox.fromRect(Rect(0, 0, 400, 240))
+        val cornerCaption = OrientedBox.fromRect(Rect(0, 0, 170, 75))
+        val fitBig = areaFit(chars = 24)
+        val fitSmall = areaFit(chars = 6)
+
+        val out = OverlayAntiOverlapSolver.solve(
+            inputs = listOf(
+                SolveInput(
+                    lShapedBubble,
+                    baseFontSize = fitBig(lShapedBubble),
+                    targetFontSize = fitBig(lShapedBubble),
+                    needExpand = false,
+                    movable = true,
+                    fitFont = fitBig,
+                ),
+                SolveInput(
+                    cornerCaption,
+                    baseFontSize = fitSmall(cornerCaption),
+                    targetFontSize = fitSmall(cornerCaption),
+                    needExpand = false,
+                    movable = true,
+                    fitFont = fitSmall,
+                ),
+            ),
+            unownedObstacles = emptyList(),
+            pageW = 420,
+            pageH = 260,
+            gapPx = 4f,
+            allowDisplace = false,
+        )
+
+        val bigOut = out[0]
+        val smallOut = out[1]
+        assertNull("角部嵌套裁剪后大框与小框必须零重叠", OverlayAntiOverlapSolver.satOverlap(bigOut.box, smallOut.box, 0f))
+        assertEquals("小框位置应保持不动", cornerCaption.cx, smallOut.box.cx, 0.01f)
+        assertEquals("小框位置应保持不动", cornerCaption.cy, smallOut.box.cy, 0.01f)
+        val bigAabb = bigOut.box.aabb()
+        assertTrue("大框应让出左上角旁白框、落到其下方空白区", bigAabb.top >= 75f)
+        assertTrue("裁剪后的大框不得超出原框边界", bigAabb.left >= -0.5f && bigAabb.right <= 400.5f && bigAabb.bottom <= 240.5f)
+        assertFalse("纯向内裁剪不视为越界外扩", bigOut.expandedOrMoved)
+        assertFalse("消除重叠后无需额外对比底托", smallOut.needsContrastBackplate)
+        assertTrue("裁剪后字号须匹配新区域上限", bigOut.effectiveFontSize <= fitBig(bigOut.box) + 0.2f)
+    }
+
+    @Test
+    fun normalSideBySideLightOverlap_doesNotTriggerNestedTrim() {
+        val left = OrientedBox.fromRect(Rect(20, 40, 160, 140))
+        val right = OrientedBox.fromRect(Rect(145, 40, 285, 140))
+        val fit = areaFit(chars = 10)
+
+        val out = OverlayAntiOverlapSolver.solve(
+            inputs = listOf(
+                SolveInput(left, fit(left), fit(left), needExpand = false, movable = true, fitFont = fit),
+                SolveInput(right, fit(right), fit(right), needExpand = false, movable = true, fitFont = fit),
+            ),
+            unownedObstacles = emptyList(),
+            pageW = 320,
+            pageH = 200,
+            gapPx = 4f,
+            allowDisplace = false,
+        )
+
+        assertEquals("普通并排轻度叠角不应被 Stage 0 切窄", left.width, out[0].box.width, 0.5f)
+        assertEquals("普通并排轻度叠角不应被 Stage 0 切窄", right.width, out[1].box.width, 0.5f)
+        assertNull("Stage 1 轻推应正常分开两者", OverlayAntiOverlapSolver.satOverlap(out[0].box, out[1].box, 0f))
+    }
 }
