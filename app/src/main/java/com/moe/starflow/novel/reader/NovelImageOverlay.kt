@@ -118,6 +118,8 @@ internal object NovelImageOverlay {
                 leadingRatio = cfg.leadingRatio,
                 mergeOverlap = cfg.mergeOverlap,
                 allowOverlapDisplace = cfg.allowOverlapDisplace,
+                bgCornerDp = cfg.bgCornerDp,
+                bgFeatherDp = cfg.bgFeatherDp,
                 replacementRules = cfg.replacementRules,
                 density = context.resources.displayMetrics.density,
                 renderScale = renderScale,

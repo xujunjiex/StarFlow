@@ -728,6 +728,12 @@
     <string name="manga_leading_title">Line / column spacing</string>
     <string name="manga_spacing_summary_value">%1$d%% of font size</string>
     <string name="manga_spacing_summary_both">Letter %1$d%% · Line / column %2$d%%</string>
+    <string name="manga_bg_style_title">Overlay corner &amp; feather</string>
+    <string name="manga_bg_corner_title">Corner radius</string>
+    <string name="manga_bg_feather_title">Edge feather</string>
+    <string name="manga_bg_style_dp_value">%1$d dp</string>
+    <string name="manga_bg_style_summary_both">Corner %1$d dp · Feather %2$d dp (for standard overlay &amp; un-erased blocks)</string>
+    <string name="manga_bg_style_summary_none">Sharp corners · No feather (for standard overlay &amp; un-erased blocks)</string>
     <string name="incremental_render_title">Incremental Render</string>
     <string name="incremental_render_summary">When more than 6 bubbles are detected, translate in two batches to show first results earlier; total translation time may slightly increase. Works with PP-OCRv5/PP-OCRv6 standalone, RT-DETR-V2+MangaOcr (two batches), and the Hy-MT2 model (token-by-token streaming).</string>
     <string name="manga_keep_text_free_title">Recognize Free Text</string>
@@ -1402,6 +1408,7 @@
     <string name="reader_translate_chapter_hint">Translating chapter %1$d/%2$d. Double-tap to pause.</string>
     <string name="reader_ocr_chapter_hint">Recognizing chapter %1$d/%2$d. Double-tap to pause.</string>
     <string name="reader_translate_chapter_finished">Chapter finished: %1$d/%2$d translated</string>
+    <string name="reader_translate_chapter_finished_with_failures">Chapter finished: %1$d/%2$d (%3$d failed/timed out; OCR kept — retry page or lower concurrency)</string>
     <string name="reader_ocr_chapter_finished">Chapter OCR finished: %1$d/%2$d recognized</string>
     <string name="reader_translate_chapter_nothing">Nothing to translate in this chapter</string>
     <string name="reader_ocr_chapter_nothing">No pages need OCR in this chapter</string>
@@ -1440,8 +1447,11 @@
     <string name="translate_circuit_breaker_tripped">Repeated request failures/timeouts (%1$s); aborted remaining retries</string>
     <string name="translate_failure_reason_filtered">blocked by content filter</string>
     <string name="translate_failure_reason_rate_limit">rate limited</string>
-    <string name="translate_failure_reason_timeout">request timed out</string>
+    <string name="translate_failure_reason_timeout">API request timed out</string>
     <string name="translate_failure_reason_api_error">API error</string>
+    <string name="translate_waiting_api_slow">Waiting for API response (%1$ds, OCR done)…</string>
+    <string name="translate_waiting_api_slow_chapter">Waiting for API response (P%1$d waited %2$ds, slow API)…</string>
+    <string name="translate_error_api_timeout">Translation API timed out (%1$ds). OCR succeeded — retry, lower concurrency, or check API</string>
     <string name="manga_request_category_title">Request &amp; Batch Strategy</string>
     <string name="manga_page_request_mode_title">Page request mode (Manual / Auto)</string>
     <string name="manga_page_request_mode_split_2">Split page into 2 requests</string>

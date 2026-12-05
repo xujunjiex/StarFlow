@@ -2030,13 +2030,20 @@ class MangaReaderActivity : AppCompatActivity() {
                         val doneJobs = allJobs.filter { it.state == ChapterJobState.DONE }
                         val sumOk = if (doneJobs.size > 1) doneJobs.sumOf { it.ok } else ok
                         val sumTotal = if (doneJobs.size > 1) doneJobs.sumOf { it.total } else total
-                        notifyUser(
-                            getString(
-                                if (controller.isOcrOnlyMode()) R.string.reader_ocr_chapter_finished
-                                else R.string.reader_translate_chapter_finished,
-                                sumOk, sumTotal,
+                        val failedPages = (sumTotal - sumOk).coerceAtLeast(0)
+                        if (controller.isOcrOnlyMode()) {
+                            notifyUser(getString(R.string.reader_ocr_chapter_finished, sumOk, sumTotal))
+                        } else if (failedPages > 0) {
+                            notifyUser(
+                                getString(
+                                    R.string.reader_translate_chapter_finished_with_failures,
+                                    sumOk, sumTotal, failedPages,
+                                ),
+                                AppNotice.Style.BRIEF_ERROR,
                             )
-                        )
+                        } else {
+                            notifyUser(getString(R.string.reader_translate_chapter_finished, sumOk, sumTotal))
+                        }
                     }
                 }
                 refreshProgressTranslation()

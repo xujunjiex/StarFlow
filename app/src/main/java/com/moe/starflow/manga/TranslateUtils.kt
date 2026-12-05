@@ -57,11 +57,20 @@ object TranslateUtils {
     private val LINE_MARKER_PREFIX = Regex("""^(?:\[\d+]?|【\d+】|［\d+］|\d+[.、])\s*""")
 
     // 批量翻译超时策略：
-    //  - 网络 API：请求发出起 35s 内必须返回（无响应即超时）
+    //  - 网络 API：请求发出起 35s 内必须返回（无响应即超时），12s 无返回时主动发慢响应状态提示
     //  - 本地引擎（Hy-MT2）：不设总时长，改为「30s 无任何新输出」的卡死看门狗
     private const val API_TIMEOUT_MS = 35_000L
+    private const val API_SLOW_NOTICE_MS = 12_000L
     private const val LOCAL_STALL_TIMEOUT_MS = 30_000L
     private val NOOP_PARTIAL_BUBBLES: (List<TranslatedBubble>) -> Unit = {}
+
+    private fun formatApiSlowMessage(elapsedSec: Long): String =
+        appContext?.getString(R.string.translate_waiting_api_slow, elapsedSec.toInt())
+            ?: "Waiting for API response (${elapsedSec}s)..."
+
+    private fun formatApiTimeoutMessage(timeoutMs: Long): String =
+        appContext?.getString(R.string.translate_error_api_timeout, (timeoutMs / 1000).toInt())
+            ?: "Translation timeout (${timeoutMs / 1000}s)"
 
     // ========== 对外入口 ==========
 
@@ -470,6 +479,7 @@ object TranslateUtils {
                     },
                     onPartialFailure = onPartialFailure,
                     circuitBreaker = circuitBreaker,
+                    onPhase = onPhase,
                 )
             }
 
@@ -566,6 +576,9 @@ object TranslateUtils {
             stallMs = LOCAL_STALL_TIMEOUT_MS,
             stallMessage = appContext?.getString(R.string.error_local_engine_stall, (LOCAL_STALL_TIMEOUT_MS / 1000).toInt())
                 ?: "Local engine not responding",
+            slowNoticeMs = API_SLOW_NOTICE_MS,
+            onSlow = { sec -> onPhase(formatApiSlowMessage(sec)) },
+            timeoutMessage = formatApiTimeoutMessage(API_TIMEOUT_MS),
             // 更新 AI 上下文与启动请求原子执行，避免多章/前台并发请求共享同一翻译器实例时互相覆写上下文
             beforeStart = {
                 ContextBudget.applyTo(translator, contextSnapshot, currentContextEnabled, prefs)
@@ -695,6 +708,7 @@ object TranslateUtils {
         onPartialBubbles: (List<TranslatedBubble>) -> Unit = {},
         onPartialFailure: (PartialFailureInfo) -> Unit = {},
         circuitBreaker: TranslationCircuitBreaker? = null,
+        onPhase: (String) -> Unit = {},
     ): List<TranslatedBubble> = coroutineScope {
         val completed = arrayOfNulls<TranslatedBubble>(bubbles.size)
         val emitLock = Any()
@@ -743,7 +757,11 @@ object TranslateUtils {
             val (bubble, text) = item
             val response = TranslationAwaiter.await(
                 translator, text, sourceLang, targetLang,
+                onPhase = onPhase,
                 isCancelled = isCancelled, timeoutMs = 30_000L,
+                slowNoticeMs = API_SLOW_NOTICE_MS,
+                onSlow = { sec -> onPhase(formatApiSlowMessage(sec)) },
+                timeoutMessage = formatApiTimeoutMessage(30_000L),
                 beforeStart = { ContextBudget.clear(translator) },
             )
             return when (response) {
@@ -866,6 +884,7 @@ object TranslateUtils {
         circuitBreaker: TranslationCircuitBreaker = TranslationCircuitBreaker(),
         fallbackMode: MangaBatchFallbackMode = MangaBatchFallbackMode.PER_BUBBLE,
         onDegradeNotice: (String) -> Unit = {},
+        onPhase: (String) -> Unit = {},
         onTraceEvent: ((BatchTraceEvent) -> Unit)? = null,
     ): List<PageBatchOutcome> {
         if (pages.isEmpty()) return emptyList()
@@ -997,6 +1016,7 @@ object TranslateUtils {
                             isCancelled = isCancelled,
                             onPartialFailure = { partialInfo = it },
                             circuitBreaker = circuitBreaker,
+                            onPhase = onPhase,
                         )
                         onTraceEvent?.invoke(
                             BatchTraceEvent.SinglePageAttempt(
@@ -1042,6 +1062,7 @@ object TranslateUtils {
                         prefs = prefs,
                         contextHistory = contextHistory,
                         forceContext = forceContext,
+                        onPhase = onPhase,
                         isCancelled = isCancelled,
                         allowAmbiguousAutoRetry = false,
                     )
@@ -1134,6 +1155,7 @@ object TranslateUtils {
                                 isCancelled = isCancelled,
                                 onPartialFailure = { partialInfo = it },
                                 circuitBreaker = circuitBreaker,
+                                onPhase = onPhase,
                             )
                             val perEnd = android.os.SystemClock.elapsedRealtime()
                             onTraceEvent?.invoke(
@@ -1238,6 +1260,7 @@ object TranslateUtils {
                             prefs = prefs,
                             contextHistory = contextHistory,
                             forceContext = forceContext,
+                            onPhase = onPhase,
                             isCancelled = isCancelled,
                             allowAmbiguousAutoRetry = false,
                         )

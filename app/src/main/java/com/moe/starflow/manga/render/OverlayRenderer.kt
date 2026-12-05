@@ -291,6 +291,10 @@ object OverlayRenderer {
         fontScale: Float = com.moe.starflow.utils.MangaFontSize.DEFAULT_SCALE,
         /** 防重叠时是否允许向周边空白适度微移以保住目标字号（默认 false：仅原地向空闲方向扩展并局部封顶）。 */
         allowOverlapDisplace: Boolean = false,
+        /** 原始覆盖白块圆角半径（dp，默认 0 = 直角）。 */
+        bgCornerDp: Float = 0f,
+        /** 原始覆盖白块边缘羽化半径（dp，默认 0 = 硬边）。 */
+        bgFeatherDp: Float = 0f,
     ): Bitmap {
         val g = when {
             preserveBaseSize && eraseContext != null -> OverlayCanvasGeometry(
@@ -713,13 +717,51 @@ object OverlayRenderer {
                 g.scale, g.spaceW, g.spaceH
             ) == true
 
-            canvas.save()
-            if (box.isRotated) {
-                canvas.rotate(box.angleDeg, box.cx, box.cy)
-            }
+            val rawCornerPx = bgCornerDp.coerceAtLeast(0f) * density
+            val featherPx = bgFeatherDp.coerceAtLeast(0f) * density
+            val cornerPx = rawCornerPx.coerceAtMost(minOf(effectiveRect.width(), effectiveRect.height()) * 0.5f)
+            val useStyledBg = cornerPx > 0.1f || featherPx > 0.5f
+
             if (!erased) {
+                val fillPaint = Paint(bgPaint).apply {
+                    isAntiAlias = useStyledBg
+                    if (out.needsContrastBackplate && Color.alpha(bgColor) < 245) {
+                        color = Color.argb(245, Color.red(bgColor), Color.green(bgColor), Color.blue(bgColor))
+                    }
+                    if (featherPx > 0.5f) {
+                        maskFilter = android.graphics.BlurMaskFilter(
+                            featherPx,
+                            android.graphics.BlurMaskFilter.Blur.NORMAL
+                        )
+                    }
+                }
                 canvas.save()
-                canvas.clipRect(effectiveRect)
+                if (featherPx > 0.5f) {
+                    val blurPad = featherPx * 1.25f + 2f
+                    val bgAabb = box.aabb().apply { inset(-blurPad, -blurPad) }
+                    val neighborInflate = 1f * density
+                    for (otherIdx in solved.indices) {
+                        if (otherIdx == idx) continue
+                        val otherBox = solved[otherIdx].box
+                        if (android.graphics.RectF.intersects(bgAabb, otherBox.aabb()) &&
+                            OverlayAntiOverlapSolver.satOverlap(box, otherBox, 0f) == null
+                        ) {
+                            canvas.clipOutPath(otherBox.toPath(neighborInflate))
+                        }
+                    }
+                }
+                if (box.isRotated) {
+                    canvas.rotate(box.angleDeg, box.cx, box.cy)
+                }
+                canvas.save()
+                if (cornerPx > 0.1f) {
+                    val clipPath = Path().apply {
+                        addRoundRect(android.graphics.RectF(effectiveRect), cornerPx, cornerPx, Path.Direction.CW)
+                    }
+                    canvas.clipPath(clipPath)
+                } else {
+                    canvas.clipRect(effectiveRect)
+                }
                 // 在气泡框内重新铺一遍底图（白块是**半透明**的，底下这层原画是"透出来"的来源）。
                 //
                 // ⚠️ **必须映射到「坐标空间」的矩形，不能写 `drawBitmap(original, 0f, 0f, null)`**：
@@ -735,20 +777,25 @@ object OverlayRenderer {
                 )
                 canvas.restore()
 
-                val fillPaint = if (out.needsContrastBackplate && Color.alpha(bgColor) < 245) {
-                    Paint(bgPaint).apply {
-                        color = Color.argb(245, Color.red(bgColor), Color.green(bgColor), Color.blue(bgColor))
+                if (useStyledBg) {
+                    val drawRectF = android.graphics.RectF(effectiveRect)
+                    if (featherPx > 0.5f) {
+                        val insetPad = featherPx * 0.2f
+                        drawRectF.inset(-insetPad, -insetPad)
                     }
+                    canvas.drawRoundRect(drawRectF, cornerPx, cornerPx, fillPaint)
                 } else {
-                    bgPaint
+                    canvas.drawRect(effectiveRect, fillPaint)
                 }
-                canvas.drawRect(effectiveRect, fillPaint)
+                canvas.restore()
             }
 
             canvas.save()
+            if (box.isRotated) {
+                canvas.rotate(box.angleDeg, box.cx, box.cy)
+            }
             canvas.clipRect(effectiveRect)
             VerticalTextRenderer.draw(canvas, layout, textColor, fontTypeface)
-            canvas.restore()
             canvas.restore()
         }
 
@@ -1045,7 +1092,19 @@ object OverlayRenderer {
                 "plan=${plan?.entries?.groupingBy { it.reason.name }?.eachCount() ?: emptyMap<String,Int>()} refused=$transactionRefusals refusedGroups=$refusedGroups " +
                 "pixels=${plan?.boundaryPage?.analyzedPixels ?: 0}")
             // 擦除成功的气泡保持透明并按填充底色自动选高对比黑/白字；仅未擦除气泡使用用户设置的文字色与背景块。
-            val bgPaint=Paint().apply { color=bgColor;style=Paint.Style.FILL }
+            val rawBgCornerPx = bgCornerDp.coerceAtLeast(0f) * density
+            val rawBgFeatherPx = bgFeatherDp.coerceAtLeast(0f) * density
+            val bgPaint = Paint().apply {
+                color = bgColor
+                style = Paint.Style.FILL
+                isAntiAlias = rawBgCornerPx > 0.1f || rawBgFeatherPx > 0.5f
+                if (rawBgFeatherPx > 0.5f) {
+                    maskFilter = android.graphics.BlurMaskFilter(
+                        rawBgFeatherPx,
+                        android.graphics.BlurMaskFilter.Blur.NORMAL
+                    )
+                }
+            }
             // One winding fill for the union: intersecting source members and translated layouts
             // must not compound the configured alpha. This path belongs only to this render.
             val background=Path().apply { fillType=Path.FillType.WINDING }
@@ -1057,15 +1116,36 @@ object OverlayRenderer {
                     TranslationCover.addSourcePaths(background,effectiveRegions,item.sourceIndices,g.spaceW,g.spaceH)
                     val rect=finalRects[i]
                     val box=resolved[i].box
-                    val layoutBackground=Path().apply { addRect(rect.left.toFloat(),rect.top.toFloat(),
-                        rect.right.toFloat(),rect.bottom.toFloat(),Path.Direction.CW) }
+                    val cornerPx = rawBgCornerPx.coerceAtMost(minOf(rect.width(), rect.height()) * 0.5f)
+                    val layoutBackground = Path().apply {
+                        if (cornerPx > 0.1f) {
+                            addRoundRect(android.graphics.RectF(rect), cornerPx, cornerPx, Path.Direction.CW)
+                        } else {
+                            addRect(rect.left.toFloat(), rect.top.toFloat(),
+                                rect.right.toFloat(), rect.bottom.toFloat(), Path.Direction.CW)
+                        }
+                    }
                     val transform=Matrix().apply {
                         if(box.isRotated) setRotate(box.angleDeg, box.cx, box.cy)
                     }
                     background.addPath(layoutBackground,transform)
                 }
             }
-            if(hasFallback) canvas.drawPath(background,bgPaint)
+            if(hasFallback) {
+                if (rawBgFeatherPx > 0.5f) {
+                    canvas.save()
+                    val clipInflate = 1f * density
+                    for (j in resolved.indices) {
+                        if (!fallback[j]) {
+                            canvas.clipOutPath(resolved[j].box.toPath(clipInflate))
+                        }
+                    }
+                    canvas.drawPath(background, bgPaint)
+                    canvas.restore()
+                } else {
+                    canvas.drawPath(background, bgPaint)
+                }
+            }
             // 超框外溢到已擦除内区之外的气泡：在文字绘制之前用采样底色画适度收紧的柔边托底，并裁除邻泡文字区防止糊字。
             val neighborInflatePx = 1f * density
             sorted.forEachIndexed { i, _ ->

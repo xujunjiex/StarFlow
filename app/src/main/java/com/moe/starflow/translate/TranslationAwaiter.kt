@@ -21,10 +21,14 @@ object TranslationAwaiter {
         timeoutMs: Long = 35_000L,
         stallMs: Long = 30_000L,
         stallMessage: String = "Local translation stopped producing output",
+        slowNoticeMs: Long = 12_000L,
+        onSlow: ((Long) -> Unit)? = null,
+        timeoutMessage: String? = null,
         beforeStart: (() -> Unit)? = null,
     ): TranslationResult = coroutineScope {
         val finished = AtomicBoolean()
         val abandoned = AtomicBoolean()
+        val hasOutput = AtomicBoolean()
         val request = AtomicReference<TranslationRequest?>()
         val continuation = AtomicReference<CancellableContinuation<TranslationResult>?>()
         val progress = AtomicLong(System.nanoTime())
@@ -37,14 +41,29 @@ object TranslationAwaiter {
             continuation.getAndSet(null)?.let { if (it.isActive) it.resumeWithException(error) }
         }
         val watcher = launch {
+            var nextSlowMs = if (!local && onSlow != null && slowNoticeMs in 1 until timeoutMs) {
+                slowNoticeMs
+            } else {
+                Long.MAX_VALUE
+            }
             while (!finished.get()) {
                 delay(100)
+                val elapsedMs = (System.nanoTime() - started) / 1_000_000
+                if (!local && !hasOutput.get() && elapsedMs >= nextSlowMs) {
+                    val elapsedSec = (elapsedMs / 1000L).coerceAtLeast(1L)
+                    nextSlowMs = if (nextSlowMs + 10_000L < timeoutMs - 2_000L) {
+                        nextSlowMs + 10_000L
+                    } else {
+                        Long.MAX_VALUE
+                    }
+                    runCatching { onSlow?.invoke(elapsedSec) }
+                }
                 when {
                     isCancelled?.invoke() == true -> fail(TranslationCancelledException())
                     local && (System.nanoTime() - progress.get()) / 1_000_000 >= stallMs ->
                         fail(IllegalStateException(stallMessage))
-                    !local && (System.nanoTime() - started) / 1_000_000 >= timeoutMs ->
-                        fail(IllegalStateException("Translation timeout (${timeoutMs / 1000}s)"))
+                    !local && elapsedMs >= timeoutMs ->
+                        fail(IllegalStateException(timeoutMessage ?: "Translation timeout (${timeoutMs / 1000}s)"))
                 }
             }
         }
@@ -68,7 +87,11 @@ object TranslationAwaiter {
                             TranslationTextAPI.NOOP_PARTIAL
                         } else {
                             { partial ->
-                                if (!finished.get()) { progress.set(System.nanoTime()); onPartial(partial) }
+                                if (!finished.get()) {
+                                    if (partial.isNotBlank()) hasOutput.set(true)
+                                    progress.set(System.nanoTime())
+                                    onPartial(partial)
+                                }
                             }
                         }
                     val callbackWrapper: (TranslationResult) -> Unit = { result ->

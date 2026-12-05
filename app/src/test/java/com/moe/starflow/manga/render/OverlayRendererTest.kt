@@ -1063,4 +1063,46 @@ class OverlayRendererTest {
         assertEquals("强调大字台词（2.2×中位、1.1×OCR）不受影响", 44f, capped[4], 0.01f)
         assertTrue("异常巨字（7.5×中位、4.7×OCR）应被温和封顶: ${capped[5]}", capped[5] <= 75f && capped[5] >= 50f)
     }
+
+    @Test
+    @org.robolectric.annotation.Config(shadows = [RecordingCanvasFixture::class])
+    fun overlayBgStyle_changesFingerprintAndDrawsRoundedFeatheredBackground() {
+        val base = com.moe.starflow.data.TranslationCacheManager.OverlayConfig(bgCornerDp = 0f, bgFeatherDp = 0f)
+        val styled = base.copy(bgCornerDp = 8f, bgFeatherDp = 4f)
+        assertNotEquals(
+            "修改原始覆盖背景圆角/羽化必须作废渲染缓存指纹",
+            com.moe.starflow.data.TranslationCacheManager.overlayRenderFingerprint(base),
+            com.moe.starflow.data.TranslationCacheManager.overlayRenderFingerprint(styled),
+        )
+
+        val src = solidBitmap(200, 120, Color.GRAY)
+        val bubble = TranslatedBubble(
+            rect = Rect(30, 20, 170, 100),
+            originalText = "Hello",
+            translatedText = "你好世界",
+            backgroundColor = Color.WHITE,
+            fontSize = 18f,
+            direction = TextDirection.HORIZONTAL,
+        )
+        RecordingCanvasFixture.clear()
+        val out = OverlayRenderer.renderOverlay(
+            original = src,
+            regions = listOf(bubble),
+            autoFit = true,
+            bgColor = Color.WHITE,
+            mergeOverlap = false,
+            bgCornerDp = 8f,
+            bgFeatherDp = 4f,
+            density = 1f,
+        )
+        try {
+            assertTrue(
+                "开启圆角与羽化后原始覆盖白块应通过带 BlurMaskFilter 的 drawRoundRect 绘制",
+                RecordingCanvasFixture.roundRects.any { it.hasBlurMask && it.rx >= 7.5f }
+            )
+        } finally {
+            out.recycle()
+            src.recycle()
+        }
+    }
 }

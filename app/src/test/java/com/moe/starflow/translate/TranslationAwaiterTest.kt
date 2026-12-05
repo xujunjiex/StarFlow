@@ -62,4 +62,29 @@ class TranslationAwaiterTest {
         slot.cancel()
         assertEquals(0, cancellations.get())
     }
+
+    @Test fun slowNoticeFiresBeforeTimeoutAndUsesCustomTimeoutMessage() = runBlocking {
+        val backend = Backend()
+        val slowTicks = mutableListOf<Long>()
+        val customMsg = "翻译接口响应超时（35s），OCR 已识别"
+        try {
+            withTimeout(3_000) {
+                TranslationAwaiter.await(
+                    translator = backend,
+                    text = "hello",
+                    sourceLang = "en",
+                    targetLang = "zh",
+                    timeoutMs = 350,
+                    slowNoticeMs = 120,
+                    onSlow = { sec -> slowTicks += sec },
+                    timeoutMessage = customMsg,
+                )
+            }
+            fail("Expected timeout")
+        } catch (e: IllegalStateException) {
+            assertEquals(customMsg, e.message)
+        }
+        assertTrue("超时前必须先触发一次慢响应提醒", slowTicks.isNotEmpty())
+        assertEquals(1, backend.cancelledRequests.get())
+    }
 }

@@ -49,6 +49,7 @@ import com.moe.starflow.R
 import com.moe.starflow.data.TranslationCacheManager
 import com.moe.starflow.download.ModelDownloadRepository
 import com.moe.starflow.download.ModelKey
+import com.moe.starflow.manga.config.MangaOverlayBgStyle
 import com.moe.starflow.manga.config.TranslationTextRules
 import com.moe.starflow.manga.config.MangaTextSpacing
 import com.moe.starflow.manga.render.erase.EraserFactory
@@ -266,6 +267,15 @@ class PersonalizationConfig : PreferenceFragmentCompat() {
             updateSpacingSummary(p)
             p.setOnPreferenceClickListener {
                 showSpacingDialog(p)
+                true
+            }
+        }
+
+        // 原始覆盖白块圆角与边缘羽化（作用于未擦除/回退白块；dp 整数，接入渲染指纹即改即生效）
+        findPreference<Preference>(MangaOverlayBgStyle.KEY_PREF)?.let { p ->
+            updateOverlayBgStyleSummary(p)
+            p.setOnPreferenceClickListener {
+                showOverlayBgStyleDialog(p)
                 true
             }
         }
@@ -715,6 +725,81 @@ class PersonalizationConfig : PreferenceFragmentCompat() {
                 prefs.setInt(TranslationCacheManager.KEY_MANGA_TRACKING, trackSeek.progress)
                 prefs.setInt(TranslationCacheManager.KEY_MANGA_LEADING, leadSeek.progress)
                 updateSpacingSummary(pref)
+            }
+            .setNegativeButton(R.string.user_cancel, null)
+            .create()
+        dialog.show()
+        dialog.window?.setBackgroundDrawableResource(R.drawable.dialog_background)
+    }
+
+    // ===== 原始覆盖背景圆角与边缘羽化（一个面板管两项） =====
+
+    private fun updateOverlayBgStyleSummary(pref: Preference) {
+        val style = MangaOverlayBgStyle.read(prefs.getSharedPreferences())
+        pref.summary = if (style.cornerDp == 0 && style.featherDp == 0) {
+            getString(R.string.manga_bg_style_summary_none)
+        } else {
+            getString(R.string.manga_bg_style_summary_both, style.cornerDp, style.featherDp)
+        }
+    }
+
+    private fun dpSliderRow(
+        ctx: android.content.Context,
+        labelRes: Int,
+        initialDp: Int,
+        maxDp: Int,
+    ): Pair<LinearLayout, android.widget.SeekBar> {
+        val density = ctx.resources.displayMetrics.density
+        val wrap = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, (12 * density).toInt(), 0, 0)
+        }
+        fun text(dp: Int) = ctx.getString(labelRes) + "  " +
+            ctx.getString(R.string.manga_bg_style_dp_value, dp)
+        val label = TextView(ctx).apply {
+            text = text(initialDp)
+            textSize = 15f
+        }
+        val seek = android.widget.SeekBar(ctx).apply {
+            max = maxDp
+            progress = initialDp.coerceIn(0, maxDp)
+            setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: android.widget.SeekBar?, p: Int, fromUser: Boolean) {
+                    label.text = text(p)
+                }
+                override fun onStartTrackingTouch(sb: android.widget.SeekBar?) = Unit
+                override fun onStopTrackingTouch(sb: android.widget.SeekBar?) = Unit
+            })
+        }
+        wrap.addView(label)
+        wrap.addView(seek)
+        return wrap to seek
+    }
+
+    private fun showOverlayBgStyleDialog(pref: Preference) {
+        val ctx = requireContext()
+        val style = MangaOverlayBgStyle.read(prefs.getSharedPreferences())
+        val container = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            val pad = (20 * ctx.resources.displayMetrics.density).toInt()
+            setPadding(pad, 0, pad, pad)
+        }
+        val (cornerRow, cornerSeek) = dpSliderRow(
+            ctx, R.string.manga_bg_corner_title, style.cornerDp, MangaOverlayBgStyle.MAX_CORNER_DP
+        )
+        val (featherRow, featherSeek) = dpSliderRow(
+            ctx, R.string.manga_bg_feather_title, style.featherDp, MangaOverlayBgStyle.MAX_FEATHER_DP
+        )
+        container.addView(cornerRow)
+        container.addView(featherRow)
+
+        val dialog = AlertDialog.Builder(ctx)
+            .setTitle(R.string.manga_bg_style_title)
+            .setView(container)
+            .setPositiveButton(R.string.save) { _, _ ->
+                prefs.setInt(MangaOverlayBgStyle.KEY_CORNER_DP, cornerSeek.progress)
+                prefs.setInt(MangaOverlayBgStyle.KEY_FEATHER_DP, featherSeek.progress)
+                updateOverlayBgStyleSummary(pref)
             }
             .setNegativeButton(R.string.user_cancel, null)
             .create()

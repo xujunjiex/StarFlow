@@ -665,6 +665,12 @@
     <string name="manga_leading_title">行／列间距</string>
     <string name="manga_spacing_summary_value">字号的 %1$d%%</string>
     <string name="manga_spacing_summary_both">字间距 %1$d%% · 行／列间距 %2$d%%</string>
+    <string name="manga_bg_style_title">覆盖背景圆角与羽化</string>
+    <string name="manga_bg_corner_title">背景圆角</string>
+    <string name="manga_bg_feather_title">边缘羽化</string>
+    <string name="manga_bg_style_dp_value">%1$d dp</string>
+    <string name="manga_bg_style_summary_both">圆角 %1$d dp · 边缘羽化 %2$d dp（作用于原始覆盖块与未擦除气泡）</string>
+    <string name="manga_bg_style_summary_none">直角 · 无羽化（作用于原始覆盖块与未擦除气泡）</string>
     <string name="incremental_render_title">分批渲染</string>
     <string name="incremental_render_summary">气泡超过6个时分两批翻译，提前显示首批结果，但可能造成总翻译时长略微增加。支持 PP-OCRv5/PP-OCRv6 独立模式、RT-DETR-V2+MangaOcr 组合（分两批），以及 Hy-MT2 翻译模型（逐句流式）。</string>
     <string name="manga_keep_text_free_title">识别自由文字</string>
@@ -1338,6 +1344,7 @@
     <string name="reader_translate_chapter_hint">正在翻译本章 %1$d/%2$d，双击暂停</string>
     <string name="reader_ocr_chapter_hint">正在识别本章 %1$d/%2$d，双击暂停</string>
     <string name="reader_translate_chapter_finished">本章完成 %1$d/%2$d</string>
+    <string name="reader_translate_chapter_finished_with_failures">本章完成 %1$d/%2$d（%3$d 页翻译失败/超时，OCR 已保留，可单页重翻或调低并发）</string>
     <string name="reader_ocr_chapter_finished">本章识别完成 %1$d/%2$d</string>
     <string name="reader_translate_chapter_nothing">本章没有待翻译的页面</string>
     <string name="reader_ocr_chapter_nothing">本章没有待识别的页面</string>
@@ -1368,8 +1375,11 @@
     <string name="translate_circuit_breaker_tripped">连续多次请求失败/超时（%1$s），已中断本批重试</string>
     <string name="translate_failure_reason_filtered">内容被接口审核拦截</string>
     <string name="translate_failure_reason_rate_limit">触发接口限流</string>
-    <string name="translate_failure_reason_timeout">接口请求超时</string>
+    <string name="translate_failure_reason_timeout">翻译接口响应超时</string>
     <string name="translate_failure_reason_api_error">接口返回错误</string>
+    <string name="translate_waiting_api_slow">等待翻译接口返回（已等待 %1$ds，OCR 已完成）…</string>
+    <string name="translate_waiting_api_slow_chapter">等待翻译接口返回（P%1$d 已等待 %2$ds，接口响应较慢）…</string>
+    <string name="translate_error_api_timeout">翻译接口响应超时（%1$ds），OCR 已识别，可重试或降低并发/检查接口</string>
     <string name="manga_request_category_title">请求与批量策略</string>
     <string name="manga_page_request_mode_title">单页请求方式（手动/自动）</string>
     <string name="manga_page_request_mode_split_2">一页拆两次请求</string>

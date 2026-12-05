@@ -2638,6 +2638,9 @@ class ReaderTranslationController(
                                     LogCollector.w(TAG, "$label 降级提示：$notice")
                                     if (uiAttached) AppNotice.show(context, notice, AppNotice.Style.BRIEF_ERROR)
                                 },
+                                onPhase = { msg ->
+                                    notifySlowApiIfNeeded(label, msg)
+                                },
                                 onTraceEvent = { ev ->
                                     when (ev) {
                                         is TranslateUtils.BatchTraceEvent.MultiPageError -> {
@@ -3098,6 +3101,19 @@ class ReaderTranslationController(
                             onDegradeNotice = { notice ->
                                 LogCollector.w(TAG, "$label 降级提示：$notice")
                                 if (uiAttached) AppNotice.show(context, notice, AppNotice.Style.BRIEF_ERROR)
+                            },
+                            onPhase = { msg ->
+                                if (label == "重译") {
+                                    if (uiAttached) {
+                                        com.moe.starflow.translate.TranslationStatusOverlay.getInstance(context)
+                                            .showImmediate(
+                                                context.getString(R.string.reader_translate_status_page, msg, displayPageNumber(page)),
+                                                autoDismiss = false,
+                                            )
+                                    }
+                                } else {
+                                    notifySlowApiIfNeeded(label, "P${displayPageNumber(page)} · $msg")
+                                }
                             },
                             onTraceEvent = { ev ->
                                 when (ev) {
@@ -4749,6 +4765,7 @@ class ReaderTranslationController(
             val fresh = com.moe.starflow.utils.withTraceStage("API") {
                 TranslateUtils.translateBubbles(
                     translator, partition.needApiBubbles, srcLang, tgtLang, customPrefs,
+                    onPhase = { msg -> phase(ReaderTranslatePhase.TRANSLATING, msg) },
                     isCancelled = cancelled,
                     onPartialBubbles = { partial ->
                         if (streamingOn && partial.isNotEmpty()) {
@@ -5514,6 +5531,8 @@ class ReaderTranslationController(
             leadingRatio = cfg.leadingRatio,
             mergeOverlap = cfg.mergeOverlap,
             allowOverlapDisplace = cfg.allowOverlapDisplace,
+            bgCornerDp = cfg.bgCornerDp,
+            bgFeatherDp = cfg.bgFeatherDp,
             // 用户译文替换表（渲染时套用 → 改完规则返回阅读器即生效，见 refreshIfRulesChanged）
             replacementRules = cfg.replacementRules,
             density = context.resources.displayMetrics.density,
@@ -6019,6 +6038,20 @@ class ReaderTranslationController(
 
     /** 翻译阶段变化（检测中/翻译中/完成/失败/队列耗尽）。同上。 */
     @Volatile var onPhase: (ReaderTranslatePhase, String?) -> Unit = { _, _ -> }
+
+    /** 批量/增量请求超过 12s 未返回时节流弹出慢响应提示（10s 内最多提示一次，避免多并发同时刷屏）。 */
+    private val lastSlowApiNoticeElapsedMs = java.util.concurrent.atomic.AtomicLong(0L)
+
+    private fun notifySlowApiIfNeeded(label: String, msg: String) {
+        if (msg.isBlank()) return
+        LogCollector.w(TAG, "$label 接口慢响应：$msg")
+        if (!uiAttached) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        val prev = lastSlowApiNoticeElapsedMs.get()
+        if (now - prev >= 10_000L && lastSlowApiNoticeElapsedMs.compareAndSet(prev, now)) {
+            AppNotice.show(context, msg, AppNotice.Style.INFO)
+        }
+    }
 
     /**
      * **超分提示**（失败原因 / 进度 / 完成）：宿主负责呈现。

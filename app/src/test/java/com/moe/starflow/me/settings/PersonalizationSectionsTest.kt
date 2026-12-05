@@ -175,6 +175,13 @@ class PersonalizationSectionsTest {
                 "擦除边缘扩展与羽化已迁入调试模式参数面板，个性化设置页不应再保留该入口",
                 fragment.findPreference<Preference>(EraserFactory.KEY_ERASE_EDGE),
             )
+            assertNull(
+                "已废弃的重叠合并开关不应再出现在个性化设置页",
+                fragment.findPreference<Preference>(com.moe.starflow.data.TranslationCacheManager.KEY_OVERLAP_MERGE),
+            )
+            val bgStylePref = fragment.findPreference<Preference>(com.moe.starflow.manga.config.MangaOverlayBgStyle.KEY_PREF)
+            assertNotNull("原始覆盖背景圆角与羽化入口应存在", bgStylePref)
+            assertEquals(app.getString(R.string.manga_bg_style_summary_none), bgStylePref!!.summary.toString())
         } finally {
             sp.edit().clear().commit()
         }
