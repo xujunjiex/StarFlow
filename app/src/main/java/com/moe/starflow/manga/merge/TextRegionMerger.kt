@@ -874,6 +874,12 @@ object TextRegionMerger {
 
         if (indices.size == 2) {
             if (bubbleLobeSplit(indices[0], indices[1])) {
+                if (debugEnabled) {
+                    LogCollector.d(
+                        TAG,
+                        "stage2 split [${lines[indices[0]].bodyIndices.first()}] / [${lines[indices[1]].bodyIndices.first()}] reason=bubbleLobeSplit"
+                    )
+                }
                 return listOf(setOf(indices[0]), setOf(indices[1]))
             }
             if (debugEnabled) LogCollector.d(TAG, "splitTextRegion[2]: keep（canMerge 已认可）")
@@ -903,7 +909,8 @@ object TextRegionMerger {
             val minFont = candidate.minOf { lines[it].representative.quad.fontSize }
             val maxFont = candidate.maxOf { lines[it].representative.quad.fontSize }
             val previous = current.lastOrNull()
-            val crossesLobe = current.any { bubbleLobeSplit(it, lineIdx) }
+            val lobeSplitBy = current.firstOrNull { bubbleLobeSplit(it, lineIdx) }
+            val crossesLobe = lobeSplitBy != null
             val linked = previous == null || (!crossesLobe && run {
                 val sameLobePrev = sameBubbleLobe(previous, lineIdx)
                 canMergeLine(lines[previous], lines[lineIdx], regions, sameLobePrev, bubbleLobeSplit = false, cleanCorridor = false, params = params) ||
@@ -920,6 +927,12 @@ object TextRegionMerger {
                 nestedParagraphOk(candProjs, minFont, hasVisualSupport, params, allSameBubble = allSameBubble)
 
             if (current.isNotEmpty() && (!linked || crossesLobe || !validFontSize(minFont) || maxFont / minFont > FONT_SIZE_RATIO_AA || !alignOk)) {
+                if (debugEnabled && lobeSplitBy != null) {
+                    LogCollector.d(
+                        TAG,
+                        "stage2 split [${lines[lobeSplitBy].bodyIndices.first()}] / [${lines[lineIdx].bodyIndices.first()}] reason=bubbleLobeSplit"
+                    )
+                }
                 result += current
                 current = linkedSetOf()
             }
@@ -1055,10 +1068,55 @@ object TextRegionMerger {
             return SpanRange(lo, hi + stepF)
         }
 
+        private fun findWidestSpanInCorridor(
+            lbl: Int,
+            cross: Float,
+            corridorLo: Float,
+            corridorHi: Float,
+            majorMinLimit: Float,
+            majorMaxLimit: Float,
+            vertical: Boolean,
+            cosA: Float,
+            sinA: Float
+        ): SpanRange? {
+            if (corridorHi <= corridorLo) return null
+            val stepF = step.toFloat().coerceAtLeast(1f)
+            var best: SpanRange? = null
+            var m = corridorLo
+            while (m <= corridorHi) {
+                if (labelAtProjected(cross, m, vertical, cosA, sinA) == lbl) {
+                    var lo = m
+                    while (lo - stepF >= majorMinLimit && labelAtProjected(cross, lo - stepF, vertical, cosA, sinA) == lbl) {
+                        lo -= stepF
+                    }
+                    var hi = m
+                    while (hi + stepF <= majorMaxLimit && labelAtProjected(cross, hi + stepF, vertical, cosA, sinA) == lbl) {
+                        hi += stepF
+                    }
+                    val span = SpanRange(lo, hi + stepF)
+                    if (best == null || span.width > best.width) {
+                        best = span
+                    }
+                    m = hi + stepF
+                } else {
+                    m += stepF
+                }
+            }
+            return best
+        }
+
+        private fun gridCrossSlice(cross: Float, major: Float, vertical: Boolean, cosA: Float, sinA: Float): Int {
+            val rx = if (vertical) cross else major
+            val ry = if (vertical) major else cross
+            val gx = ((rx * cosA - ry * sinA).toInt() / step).coerceIn(0, gw - 1)
+            val gy = ((rx * sinA + ry * cosA).toInt() / step).coerceIn(0, gh - 1)
+            return if (abs(cosA) >= abs(sinA)) (if (vertical) gx else gy) else (if (vertical) gy else gx)
+        }
+
         /**
-         * 在两段间隙内扫描气泡掩膜跨度，要求连续 [MIN_PINCH_PROBES] 个不同网格切片均命中缩腰才判定分瓣。
-         * 探针种子落空（返回 null，如边缘未封闭字迹缺口或半透明气泡残缺）视为“证据不足”并重置连续计数，
-         * 不再直接短路判为双瓣分离。
+         * 在两段间隙内扫描气泡掩膜跨度，要求连续 [MIN_PINCH_PROBES] 个不同降采样网格切片均命中缩腰才判定分瓣。
+         * - 重叠/紧邻行中 `mSeed` 落空（泡边未封闭缺口）或单侧缺口不再误拆；
+         * - 非重叠间隙中若 `mSeed` 落空，则补扫文本重叠走廊，识别偏心连体双瓣的真实断桥/双侧缩腰，同时豁免单侧残缺。
          */
         private fun hasConsecutiveWaistPinch(
             lbl: Int,
@@ -1075,13 +1133,15 @@ object TextRegionMerger {
             charSize: Float,
             bilateralWidthRatio: Float,
             narrowWidthRatio: Float,
+            allowEmptyCorridorFallback: Boolean,
         ): Boolean {
             val cA = pa.crossCenter
             val cB = pb.crossCenter
             val (firstEnd, secondStart) = if (cA <= cB) pa.crossEnd to pb.crossStart else pb.crossEnd to pa.crossStart
+            val isNonOverlappingGap = secondStart - firstEnd >= step * 1.5f
             val scanStart: Float
             val scanEnd: Float
-            if (secondStart - firstEnd >= step * 1.5f) {
+            if (isNonOverlappingGap) {
                 scanStart = firstEnd
                 scanEnd = secondStart
             } else {
@@ -1095,7 +1155,8 @@ object TextRegionMerger {
             val maxOuterLo = max(spanA.lo, spanB.lo)
             val minOuterHi = min(spanA.hi, spanB.hi)
             val pinchIndent = charSize * 0.25f
-            val stepF = step.toFloat().coerceAtLeast(1f)
+            val corridorLo = max(pa.start, pb.start)
+            val corridorHi = min(pa.end, pb.end)
             var consecutiveSlices = 0
             var lastPinchSlice = Int.MIN_VALUE
             for (k in 0..steps) {
@@ -1104,16 +1165,27 @@ object TextRegionMerger {
                 val ratio = ((c - cA) / (cB - cA)).coerceIn(0f, 1f)
                 val mSeed = pa.center + (pb.center - pa.center) * ratio
                 val gapRange = maskSpanRangeAt(lbl, c, mSeed, majorMin, majorMax, vertical, cosA, sinA)
-                if (gapRange == null) {
+                val isPinched = if (gapRange != null) {
+                    val bilateralPinch = gapRange.lo > maxOuterLo + pinchIndent && gapRange.hi < minOuterHi - pinchIndent
+                    (bilateralPinch && gapRange.width < refSpan * bilateralWidthRatio) ||
+                        (isNonOverlappingGap && gapRange.width < refSpan * narrowWidthRatio)
+                } else if (allowEmptyCorridorFallback && isNonOverlappingGap && corridorHi > corridorLo) {
+                    val corridorSpan = findWidestSpanInCorridor(
+                        lbl, c, corridorLo, corridorHi, majorMin, majorMax, vertical, cosA, sinA
+                    )
+                    if (corridorSpan == null) {
+                        true
+                    } else {
+                        val bilateralPinch = corridorSpan.lo > maxOuterLo + pinchIndent && corridorSpan.hi < minOuterHi - pinchIndent
+                        bilateralPinch && corridorSpan.width < refSpan * bilateralWidthRatio
+                    }
+                } else {
                     consecutiveSlices = 0
                     lastPinchSlice = Int.MIN_VALUE
                     continue
                 }
-                val bilateralPinch = gapRange.lo > maxOuterLo + pinchIndent && gapRange.hi < minOuterHi - pinchIndent
-                val isPinched = (bilateralPinch && gapRange.width < refSpan * bilateralWidthRatio) ||
-                    gapRange.width < refSpan * narrowWidthRatio
                 if (isPinched) {
-                    val slice = kotlin.math.floor(c / stepF).toInt()
+                    val slice = gridCrossSlice(c, mSeed, vertical, cosA, sinA)
                     if (slice != lastPinchSlice) {
                         consecutiveSlices++
                         lastPinchSlice = slice
@@ -1169,6 +1241,7 @@ object TextRegionMerger {
                 charSize = charSize,
                 bilateralWidthRatio = 0.62f,
                 narrowWidthRatio = 0.45f,
+                allowEmptyCorridorFallback = true,
             )
         }
 
@@ -1216,6 +1289,7 @@ object TextRegionMerger {
                 charSize = charSize,
                 bilateralWidthRatio = 0.72f,
                 narrowWidthRatio = 0.50f,
+                allowEmptyCorridorFallback = false,
             )
         }
 
@@ -1593,14 +1667,10 @@ object TextRegionMerger {
             )) {
                 var current = linkedSetOf<Int>()
                 for (lineIdx in segment) {
-                    val splitBy = current.firstOrNull { !lineAllows(it, lineIdx) || lineInDistinctBubbles(it, lineIdx) || lineBubbleLobeSplit(it, lineIdx) }
+                    val splitBy = current.firstOrNull { !lineAllows(it, lineIdx) || lineInDistinctBubbles(it, lineIdx) }
                     if (splitBy != null) {
                         if (debugEnabled) {
-                            val reason = when {
-                                !lineAllows(splitBy, lineIdx) -> "barrier"
-                                lineInDistinctBubbles(splitBy, lineIdx) -> "distinctBubbles"
-                                else -> "bubbleLobeSplit"
-                            }
+                            val reason = if (!lineAllows(splitBy, lineIdx)) "barrier" else "distinctBubbles"
                             LogCollector.d(
                                 TAG,
                                 "stage2 split [${lines[splitBy].bodyIndices.first()}] / [${lines[lineIdx].bodyIndices.first()}] reason=$reason"

@@ -474,6 +474,16 @@ object PPOcrV6Engine {
         predW: Int,
         srcH: Int,
         srcW: Int
+    ): PPOcrDetGeometry.BoxScoreResult =
+        postprocessDetInternal(pred, predH, predW, srcH, srcW, applyLargeBox = largeBoxEnabled)
+
+    private fun postprocessDetInternal(
+        pred: FloatArray,
+        predH: Int,
+        predW: Int,
+        srcH: Int,
+        srcW: Int,
+        applyLargeBox: Boolean,
     ): PPOcrDetGeometry.BoxScoreResult {
         // 1. 阈值化（纯 ByteArray，零 Bitmap 分配与 JNI setPixel）
         val total = predH * predW
@@ -535,7 +545,7 @@ object PPOcrV6Engine {
 
         // 5. 过滤 + 按阅读顺序重排（竖排列序随 Manga_Text_Direction；横排恒左→右）
         val filtered = PPOcrDetGeometry.filterDetRes(
-            boxes, scores, srcH, srcW, DET_MIN_SIZE, largeBoxEnabled, largeBoxRatio
+            boxes, scores, srcH, srcW, DET_MIN_SIZE, applyLargeBox, largeBoxRatio
         )
         return PPOcrDetGeometry.sortDetCandidates(
             filtered.boxes, filtered.scores, PPOcrDetGeometry.verticalScanFlowIsLr
@@ -972,6 +982,16 @@ object PPOcrV6Engine {
         predW: Int,
         srcH: Int,
         srcW: Int
+    ): DebugDetResult =
+        postprocessDetDebugInternal(pred, predH, predW, srcH, srcW, applyLargeBox = largeBoxEnabled)
+
+    private fun postprocessDetDebugInternal(
+        pred: FloatArray,
+        predH: Int,
+        predW: Int,
+        srcH: Int,
+        srcW: Int,
+        applyLargeBox: Boolean,
     ): DebugDetResult {
         // 1. 与正常检测使用同一可调阈值（纯 ByteArray，零 Bitmap/JNI 拷贝）
         val total = predH * predW
@@ -1050,7 +1070,7 @@ object PPOcrV6Engine {
         // Only candidates that passed the DET probability/unclip gates are OCR members.
         // Keep later size rejects as veto evidence, without promoting weak debug proposals.
         val sizeRejectedMembers = mutableListOf<FloatArray>()
-        val filtered = PPOcrDetGeometry.filterDetRes(keptBoxes, keptScores, srcH, srcW, DET_MIN_SIZE, largeBoxEnabled, largeBoxRatio) { box,score,reason ->
+        val filtered = PPOcrDetGeometry.filterDetRes(keptBoxes, keptScores, srcH, srcW, DET_MIN_SIZE, applyLargeBox, largeBoxRatio) { box,score,reason ->
             sizeRejectedMembers.add(box)
             discBoxes.add(box);discScores.add(score);discReasons.add(reason)
         }
@@ -1083,7 +1103,8 @@ object PPOcrV6Engine {
     private fun runSingleDetLocked(
         bitmap: Bitmap,
         needDebug: Boolean,
-        logDetail: Boolean
+        logDetail: Boolean,
+        applyLargeBox: Boolean = largeBoxEnabled,
     ): SingleDetResult {
         val t0 = System.currentTimeMillis()
         val (input, detH, detW) = preprocessDet(bitmap)
@@ -1125,10 +1146,10 @@ object PPOcrV6Engine {
 
             val tPost = System.currentTimeMillis()
             val single = if (!needDebug) {
-                val res = postprocessDet(pred, predH, predW, bitmap.height, bitmap.width)
+                val res = postprocessDetInternal(pred, predH, predW, bitmap.height, bitmap.width, applyLargeBox)
                 SingleDetResult(res.boxes, res.scores, null)
             } else {
-                val debug = postprocessDetDebug(pred, predH, predW, bitmap.height, bitmap.width)
+                val debug = postprocessDetDebugInternal(pred, predH, predW, bitmap.height, bitmap.width, applyLargeBox)
                 val sorted = PPOcrDetGeometry.sortDetCandidates(
                     debug.keptBoxes, debug.keptScores, PPOcrDetGeometry.verticalScanFlowIsLr
                 )
@@ -1154,7 +1175,7 @@ object PPOcrV6Engine {
      */
     private fun runDet(bitmap: Bitmap, onDetection: ((DebugDetResult) -> Unit)? = null): List<FloatArray> = synchronized(lock) {
         val needDebug = onDetection != null
-        if (!LongStripSlicer.shouldSlice(bitmap.width, bitmap.height, limitSideLen)) {
+        if (!LongStripSlicer.shouldSlice(bitmap.width, bitmap.height, limitSideLen, limitType)) {
             val single = runSingleDetLocked(bitmap, needDebug = needDebug, logDetail = true)
             if (onDetection != null && single.debug != null) {
                 onDetection(single.debug)
@@ -1163,7 +1184,7 @@ object PPOcrV6Engine {
         }
 
         val t0 = System.currentTimeMillis()
-        val slices = LongStripSlicer.plan(bitmap, limitSideLen) { OcrExecution.checkCancellation() }
+        val slices = LongStripSlicer.plan(bitmap, limitSideLen, limitType) { OcrExecution.checkCancellation() }
         if (slices.size <= 1) {
             val single = runSingleDetLocked(bitmap, needDebug = needDebug, logDetail = true)
             if (onDetection != null && single.debug != null) {
@@ -1186,9 +1207,10 @@ object PPOcrV6Engine {
             activeSlices++
             val sliceBmp = Bitmap.createBitmap(bitmap, 0, slice.top, bitmap.width, slice.height)
             val single = try {
-                runSingleDetLocked(sliceBmp, needDebug = needDebug, logDetail = false)
+                // 切片阶段不做按单片高度的大框过滤，汇总回整页坐标后再统一执行
+                runSingleDetLocked(sliceBmp, needDebug = needDebug, logDetail = false, applyLargeBox = false)
             } finally {
-                if (!sliceBmp.isRecycled) sliceBmp.recycle()
+                if (sliceBmp !== bitmap && !sliceBmp.isRecycled) sliceBmp.recycle()
             }
             val dbg = single.debug
             sliceOutputs.add(
@@ -1213,8 +1235,20 @@ object PPOcrV6Engine {
         }
 
         val merged = LongStripBoxMerger.merge(sliceOutputs, bitmap.height, bitmap.width)
+        val discBoxes = merged.discardedBoxes.toMutableList()
+        val discScores = merged.discardedScores.toMutableList()
+        val discReasons = merged.discardedReasons.toMutableList()
+        val wholePageFiltered = if (largeBoxEnabled) {
+            PPOcrDetGeometry.filterDetRes(
+                merged.keptBoxes, merged.keptScores, bitmap.height, bitmap.width, DET_MIN_SIZE, true, largeBoxRatio
+            ) { box, score, reason ->
+                discBoxes.add(box); discScores.add(score); discReasons.add(reason)
+            }
+        } else {
+            PPOcrDetGeometry.BoxScoreResult(merged.keptBoxes, merged.keptScores)
+        }
         val sorted = PPOcrDetGeometry.sortDetCandidates(
-            merged.keptBoxes, merged.keptScores, PPOcrDetGeometry.verticalScanFlowIsLr
+            wholePageFiltered.boxes, wholePageFiltered.scores, PPOcrDetGeometry.verticalScanFlowIsLr
         )
         lastDetSize = "${bitmap.width}×${bitmap.height} → ${activeSlices}/${slices.size}片"
         LogCollector.d(
@@ -1226,9 +1260,9 @@ object PPOcrV6Engine {
                 DebugDetResult(
                     keptBoxes = sorted.boxes,
                     keptScores = sorted.scores,
-                    discardedBoxes = merged.discardedBoxes,
-                    discardedScores = merged.discardedScores,
-                    discardedReasons = merged.discardedReasons,
+                    discardedBoxes = discBoxes,
+                    discardedScores = discScores,
+                    discardedReasons = discReasons,
                     sourceMembers = merged.sourceMembers,
                 )
             )

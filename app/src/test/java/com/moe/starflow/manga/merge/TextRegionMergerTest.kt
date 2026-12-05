@@ -923,4 +923,144 @@ class TextRegionMergerTest {
         assertEquals("同轴断裂间隙遇到未封闭边缘缺口时仍应正常续接", 1, groups.size)
         assertEquals(listOf("DON'T", "STOP"), groups[0].texts)
     }
+
+    @Test
+    fun offCenterBridgedDoubleLobeBubble_stillSplitsIntoTwoGroups() {
+        // 连体双瓣的狭窄桥接偏离两列中心连线 mSeed（甚至落在两列投影交集之外）：
+        // 只要是非重叠间隙，走廊扫描应识别到偏移细腰或空走廊，避免双瓣被误焊成 1 组。
+        val w = 360
+        val h = 300
+        val regions = listOf(
+            hRegion("右列一", 171, 60, 201, 200),
+            hRegion("左列一", 125, 60, 155, 200)
+        )
+
+        // 0) 正向对照：完整单瓣无凹腰时应合并为 1 组
+        val singleMask = ByteArray(w * h)
+        for (y in 30..260) for (x in 60..266) singleMask[y * w + x] = 1
+        val mergedSingle = TextRegionMerger.merge(
+            regions,
+            verticalDirection = TextDirection.VERTICAL_RL,
+            bubbleMask = BubbleMaskPage(w, h, singleMask)
+        )
+        assertEquals("无凹腰单瓣对照组应合并为 1 组", 1, mergedSingle.size)
+
+        // 1) 桥接偏移到下端 (y=185..215)，远离 mSeed=130 但仍在两瓣之间形成双侧缩腰
+        val offCenterBridgeMask = ByteArray(w * h)
+        for (y in 30..260) {
+            for (x in 60..158) offCenterBridgeMask[y * w + x] = 1
+            for (x in 168..266) offCenterBridgeMask[y * w + x] = 1
+        }
+        for (y in 185..215) for (x in 159..167) offCenterBridgeMask[y * w + x] = 1
+        val splitOffCenter = TextRegionMerger.merge(
+            regions,
+            verticalDirection = TextDirection.VERTICAL_RL,
+            bubbleMask = BubbleMaskPage(w, h, offCenterBridgeMask)
+        )
+        assertEquals("偏移桥接的连体双瓣应保持拆分为 2 组", 2, splitOffCenter.size)
+
+        // 2) 桥接完全落在两列文本投影交集 [60, 200] 之外 (y=230..255)，两列走廊内无气泡像素
+        val outsideCorridorBridgeMask = ByteArray(w * h)
+        for (y in 30..260) {
+            for (x in 60..158) outsideCorridorBridgeMask[y * w + x] = 1
+            for (x in 168..266) outsideCorridorBridgeMask[y * w + x] = 1
+        }
+        for (y in 230..255) for (x in 159..167) outsideCorridorBridgeMask[y * w + x] = 1
+        val splitOutside = TextRegionMerger.merge(
+            regions,
+            verticalDirection = TextDirection.VERTICAL_RL,
+            bubbleMask = BubbleMaskPage(w, h, outsideCorridorBridgeMask)
+        )
+        assertEquals("桥接位于文本走廊之外的连体双瓣也应拆分为 2 组", 2, splitOutside.size)
+    }
+
+    @Test
+    fun overlappingLinesWithDeepSingleSidedRimNotch_stayMergedMonotonically() {
+        // 紧贴重叠行遇到单侧边缘深缺口（无论缺口停在 mSeed 之前还是切过 mSeed）都不得触发假分瓣，保持单调一致
+        val w = 360
+        val h = 240
+        val regions = listOf(
+            hRegion("LINE ONE", 85, 65, 275, 108),
+            hRegion("LINE TWO", 85, 98, 275, 141)
+        )
+        for (notchLeft in listOf(183, 165)) {
+            val mask = ByteArray(w * h)
+            for (y in 40..195) for (x in 55..305) mask[y * w + x] = 1
+            for (y in 96..112) for (x in notchLeft..305) mask[y * w + x] = 0
+            val groups = TextRegionMerger.merge(regions, bubbleMask = BubbleMaskPage(w, h, mask))
+            assertEquals("单侧深缺口 (notchLeft=$notchLeft) 在重叠行上不应误拆", 1, groups.size)
+        }
+    }
+
+    @Test
+    fun narrowGapAndTiltedSingleSlicePinchNoise_doNotFalseSplit_whileTwoSlicePinchSplits() {
+        val w = 360
+        val h = 240
+        // 1) 极窄间隙（2px，触发 4 步过采样）中仅 1 个网格行出现双侧缩腰噪点 → 不得误拆
+        val singleRowNoiseMask = ByteArray(w * h)
+        for (y in 35..205) for (x in 55..305) singleRowNoiseMask[y * w + x] = 1
+        for (x in 55..155) singleRowNoiseMask[115 * w + x] = 0
+        for (x in 205..305) singleRowNoiseMask[115 * w + x] = 0
+        val narrowGapRegions = listOf(
+            hRegion("FIRST LINE", 85, 75, 275, 114),
+            hRegion("SECOND LINE", 85, 116, 275, 155)
+        )
+        val narrowMerged = TextRegionMerger.merge(narrowGapRegions, bubbleMask = BubbleMaskPage(w, h, singleRowNoiseMask))
+        assertEquals("极窄间隙过采样命中同一网格行 1 次噪点时不应误拆", 1, narrowMerged.size)
+
+        // 2) 5° 倾斜框遇到单行缩腰噪点 → 按实际网格坐标去重后同样不应误拆
+        val rad = Math.toRadians(5.0)
+        val cx = 180f
+        val cy = 115f
+        fun tilted(text: String, l: Float, t: Float, r: Float, b: Float): TextRegion {
+            val pts = arrayOf(PointF(l, t), PointF(r, t), PointF(r, b), PointF(l, b)).map { p ->
+                val dx = p.x - cx
+                val dy = p.y - cy
+                PointF(
+                    (cx + dx * kotlin.math.cos(rad) - dy * kotlin.math.sin(rad)).toFloat(),
+                    (cy + dx * kotlin.math.sin(rad) + dy * kotlin.math.cos(rad)).toFloat()
+                )
+            }.toTypedArray()
+            return TextRegion(QuadBox(pts, text = text), text = text)
+        }
+        val tiltedRegions = listOf(
+            tilted("TILT ONE", 90f, 75f, 270f, 113f),
+            tilted("TILT TWO", 90f, 117f, 270f, 155f)
+        )
+        val tiltedMerged = TextRegionMerger.merge(tiltedRegions, bubbleMask = BubbleMaskPage(w, h, singleRowNoiseMask))
+        assertEquals("轻微倾斜气泡遇到单网格行噪点不应误拆", 1, tiltedMerged.size)
+
+        // 3) 正向对照：连续 2 个独立网格行出现真实双侧缩腰 → 应正确拆分为 2 组
+        val twoRowPinchMask = ByteArray(w * h)
+        for (y in 35..205) for (x in 55..305) twoRowPinchMask[y * w + x] = 1
+        for (y in 114..115) {
+            for (x in 55..155) twoRowPinchMask[y * w + x] = 0
+            for (x in 205..305) twoRowPinchMask[y * w + x] = 0
+        }
+        val twoRowRegions = listOf(
+            hRegion("UPPER LOBE", 85, 72, 275, 112),
+            hRegion("LOWER LOBE", 85, 118, 275, 158)
+        )
+        val splitGroups = TextRegionMerger.merge(twoRowRegions, bubbleMask = BubbleMaskPage(w, h, twoRowPinchMask))
+        assertEquals("连续 2 个独立网格行同时双侧缩腰应拆分为 2 组", 2, splitGroups.size)
+    }
+
+    @Test
+    fun tieVoteBubbleMaskMember_isTreatedAsUnknownAndDoesNotVetoMerge() {
+        // 成员 9 点采样在两个分量上恰好 3 vs 3 平票（无严格领先者）时必须归 0（未知），不得触发 distinctBubbles 误否决
+        val w = 360
+        val h = 240
+        val mask = ByteArray(w * h)
+        // 分量 A 覆盖首行全部与次行上排 3 个采样点 (y=113.4)
+        for (y in 40..120) for (x in 60..300) mask[y * w + x] = 1
+        // 分量 B 覆盖次行下排 3 个采样点 (y=138.6)，中间行 y=126 留空形成 3 vs 3 平票
+        for (y in 132..195) for (x in 60..300) mask[y * w + x] = 1
+        val regions = listOf(
+            hRegion("TOP LINE", 100, 60, 260, 96),
+            hRegion("BOT LINE", 100, 108, 260, 144)
+        )
+        val groups = TextRegionMerger.merge(regions, bubbleMask = BubbleMaskPage(w, h, mask))
+        assertEquals("3 vs 3 平票成员应归为未知，不得误判为跨泡而拆开", 1, groups.size)
+        assertEquals(listOf("TOP LINE", "BOT LINE"), groups[0].texts)
+    }
 }

@@ -1,6 +1,7 @@
 package com.moe.starflow.manga.engine
 
 import android.graphics.Bitmap
+import com.moe.starflow.manga.config.PPOcrDefault
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -10,7 +11,7 @@ import kotlin.math.roundToInt
  * 超长条漫纵向切片规划器（纯像素、无模型依赖，PP-OCRv6 / PP-OCRv5 DET 共用，后续 BubblePop 也可直接复用）。
  *
  * 策略：
- * 1. 仅当纵向长宽比 `>= 2.2` 且按 `limitSideLen` 整页缩放后有效宽度 `< min(width, 512)` 时触发；
+ * 1. 仅当纵向长宽比 `>= 2.2` 且按 `limitSideLen` / `limitType` 整页缩放后有效宽度 `< min(width * 0.75, 512)` 时触发；
  *    普通单页漫画与常规截屏直接返回单块整页切片，零像素扫描开销。
  * 2. 流式 64 行分块扫描，按分通道极差（借鉴 webtoon-tailor 并扩展到任意纯色）识别连续空白带：
  *    - 优先在纯色空白带中点零重叠切分（天然避开气泡与文字）；
@@ -21,6 +22,7 @@ internal object LongStripSlicer {
 
     private const val MIN_ASPECT_RATIO = 2.2f
     private const val MIN_EFFECTIVE_WIDTH = 512f
+    private const val MAX_KEEP_WIDTH_RATIO = 0.75f
 
     private const val TARGET_ASPECT = 1.6f
     private const val MIN_TARGET_HEIGHT = 960
@@ -58,28 +60,67 @@ internal object LongStripSlicer {
     )
 
     /**
-     * 判断给定尺寸的图片在当前 DET `limitSideLen` 下是否因条漫过长导致横向分辨率严重压损。
+     * 判断给定尺寸的图片在当前 DET `limitSideLen` / `limitType` 下是否因条漫过长导致横向分辨率严重压损。
      */
-    fun shouldSlice(width: Int, height: Int, limitSideLen: Int): Boolean {
+    fun shouldSlice(
+        width: Int,
+        height: Int,
+        limitSideLen: Int,
+        limitType: String = "max",
+    ): Boolean {
         if (width <= 0 || height <= 0 || limitSideLen <= 0) return false
         if (height <= limitSideLen) return false
         if (height.toFloat() / width.toFloat() < MIN_ASPECT_RATIO) return false
-        val projectedWidth = width.toFloat() * limitSideLen / height.toFloat()
-        return projectedWidth < min(width.toFloat(), MIN_EFFECTIVE_WIDTH)
+        val projectedWidth = if (limitType == "min") {
+            val resW: Float
+            val resH: Float
+            if (width < limitSideLen) {
+                val ratio = limitSideLen.toFloat() / width.toFloat()
+                resW = limitSideLen.toFloat()
+                resH = height.toFloat() * ratio
+            } else {
+                val ratio = limitSideLen.toFloat() / height.toFloat()
+                resW = width.toFloat() * ratio
+                resH = limitSideLen.toFloat()
+            }
+            val maxSide = max(resW, resH)
+            val cap = PPOcrDefault.LIMIT_SIDE_MAX.toFloat()
+            if (maxSide > cap) resW * (cap / maxSide) else resW
+        } else {
+            width.toFloat() * limitSideLen / height.toFloat()
+        }
+        return projectedWidth < min(width.toFloat() * MAX_KEEP_WIDTH_RATIO, MIN_EFFECTIVE_WIDTH)
     }
 
     /**
-     * 为长条图生成有序切片计划。常规单页直接返回单块 `[0, height)` 且不做像素扫描。
+     * 为长条图生成有序切片计划。常规单页或单块上限内直接返回 `[0, height)` 且不做像素扫描。
      */
     fun plan(
         bitmap: Bitmap,
         limitSideLen: Int,
+        limitType: String = "max",
         checkCancel: () -> Unit = {}
     ): List<StripSlice> {
         val w = bitmap.width
         val h = bitmap.height
         if (w <= 0 || h <= 0) return emptyList()
-        if (!shouldSlice(w, h, limitSideLen)) {
+        if (!shouldSlice(w, h, limitSideLen, limitType)) {
+            return listOf(
+                StripSlice(
+                    top = 0,
+                    bottom = h,
+                    hasOverlapTop = false,
+                    hasOverlapBottom = false,
+                    isSolidBlank = false,
+                )
+            )
+        }
+
+        val aspectTarget = (w * TARGET_ASPECT).roundToInt().coerceIn(MIN_TARGET_HEIGHT, MAX_TARGET_HEIGHT)
+        val limitCap = (limitSideLen * 1.5f).roundToInt().coerceAtLeast(MIN_TARGET_HEIGHT)
+        val targetH = min(aspectTarget, limitCap)
+        val maxSingleH = (targetH * 1.35f).roundToInt()
+        if (h <= maxSingleH) {
             return listOf(
                 StripSlice(
                     top = 0,
@@ -94,10 +135,6 @@ internal object LongStripSlicer {
         val scan = scanRows(bitmap, checkCancel)
         val blankRuns = findBlankRuns(scan)
 
-        val aspectTarget = (w * TARGET_ASPECT).roundToInt().coerceIn(MIN_TARGET_HEIGHT, MAX_TARGET_HEIGHT)
-        val limitCap = (limitSideLen * 1.5f).roundToInt().coerceAtLeast(MIN_TARGET_HEIGHT)
-        val targetH = min(aspectTarget, limitCap)
-        val maxSingleH = (targetH * 1.35f).roundToInt()
         val minSliceH = (targetH * 0.60f).roundToInt()
         val searchRadius = (targetH * 0.30f).roundToInt()
         val minTailH = (targetH * 0.35f).roundToInt()
@@ -282,11 +319,11 @@ internal object LongStripSlicer {
             val safeLo = max(searchLo, run.start + halfMargin)
             val safeHi = min(searchHi, run.end - halfMargin)
             if (safeLo > safeHi) continue
-            val candidate = if (idealY in safeLo..safeHi) {
-                idealY
-            } else {
-                val mid = (run.start + run.end) / 2
-                mid.coerceIn(safeLo, safeHi)
+            val mid = (run.start + run.end) / 2
+            val candidate = when {
+                idealY in safeLo..safeHi -> idealY
+                mid in safeLo..safeHi -> mid
+                else -> idealY.coerceIn(safeLo, safeHi)
             }
             val widthBonus = min(run.length, 120) * 2f
             val score = abs(candidate - idealY).toFloat() - widthBonus

@@ -50,6 +50,11 @@ class LongStripSlicerTest {
         assertTrue("短条漫 720x4666 缩放后宽仅 185 应触发切片", LongStripSlicer.shouldSlice(720, 4666, 1200))
         assertTrue("超长条漫 720x15000 应触发切片", LongStripSlicer.shouldSlice(720, 15000, 1200))
         assertTrue("宽 800 长 3600 条漫应触发切片", LongStripSlicer.shouldSlice(800, 3600, 1200))
+
+        // 窄图轻度压缩与 min 模式分支
+        assertFalse("窄图 480x1201 几乎无缩放损失不应切片", LongStripSlicer.shouldSlice(480, 1201, 1200, "max"))
+        assertFalse("min 模式 800x2000 缩放后宽 819 不低于阈值不应切片", LongStripSlicer.shouldSlice(800, 2000, 1200, "min"))
+        assertTrue("min 模式 720x4666 被 2048 封顶压至宽 316 应触发切片", LongStripSlicer.shouldSlice(720, 4666, 1200, "min"))
     }
 
     @Test
@@ -218,5 +223,153 @@ class LongStripSlicerTest {
         val groups = TextRegionMerger.merge(regions)
         assertEquals("跨切片气泡汇总回全页坐标后应完整合为 1 组", 1, groups.size)
         assertEquals(lineTexts, groups[0].texts)
+    }
+
+    @Test
+    fun plan_giantBlankBandRightAfterIdealY_cutsNearIdealYNotSafeHi() {
+        // 宽 600、targetH = 960；在 idealY=960 右侧紧挨着一大段纯白过场 [970, 2600)
+        // 旧实现取该带中点 1785 落到 safeHi(1248) 之外被直接夹到 safeHi；修复后应就近切在空白带安全起点附近
+        val w = 600
+        val h = 3600
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        try {
+            fillBusyContentBand(bmp, 0, h)
+            fillSolidBand(bmp, 970, 2600, Color.WHITE)
+
+            val slices = LongStripSlicer.plan(bmp, limitSideLen = 1200)
+            assertTrue("应切分为多块", slices.size >= 3)
+            val firstCut = slices[0].bottom
+            assertFalse("首块命中纯白带后不应有重叠", slices[0].hasOverlapBottom)
+            assertTrue("首切点应贴近 idealY=960 附近的空白带安全入口（实际 $firstCut，不应跳到 safeHi=1248）", firstCut in 974..1020)
+        } finally {
+            bmp.recycle()
+        }
+    }
+
+    @Test
+    fun boxMerger_shorterPartialFragmentWithLargerRawClearance_cannotSuppressCompleteBox() {
+        // 片 0 的残缺短框距片 0 底缝 140px，片 1 的完整长框距片 1 顶缝 100px（均已大于安全边距 48px）
+        // 完整长框不应被局部残框反杀，最终应只保留完整长框
+        val slice0 = LongStripSlicer.StripSlice(0, 1220, hasOverlapTop = false, hasOverlapBottom = true, isSolidBlank = false)
+        val slice1 = LongStripSlicer.StripSlice(930, 2200, hasOverlapTop = true, hasOverlapBottom = false, isSolidBlank = false)
+
+        val out0 = LongStripBoxMerger.SliceOutput(
+            slice = slice0,
+            keptBoxes = listOf(box(120f, 1040f, 260f, 1080f)), // 残缺短框，距底缝 140px
+            keptScores = listOf(0.95f),
+        )
+        val out1 = LongStripBoxMerger.SliceOutput(
+            slice = slice1,
+            keptBoxes = listOf(box(100f, 100f, 360f, 190f)), // 全页 [100, 1030, 360, 1120]，距顶缝 100px
+            keptScores = listOf(0.90f),
+        )
+
+        val merged = LongStripBoxMerger.merge(listOf(out0, out1), srcHeight = 2200, srcWidth = 720)
+        assertEquals("应仅保留完整长框并抑制重叠残缺短框", 1, merged.keptBoxes.size)
+        val kept = merged.keptBoxes.single()
+        assertEquals(100f, kept[0], 0.5f)
+        assertEquals(1030f, kept[1], 0.5f)
+        assertEquals(360f, kept[4], 0.5f)
+        assertEquals(1120f, kept[5], 0.5f)
+    }
+
+    @Test
+    fun boxMerger_tallVerticalColumnSpanningOverlapBand_isStitchedContinuously() {
+        // 竖排超长列 [200, 850, 240, 1300] 纵跨整个重叠区 [900, 1216)：
+        // 片 0 检出底边被截断的 [200, 850, 240, 1215]，片 1 检出顶边被截断的局部 [200, 1, 240, 400]（全页 y=901..1300）
+        // 应自动纵向拼接为单个完整连续框，而不是丢弃其中一端
+        val slice0 = LongStripSlicer.StripSlice(0, 1216, hasOverlapTop = false, hasOverlapBottom = true, isSolidBlank = false)
+        val slice1 = LongStripSlicer.StripSlice(900, 2200, hasOverlapTop = true, hasOverlapBottom = false, isSolidBlank = false)
+
+        val out0 = LongStripBoxMerger.SliceOutput(
+            slice = slice0,
+            keptBoxes = listOf(box(200f, 850f, 240f, 1215f)),
+            keptScores = listOf(0.93f),
+        )
+        val out1 = LongStripBoxMerger.SliceOutput(
+            slice = slice1,
+            keptBoxes = listOf(box(201f, 1f, 239f, 400f)), // 全页 [201, 901, 239, 1300]
+            keptScores = listOf(0.91f),
+        )
+
+        val merged = LongStripBoxMerger.merge(listOf(out0, out1), srcHeight = 2200, srcWidth = 720)
+        assertEquals("纵跨重叠带的双端截断竖列应拼成 1 个连续框", 1, merged.keptBoxes.size)
+        val stitched = merged.keptBoxes.single()
+        assertEquals(200f, stitched[0], 1f)
+        assertEquals(850f, stitched[1], 1f)
+        assertEquals(240f, stitched[4], 1f)
+        assertEquals(1300f, stitched[5], 1f)
+    }
+
+    @Test
+    fun boxMerger_reorderedSourceMembersWithSizeRejects_preservesIdentityReferencesForKeptBoxes() {
+        // sourceMembers 顺序与 keptBoxes 不一致且混入尺寸过滤淘汰的成员时，
+        // merge 后每个 keptBox 都必须能通过引用恒等 (===) 在 merged.sourceMembers 中找回，且额外淘汰成员也应被平移保留
+        val slice0 = LongStripSlicer.StripSlice(0, 1200, hasOverlapTop = false, hasOverlapBottom = true, isSolidBlank = false)
+        val slice1 = LongStripSlicer.StripSlice(900, 2200, hasOverlapTop = true, hasOverlapBottom = false, isSolidBlank = false)
+
+        val k0a = box(100f, 100f, 300f, 140f)
+        val k0b = box(100f, 500f, 300f, 540f)
+        val rejected0 = box(50f, 200f, 60f, 210f)
+        val k1a = box(100f, 400f, 300f, 440f) // 全页 y=1300..1340
+        val rejected1 = box(50f, 500f, 60f, 510f) // 全页 y=1400..1410
+
+        val out0 = LongStripBoxMerger.SliceOutput(
+            slice = slice0,
+            keptBoxes = listOf(k0a, k0b),
+            keptScores = listOf(0.95f, 0.94f),
+            sourceMembers = listOf(rejected0, k0b, k0a), // 刻意打乱且把 rejected 放在前面
+        )
+        val out1 = LongStripBoxMerger.SliceOutput(
+            slice = slice1,
+            keptBoxes = listOf(k1a),
+            keptScores = listOf(0.92f),
+            sourceMembers = listOf(rejected1, k1a),
+        )
+
+        val merged = LongStripBoxMerger.merge(listOf(out0, out1), srcHeight = 2200, srcWidth = 720)
+        assertEquals(3, merged.keptBoxes.size)
+        for (kept in merged.keptBoxes) {
+            assertTrue(
+                "keptBox 必须在 sourceMembers 中以精确引用存在",
+                merged.sourceMembers.any { it === kept }
+            )
+        }
+        assertEquals("应保留 3 个 kept + 2 个独立 size-rejected 成员", 5, merged.sourceMembers.size)
+        assertTrue(
+            "片 1 的 size-rejected 成员必须平移到全页坐标 y=1400",
+            merged.sourceMembers.any { it[1] in 1399f..1401f }
+        )
+    }
+
+    @Test
+    fun boxMerger_dedupsOverlapDiscardsAndDropsClippedDiscardsCoveredByIntactKeptBox() {
+        val slice0 = LongStripSlicer.StripSlice(0, 1200, hasOverlapTop = false, hasOverlapBottom = true, isSolidBlank = false)
+        val slice1 = LongStripSlicer.StripSlice(900, 2200, hasOverlapTop = true, hasOverlapBottom = false, isSolidBlank = false)
+
+        val out0 = LongStripBoxMerger.SliceOutput(
+            slice = slice0,
+            keptBoxes = emptyList(),
+            keptScores = emptyList(),
+            discardedBoxes = listOf(
+                box(100f, 1000f, 200f, 1030f), // 重叠区低分丢弃框（片 1 也会检出同一个）
+                box(110f, 1185f, 350f, 1199f), // 底缝截断且被丢弃的残框（片 1 完整保留覆盖它）
+            ),
+            discardedScores = listOf(0.35f, 0.40f),
+            discardedReasons = listOf("score<0.5", "过小"),
+        )
+        val out1 = LongStripBoxMerger.SliceOutput(
+            slice = slice1,
+            keptBoxes = listOf(box(110f, 285f, 350f, 335f)), // 全页 y=1185..1235，完整覆盖上面的截断丢弃框
+            keptScores = listOf(0.93f),
+            discardedBoxes = listOf(box(102f, 101f, 199f, 129f)), // 全页 y=1001..1029（与片 0 重复）
+            discardedScores = listOf(0.42f),
+            discardedReasons = listOf("score<0.5"),
+        )
+
+        val merged = LongStripBoxMerger.merge(listOf(out0, out1), srcHeight = 2200, srcWidth = 720)
+        assertEquals(1, merged.keptBoxes.size)
+        assertEquals("重叠区重复丢弃框应去重且被完整保留框覆盖的切缝丢弃框应剔除，仅剩 1 条", 1, merged.discardedBoxes.size)
+        assertEquals("应保留分数更高的重复丢弃记录", 0.42f, merged.discardedScores.single(), 0.001f)
     }
 }
