@@ -971,52 +971,17 @@ object PPOcrV5Engine {
         if (!isInitialized) throw IllegalStateException("PPOcrV5Engine 未初始化")
         refreshParams(context)
 
-        synchronized(lock) {
-            val (input, detH, detW) = preprocessDet(bitmap)
-            lastDetSize = "${bitmap.width}×${bitmap.height} → ${detW}×${detH}"
-            val buffer = FloatBuffer.wrap(input)
-            val inputTensor = OnnxTensor.createTensor(
-                ortEnv!!, buffer,
-                longArrayOf(1, 3, detH.toLong(), detW.toLong())
-            )
-            val results = try {
-                OcrExecution.run(detSession!!, mapOf("x" to inputTensor))
-            } finally {
-                inputTensor.close()
-            }
-
-            try {
-                var detOutputTensor: OnnxTensor? = null
-                for (name in detSession!!.outputNames) {
-                    val value = results.get(name)
-                    if (value.isPresent && value.get() is OnnxTensor) {
-                        detOutputTensor = value.get() as OnnxTensor
-                        break
-                    }
-                }
-                val outputData = detOutputTensor!!.floatBuffer.array()
-                val outputShape = detOutputTensor.info.shape
-
-                val predH = outputShape[2].toInt()
-                val predW = outputShape[3].toInt()
-                val pred = outputData
-
-                val debug = postprocessDetDebug(pred, predH, predW, bitmap.height, bitmap.width)
-                val sorted = PPOcrDetGeometry.sortDetCandidates(
-                    debug.keptBoxes, debug.keptScores, PPOcrDetGeometry.verticalScanFlowIsLr
-                )
-                val selection = PpRegionSizeFilter.selectPage(sorted.boxes, mangaSizeFilter, TAG)
-                return debug.copy(
-                    keptBoxes = selection.keptIndices.map { sorted.boxes[it] },
-                    keptScores = selection.keptIndices.map { sorted.scores[it] },
-                    discardedBoxes = debug.discardedBoxes + selection.discarded.map { sorted.boxes[it.index] },
-                    discardedScores = debug.discardedScores + selection.discarded.map { sorted.scores[it.index] },
-                    discardedReasons = debug.discardedReasons + selection.discarded.map { selection.reasonText(it) }
-                )
-            } finally {
-                results.close()
-            }
-        }
+        var captured: DebugDetResult? = null
+        runDet(bitmap) { debug -> captured = debug }
+        val debug = captured ?: DebugDetResult(emptyList(), emptyList(), emptyList(), emptyList(), emptyList())
+        val selection = PpRegionSizeFilter.selectPage(debug.keptBoxes, mangaSizeFilter, TAG)
+        return debug.copy(
+            keptBoxes = selection.keptIndices.map { debug.keptBoxes[it] },
+            keptScores = selection.keptIndices.map { debug.keptScores[it] },
+            discardedBoxes = debug.discardedBoxes + selection.discarded.map { debug.keptBoxes[it.index] },
+            discardedScores = debug.discardedScores + selection.discarded.map { debug.keptScores[it.index] },
+            discardedReasons = debug.discardedReasons + selection.discarded.map { selection.reasonText(it) }
+        )
     }
 
     // 调试模式阈值（与正常模式一致）
@@ -1125,15 +1090,24 @@ object PPOcrV5Engine {
      */
     fun boxToQuadPointsPublic(box: FloatArray): Array<PointF> = boxToQuadPoints(box)
 
-    /**
-     * 运行检测，返回原始坐标系的 box 数组。
-     */
-    private fun runDet(bitmap: Bitmap, onDetection: ((DebugDetResult) -> Unit)? = null): List<FloatArray> = synchronized(lock) {
+    private data class SingleDetResult(
+        val boxes: List<FloatArray>,
+        val scores: List<Float>,
+        val debug: DebugDetResult?
+    )
+
+    private fun runSingleDetLocked(
+        bitmap: Bitmap,
+        needDebug: Boolean,
+        logDetail: Boolean
+    ): SingleDetResult {
         val t0 = System.currentTimeMillis()
         val (input, detH, detW) = preprocessDet(bitmap)
         val preMs = System.currentTimeMillis() - t0
-        lastDetSize = "${bitmap.width}×${bitmap.height} → ${detW}×${detH}"
-        LogCollector.d(TAG, "det input: $lastDetSize")
+        if (logDetail) {
+            lastDetSize = "${bitmap.width}×${bitmap.height} → ${detW}×${detH}"
+            LogCollector.d(TAG, "det input: $lastDetSize")
+        }
 
         val buffer = FloatBuffer.wrap(input)
         val inputTensor = OnnxTensor.createTensor(
@@ -1166,21 +1140,116 @@ object PPOcrV5Engine {
             val pred = outputData
 
             val tPost = System.currentTimeMillis()
-            val boxes = if (onDetection == null) {
-                postprocessDet(pred, predH, predW, bitmap.height, bitmap.width).boxes
+            val single = if (!needDebug) {
+                val res = postprocessDet(pred, predH, predW, bitmap.height, bitmap.width)
+                SingleDetResult(res.boxes, res.scores, null)
             } else {
                 val debug = postprocessDetDebug(pred, predH, predW, bitmap.height, bitmap.width)
-                val sorted = PPOcrDetGeometry.sortDetCandidates(debug.keptBoxes, debug.keptScores,
-                    PPOcrDetGeometry.verticalScanFlowIsLr)
-                onDetection(debug.copy(keptBoxes = sorted.boxes, keptScores = sorted.scores))
-                sorted.boxes
+                val sorted = PPOcrDetGeometry.sortDetCandidates(
+                    debug.keptBoxes, debug.keptScores, PPOcrDetGeometry.verticalScanFlowIsLr
+                )
+                SingleDetResult(
+                    sorted.boxes,
+                    sorted.scores,
+                    debug.copy(keptBoxes = sorted.boxes, keptScores = sorted.scores)
+                )
             }
-            val postMs = System.currentTimeMillis() - tPost
-            LogCollector.d(TAG, "det 耗时: pre=${preMs}ms ort=${ortMs}ms post=${postMs}ms total=${System.currentTimeMillis() - t0}ms boxes=${boxes.size}")
-            boxes
+            if (logDetail) {
+                val postMs = System.currentTimeMillis() - tPost
+                LogCollector.d(TAG, "det 耗时: pre=${preMs}ms ort=${ortMs}ms post=${postMs}ms total=${System.currentTimeMillis() - t0}ms boxes=${single.boxes.size}")
+            }
+            return single
         } finally {
             results.close()
         }
+    }
+
+    /**
+     * 运行检测，返回原始坐标系的 box 数组。
+     * 常规单页走单次整页检测；仅当超长条漫横向分辨率会被 `limitSideLen` 严重压损时启用纵向切片并汇总回原页坐标。
+     */
+    private fun runDet(bitmap: Bitmap, onDetection: ((DebugDetResult) -> Unit)? = null): List<FloatArray> = synchronized(lock) {
+        val needDebug = onDetection != null
+        if (!LongStripSlicer.shouldSlice(bitmap.width, bitmap.height, limitSideLen)) {
+            val single = runSingleDetLocked(bitmap, needDebug = needDebug, logDetail = true)
+            if (onDetection != null && single.debug != null) {
+                onDetection(single.debug)
+            }
+            return@synchronized single.boxes
+        }
+
+        val t0 = System.currentTimeMillis()
+        val slices = LongStripSlicer.plan(bitmap, limitSideLen) { OcrExecution.checkCancellation() }
+        if (slices.size <= 1) {
+            val single = runSingleDetLocked(bitmap, needDebug = needDebug, logDetail = true)
+            if (onDetection != null && single.debug != null) {
+                onDetection(single.debug)
+            }
+            return@synchronized single.boxes
+        }
+
+        var activeSlices = 0
+        var skippedBlankSlices = 0
+        var overlapSeams = 0
+        val sliceOutputs = ArrayList<LongStripBoxMerger.SliceOutput>(slices.size)
+        for (slice in slices) {
+            OcrExecution.checkCancellation()
+            if (slice.hasOverlapBottom) overlapSeams++
+            if (slice.isSolidBlank) {
+                skippedBlankSlices++
+                continue
+            }
+            activeSlices++
+            val sliceBmp = Bitmap.createBitmap(bitmap, 0, slice.top, bitmap.width, slice.height)
+            val single = try {
+                runSingleDetLocked(sliceBmp, needDebug = needDebug, logDetail = false)
+            } finally {
+                if (!sliceBmp.isRecycled) sliceBmp.recycle()
+            }
+            val dbg = single.debug
+            sliceOutputs.add(
+                if (dbg != null) {
+                    LongStripBoxMerger.SliceOutput(
+                        slice = slice,
+                        keptBoxes = dbg.keptBoxes,
+                        keptScores = dbg.keptScores,
+                        discardedBoxes = dbg.discardedBoxes,
+                        discardedScores = dbg.discardedScores,
+                        discardedReasons = dbg.discardedReasons,
+                        sourceMembers = dbg.sourceMembers,
+                    )
+                } else {
+                    LongStripBoxMerger.SliceOutput(
+                        slice = slice,
+                        keptBoxes = single.boxes,
+                        keptScores = single.scores,
+                    )
+                }
+            )
+        }
+
+        val merged = LongStripBoxMerger.merge(sliceOutputs, bitmap.height, bitmap.width)
+        val sorted = PPOcrDetGeometry.sortDetCandidates(
+            merged.keptBoxes, merged.keptScores, PPOcrDetGeometry.verticalScanFlowIsLr
+        )
+        lastDetSize = "${bitmap.width}×${bitmap.height} → ${activeSlices}/${slices.size}片"
+        LogCollector.d(
+            TAG,
+            "det long-strip: ${bitmap.width}x${bitmap.height} → ${slices.size}片 (推理=$activeSlices, 纯色跳过=$skippedBlankSlices, 重叠缝=$overlapSeams, boxes=${sorted.boxes.size}, total=${System.currentTimeMillis() - t0}ms)"
+        )
+        if (onDetection != null) {
+            onDetection(
+                DebugDetResult(
+                    keptBoxes = sorted.boxes,
+                    keptScores = sorted.scores,
+                    discardedBoxes = merged.discardedBoxes,
+                    discardedScores = merged.discardedScores,
+                    discardedReasons = merged.discardedReasons,
+                    sourceMembers = merged.sourceMembers,
+                )
+            )
+        }
+        sorted.boxes
     }
 
     /**
