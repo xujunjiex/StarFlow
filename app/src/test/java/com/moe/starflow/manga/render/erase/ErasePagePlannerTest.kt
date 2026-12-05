@@ -1148,4 +1148,112 @@ class ErasePagePlannerTest {
         val entryInner = ErasePagePlanner.planFromBoundary(w, h, listOf(region), boundaryInner, readRoi).entries.single()
         assertResult(entryInner, "frame-inner-in-writeProtection")
     }
+
+    @Test fun longPanelCornerNarrationBoxWithMultipleDarkArtJunctions_keepsExtFrameWallAndErasesEdgeGlyph() {
+        // 复现真实分镜角 320px 长黄底旁白框：黑框四周与多条暗色画稿/分镜线交汇（beyondEdgePixels > 12），
+        // 按比例门槛自适应放宽后，extFrameWall 仍应识别整条长黑框，使贴框首字母被安全吸纳清除且黑框无损。
+        val w = 380
+        val h = 150
+        val yellow = 0xffecd53f.toInt()
+        val border = 0xff141414.toInt()
+        val outerArt = 0xff708090.toInt()
+        val ink = 0xff161616.toInt()
+        val pixels = IntArray(w * h) { outerArt }
+        val mask = ByteArray(w * h)
+
+        // 320px 宽黄底旁白框 (30..350, 24..96)，外围 2px 黑框
+        for (y in 24..96) {
+            for (x in 30..350) {
+                val isFrame = x <= 31 || x >= 349 || y <= 25 || y >= 95
+                pixels[y * w + x] = if (isFrame) border else yellow
+                // 掩膜左侧内缩至 x=42，使贴框首字母落在漏角中
+                if (!isFrame && x >= 42) mask[y * w + x] = 1
+            }
+        }
+        // 在黑框外侧制造 8 处 3px 宽暗色分镜/长矛交汇线（总计 > 20 个 beyondEdgePixels，远超旧 12px 固定上限）
+        for (jx in listOf(50, 90, 130, 170, 210, 250, 290, 330)) {
+            for (y in 97..125) for (x in jx..(jx + 2)) pixels[y * w + x] = border
+        }
+        // 贴左侧黑框内壁的首字母 (x=32..41, y=42..70)
+        for (y in 42..70) for (x in 32..41) pixels[y * w + x] = ink
+        for (y in 42..70) for (x in 56..330) if ((x % 14) in 2..7) pixels[y * w + x] = ink
+
+        val quad = floatArrayOf(32f, 40f, 334f, 40f, 334f, 72f, 32f, 72f)
+        val region = TranslatedBubble(
+            Rect(32, 40, 334, 72), "IN SPAIN", "在西班牙", android.graphics.Color.WHITE, 26f,
+            originalGeometry = OcrSourceGeometry.fromBoxes(w, h, listOf(quad)).group(0, listOf(0))
+        )
+        val boundary = BubblePopBoundaryAdapter.build(w, h, listOf(region), BubbleMaskPage(w, h, mask))
+        val entry = ErasePagePlanner.planFromBoundary(w, h, listOf(region), boundary, { roi ->
+            IntArray(roi.area).also { out ->
+                for (yy in 0 until roi.height) System.arraycopy(pixels, (roi.top + yy) * w + roi.left, out, yy * roi.width, roi.width)
+            }
+        }).entries.single()
+        assertEquals("${entry.reason}/${entry.boundaryReason}", EraseRefusal.ACCEPTED, entry.reason)
+        val roi = entry.roi!!
+        for (mode in listOf(EraserFactory.MODE_SOLID, EraserFactory.MODE_MASK)) {
+            val res = ErasePagePlanner.fillWithMask(entry, mode, EraseEdgeConfig.DEFAULT)!!
+            for (y in 42..70) for (x in 32..41) {
+                assertEquals("Edge glyph at ($x,$y) must be erased despite >12 frame junctions in mode=$mode", yellow,
+                    res.pixels[(y - roi.top) * roi.width + (x - roi.left)])
+            }
+            assertEquals("Left black frame must stay intact in mode=$mode", border,
+                res.pixels[(56 - roi.top) * roi.width + (30 - roi.left)])
+        }
+    }
+
+    @Test fun overshotMaskCombinedWithOversizedQuadCrossingOutline_bridgesRimWallWithoutExteriorLeak() {
+        // 组合回归（B-2）：菱形尖角气泡同时发生「BubblePop 掩膜向外过冲 3px」且「OCR 大矩形横跨黑框四边」，
+        // rimWall 跨 own 桥接必须完整保住黑框并阻止 trimmed 洪泛向过冲外部泄漏。
+        val w = 180
+        val h = 180
+        val bubbleColor = 0xff8c8c8c.toInt()
+        val exteriorColor = 0xfffefefe.toInt()
+        val border = 0xff101010.toInt()
+        val ink = 0xff141414.toInt()
+        val pixels = IntArray(w * h) { exteriorColor }
+        val mask = ByteArray(w * h)
+        for (y in 18..162) {
+            for (x in 50..130) {
+                val norm = kotlin.math.abs(x - 90) / 26f + kotlin.math.abs(y - 90) / 62f
+                when {
+                    norm <= 1.0f -> {
+                        pixels[y * w + x] = bubbleColor
+                        mask[y * w + x] = 1
+                    }
+                    norm <= 1.12f -> {
+                        pixels[y * w + x] = border
+                        mask[y * w + x] = 1 // 过冲包住黑框
+                    }
+                    norm <= 1.24f -> {
+                        mask[y * w + x] = 1 // 继续过冲 3px 到泡外白底
+                    }
+                }
+            }
+        }
+        for (y in 66..114) for (x in 84..96) pixels[y * w + x] = ink
+        // 过大 OCR 矩形横跨尖角黑框四侧
+        val quad = floatArrayOf(66f, 44f, 114f, 44f, 114f, 136f, 66f, 136f)
+        val region = TranslatedBubble(
+            Rect(66, 44, 114, 136), "src", "要出来了！", android.graphics.Color.WHITE, 26f,
+            originalGeometry = OcrSourceGeometry.fromBoxes(w, h, listOf(quad)).group(0, listOf(0))
+        )
+        val boundary = BubblePopBoundaryAdapter.build(w, h, listOf(region), BubbleMaskPage(w, h, mask))
+        val entry = ErasePagePlanner.planFromBoundary(w, h, listOf(region), boundary, { roi ->
+            IntArray(roi.area).also { out ->
+                for (yy in 0 until roi.height) System.arraycopy(pixels, (roi.top + yy) * w + roi.left, out, yy * roi.width, roi.width)
+            }
+        }).entries.single()
+        assertEquals("${entry.reason}/${entry.boundaryReason}", EraseRefusal.ACCEPTED, entry.reason)
+        val roi = entry.roi!!
+        for (mode in listOf(EraserFactory.MODE_SOLID, EraserFactory.MODE_MASK)) {
+            val res = ErasePagePlanner.fillWithMask(entry, mode, EraseEdgeConfig.DEFAULT)!!
+            assertEquals("Center ink must be erased in mode=$mode", bubbleColor,
+                res.pixels[(90 - roi.top) * roi.width + (90 - roi.left)])
+            for ((ex, ey) in listOf(68 to 48, 112 to 48, 68 to 132, 112 to 132)) {
+                val idx = (ey - roi.top) * roi.width + (ex - roi.left)
+                assertEquals("Exterior ($ex,$ey) must not be painted in mode=$mode", exteriorColor, res.pixels[idx])
+            }
+        }
+    }
 }

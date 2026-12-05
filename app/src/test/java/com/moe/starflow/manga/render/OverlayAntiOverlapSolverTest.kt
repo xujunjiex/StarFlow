@@ -225,4 +225,99 @@ class OverlayAntiOverlapSolverTest {
         assertTrue("固定大字号在夹缝中应局部降字号且不超过 36f", out[0].effectiveFontSize < 36f && out[0].effectiveFontSize >= 1f)
         assertTrue("固定大字号在夹缝中应局部降字号且不超过 36f", out[1].effectiveFontSize < 36f && out[1].effectiveFontSize >= 1f)
     }
+
+    @Test
+    fun tallNarrowBubble_displacesAlongShortAxisWithinLimit() {
+        // 细长竖排气泡 40x160（长宽比 4:1 > 1/0.35），左侧被右侧偏移的上下两墙卡住、右侧开阔：
+        // 按局部方向计算 dirMaxStep 后，短边方向（向右 <= 32px）必须能正常平移脱困并获得更大字号。
+        val narrow = OrientedBox.fromRect(Rect(100, 70, 140, 230)) // 40x160, maxShiftX=32, maxShiftY=128
+        val topWall = OrientedBox.fromRect(Rect(20, 20, 120, 64))
+        val bottomWall = OrientedBox.fromRect(Rect(20, 236, 120, 280))
+        val leftWall = OrientedBox.fromRect(Rect(40, 70, 94, 230))
+        val fitNarrow = areaFit(20)
+        val baseN = fitNarrow(narrow)
+        val fitWall = areaFit(4)
+
+        fun run(allowDisplace: Boolean) = OverlayAntiOverlapSolver.solve(
+            inputs = listOf(
+                SolveInput(narrow, baseN, baseN * 1.6f, needExpand = true, maxExpandRatio = 1.85f, maxPadPx = 24f, fitFont = fitNarrow),
+                SolveInput(topWall, fitWall(topWall), fitWall(topWall), needExpand = false, movable = false, fitFont = fitWall),
+                SolveInput(bottomWall, fitWall(bottomWall), fitWall(bottomWall), needExpand = false, movable = false, fitFont = fitWall),
+                SolveInput(leftWall, fitWall(leftWall), fitWall(leftWall), needExpand = false, movable = false, fitFont = fitWall),
+            ),
+            unownedObstacles = emptyList(),
+            pageW = 300,
+            pageH = 300,
+            gapPx = 4f,
+            allowDisplace = allowDisplace,
+        )
+
+        val locked = run(allowDisplace = false)
+        val shifted = run(allowDisplace = true)
+        assertTrue(
+            "细长气泡开启挪位后应能沿短边方向右移脱出上下墙并获得更大字号: locked=${locked[0].effectiveFontSize} shifted=${shifted[0].effectiveFontSize}",
+            shifted[0].effectiveFontSize > locked[0].effectiveFontSize + 0.5f
+        )
+        assertTrue("短边位移必须严格 <= 0.8 * 40 = 32px", abs(shifted[0].box.cx - narrow.cx) <= 32.5f)
+        for (k in 1..3) {
+            assertNull("不得与墙 $k 重叠", OverlayAntiOverlapSolver.satOverlap(shifted[0].box, shifted[k].box, 3.9f))
+        }
+    }
+
+    @Test
+    fun displaceSwitch_neverJumpsOverNarrowObstacleWall() {
+        // 气泡左侧紧贴一根细长竖墙（宽 8px），墙左面是开阔空地；
+        // 从小到大步长探测且近步撞墙即停，绝不能跨过窄墙「瞬移」到墙左侧。
+        val bubble = OrientedBox.fromRect(Rect(140, 80, 200, 140))     // 60x60, maxShiftX=48
+        val thinWall = OrientedBox.fromRect(Rect(126, 40, 134, 180))   // 8px 细墙位于 bubble 左侧仅 6px 处
+        val rightBlock = OrientedBox.fromRect(Rect(206, 40, 260, 180))
+        val topBlock = OrientedBox.fromRect(Rect(126, 20, 260, 74))
+        val bottomBlock = OrientedBox.fromRect(Rect(126, 146, 260, 200))
+        val fitB = areaFit(16)
+        val baseB = fitB(bubble)
+        val fitW = areaFit(4)
+
+        val out = OverlayAntiOverlapSolver.solve(
+            inputs = listOf(
+                SolveInput(bubble, baseB, baseB * 1.8f, needExpand = true, fitFont = fitB),
+                SolveInput(thinWall, fitW(thinWall), fitW(thinWall), needExpand = false, movable = false, fitFont = fitW),
+                SolveInput(rightBlock, fitW(rightBlock), fitW(rightBlock), needExpand = false, movable = false, fitFont = fitW),
+                SolveInput(topBlock, fitW(topBlock), fitW(topBlock), needExpand = false, movable = false, fitFont = fitW),
+                SolveInput(bottomBlock, fitW(bottomBlock), fitW(bottomBlock), needExpand = false, movable = false, fitFont = fitW),
+            ),
+            unownedObstacles = emptyList(),
+            pageW = 300,
+            pageH = 240,
+            gapPx = 4f,
+            allowDisplace = true,
+        )
+
+        assertTrue(
+            "气泡中心绝不能越过左侧细墙(x=130)瞬移到墙左侧: cx=${out[0].box.cx}",
+            out[0].box.cx > 134f
+        )
+    }
+
+    @Test
+    fun nonMovableMergedBox_staysPinnedUnderLightOverlap() {
+        val merged = OrientedBox.fromRect(Rect(50, 50, 150, 150))
+        val neighbor = OrientedBox.fromRect(Rect(146, 50, 210, 150)) // 4px 轻度叠边
+        val fit = areaFit(10)
+
+        val out = OverlayAntiOverlapSolver.solve(
+            inputs = listOf(
+                SolveInput(merged, fit(merged), fit(merged), needExpand = false, movable = false, fitFont = fit),
+                SolveInput(neighbor, fit(neighbor), fit(neighbor), needExpand = false, movable = true, fitFont = fit),
+            ),
+            unownedObstacles = emptyList(),
+            pageW = 300,
+            pageH = 240,
+            gapPx = 4f,
+            allowDisplace = true,
+        )
+
+        assertEquals("合并块(movable=false)中心X严禁位移", merged.cx, out[0].box.cx, 0.01f)
+        assertEquals("合并块(movable=false)中心Y严禁位移", merged.cy, out[0].box.cy, 0.01f)
+        assertNull("可移动邻泡应主动弹开以消除重叠", OverlayAntiOverlapSolver.satOverlap(out[0].box, out[1].box, 0f))
+    }
 }

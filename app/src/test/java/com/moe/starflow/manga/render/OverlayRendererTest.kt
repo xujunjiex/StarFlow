@@ -75,7 +75,7 @@ class OverlayRendererTest {
     }
 
     @Test
-    fun largeFontNonAuto_intersectingSourceBubbles_mergeWithSeparator() {
+    fun autoFit_intersectingSourceBubbles_mergeIntoSourceUnion() {
         // 两个源框本身相交的同方向气泡，在 mergeOverlap = true 时合并为一个白块（严格等于源框并集）。
         val green = Color.rgb(0, 255, 0)
         val bitmap = solidBitmap(200, 100, green)
@@ -921,6 +921,74 @@ class OverlayRendererTest {
         try {
             assertTrue("外溢柔边托底应触发绘制", RecordingCanvasFixture.roundRects.any { it.hasBlurMask })
             assertTrue("绘制邻近气泡柔边托底前必须调用 clipOutPath 裁除邻泡文字区", RecordingCanvasFixture.clipOutPaths.isNotEmpty())
+            val neighborCenterClipped = RecordingCanvasFixture.clipOutPaths.any { path ->
+                RecordingCanvasFixture.Background(path, 0).covers(regionB.rect.centerX(), regionB.rect.centerY())
+            }
+            assertTrue("clipOutPath 必须实际覆盖邻泡中心区域以保护邻泡文字", neighborCenterClipped)
+        } finally {
+            out.recycle()
+            source.recycle()
+        }
+    }
+
+    @Test
+    @org.robolectric.annotation.Config(shadows = [RecordingCanvasFixture::class])
+    fun erasedBubble_scaleTouchingProtectionBorder_stillDrawsHalo() {
+        // 扩框虽在 interior 矩形内，但边缘压到了 protection == 1 的气泡黑框像素 → 必须视为超内区并绘制柔边托底
+        val w = 240
+        val h = 240
+        val bubbleFill = Color.rgb(255, 245, 200)
+        val pixels = IntArray(w * h) { bubbleFill }
+        val quad = floatArrayOf(95f, 95f, 145f, 95f, 145f, 145f, 95f, 145f)
+        val region = TranslatedBubble(
+            rect = Rect(95, 95, 145, 145),
+            originalText = "你好世界",
+            translatedText = "这一段文字放大后会压到保护带边缘",
+            backgroundColor = Color.WHITE,
+            fontSize = 16f,
+            direction = TextDirection.VERTICAL_RL,
+            originalGeometry = OcrSourceGeometry.fromBoxes(w, h, listOf(quad)).group(0, listOf(0)),
+        )
+        val roi = com.moe.starflow.manga.render.erase.BoundaryRoi(40, 40, 200, 200)
+        val protection = ByteArray(roi.area) { i ->
+            val lx = i % roi.width
+            val ly = i / roi.width
+            // 把 50..110 外侧标成 protection=1（即世界坐标 90..150 外全在保护带中）
+            if (lx < 50 || lx > 110 || ly < 50 || ly > 110) 1 else 0
+        }
+        val textMask = ByteArray(roi.area) { i ->
+            val lx = i % roi.width
+            val ly = i / roi.width
+            if (lx in 55..105 && ly in 55..105) 1 else 0
+        }
+        val entry = com.moe.starflow.manga.render.erase.ErasePlanEntry(
+            regionIndex = 0,
+            frameId = region.originalGeometry?.source?.frameId,
+            groupId = 0,
+            roi = roi,
+            reason = com.moe.starflow.manga.render.erase.EraseRefusal.ACCEPTED,
+            interior = ByteArray(roi.area) { 1 },
+            protection = protection,
+            textMask = textMask,
+            safeBackground = ByteArray(roi.area) { 1 },
+            sourcePixels = IntArray(roi.area) { bubbleFill },
+            backgroundColor = bubbleFill,
+        )
+        val plan = com.moe.starflow.manga.render.erase.ErasePagePlan(
+            w, h, listOf(entry), com.moe.starflow.manga.render.erase.BoundaryPage(emptyList(), 0, 0, 0)
+        )
+        val source = Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
+        RecordingCanvasFixture.clear()
+        val out = OverlayRenderer.renderOverlay(
+            original = source,
+            regions = listOf(region),
+            autoFit = true,
+            eraser = com.moe.starflow.manga.render.erase.EraserFactory.fromMode(com.moe.starflow.manga.render.erase.EraserFactory.MODE_MASK),
+            eraseContext = com.moe.starflow.manga.render.erase.EraseRenderContext(source, precomputedPlan = plan),
+            fontScale = 1.6f,
+        )
+        try {
+            assertTrue("扩框压到 protection==1 边框像素时必须绘制柔边托底", RecordingCanvasFixture.roundRects.any { it.hasBlurMask })
         } finally {
             out.recycle()
             source.recycle()

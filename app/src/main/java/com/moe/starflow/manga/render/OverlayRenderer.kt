@@ -563,7 +563,7 @@ object OverlayRenderer {
                             needExpand = !item.merged && target > baseFontSize + 0.25f,
                             maxExpandRatio = MAX_ERASE_FONT_EXPANSION,
                             maxPadPx = padPx,
-                            movable = true,
+                            movable = !item.merged,
                             fitFont = fitFn,
                         )
                     } else if (item.needsLongAutoExpand && !item.merged) {
@@ -592,7 +592,7 @@ object OverlayRenderer {
                             needExpand = false,
                             maxExpandRatio = 1f,
                             maxPadPx = 0f,
-                            movable = true,
+                            movable = !item.merged,
                             fitFont = fitFn,
                         )
                     }
@@ -618,7 +618,7 @@ object OverlayRenderer {
                             needExpand = false,
                             maxExpandRatio = 1f,
                             maxPadPx = 0f,
-                            movable = true,
+                            movable = !item.merged,
                             fitFont = fitFn,
                         )
                     }
@@ -875,7 +875,7 @@ object OverlayRenderer {
                             needExpand = false,
                             maxExpandRatio = 1f,
                             maxPadPx = 0f,
-                            movable = true,
+                            movable = !item.merged,
                             fitFont = fitFn,
                         )
                         !autoFit -> {
@@ -887,7 +887,7 @@ object OverlayRenderer {
                                 needExpand = !item.merged && fontSize > baseFontSize + 0.15f,
                                 maxExpandRatio = MAX_ERASE_FONT_EXPANSION,
                                 maxPadPx = padPx,
-                                movable = true,
+                                movable = !item.merged,
                                 fitFont = fitFn,
                             )
                         }
@@ -903,7 +903,7 @@ object OverlayRenderer {
                                 needExpand = !item.merged && targetSize > baseFontSize + 0.25f,
                                 maxExpandRatio = MAX_ERASE_FONT_EXPANSION,
                                 maxPadPx = padPx,
-                                movable = true,
+                                movable = !item.merged,
                                 fitFont = fitFn,
                             )
                         }
@@ -916,7 +916,7 @@ object OverlayRenderer {
                                 needExpand = false,
                                 maxExpandRatio = 1f,
                                 maxPadPx = 0f,
-                                movable = true,
+                                movable = !item.merged,
                                 fitFont = fitFn,
                             )
                         }
@@ -938,7 +938,7 @@ object OverlayRenderer {
                         needExpand = !item.merged && targetSize > baseFontSize + 0.25f,
                         maxExpandRatio = MAX_ERASE_FONT_EXPANSION,
                         maxPadPx = padPx,
-                        movable = true,
+                        movable = !item.merged,
                         fitFont = fitFn,
                     )
                 }
@@ -970,7 +970,7 @@ object OverlayRenderer {
                 fun sampleBubbleBg(): Int {
                     val bgs = itemEntries.mapNotNull { it.backgroundColor.takeIf { c -> (c ushr 24) != 0 } }
                         .ifEmpty {
-                            sampleResultColors(result, plannedRects[i], item.angle, item.centerX, item.centerY, g.spaceW, g.spaceH)
+                            sampleResultColors(result, finalRect, box.angleDeg, box.cx, box.cy, g.spaceW, g.spaceH)
                         }
                     return bgs.firstOrNull() ?: bgColor
                 }
@@ -1036,12 +1036,22 @@ object OverlayRenderer {
                     maskFilter = android.graphics.BlurMaskFilter(blurR, android.graphics.BlurMaskFilter.Blur.NORMAL)
                 }
                 val padF = blurR * 0.25f
-                val haloRect = android.graphics.RectF(
-                    (rect.left - padF).coerceAtLeast(0f),
-                    (rect.top - padF).coerceAtLeast(0f),
-                    (rect.right + padF).coerceAtMost(g.spaceW.toFloat()),
-                    (rect.bottom + padF).coerceAtMost(g.spaceH.toFloat()),
-                )
+                val haloRect = if (box.isRotated) {
+                    // 旋转框位于局部坐标系，避免用世界边界非对称削切局部 halo（画布本身负责最终裁剪）
+                    android.graphics.RectF(
+                        rect.left - padF,
+                        rect.top - padF,
+                        rect.right + padF,
+                        rect.bottom + padF,
+                    )
+                } else {
+                    android.graphics.RectF(
+                        (rect.left - padF).coerceAtLeast(0f),
+                        (rect.top - padF).coerceAtLeast(0f),
+                        (rect.right + padF).coerceAtMost(g.spaceW.toFloat()),
+                        (rect.bottom + padF).coerceAtMost(g.spaceH.toFloat()),
+                    )
+                }
                 val haloMargin = blurR + padF + neighborInflatePx + 2f
                 val haloAabb = box.aabb().apply { inset(-haloMargin, -haloMargin) }
                 canvas.save()
@@ -1281,7 +1291,11 @@ object OverlayRenderer {
                 val roi = entry.roi!!
                 val interior = entry.interior!!
                 if (px < roi.left || px >= roi.right || py < roi.top || py >= roi.bottom) false
-                else interior[(py - roi.top) * roi.width + (px - roi.left)].toInt() != 0
+                else {
+                    val idx = (py - roi.top) * roi.width + (px - roi.left)
+                    interior[idx].toInt() != 0 &&
+                        (entry.protection == null || entry.protection[idx].toInt() == 0)
+                }
             }
         }
         val c = box.corners()
@@ -1313,6 +1327,8 @@ object OverlayRenderer {
             return emptyList()
         }
         val rotated = kotlin.math.abs(angle) > 0.5f
+        val pivotX = if (centerX.isFinite() && centerX >= 0f) centerX else rect.exactCenterX()
+        val pivotY = if (centerY.isFinite() && centerY >= 0f) centerY else rect.exactCenterY()
         val rad = Math.toRadians(angle.toDouble())
         val cos = kotlin.math.cos(rad)
         val sin = kotlin.math.sin(rad)
@@ -1323,8 +1339,8 @@ object OverlayRenderer {
             val fy = rect.top + rect.height() * (ry + 1) / 4f
             for (rx in 0..2) {
                 val fx = rect.left + rect.width() * (rx + 1) / 4f
-                val gx = if (rotated) (centerX + (fx - centerX) * cos - (fy - centerY) * sin).toFloat() else fx
-                val gy = if (rotated) (centerY + (fx - centerX) * sin + (fy - centerY) * cos).toFloat() else fy
+                val gx = if (rotated) (pivotX + (fx - pivotX) * cos - (fy - pivotY) * sin).toFloat() else fx
+                val gy = if (rotated) (pivotY + (fx - pivotX) * sin + (fy - pivotY) * cos).toFloat() else fy
                 val px = (gx * sx).toInt().coerceIn(0, result.width - 1)
                 val py = (gy * sy).toInt().coerceIn(0, result.height - 1)
                 samples.add(result.getPixel(px, py))

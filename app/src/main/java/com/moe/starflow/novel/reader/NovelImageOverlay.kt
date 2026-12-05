@@ -86,16 +86,16 @@ internal object NovelImageOverlay {
         val base = NovelImageStore.bitmapOf(image, targetWidth) ?: return null
         // 文字按**最终绘制尺寸**光栅化（见类注释）：底图比目标小 = 这张图要被放大显示
         val renderScale = renderScaleFor(targetWidth, base.width)
-        val cfg = TranslationCacheManager(context).getOverlayConfig(
-            PreferenceManager.getDefaultSharedPreferences(context),
-        )
-        val key = "${image.file.absolutePath}|${visual.name}|${payload.hashCode()}|$targetWidth|$renderScale|${cfg.allowOverlapDisplace}"
+        val sp = PreferenceManager.getDefaultSharedPreferences(context)
+        val allowDisplace = sp.getBoolean(TranslationCacheManager.KEY_OVERLAP_DISPLACE, false)
+        val key = "${image.file.absolutePath}|${visual.name}|${payload.hashCode()}|$targetWidth|$renderScale|$allowDisplace"
         cache.get(key)?.let { if (!it.isRecycled) return it }
         // ⚠️ 载荷的坐标是**原图像素**（OCR 时已换算回原图坐标系），而底图是按显示宽度
         // **采样解码**出来的（原图 2000 宽、这里只有 900）—— 矩形与字号都要按同一个倍率缩回去，
         // 否则译文会整体偏向图的右下、大半画在图外（`NovelImageOverlayTest` 的缩放假守卫卡这条）。
         val scale = base.width.toFloat() / image.width.coerceAtLeast(1)
         val rendered = try {
+            val cfg = TranslationCacheManager(context).getOverlayConfig(sp)
             OverlayRenderer.renderOverlay(
                 original = base,
                 regions = bubblesOf(

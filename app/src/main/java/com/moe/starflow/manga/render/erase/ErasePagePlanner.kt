@@ -388,12 +388,14 @@ internal object ErasePagePlanner {
                     }
                 }
                 val rimWall = ByteArray(roi.area)
+                val rimCompId = IntArray(roi.area)
                 val rimVisited = ByteArray(roi.area)
                 val rimQueue = IntArray(roi.area)
                 val minWallPixels = max(12, rimRadius * 3)
                 val minWallSpan = max(8, rimRadius * 2)
                 val minOuterTouchPixels = max(6, rimRadius * 2)
                 var hasRimWall = false
+                var nextRimComp = 0
                 for (seed in pixels.indices) {
                     if (seed % 4096 == 0) check()
                     if (rimCand[seed].toInt() == 0 || rimVisited[seed].toInt() != 0) continue
@@ -428,12 +430,66 @@ internal object ErasePagePlanner {
                     }
                     val span = max(maxX - minX + 1, maxY - minY + 1)
                     if (tail >= minWallPixels || span >= minWallSpan || (touchesOuter && tail >= minOuterTouchPixels)) {
+                        nextRimComp++
                         for (k in 0 until tail) {
                             val idx = rimQueue[k]
                             rimWall[idx] = 1
+                            rimCompId[idx] = nextRimComp
                             wp[idx] = 1
                         }
                         hasRimWall = true
+                    }
+                }
+                // 堵住「掩膜过冲 + 过大 OCR 框横跨黑框」组合泄漏口：
+                // 当过大 own 将一条连续黑框切成 >= 2 段独立 rimWall 分量时，桥接连接两段以上不同 rimWall 分量的外沿强暗像素；
+                // 单侧紧贴同一条黑框墙的字母只会接触 1 个 rimWall 分量，因此绝不会误冻贴框字母。
+                if (nextRimComp >= 2) {
+                    val bridgeVisited = ByteArray(roi.area)
+                    for (seed in pixels.indices) {
+                        if (seed % 4096 == 0) check()
+                        if (bridgeVisited[seed].toInt() != 0 || own[seed].toInt() == 0 ||
+                            origInterior[seed].toInt() == 0 || coreInside[seed].toInt() != 0 ||
+                            rimWall[seed].toInt() != 0 || distance(pixels[seed], bg) < BoundaryPolicy.STRONG_EDGE
+                        ) continue
+                        var bHead = 0
+                        var bTail = 0
+                        var firstComp = 0
+                        var distinctComps = 0
+                        bridgeVisited[seed] = 1
+                        rimQueue[bTail++] = seed
+                        while (bHead < bTail) {
+                            if (bHead % 4096 == 0) check()
+                            val cur = rimQueue[bHead++]
+                            val cx = cur % w
+                            val cy = cur / w
+                            for (yy in max(0, cy - 1)..min(h - 1, cy + 1)) {
+                                for (xx in max(0, cx - 1)..min(w - 1, cx + 1)) {
+                                    val j = yy * w + xx
+                                    val cid = rimCompId[j]
+                                    if (cid != 0) {
+                                        if (firstComp == 0) {
+                                            firstComp = cid
+                                            distinctComps = 1
+                                        } else if (cid != firstComp) {
+                                            distinctComps = 2
+                                        }
+                                    } else if (bridgeVisited[j].toInt() == 0 && own[j].toInt() != 0 &&
+                                        origInterior[j].toInt() != 0 && coreInside[j].toInt() == 0 &&
+                                        distance(pixels[j], bg) >= BoundaryPolicy.STRONG_EDGE
+                                    ) {
+                                        bridgeVisited[j] = 1
+                                        rimQueue[bTail++] = j
+                                    }
+                                }
+                            }
+                        }
+                        if (distinctComps >= 2) {
+                            for (k in 0 until bTail) {
+                                val idx = rimQueue[k]
+                                rimWall[idx] = 1
+                                wp[idx] = 1
+                            }
+                        }
                     }
                 }
                 if (hasRimWall) {
@@ -606,12 +662,22 @@ internal object ErasePagePlanner {
                     }
                     // 仅吸纳被同色内区包围（或单侧仅轻触真实黑框保护带且落于 own 内）的孤立墨迹连通块；
                     // 凡触及 ROI 边界、泡外画稿或被黑框隔开的外部区域一律拒绝，且绝不写入真实黑框本体。
+                    // inkMargin (2..3) 恒 <= floodMargin (3..6)，天然落于 floodAllowed 内，无需二次裁剪。
                     val inkMargin = min(3, max(2, padPx / 3))
-                    val inkAllowed = dilateBox(own, w, h, inkMargin, check).also { arr ->
-                        for (i in arr.indices) {
-                            if (floodAllowed[i].toInt() == 0) arr[i] = 0
+                    val inkAllowed = dilateBox(own, w, h, inkMargin, check)
+                    // 快扫确认存在待吸纳的未覆盖墨迹像素后再分配外侧黑框扫描缓冲，避免普通气泡白耗大数组内存与 BFS。
+                    var hasRawUncoveredInk = false
+                    for (i in pixels.indices) {
+                        if (i % 4096 == 0) check()
+                        if (inkAllowed[i].toInt() != 0 && out[i].toInt() == 0 &&
+                            writeProtection[i].toInt() == 0 && untranslatedOwn[i].toInt() == 0 &&
+                            otherTranslatedOwn[i].toInt() == 0 && distance(pixels[i], bg) > bgExpandTol
+                        ) {
+                            hasRawUncoveredInk = true
+                            break
                         }
                     }
+                    if (hasRawUncoveredInk) {
                     // 仅识别紧贴 (out ∪ own) 外侧 1..3px 的细条状真实黑框线（排除向泡外大片延伸的外部背景/白底），
                     // 避免把灰泡外的大片白底误标为保护墙，同时允许贴框字母单侧碰到黑框时识别为保护边界。
                     val outOrOwn = ByteArray(roi.area) { i ->
@@ -667,7 +733,9 @@ internal object ErasePagePlanner {
                             }
                         }
                         val span = max(maxX - minX + 1, maxY - minY + 1)
-                        if (beyondEdgePixels <= 12 && beyondEdgePixels * 5 <= eTail &&
+                        // 按轮廓规模自适应放宽外部交汇上限（分镜角长旁白框常在 4~6 处交汇分镜线或暗色画稿），
+                        // 同时继续用比例上限拦截泡外大片同色背景填充。
+                        if (beyondEdgePixels <= max(12, eTail / 12) && beyondEdgePixels * 5 <= eTail &&
                             (eTail >= minExtFramePixels || span >= minExtFrameSpan)
                         ) {
                             for (k in 0 until eTail) {
@@ -730,6 +798,7 @@ internal object ErasePagePlanner {
                                 out[compQueue[k]] = 1
                             }
                         }
+                    }
                     }
                 }
             }

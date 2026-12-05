@@ -33,7 +33,7 @@ internal object OverlayAntiOverlapSolver {
     internal const val STAGE3_MAX_SHIFT_RATIO = 0.80f
 
     private const val GROWTH_ROUNDS = 10
-    private const val DISPLACE_ROUNDS = 4
+    private const val DISPLACE_ROUNDS = 2
     private const val STAGE1_ITERS = 4
     private const val TIGHTEN_ITERS = 6
     private const val EPS = 1e-4f
@@ -392,6 +392,7 @@ internal object OverlayAntiOverlapSolver {
         // -------------------- Stage 1: 轻度叠角分级弹开 --------------------
         val stage1ShiftX = FloatArray(n)
         val stage1ShiftY = FloatArray(n)
+        val stage1Moved = BooleanArray(n)
         val stage1MaxPush = FloatArray(n) { i ->
             val b = inputs[i].baseBox
             min(min(b.width, b.height) * STAGE1_MAX_PUSH_SHORT_RATIO, max(12f, baseFonts[i] * STAGE1_MAX_PUSH_FONT_MULT))
@@ -466,12 +467,14 @@ internal object OverlayAntiOverlapSolver {
                         cur[i] = candI
                         stage1ShiftX[i] += dxI
                         stage1ShiftY[i] += dyI
+                        stage1Moved[i] = true
                         movedAny = true
                     }
                     if (okJ) {
                         cur[j] = candJ
                         stage1ShiftX[j] += dxJ
                         stage1ShiftY[j] += dyJ
+                        stage1Moved[j] = true
                         movedAny = true
                     }
                 }
@@ -561,7 +564,7 @@ internal object OverlayAntiOverlapSolver {
         }
 
         val currentFit = FloatArray(n) { i ->
-            if (inputs[i].needExpand && inputs[i].movable) inputs[i].fitFont(cur[i]) else baseFonts[i]
+            if (inputs[i].needExpand && inputs[i].movable && stage1Moved[i]) inputs[i].fitFont(cur[i]) else baseFonts[i]
         }
         val active = BooleanArray(n) { i ->
             inputs[i].needExpand && inputs[i].movable && currentFit[i] < targets[i] - FONT_EPS
@@ -605,12 +608,13 @@ internal object OverlayAntiOverlapSolver {
                 cur[idx] = full
                 return true
             }
-            // 撞墙时尝试一次半步贴合至安全间距，然后锁死该边
+            // 撞墙时尝试一次半步贴合至安全间距，锁死该边并如实回报已发生生长（避免 currentFit 过期与漏掉 tightenBox）
             val half = cur[idx].expandEdge(edge, step * 0.5f)
+            edgeLocked[idx][edge] = true
             if (step * 0.5f > 0.25f && isCandidateClear(idx, half, cur[idx])) {
                 cur[idx] = half
+                return true
             }
-            edgeLocked[idx][edge] = true
             return false
         }
 
@@ -699,8 +703,14 @@ internal object OverlayAntiOverlapSolver {
                     return localDx <= maxShiftX + EPS && localDy <= maxShiftY + EPS
                 }
 
-                repeat(DISPLACE_ROUNDS) {
-                    if (currentFit[i] >= targets[i] - FONT_EPS) return@repeat
+                fun shiftDistSq(cand: OrientedBox): Float {
+                    val dx = cand.cx - anchor.cx
+                    val dy = cand.cy - anchor.cy
+                    return dx * dx + dy * dy
+                }
+
+                for (dispRound in 0 until DISPLACE_ROUNDS) {
+                    if (currentFit[i] >= targets[i] - FONT_EPS) break
                     // 按“背离已锁边”的优先级排序探测方向
                     var prefLx = 0f
                     var prefLy = 0f
@@ -715,12 +725,13 @@ internal object OverlayAntiOverlapSolver {
                     val savedLocks = edgeLocked[i].copyOf()
                     var bestBox = savedBox
                     var bestFit = savedFit
+                    var bestShiftDistSq = shiftDistSq(savedBox)
                     var bestLocks = savedLocks
 
-                    // 同时探测从紧凑基准框 [anchor] 与当前框 [savedBox] 出发的平移：
-                    // Stage 2 可能已把夹缝气泡拉成长条卡在两侧墙之间，从紧凑 [anchor] 平移出夹缝后再重新生长才能彻底脱困。
-                    val startCandidates = if (savedBox == anchor) listOf(savedBox) else listOf(anchor, savedBox)
-                    val stepFractions = floatArrayOf(0.95f, 0.75f, 0.55f, 0.35f)
+                    // 首轮同时探测从紧凑基准框 [anchor] 与当前框 [savedBox] 出发的平移；次轮不再重复以不变的 anchor 重搜。
+                    val startCandidates = if (dispRound == 0 && savedBox != anchor) listOf(anchor, savedBox) else listOf(savedBox)
+                    // 从小到大步长探测：避免越过前方窄障碍「瞬移」，且优先保留位移更小的达标解。
+                    val stepFractions = floatArrayOf(0.25f, 0.50f, 0.75f, 0.95f)
 
                     fun tryExpandStage3PairOrSingle(edgeA: Int, edgeB: Int, step: Float): Boolean {
                         if (step <= 0.25f) return false
@@ -754,95 +765,112 @@ internal object OverlayAntiOverlapSolver {
 
                     for (startBase in startCandidates) {
                         for ((lx, ly) in rankedDirs) {
+                            // 按当前局部方向精确计算合法最大步长（确保长宽比 > 2.86 的细长气泡沿短边方向也能正常挪位）
+                            var dirMaxStep = maxShiftRadial
+                            if (abs(lx) > EPS) dirMaxStep = min(dirMaxStep, maxShiftX / abs(lx))
+                            if (abs(ly) > EPS) dirMaxStep = min(dirMaxStep, maxShiftY / abs(ly))
+                            if (dirMaxStep <= 1f) continue
+
                             val wx = lx * anchor.cosA - ly * anchor.sinA
                             val wy = lx * anchor.sinA + ly * anchor.cosA
-                            var shifted: OrientedBox? = null
+
                             for (frac in stepFractions) {
-                                val step = maxShiftRadial * frac
+                                val step = dirMaxStep * frac
                                 if (step <= 1f) continue
                                 val cand = startBase.translated(wx * step, wy * step)
-                                if (withinShiftLimit(cand) && isCandidateClear(i, cand, startBase)) {
-                                    shifted = cand
-                                    break
-                                }
-                            }
-                            val probeStart = shifted ?: continue
-                            cur[i] = probeStart
-                            edgeLocked[i].fill(false)
+                                // 近步撞墙或越界时立即终止该方向后续大步探测，杜绝跨越窄障碍「越墙瞬移」
+                                if (!withinShiftLimit(cand) || !isCandidateClear(i, cand, startBase)) break
 
-                            // 平移获得空隙后，执行轻量局部四边生长以检验字号是否真能提升
-                            var probePrev = probeStart
-                            var probeFit = inputs[i].fitFont(cur[i])
-                            for (sub in 0 until 8) {
-                                if (probeFit >= targets[i] - FONT_EPS) break
-                                if (edgeLocked[i].all { it }) break
-                                probePrev = cur[i]
-                                var subGrew = false
-                                val remW = (maxW[i] - cur[i].width).coerceAtLeast(0f)
-                                val remH = (maxH[i] - cur[i].height).coerceAtLeast(0f)
-                                val openH = (if (!edgeLocked[i][0]) 1 else 0) + (if (!edgeLocked[i][1]) 1 else 0)
-                                val openV = (if (!edgeLocked[i][2]) 1 else 0) + (if (!edgeLocked[i][3]) 1 else 0)
-                                if (openH > 0 && remW > 0.25f) {
-                                    val sw = min(remW / openH, (budgetW[i] / 6f) / openH).coerceAtLeast(min(remW / openH, 1f))
-                                    if (tryExpandStage3PairOrSingle(0, 1, sw)) subGrew = true
+                                cur[i] = cand
+                                edgeLocked[i].fill(false)
+
+                                // 平移获得空隙后，执行局部四边生长；仅在宽/高突破当前最优或生长结束时度量字号以控 CPU 开销
+                                var probePrev = cand
+                                var probeFit = if (cand.width > bestBox.width || cand.height > bestBox.height) {
+                                    inputs[i].fitFont(cand)
                                 } else {
-                                    edgeLocked[i][0] = true
-                                    edgeLocked[i][1] = true
+                                    -1f
                                 }
-                                if (openV > 0 && remH > 0.25f) {
-                                    val sh = min(remH / openV, (budgetH[i] / 6f) / openV).coerceAtLeast(min(remH / openV, 1f))
-                                    if (tryExpandStage3PairOrSingle(2, 3, sh)) subGrew = true
-                                } else {
-                                    edgeLocked[i][2] = true
-                                    edgeLocked[i][3] = true
+                                for (sub in 0 until 8) {
+                                    if (probeFit >= targets[i] - FONT_EPS) break
+                                    if (edgeLocked[i].all { it }) break
+                                    probePrev = cur[i]
+                                    var subGrew = false
+                                    val remW = (maxW[i] - cur[i].width).coerceAtLeast(0f)
+                                    val remH = (maxH[i] - cur[i].height).coerceAtLeast(0f)
+                                    val openH = (if (!edgeLocked[i][0]) 1 else 0) + (if (!edgeLocked[i][1]) 1 else 0)
+                                    val openV = (if (!edgeLocked[i][2]) 1 else 0) + (if (!edgeLocked[i][3]) 1 else 0)
+                                    if (openH > 0 && remW > 0.25f) {
+                                        val sw = min(remW / openH, (budgetW[i] / 6f) / openH).coerceAtLeast(min(remW / openH, 1f))
+                                        if (tryExpandStage3PairOrSingle(0, 1, sw)) subGrew = true
+                                    } else {
+                                        edgeLocked[i][0] = true
+                                        edgeLocked[i][1] = true
+                                    }
+                                    if (openV > 0 && remH > 0.25f) {
+                                        val sh = min(remH / openV, (budgetH[i] / 6f) / openV).coerceAtLeast(min(remH / openV, 1f))
+                                        if (tryExpandStage3PairOrSingle(2, 3, sh)) subGrew = true
+                                    } else {
+                                        edgeLocked[i][2] = true
+                                        edgeLocked[i][3] = true
+                                    }
+                                    if (!subGrew) break
+                                    if (cur[i].width > bestBox.width + 0.5f || cur[i].height > bestBox.height + 0.5f || sub == 7) {
+                                        probeFit = inputs[i].fitFont(cur[i])
+                                    }
                                 }
-                                if (!subGrew) break
-                                probeFit = inputs[i].fitFont(cur[i])
-                            }
-                            if (probeFit >= targets[i] - FONT_EPS) {
-                                val (tightBox, tightFit) = tightenBox(i, probePrev, cur[i])
-                                if (withinShiftLimit(tightBox)) {
-                                    cur[i] = tightBox
-                                    probeFit = tightFit
+                                if (probeFit < 0f && (cur[i].width > bestBox.width + 0.5f || cur[i].height > bestBox.height + 0.5f)) {
+                                    probeFit = inputs[i].fitFont(cur[i])
                                 }
+                                if (probeFit >= targets[i] - FONT_EPS) {
+                                    val (tightBox, tightFit) = tightenBox(i, probePrev, cur[i])
+                                    if (withinShiftLimit(tightBox)) {
+                                        cur[i] = tightBox
+                                        probeFit = tightFit
+                                    }
+                                }
+                                val candDistSq = shiftDistSq(cur[i])
+                                val reachedTarget = probeFit >= targets[i] - FONT_EPS
+                                val bestReached = bestFit >= targets[i] - FONT_EPS
+                                val isBetter = when {
+                                    reachedTarget && bestReached -> candDistSq < bestShiftDistSq - 1f
+                                    probeFit > bestFit + 0.1f -> true
+                                    else -> false
+                                }
+                                if (isBetter) {
+                                    bestBox = cur[i]
+                                    bestFit = probeFit
+                                    bestShiftDistSq = candDistSq
+                                    bestLocks = edgeLocked[i].copyOf()
+                                }
+                                cur[i] = savedBox
+                                System.arraycopy(savedLocks, 0, edgeLocked[i], 0, 4)
+                                // 本方向近步已达标时不再继续试更远步长
+                                if (reachedTarget) break
                             }
-                            if (probeFit > bestFit + 0.1f) {
-                                bestBox = cur[i]
-                                bestFit = probeFit
-                                bestLocks = edgeLocked[i].copyOf()
-                            }
-                            // 复原继续探测更优方向（若已达标可提前结束）
-                            cur[i] = savedBox
-                            System.arraycopy(savedLocks, 0, edgeLocked[i], 0, 4)
-                            if (bestFit >= targets[i] - FONT_EPS) break
                         }
-                        if (bestFit >= targets[i] - FONT_EPS) break
                     }
 
-                    if (bestFit > savedFit + 0.1f) {
+                    if (bestBox != savedBox && (bestFit > savedFit + 0.1f ||
+                            (bestFit >= targets[i] - FONT_EPS && bestShiftDistSq < shiftDistSq(savedBox) - 1f))
+                    ) {
                         cur[i] = bestBox
                         currentFit[i] = bestFit
                         System.arraycopy(bestLocks, 0, edgeLocked[i], 0, 4)
                     } else {
-                        return@repeat
+                        break
                     }
                 }
             }
         }
 
         // -------------------- Stage 4: 字号封顶 & 残余交叉上层底托标记 --------------------
+        // 调用方按输入索引顺序绘制（下标大者后画在上层），故对残余交叉对 (i, j) (i < j) 固定为后画的 j 补紧凑底托。
         val needsBackplate = BooleanArray(n)
         for (i in 0 until n) {
             for (j in i + 1 until n) {
                 if (satOverlap(cur[i], cur[j], 0f) != null) {
-                    val areaI = cur[i].area
-                    val areaJ = cur[j].area
-                    // 面积降序绘制时，面积更小的一方画在上层；给上层气泡补紧凑对比底托压住下层
-                    if (areaI < areaJ - 1f) {
-                        needsBackplate[i] = true
-                    } else {
-                        needsBackplate[j] = true
-                    }
+                    needsBackplate[j] = true
                 }
             }
         }
@@ -856,7 +884,7 @@ internal object OverlayAntiOverlapSolver {
                     abs(finalBox.halfW - inp.baseBox.halfW) > 0.5f ||
                     abs(finalBox.halfH - inp.baseBox.halfH) > 0.5f
             val effectiveSize = if (inp.needExpand && inp.movable) {
-                val ceiling = inputs[i].fitFont(finalBox).coerceAtLeast(1f)
+                val ceiling = currentFit[i].coerceAtLeast(1f)
                 // 严格不超过目标字号，且不超过当前无碰撞框的实际容纳上限（不溢出、不截断、不过大）
                 min(inp.targetFontSize, ceiling).coerceAtLeast(1f)
             } else {
