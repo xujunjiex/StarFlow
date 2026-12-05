@@ -51,6 +51,11 @@ data class BatchPipelineConfig(
      * - `false`：第 2 批 OCR 一完成即与第 1 批 API 并发飞行（总耗时更短，不等待第 1 批返回）。
      */
     val splitTwoContextEnabled: Boolean = false,
+    /**
+     * 是否跳过内存文本缓存读取（例如用户显式点击重译 / 强制刷新）。
+     * 为 `true` 时不查旧缓存、强制请求翻译 API，新译文仍按当前作用域覆盖写入缓存。
+     */
+    val skipTextCache: Boolean = false,
 )
 
 /**

@@ -606,6 +606,7 @@ class IncrementalBatchPipeline(
             if (regions.isEmpty()) return
             if (host.isCancelled()) throw TranslationCancelledException()
             val cache = host.textCache()
+            val scopeKey = currentCacheScopeKey()
             var localIdx = 0
             for (bubble in regions) {
                 val combinedText = bubble.texts.map { TranslateUtils.cleanOcrText(it) }
@@ -620,20 +621,24 @@ class IncrementalBatchPipeline(
 
                 val cachedHit: TranslatedBubble? = synchronized(cacheLock) {
                     cacheStats.candidates++
-                    val exact = cache.findExact(combinedText, combinedText.hashCode())
-                    if (exact != null) {
-                        cacheStats.hits++
-                        cache.remove(exact)
-                        cache.add(exact.copy(translatedAt = System.currentTimeMillis()))
-                        bubble.toTranslated(exact.translation, isInMemoryCache = true)
+                    if (config.skipTextCache) {
+                        null
                     } else {
-                        val fuzzy = cache.findFuzzyMatch(combinedText)
-                        if (fuzzy != null) {
+                        val exact = cache.findExact(combinedText, combinedText.hashCode(), scopeKey)
+                        if (exact != null) {
                             cacheStats.hits++
-                            cache.remove(fuzzy)
-                            cache.add(fuzzy.copy(translatedAt = System.currentTimeMillis()))
-                            bubble.toTranslated(fuzzy.translation, fromCache = true)
-                        } else null
+                            cache.remove(exact)
+                            cache.add(exact.copy(translatedAt = System.currentTimeMillis()))
+                            bubble.toTranslated(exact.translation, isInMemoryCache = true)
+                        } else {
+                            val fuzzy = cache.findFuzzyMatch(combinedText, scopeKey)
+                            if (fuzzy != null) {
+                                cacheStats.hits++
+                                cache.remove(fuzzy)
+                                cache.add(fuzzy.copy(translatedAt = System.currentTimeMillis()))
+                                bubble.toTranslated(fuzzy.translation, fromCache = true)
+                            } else null
+                        }
                     }
                 }
 
@@ -668,7 +673,7 @@ class IncrementalBatchPipeline(
                         )
                         val item = res.firstOrNull()
                         if (item != null) {
-                            if (item.translatedText.isNotBlank()) {
+                            if (!item.failed && item.translatedText.isNotBlank()) {
                                 host.traceRecorder?.markTtfp()
                                 synchronized(cacheLock) {
                                     cache.add(
@@ -676,6 +681,7 @@ class IncrementalBatchPipeline(
                                             ocrText = item.originalText,
                                             ocrTextHash = item.originalText.hashCode(),
                                             translation = item.translatedText,
+                                            scopeKey = scopeKey,
                                         )
                                     )
                                 }
@@ -1626,6 +1632,15 @@ class IncrementalBatchPipeline(
 
     // ========== 批次内翻译（含文本级缓存）==========
 
+    private fun currentCacheScopeKey(): String = RegionCacheManager.scopeKeyFor(
+        sourceLang = config.sourceLang,
+        targetLang = config.targetLang,
+        engineKey = host.translator?.effectiveEngineName.orEmpty(),
+        configFingerprint = runCatching {
+            translationapi.TranslatorFactory.textConfigFingerprint(host.context, config.prefs)
+        }.getOrDefault(""),
+    )
+
     /**
      * 翻译一批气泡（原 `incrementalTranslateBubbles`）：先查文本级缓存（精确 + 模糊），
      * 未命中的才走翻译 API，并按原始阅读顺序回填缓存与 API 译文。
@@ -1648,9 +1663,10 @@ class IncrementalBatchPipeline(
         var candidates = 0
         var cacheHits = 0
         val cache = host.textCache()
+        val scopeKey = currentCacheScopeKey()
         LogCollector.d(
             TAG,
-            "translateWithCache: ${bubbles.size} bubbles, forceContext=$forceContext, cacheSize=${synchronized(pipelineCacheLock) { cache.size() }}"
+            "translateWithCache: ${bubbles.size} bubbles, forceContext=$forceContext, skipTextCache=${config.skipTextCache}, cacheSize=${synchronized(pipelineCacheLock) { cache.size() }}"
         )
 
         // 文本级缓存：先精确匹配（快速路径），再模糊匹配（编辑距离），按原始槽位记录以保持阅读顺序
@@ -1665,8 +1681,14 @@ class IncrementalBatchPipeline(
                 if (combinedText.isBlank()) continue
                 val slot = candidates++   // 有文字可判定的气泡，无论后面走缓存还是 API
 
-                // 精确匹配
-                val exactMatch = cache.findExact(combinedText, combinedText.hashCode())
+                if (config.skipTextCache) {
+                    needApiSlots += slot
+                    needTranslation.add(bubble)
+                    continue
+                }
+
+                // 精确匹配（按语向 + 引擎/配置作用域隔离）
+                val exactMatch = cache.findExact(combinedText, combinedText.hashCode(), scopeKey)
                 if (exactMatch != null) {
                     cacheHits++
                     cachedBySlot[slot] = bubble.toTranslated(exactMatch.translation, isInMemoryCache = true)
@@ -1677,8 +1699,8 @@ class IncrementalBatchPipeline(
                         "Text cache hit (exact): '${combinedText.take(20)}' → '${exactMatch.translation.take(20)}'"
                     )
                 } else {
-                    // 模糊匹配：编辑距离自适应阈值
-                    val fuzzyMatch = cache.findFuzzyMatch(combinedText)
+                    // 模糊匹配：编辑距离自适应阈值（同作用域内匹配）
+                    val fuzzyMatch = cache.findFuzzyMatch(combinedText, scopeKey)
                     if (fuzzyMatch != null) {
                         cacheHits++
                         cachedBySlot[slot] = bubble.toTranslated(fuzzyMatch.translation, fromCache = true)
@@ -1871,7 +1893,8 @@ class IncrementalBatchPipeline(
                     RegionCacheManager.TranslatedRegion(
                         ocrText = result.originalText,
                         ocrTextHash = textHash,
-                        translation = result.translatedText
+                        translation = result.translatedText,
+                        scopeKey = scopeKey,
                     )
                 )
                 LogCollector.v(

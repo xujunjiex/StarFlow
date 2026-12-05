@@ -734,4 +734,112 @@ class IncrementalBatchPipelineTest {
         p.translateWithCache(listOf(bubble("う")))
         assertEquals(3, p.cacheStats.candidates)
     }
+
+    @Test
+    fun translateWithCache_isolatesByLanguageAndEngineScope() = runTest {
+        val sharedCache = RegionCacheManager()
+        var realCalls = 0
+        val ccPassthrough = object : TranslationTextAPI {
+            override val effectiveEngineName: String = "ChineseConversion"
+            override fun getTranslation(
+                text: String, sourceLanguage: String, targetLanguage: String,
+                callback: (TranslationResult) -> Unit,
+            ) = callback(TranslationResult.Success(text))
+            override fun cancelTranslation() {}
+            override fun release() {}
+        }
+        val realTranslator = object : TranslationTextAPI {
+            override val effectiveEngineName: String = "OpenAITranslation"
+            override fun getTranslation(
+                text: String, sourceLanguage: String, targetLanguage: String,
+                callback: (TranslationResult) -> Unit,
+            ) {
+                realCalls++
+                callback(TranslationResult.Success("等等我！"))
+            }
+            override fun cancelTranslation() {}
+            override fun release() {}
+        }
+
+        val host1 = object : BatchPipelineHost by FakeHost(ctx, ccPassthrough) {
+            override fun textCache() = sharedCache
+        }
+        val p1 = IncrementalBatchPipeline(
+            host1,
+            kotlinx.coroutines.CoroutineScope(UnconfinedTestDispatcher()),
+            config().copy(sourceLang = "zh-TW", targetLang = "zh"),
+            ops,
+        )
+        val first = p1.translateWithCache(listOf(bubble("WAIT FOR ME!")))
+        assertEquals("WAIT FOR ME!", first.single().translatedText)
+
+        val host2 = object : BatchPipelineHost by FakeHost(ctx, realTranslator) {
+            override fun textCache() = sharedCache
+        }
+        val p2 = IncrementalBatchPipeline(
+            host2,
+            kotlinx.coroutines.CoroutineScope(UnconfinedTestDispatcher()),
+            config().copy(sourceLang = "en", targetLang = "zh"),
+            ops,
+        )
+        val second = p2.translateWithCache(listOf(bubble("WAIT FOR ME!")))
+        assertEquals("切换语言/引擎后绝不能命中旧作用域缓存", 0, p2.cacheStats.hits)
+        assertEquals(1, realCalls)
+        assertEquals("等等我！", second.single().translatedText)
+    }
+
+    @Test
+    fun translateWithCache_skipTextCache_bypassesStaleEntryAndOverwritesCache() = runTest {
+        var calls = 0
+        var nextReply = "旧错译"
+        val dynamicTranslator = object : TranslationTextAPI {
+            override val effectiveEngineName: String = "DynamicEngine"
+            override fun getTranslation(
+                text: String, sourceLanguage: String, targetLanguage: String,
+                callback: (TranslationResult) -> Unit,
+            ) {
+                calls++
+                callback(TranslationResult.Success(nextReply))
+            }
+            override fun cancelTranslation() {}
+            override fun release() {}
+        }
+        val host = FakeHost(ctx, dynamicTranslator)
+
+        // 第 1 次写入旧错译
+        val p1 = IncrementalBatchPipeline(
+            host,
+            kotlinx.coroutines.CoroutineScope(UnconfinedTestDispatcher()),
+            config().copy(sourceLang = "en", targetLang = "zh", skipTextCache = false),
+            ops,
+        )
+        assertEquals("旧错译", p1.translateWithCache(listOf(bubble("WAIT FOR ME!"))).single().translatedText)
+        assertEquals(1, calls)
+
+        // 第 2 次手动重译：skipTextCache = true 必须跳过缓存、调真实 API，并覆盖旧缓存
+        nextReply = "等等我！"
+        val p2 = IncrementalBatchPipeline(
+            host,
+            kotlinx.coroutines.CoroutineScope(UnconfinedTestDispatcher()),
+            config().copy(sourceLang = "en", targetLang = "zh", skipTextCache = true),
+            ops,
+        )
+        val retranslated = p2.translateWithCache(listOf(bubble("WAIT FOR ME!")))
+        assertEquals(0, p2.cacheStats.hits)
+        assertEquals(2, calls)
+        assertEquals("等等我！", retranslated.single().translatedText)
+
+        // 第 3 次普通翻译：命中被新译文覆盖后的缓存，不再返回旧错译
+        nextReply = "不应被调用"
+        val p3 = IncrementalBatchPipeline(
+            host,
+            kotlinx.coroutines.CoroutineScope(UnconfinedTestDispatcher()),
+            config().copy(sourceLang = "en", targetLang = "zh", skipTextCache = false),
+            ops,
+        )
+        val cachedAgain = p3.translateWithCache(listOf(bubble("WAIT FOR ME!")))
+        assertEquals(1, p3.cacheStats.hits)
+        assertEquals(2, calls)
+        assertEquals("等等我！", cachedAgain.single().translatedText)
+    }
 }

@@ -68,4 +68,75 @@ class RegionCacheManagerTest {
         assertNotNull(cache.findExact("こんにちは", "こんにちは".hashCode()))
         assertNull(cache.findExact("こんにちは", 0))
     }
+
+    @Test
+    fun findExact_and_findFuzzyMatch_areIsolatedByScopeKey() {
+        val cache = RegionCacheManager()
+        val ccScope = RegionCacheManager.scopeKeyFor("zh-TW", "zh", "ChineseConversion")
+        val enScope = RegionCacheManager.scopeKeyFor("en", "zh", "OpenAITranslation")
+        cache.add(
+            RegionCacheManager.TranslatedRegion(
+                ocrText = "WAIT FOR ME!",
+                ocrTextHash = "WAIT FOR ME!".hashCode(),
+                translation = "WAIT FOR ME!",
+                scopeKey = ccScope,
+            )
+        )
+
+        assertNotNull(cache.findExact("WAIT FOR ME!", "WAIT FOR ME!".hashCode(), ccScope))
+        assertNull(cache.findExact("WAIT FOR ME!", "WAIT FOR ME!".hashCode(), enScope))
+        assertNull(cache.findFuzzyMatch("WAIT FOR ME!", enScope))
+    }
+
+    @Test
+    fun add_upsertsExistingEntryInSameScopeAndReturnsLatestTranslation() {
+        val cache = RegionCacheManager()
+        val scope = RegionCacheManager.scopeKeyFor("en", "zh", "OpenAITranslation")
+        cache.add(
+            RegionCacheManager.TranslatedRegion(
+                ocrText = "WAIT FOR ME!",
+                ocrTextHash = "WAIT FOR ME!".hashCode(),
+                translation = "WAIT FOR ME!",
+                scopeKey = scope,
+            )
+        )
+        cache.add(
+            RegionCacheManager.TranslatedRegion(
+                ocrText = "WAIT FOR ME!",
+                ocrTextHash = "WAIT FOR ME!".hashCode(),
+                translation = "等等我！",
+                scopeKey = scope,
+            )
+        )
+
+        assertEquals(1, cache.size())
+        assertEquals("等等我！", cache.findExact("WAIT FOR ME!", "WAIT FOR ME!".hashCode(), scope)?.translation)
+    }
+
+    @Test
+    fun add_preservesDistinctScopesForSameOcrText() {
+        val cache = RegionCacheManager()
+        val scopeA = RegionCacheManager.scopeKeyFor("en", "zh", "EngineA")
+        val scopeB = RegionCacheManager.scopeKeyFor("en", "ja", "EngineA")
+        cache.add(
+            RegionCacheManager.TranslatedRegion(
+                ocrText = "HELLO",
+                ocrTextHash = "HELLO".hashCode(),
+                translation = "你好",
+                scopeKey = scopeA,
+            )
+        )
+        cache.add(
+            RegionCacheManager.TranslatedRegion(
+                ocrText = "HELLO",
+                ocrTextHash = "HELLO".hashCode(),
+                translation = "こんにちは",
+                scopeKey = scopeB,
+            )
+        )
+
+        assertEquals(2, cache.size())
+        assertEquals("你好", cache.findExact("HELLO", "HELLO".hashCode(), scopeA)?.translation)
+        assertEquals("こんにちは", cache.findExact("HELLO", "HELLO".hashCode(), scopeB)?.translation)
+    }
 }

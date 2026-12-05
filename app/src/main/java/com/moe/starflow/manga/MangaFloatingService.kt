@@ -452,6 +452,7 @@ class MangaFloatingService : LifecycleService() {
         val watchedKeys = setOf(
             "Ocr_Engine_Group",
             "Source_Language",
+            "Target_Language",
             "Manga_Det_Model",
             "Manga_Rec_Model",
             com.moe.starflow.manga.config.MangaModeConfig.KEY_KEEP_TEXT_FREE,
@@ -493,6 +494,9 @@ class MangaFloatingService : LifecycleService() {
                 key in watchedKeys -> {
                     dismissBoundaryDebug()
                     config = loadConfig()
+                    if (key == "Source_Language" || key == "Target_Language") {
+                        regionCache.clear()
+                    }
                     checkLanguageHints()
                     if (autoTranslateEngine.isAutoTranslating && isEngineDebugMode()) {
                         stopAutoTranslate()
@@ -690,6 +694,7 @@ class MangaFloatingService : LifecycleService() {
         translatorText = null
         translatorPic?.release()
         translatorPic = null
+        regionCache.clear()
         try {
             if (imageMode) {
                 translatorPic = ImageTranslatorFactory.create(this, prefs)
@@ -2461,6 +2466,7 @@ class MangaFloatingService : LifecycleService() {
             rtTextDirection = config.rtTextDirection,
             pageRequestMode = pageRequestMode,
             splitTwoContextEnabled = prefs.getBoolean("game_context_enabled", false),
+            skipTextCache = isForceRefreshActive || forceRefresh,
         )
     }
 
@@ -3581,6 +3587,7 @@ class MangaFloatingService : LifecycleService() {
             onClose = { dismissTextResult() }
             onRetranslate = {
                 dismissTextResult()
+                regionCache.clear()
                 triggerTranslation()
             }
             applyStyle()

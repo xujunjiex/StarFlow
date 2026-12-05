@@ -1634,6 +1634,9 @@ class ReaderTranslationController(
             return
         }
         cancelEverything()
+        if (forceReOcr || !onlyFailedBubblesForPartial) {
+            readerTextCache.clear()
+        }
         val policy = PageRetryPolicy(
             forceReOcr = forceReOcr,
             onlyFailedBubbles = onlyFailedBubblesForPartial,
@@ -1683,6 +1686,9 @@ class ReaderTranslationController(
             return false
         }
         cancelEverything()
+        if (forceReOcr || !onlyFailedBubblesForPartial) {
+            readerTextCache.clear()
+        }
         val policy = PageRetryPolicy(
             forceReOcr = forceReOcr,
             onlyFailedBubbles = onlyFailedBubblesForPartial,
@@ -2487,11 +2493,14 @@ class ReaderTranslationController(
                 return results
             }
 
-            // 按页先查文本缓存（精确/模糊），未命中的气泡才打包进多页 AI 请求；保留原阅读顺序
+            // 按页先查文本缓存（精确/模糊，按语向与引擎/配置作用域隔离），未命中的气泡才打包进多页 AI 请求；保留原阅读顺序
             val partitionsByPage = LinkedHashMap<Int, TextCachePartition>(validItems.size)
+            val scopeKeysByPage = HashMap<Int, String>(validItems.size)
             val apiInputs = mutableListOf<TranslateUtils.PageBubbleInput>()
             for ((page, prep) in validItems) {
-                val partition = partitionWithTextCache(prep.bubbles)
+                val scopeKey = textCacheScopeKey(prep.srcLang, prep.tgtLang, activeTranslator)
+                scopeKeysByPage[page] = scopeKey
+                val partition = partitionWithTextCache(prep.bubbles, scopeKey)
                 partitionsByPage[page] = partition
                 if (partition.needApiBubbles.isNotEmpty()) {
                     apiInputs += TranslateUtils.PageBubbleInput(
@@ -2726,7 +2735,10 @@ class ReaderTranslationController(
                     continue
                 }
                 val fresh = if (apiFailedWithError) emptyList() else outcome?.translated.orEmpty()
-                recordFreshTextCache(fresh)
+                recordFreshTextCache(
+                    fresh,
+                    scopeKeysByPage[page] ?: textCacheScopeKey(prep.srcLang, prep.tgtLang, activeTranslator),
+                )
                 val freshFailed = if (apiFailedWithError) {
                     regionsToFailedBubbles(partition?.needApiBubbles.orEmpty())
                 } else {
@@ -2914,6 +2926,7 @@ class ReaderTranslationController(
          */
         allowAutoSr: Boolean = false,
         externalTrace: com.moe.starflow.telemetry.PipelineTraceRecorder? = null,
+        skipTextCache: Boolean = false,
     ): Boolean {
         if (!sourcePageAvailable(page)) {
             if (!prep.bitmap.isRecycled) prep.bitmap.recycle()
@@ -3026,7 +3039,8 @@ class ReaderTranslationController(
             val contextEnabled = appPrefs.getBoolean("game_context_enabled", false)
             // 单页增量/整章也走 translateMultiPageBatch 的单页降级通道（遇 400 审核拦截自动拆逐气泡 + 状态栏提示），
             // 与多页合批共享同一套容错与熔断口径，同时保持文本缓存命中与原始阅读顺序。
-            val partition = partitionWithTextCache(prep.bubbles)
+            val scopeKey = textCacheScopeKey(prep.srcLang, prep.tgtLang, activeTranslator)
+            val partition = partitionWithTextCache(prep.bubbles, scopeKey, skipCache = skipTextCache)
             // ── 擦除与超分协调（OCR 已完成）──
             // • 本地重计算引擎（LlamaCpp/NLLB）：与超分串行（先 join 超分），且不并发预擦除；
             // • 网络 API：等网窗口内先异步预跑擦除规划（~0.3s），结束后再自动启动超分（保译文 0ms 上屏、CPU 零争抢）。
@@ -3170,7 +3184,7 @@ class ReaderTranslationController(
                 return false
             }
             val freshTranslated = if (apiFailedWithError) emptyList() else pageOutcome?.translated.orEmpty()
-            recordFreshTextCache(freshTranslated)
+            recordFreshTextCache(freshTranslated, scopeKey)
             val freshFailed = if (apiFailedWithError) {
                 regionsToFailedBubbles(partition.needApiBubbles)
             } else {
@@ -3486,6 +3500,7 @@ class ReaderTranslationController(
             return@withContext 0
         }
         for (p in from..to) pageRetryPolicies.remove(p)
+        readerTextCache.clear()
         rows.update { it.filterKeys { page -> page !in from..to } }
         affected.keys.forEach { eraseSession.invalidate(it);evictPageCaches(it) }
         version.value += 1
@@ -3876,17 +3891,31 @@ class ReaderTranslationController(
                 onPhase(p, msg)
             }
         }
+        val priorState = stateOf(page)
         val retryPolicy = pageRetryPolicies.remove(page) ?: PageRetryPolicy()
+        // 用户手动重译已有译文/失败/部分完成页，或显式要求重新 OCR / 整页重译时，强制跳过内存文本缓存读取，
+        // 直接请求翻译 API，并用新译文覆盖对应作用域的缓存条目。首次手动翻译未译页与后台队列仍享受同作用域缓存。
+        val skipTextCache = !fromQueue && (
+            retryPolicy.forceReOcr ||
+                !retryPolicy.onlyFailedBubbles ||
+                priorState != ImportedPageTranslation.STATE_IDLE
+        )
         if (!retryPolicy.forceReOcr && (
-                stateOf(page) == ImportedPageTranslation.STATE_OCR ||
-                stateOf(page) == ImportedPageTranslation.STATE_FAILED ||
-                stateOf(page) == ImportedPageTranslation.STATE_PARTIAL
+                priorState == ImportedPageTranslation.STATE_OCR ||
+                priorState == ImportedPageTranslation.STATE_FAILED ||
+                priorState == ImportedPageTranslation.STATE_PARTIAL
             )) {
             val cached = cachedPreparedPage(page, retryPolicy)
             if (cached != null) {
                 phase(ReaderTranslatePhase.TRANSLATING, context.getString(R.string.reader_translate_skip_ocr))
                 val ok = try {
-                    translatePhase(page, cached, label = if (fromQueue) "缓存" else "重译", allowAutoSr = true)
+                    translatePhase(
+                        page,
+                        cached,
+                        label = if (fromQueue) "缓存" else "重译",
+                        allowAutoSr = true,
+                        skipTextCache = skipTextCache,
+                    )
                 } finally {
                     if (!cached.bitmap.isRecycled) cached.bitmap.recycle()
                 }
@@ -3916,7 +3945,7 @@ class ReaderTranslationController(
             meta = traceMetaFor(listOf(page), com.moe.starflow.telemetry.TraceRunKind.SINGLE),
         )
         withContext(com.moe.starflow.utils.TraceLogContext(runTrace.logScope(com.moe.starflow.utils.LogDomain.MANGA, "OCR"))) {
-            runTranslateWithTrace(page, fromQueue, eraseEpoch, runTrace, shouldRender, phase)
+            runTranslateWithTrace(page, fromQueue, eraseEpoch, runTrace, shouldRender, phase, skipTextCache)
         }
     }
 
@@ -3927,6 +3956,7 @@ class ReaderTranslationController(
         runTrace: com.moe.starflow.telemetry.PipelineTraceRecorder,
         shouldRender: () -> Boolean,
         phase: (ReaderTranslatePhase, String?) -> Unit,
+        skipTextCache: Boolean = false,
     ) {
         // 先在锁外完成与 OCR 单例无关的准备（构建翻译器 + 解码原图），缩小 OcrLock 持锁范围
         val prepSpan = runTrace.beginSpan(
@@ -4196,6 +4226,7 @@ class ReaderTranslationController(
                     },
                     traceRecorder = runTrace,
                     eraseEpoch = eraseEpoch,
+                    skipTextCache = skipTextCache,
                 ) ?: return   // 已写失败记录
             val allBubbles = outcome.bubbles
             val okBubbles = allBubbles.filter { !it.failed && it.translatedText.isNotBlank() }
@@ -4465,6 +4496,7 @@ class ReaderTranslationController(
         onPipelineOcrBubblesReady: (List<BubbleRegion>) -> Unit = {},
         traceRecorder: com.moe.starflow.telemetry.PipelineTraceRecorder? = null,
         eraseEpoch: Long? = null,
+        skipTextCache: Boolean = false,
     ): TranslateOutcome? {
         val pageRequestMode = MangaRequestPolicy.pageRequestMode(appPrefs)
         val cfg = BatchPipelineConfig(
@@ -4482,6 +4514,7 @@ class ReaderTranslationController(
             rtTextDirection = RtTextDirection.load(appPrefs),
             pageRequestMode = pageRequestMode,
             splitTwoContextEnabled = appPrefs.getBoolean("game_context_enabled", false),
+            skipTextCache = skipTextCache,
         )
         val host = ReaderBatchHost(
             bitmap, translator, phase, page, det, ocr, cancelled,
@@ -4588,14 +4621,16 @@ class ReaderTranslationController(
                 val partialFailures = IncrementalBatchPipeline.PartialFailureStats()
                 return translatePlain(
                     bitmap, det, ocr, srcLang, tgtLang, translator, phase, page,
-                    cfg.keepTextFree, outcome.bubbles, cfg.rtTextDirection, cancelled, onOcrDone, partialFailures, traceRecorder
+                    cfg.keepTextFree, outcome.bubbles, cfg.rtTextDirection, cancelled, onOcrDone, partialFailures, traceRecorder,
+                    skipTextCache = skipTextCache,
                 )
             }
             is BatchOutcome.NotApplicable -> {
                 val partialFailures = IncrementalBatchPipeline.PartialFailureStats()
                 return translatePlain(
                     bitmap, det, ocr, srcLang, tgtLang, translator, phase, page, cfg.keepTextFree, null,
-                    cfg.rtTextDirection, cancelled, onOcrDone, partialFailures, traceRecorder
+                    cfg.rtTextDirection, cancelled, onOcrDone, partialFailures, traceRecorder,
+                    skipTextCache = skipTextCache,
                 )
             }
         }
@@ -4638,6 +4673,7 @@ class ReaderTranslationController(
         onOcrDone: suspend (TranslationTextAPI, List<BubbleRegion>) -> Unit = { _, _ -> },
         partialFailures: IncrementalBatchPipeline.PartialFailureStats = IncrementalBatchPipeline.PartialFailureStats(),
         traceRecorder: com.moe.starflow.telemetry.PipelineTraceRecorder? = null,
+        skipTextCache: Boolean = false,
     ): TranslateOutcome? {
         val ocrSpan = traceRecorder?.beginSpan(
             com.moe.starflow.telemetry.TraceLane.OCR,
@@ -4678,7 +4714,8 @@ class ReaderTranslationController(
         onOcrDone(translator, bubbleRegions)
 
         // 统一接入内存文本缓存（与分批/批量同口径），命中项免调 API 并严格保留原阅读顺序
-        val partition = partitionWithTextCache(bubbleRegions)
+        val scopeKey = textCacheScopeKey(srcLang, tgtLang, translator)
+        val partition = partitionWithTextCache(bubbleRegions, scopeKey, skipCache = skipTextCache)
         val cacheOutcome = CacheOutcome(
             candidates = partition.totalSlots,
             hits = partition.cachedSlots.size,
@@ -4686,7 +4723,7 @@ class ReaderTranslationController(
         LogCollector.d(
             TAG,
             "translatePlain: OCR ${blocks.size} 个文字块 -> ${bubbleRegions.size} 个气泡，" +
-                "缓存命中 ${partition.cachedSlots.size}/${partition.totalSlots}，需调 API ${partition.needApiBubbles.size}"
+                "缓存命中 ${partition.cachedSlots.size}/${partition.totalSlots}（skipTextCache=$skipTextCache），需调 API ${partition.needApiBubbles.size}"
         )
         if (partition.needApiBubbles.isEmpty()) {
             return TranslateOutcome(partition.mergeInReadingOrder(emptyList()), cacheOutcome)
@@ -4723,7 +4760,7 @@ class ReaderTranslationController(
                     requestMode = pageRequestMode,
                 )
             }
-            recordFreshTextCache(fresh)
+            recordFreshTextCache(fresh, scopeKey)
             val failedSnap = partialFailures.failedBubblesSnapshot()
             if (failedSnap.isNotEmpty()) fresh + failedSnap else fresh
         } catch (e: TranslationCancelledException) {
@@ -4734,7 +4771,7 @@ class ReaderTranslationController(
             val errMsg = e.sampleError.ifBlank { e.message ?: "Partial translation failed" }
             apiErrorNote = errMsg
             if (e.succeededBubbles.isNotEmpty()) {
-                recordFreshTextCache(e.succeededBubbles)
+                recordFreshTextCache(e.succeededBubbles, scopeKey)
                 partialFailures.record(
                     TranslateUtils.PartialFailureInfo(
                         failedCount = e.failedBubbles.size,
@@ -4977,7 +5014,24 @@ class ReaderTranslationController(
         }
     }
 
-    private fun partitionWithTextCache(bubbles: List<BubbleRegion>): TextCachePartition {
+    private fun textCacheScopeKey(
+        srcLang: String,
+        tgtLang: String,
+        translator: TranslationTextAPI,
+    ): String = RegionCacheManager.scopeKeyFor(
+        sourceLang = srcLang,
+        targetLang = tgtLang,
+        engineKey = translator.effectiveEngineName,
+        configFingerprint = runCatching {
+            TranslatorFactory.textConfigFingerprint(context, customPrefs)
+        }.getOrDefault(""),
+    )
+
+    private fun partitionWithTextCache(
+        bubbles: List<BubbleRegion>,
+        scopeKey: String,
+        skipCache: Boolean = false,
+    ): TextCachePartition {
         val cachedSlots = LinkedHashMap<Int, TranslatedBubble>()
         val needApiIndices = ArrayList<Int>()
         val needApiBubbles = ArrayList<BubbleRegion>()
@@ -4987,7 +5041,12 @@ class ReaderTranslationController(
                 .filter { it.isNotBlank() }.joinToString("")
             if (combinedText.isBlank()) continue
             val currentSlot = slot++
-            val exact = readerTextCache.findExact(combinedText, combinedText.hashCode())
+            if (skipCache) {
+                needApiIndices += currentSlot
+                needApiBubbles += bubble
+                continue
+            }
+            val exact = readerTextCache.findExact(combinedText, combinedText.hashCode(), scopeKey)
             if (exact != null) {
                 cachedSlots[currentSlot] = TranslatedBubble(
                     rect = bubble.rect,
@@ -5007,7 +5066,7 @@ class ReaderTranslationController(
                 readerTextCache.remove(exact)
                 readerTextCache.add(exact.copy(translatedAt = System.currentTimeMillis()))
             } else {
-                val fuzzy = readerTextCache.findFuzzyMatch(combinedText)
+                val fuzzy = readerTextCache.findFuzzyMatch(combinedText, scopeKey)
                 if (fuzzy != null) {
                     cachedSlots[currentSlot] = TranslatedBubble(
                         rect = bubble.rect,
@@ -5035,14 +5094,15 @@ class ReaderTranslationController(
         return TextCachePartition(slot, cachedSlots, needApiIndices, needApiBubbles)
     }
 
-    private fun recordFreshTextCache(fresh: List<TranslatedBubble>) {
+    private fun recordFreshTextCache(fresh: List<TranslatedBubble>, scopeKey: String) {
         for (tb in fresh) {
-            if (tb.translatedText.isNotBlank()) {
+            if (!tb.failed && tb.translatedText.isNotBlank()) {
                 readerTextCache.add(
                     RegionCacheManager.TranslatedRegion(
                         ocrText = tb.originalText,
                         ocrTextHash = tb.originalText.hashCode(),
                         translation = tb.translatedText,
+                        scopeKey = scopeKey,
                     )
                 )
             }

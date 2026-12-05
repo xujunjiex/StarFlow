@@ -26,7 +26,12 @@ class RegionCacheManager {
         val ocrText: String,
         val ocrTextHash: Int,
         val translation: String,
-        val translatedAt: Long = System.currentTimeMillis()
+        val translatedAt: Long = System.currentTimeMillis(),
+        /**
+         * 缓存作用域键（`sourceLang->targetLang|engineKey|configFingerprint`）。
+         * 隔离不同语向、翻译引擎与模型配置，避免切换语言/引擎后错误复用旧译文（如简繁直通回传英文）。
+         */
+        val scopeKey: String = "",
     )
 
     private val _regions = mutableListOf<TranslatedRegion>()
@@ -39,14 +44,39 @@ class RegionCacheManager {
         const val MAX_CACHED_REGIONS = 50           // 最大缓存区域数
         const val REGION_IOU_THRESHOLD = 0.4f       // 区域重叠判定阈值
         const val REGION_TTL_MS = 300_000L          // 区域缓存有效期 5 分钟
+
+        fun scopeKeyFor(
+            sourceLang: String,
+            targetLang: String,
+            engineKey: String,
+            configFingerprint: String = "",
+        ): String = buildString {
+            append(sourceLang.trim().lowercase())
+            append("->")
+            append(targetLang.trim().lowercase())
+            append('|')
+            append(engineKey.trim())
+            if (configFingerprint.isNotEmpty()) {
+                append('|')
+                append(configFingerprint)
+            }
+        }
     }
 
     @Synchronized
     fun size(): Int = _regions.size
 
-    /** 加入缓存（自动淘汰最早的超限区域）。 */
+    /**
+     * 写入或覆盖缓存（同作用域 + 同原文会先移除旧条目，确保新译文立即生效并刷新到队尾；
+     * 超出上限时自动淘汰最早条目）。
+     */
     @Synchronized
     fun add(region: TranslatedRegion) {
+        _regions.removeAll {
+            it.scopeKey == region.scopeKey &&
+                it.ocrTextHash == region.ocrTextHash &&
+                it.ocrText == region.ocrText
+        }
         _regions.add(region)
         evictOldRegions()
     }
@@ -61,10 +91,10 @@ class RegionCacheManager {
         _regions.clear()
     }
 
-    /** 精确匹配（hashCode + 文本一致）。 */
+    /** 精确匹配（作用域 + hashCode + 文本一致）。 */
     @Synchronized
-    fun findExact(text: String, hash: Int): TranslatedRegion? =
-        _regions.find { it.ocrTextHash == hash && it.ocrText == text }
+    fun findExact(text: String, hash: Int, scopeKey: String = ""): TranslatedRegion? =
+        _regions.find { it.scopeKey == scopeKey && it.ocrTextHash == hash && it.ocrText == text }
 
     /** 淘汰过旧的缓存区域（超出 MAX_CACHED_REGIONS）。 */
     private fun evictOldRegions() {
@@ -81,13 +111,13 @@ class RegionCacheManager {
     }
 
     /**
-     * 模糊文本匹配：查找与 targetText 最相似的条目。
+     * 模糊文本匹配：在相同 [scopeKey] 内查找与 targetText 最相似的条目。
      * 使用 OCR 感知的加权编辑距离，相似字符（如カ/力）替换代价更低。
      *
      * @return 最佳匹配的 TranslatedRegion，或 null。
      */
     @Synchronized
-    fun findFuzzyMatch(targetText: String): TranslatedRegion? {
+    fun findFuzzyMatch(targetText: String, scopeKey: String = ""): TranslatedRegion? {
         if (targetText.isEmpty()) return null
 
         // 获取自适应阈值
@@ -103,6 +133,7 @@ class RegionCacheManager {
         var lengthSkipCount = 0
 
         for (region in _regions) {
+            if (region.scopeKey != scopeKey) continue
             val normalizedCache = TextSimilarity.normalize(region.ocrText)
 
             // 长度快速过滤
