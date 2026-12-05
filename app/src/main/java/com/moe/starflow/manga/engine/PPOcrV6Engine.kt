@@ -672,7 +672,7 @@ object PPOcrV6Engine {
             val dt = System.currentTimeMillis()
             val det = PpRegionSizeFilter.filterPage(runDet(bitmap) { debug ->
                 detectedMembers=debug.sourceMembers
-                val selection = PpRegionSizeFilter.selectPage(debug.keptBoxes, mangaSizeFilter, TAG)
+                val selection = PpRegionSizeFilter.selectPage(debug.keptBoxes, mangaSizeFilter, TAG, bitmap.width, bitmap.height)
                 onDetection?.invoke(debug.copy(
                     keptBoxes = selection.keptIndices.map { debug.keptBoxes[it] },
                     keptScores = selection.keptIndices.map { debug.keptScores[it] },
@@ -680,7 +680,7 @@ object PPOcrV6Engine {
                     discardedScores = debug.discardedScores + selection.discarded.map { debug.keptScores[it.index] },
                     discardedReasons = debug.discardedReasons + selection.discarded.map { selection.reasonText(it) }
                 ))
-            }, mangaSizeFilter, TAG)
+            }, mangaSizeFilter, TAG, bitmap.width, bitmap.height)
             Pair(det, System.currentTimeMillis() - dt)
         } else {
             onDetection?.invoke(DebugDetResult(emptyList(), emptyList(), emptyList(), emptyList(), emptyList()))
@@ -954,7 +954,7 @@ object PPOcrV6Engine {
         refreshParams(context)
         val boxes = PpRegionSizeFilter.filterPage(runDet(bitmap,captureRoster?.let { capture ->
             { debug -> capture(debug.sourceMembers) }
-        }), mangaSizeFilter, TAG)
+        }), mangaSizeFilter, TAG, bitmap.width, bitmap.height)
         LogCollector.d(TAG, "runDetForBoxes: ${boxes.size} 个文字行")
         return boxes
     }
@@ -979,7 +979,7 @@ object PPOcrV6Engine {
         var captured: DebugDetResult? = null
         runDet(bitmap) { debug -> captured = debug }
         val debug = captured ?: DebugDetResult(emptyList(), emptyList(), emptyList(), emptyList(), emptyList())
-        val selection = PpRegionSizeFilter.selectPage(debug.keptBoxes, mangaSizeFilter, TAG)
+        val selection = PpRegionSizeFilter.selectPage(debug.keptBoxes, mangaSizeFilter, TAG, bitmap.width, bitmap.height)
         return debug.copy(
             keptBoxes = selection.keptIndices.map { debug.keptBoxes[it] },
             keptScores = selection.keptIndices.map { debug.keptScores[it] },

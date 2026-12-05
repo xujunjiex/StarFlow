@@ -389,4 +389,56 @@ class OverlayAntiOverlapSolverTest {
         assertEquals("普通并排轻度叠角不应被 Stage 0 切窄", right.width, out[1].box.width, 0.5f)
         assertNull("Stage 1 轻推应正常分开两者", OverlayAntiOverlapSolver.satOverlap(out[0].box, out[1].box, 0f))
     }
+
+    @Test
+    fun rotatedBigBoxWithCornerNestedSmallBox_trimsInLocalFrameWithoutOverlap() {
+        // 旋转 -12° 的大标语框左上角包住一个小框（类似 P15 PGA 包住「向上」）
+        val tiltedBig = OrientedBox(cx = 220f, cy = 140f, halfW = 140f, halfH = 70f, angleDeg = -12f)
+        val cornerSmall = OrientedBox.fromRect(Rect(95, 95, 165, 145))
+        val fitBig = areaFit(chars = 3)
+        val fitSmall = areaFit(chars = 2)
+
+        val out = OverlayAntiOverlapSolver.solve(
+            inputs = listOf(
+                SolveInput(tiltedBig, fitBig(tiltedBig), fitBig(tiltedBig), needExpand = false, movable = true, fitFont = fitBig),
+                SolveInput(cornerSmall, fitSmall(cornerSmall), fitSmall(cornerSmall), needExpand = false, movable = true, fitFont = fitSmall),
+            ),
+            unownedObstacles = emptyList(),
+            pageW = 440,
+            pageH = 300,
+            gapPx = 4f,
+            allowDisplace = false,
+        )
+
+        assertNull("旋转大框角部嵌套裁剪后与小框必须零重叠", OverlayAntiOverlapSolver.satOverlap(out[0].box, out[1].box, 0f))
+        assertEquals("旋转大框应保留原倾角", -12f, out[0].box.angleDeg, 0.01f)
+        assertEquals("小框位置应保持不动", cornerSmall.cx, out[1].box.cx, 0.01f)
+        assertFalse("消除重叠后无需底托", out[1].needsContrastBackplate)
+    }
+
+    @Test
+    fun allowDisplace_separatesDeepNonConcentricOverlappingTiltedLines() {
+        // 两条平行斜 -12° 标语深度侧重叠（交集 ~50%，但非同心交叉）：开启 allowDisplace 时应推开不重叠
+        val upper = OrientedBox(cx = 220f, cy = 120f, halfW = 120f, halfH = 22f, angleDeg = -12f)
+        val lower = OrientedBox(cx = 224f, cy = 142f, halfW = 120f, halfH = 22f, angleDeg = -12f)
+        val fit = areaFit(chars = 10)
+
+        val out = OverlayAntiOverlapSolver.solve(
+            inputs = listOf(
+                SolveInput(upper, fit(upper), fit(upper), needExpand = false, movable = true, fitFont = fit),
+                SolveInput(lower, fit(lower), fit(lower), needExpand = false, movable = true, fitFont = fit),
+            ),
+            unownedObstacles = emptyList(),
+            pageW = 480,
+            pageH = 320,
+            gapPx = 4f,
+            allowDisplace = true,
+        )
+
+        assertNull(
+            "开启防重叠允许挪位后，非同心深度重叠的倾斜行必须分离",
+            OverlayAntiOverlapSolver.satOverlap(out[0].box, out[1].box, 0f)
+        )
+        assertFalse("分离后不应残留底托标记", out[1].needsContrastBackplate)
+    }
 }

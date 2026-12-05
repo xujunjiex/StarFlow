@@ -520,12 +520,13 @@ object OverlayRenderer {
         }
         val gapPx = maxOf(2f, 4f * density)
         val padPx = 24f * density
-        val solveInputs = sortedItems.mapIndexed { idx, item ->
+        val initialBoxes = sortedItems.map { item ->
+            val useTrueTiltedObb = autoFit || item.fixedNeedsExpand
+            resolveInitialBox(item, item.drawRect, effectiveRegions, useTrueTiltedObb)
+        }
+        val fitFns: List<(OverlayAntiOverlapSolver.OrientedBox) -> Float> = sortedItems.mapIndexed { idx, item ->
             val text = itemTexts[idx]
-            val baseBox = OverlayAntiOverlapSolver.OrientedBox.fromRect(
-                item.drawRect, item.angle, item.centerX, item.centerY
-            )
-            val fitFn: (OverlayAntiOverlapSolver.OrientedBox) -> Float = { box ->
+            { box ->
                 LayoutEngine.plan(
                     measurer = textMeasurer,
                     text = text,
@@ -539,6 +540,21 @@ object OverlayRenderer {
                     minPaddingPx = minPaddingPx
                 ).fontSize
             }
+        }
+        val rawAutoFonts = FloatArray(sortedItems.size) { idx ->
+            if (!useOriginalText && autoFit) fitFns[idx](initialBoxes[idx]) else 0f
+        }
+        val cappedAutoFonts = if (!useOriginalText && autoFit) {
+            capOutlierAutoFonts(rawAutoFonts, FloatArray(sortedItems.size) { sortedItems[it].fitFontSize })
+        } else {
+            rawAutoFonts
+        }
+        val outlierCapped = BooleanArray(sortedItems.size) { idx ->
+            !useOriginalText && autoFit && cappedAutoFonts[idx] < rawAutoFonts[idx] - 0.1f
+        }
+        val solveInputs = sortedItems.mapIndexed { idx, item ->
+            val baseBox = initialBoxes[idx]
+            val fitFn = fitFns[idx]
             when {
                 useOriginalText -> OverlayAntiOverlapSolver.SolveInput(
                     baseBox = baseBox,
@@ -551,7 +567,7 @@ object OverlayRenderer {
                     fitFont = fitFn,
                 )
                 autoFit -> {
-                    val baseFontSize = fitFn(baseBox)
+                    val baseFontSize = cappedAutoFonts[idx]
                     if (scaleActive) {
                         val target = (baseFontSize * clampedScale).coerceAtLeast(
                             minOf(baseFontSize, com.moe.starflow.utils.MangaFontSize.MIN_SIZE.toFloat())
@@ -566,13 +582,20 @@ object OverlayRenderer {
                             movable = !item.merged,
                             fitFont = fitFn,
                         )
-                    } else if (item.needsLongAutoExpand && !item.merged) {
-                        val idealRect = expandRectBy(item.drawRect, AUTO_EXPAND_RATIO, g.spaceW, g.spaceH)
-                        val idealFit = fitFn(
+                    } else if (item.needsLongAutoExpand && !item.merged && !outlierCapped[idx]) {
+                        val idealBox = if (baseBox.isRotated) {
+                            OverlayAntiOverlapSolver.OrientedBox(
+                                baseBox.cx, baseBox.cy,
+                                baseBox.halfW * AUTO_EXPAND_RATIO, baseBox.halfH * AUTO_EXPAND_RATIO,
+                                baseBox.angleDeg
+                            )
+                        } else {
+                            val idealRect = expandRectBy(item.drawRect, AUTO_EXPAND_RATIO, g.spaceW, g.spaceH)
                             OverlayAntiOverlapSolver.OrientedBox.fromRect(
                                 idealRect, item.angle, item.centerX, item.centerY
                             )
-                        )
+                        }
+                        val idealFit = fitFn(idealBox)
                         val target = maxOf(baseFontSize, idealFit)
                         OverlayAntiOverlapSolver.SolveInput(
                             baseBox = baseBox,
@@ -651,7 +674,7 @@ object OverlayRenderer {
                     leadingRatio = leadingRatio,
                     minPaddingPx = minPaddingPx
                 )
-                autoFit && !scaleActive && !item.needsLongAutoExpand -> LayoutEngine.plan(
+                autoFit && !scaleActive && !item.needsLongAutoExpand && !outlierCapped[idx] -> LayoutEngine.plan(
                     measurer = textMeasurer,
                     text = text,
                     region = Box.from(effectiveRect),
@@ -712,7 +735,14 @@ object OverlayRenderer {
                 )
                 canvas.restore()
 
-                canvas.drawRect(effectiveRect, bgPaint)
+                val fillPaint = if (out.needsContrastBackplate && Color.alpha(bgColor) < 245) {
+                    Paint(bgPaint).apply {
+                        color = Color.argb(245, Color.red(bgColor), Color.green(bgColor), Color.blue(bgColor))
+                    }
+                } else {
+                    bgPaint
+                }
+                canvas.drawRect(effectiveRect, fillPaint)
             }
 
             canvas.save()
@@ -854,11 +884,13 @@ object OverlayRenderer {
             val gapPx = maxOf(2f, 4f * density)
             val padPx = 24f * density
             val unownedBoxes = unowned.map { OverlayAntiOverlapSolver.OrientedBox.fromRect(it) }
-            val solveInputs = sorted.mapIndexed { i, item ->
-                // 以已分配的 plannedRects 为碰撞基准（而非缩小前的 reservations），避免大泡吃掉邻泡已获批内区。
-                val baseBox = OverlayAntiOverlapSolver.OrientedBox.fromRect(
-                    plannedRects[i], item.angle, item.centerX, item.centerY
-                )
+            val initialBoxes = sorted.mapIndexed { i, item ->
+                // 以已分配的 plannedRects 为碰撞基准（而非缩小前的 reservations），避免大泡吃掉邻泡已获批内区；
+                // 对倾斜框优先用真实 OCR 四边形投影出的局部宽高，消除世界 AABB 二次旋转膨胀。
+                val useTrueTiltedObb = !fallback[i] || autoFit || fallbackFixedNeedsExpand[i]
+                resolveInitialBox(item, plannedRects[i], effectiveRegions, useTrueTiltedObb)
+            }
+            val fitFns: List<(OverlayAntiOverlapSolver.OrientedBox) -> Float> = sorted.map { item ->
                 val itemText = text(item)
                 val fitFn: (OverlayAntiOverlapSolver.OrientedBox) -> Float = { box ->
                     LayoutEngine.plan(
@@ -866,6 +898,22 @@ object OverlayRenderer {
                         item.fitFontSize, true, align, trackingRatio, leadingRatio, minPaddingPx
                     ).fontSize
                 }
+                fitFn
+            }
+            val rawAutoFonts = FloatArray(sorted.size) { i ->
+                if (autoFit) fitFns[i](initialBoxes[i]) else 0f
+            }
+            val cappedAutoFonts = if (autoFit) {
+                capOutlierAutoFonts(rawAutoFonts, FloatArray(sorted.size) { sorted[it].fitFontSize })
+            } else {
+                rawAutoFonts
+            }
+            val outlierCapped = BooleanArray(sorted.size) { i ->
+                autoFit && cappedAutoFonts[i] < rawAutoFonts[i] - 0.1f
+            }
+            val solveInputs = sorted.mapIndexed { i, item ->
+                val baseBox = initialBoxes[i]
+                val fitFn = fitFns[i]
                 if (fallback[i]) {
                     when {
                         !autoFit && !fallbackFixedNeedsExpand[i] -> OverlayAntiOverlapSolver.SolveInput(
@@ -892,7 +940,7 @@ object OverlayRenderer {
                             )
                         }
                         scaleActive -> {
-                            val baseFontSize = fitFn(baseBox)
+                            val baseFontSize = cappedAutoFonts[i]
                             val targetSize = (baseFontSize * clampedScale).coerceAtLeast(
                                 minOf(baseFontSize, com.moe.starflow.utils.MangaFontSize.MIN_SIZE.toFloat())
                             )
@@ -908,7 +956,7 @@ object OverlayRenderer {
                             )
                         }
                         else -> {
-                            val baseFontSize = fitFn(baseBox)
+                            val baseFontSize = cappedAutoFonts[i]
                             OverlayAntiOverlapSolver.SolveInput(
                                 baseBox = baseBox,
                                 baseFontSize = baseFontSize,
@@ -922,7 +970,7 @@ object OverlayRenderer {
                         }
                     }
                 } else {
-                    val baseFontSize = fitFn(baseBox)
+                    val baseFontSize = if (autoFit) cappedAutoFonts[i] else fitFn(baseBox)
                     val targetSize = if (autoFit) {
                         if (!scaleActive) baseFontSize
                         else (baseFontSize * clampedScale).coerceAtLeast(
@@ -956,9 +1004,7 @@ object OverlayRenderer {
                 val box = out.box
                 val finalRect = box.toLocalDrawRect()
                 val itemText = text(item)
-                val finalLayout = if (fallback[i] && autoFit && !scaleActive) {
-                    layout(item, finalRect, true)
-                } else if (!fallback[i] && autoFit && !scaleActive) {
+                val finalLayout = if (autoFit && !scaleActive && !outlierCapped[i]) {
                     layout(item, finalRect, true)
                 } else {
                     LayoutEngine.plan(
@@ -978,9 +1024,10 @@ object OverlayRenderer {
                     val rawBg = sampleBubbleBg()
                     Color.argb(242, Color.red(rawBg), Color.green(rawBg), Color.blue(rawBg))
                 } else null
-                val backplateColor = if (!fallback[i] && out.needsContrastBackplate) {
-                    val rawBg = sampleBubbleBg()
-                    Color.argb(245, Color.red(rawBg), Color.green(rawBg), Color.blue(rawBg))
+                val backplateColor = if (out.needsContrastBackplate) {
+                    val rawBg = if (fallback[i]) bgColor else sampleBubbleBg()
+                    val alpha = if (fallback[i]) maxOf(Color.alpha(bgColor), 245) else 245
+                    Color.argb(alpha, Color.red(rawBg), Color.green(rawBg), Color.blue(rawBg))
                 } else null
                 PlannedErasedItem(box, finalRect, finalLayout, haloColor, backplateColor)
             }
@@ -1007,8 +1054,7 @@ object OverlayRenderer {
                 check()
                 if(fallback[i]) {
                     hasFallback=true
-                    TranslationCover.sourceRects(effectiveRegions,item.sourceIndices,g.spaceW,g.spaceH)
-                        .forEach { background.addRect(it.left.toFloat(),it.top.toFloat(),it.right.toFloat(),it.bottom.toFloat(),Path.Direction.CW) }
+                    TranslationCover.addSourcePaths(background,effectiveRegions,item.sourceIndices,g.spaceW,g.spaceH)
                     val rect=finalRects[i]
                     val box=resolved[i].box
                     val layoutBackground=Path().apply { addRect(rect.left.toFloat(),rect.top.toFloat(),
@@ -1072,7 +1118,7 @@ object OverlayRenderer {
                 if (box.isRotated) canvas.rotate(box.angleDeg, box.cx, box.cy)
                 canvas.clipRect(finalRects[i])
                 val backplateColor = resolved[i].backplateColor
-                if (!fallback[i] && backplateColor != null) {
+                if (backplateColor != null) {
                     val backPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                         color = backplateColor
                         style = Paint.Style.FILL
@@ -1108,6 +1154,140 @@ object OverlayRenderer {
     }
 
     private fun hasTilt(region: TranslatedBubble): Boolean = kotlin.math.abs(region.angle) > 0.5f
+
+    /**
+     * 构造气泡进入防重叠求解器的初始 OBB：
+     * - 直立框或固定小字号紧凑框直接使用 [fallbackRect]；
+     * - 倾斜框优先将精确 OCR 成员 4 顶点投影到自身倾角局部轴 `(u, v)`，恢复真实宽高与质心，
+     *   消除“世界 AABB 已斜向膨胀、渲染又二次旋转”带来的巨型白块与伪重叠；
+     * - 缺少运行期几何的旧缓存倾斜框（`|angle| <= 35°`）通过逆 AABB 线性方程反解紧凑宽高。
+     */
+    private fun resolveInitialBox(
+        item: DrawItem,
+        fallbackRect: Rect,
+        effectiveRegions: List<TranslatedBubble>,
+        useTrueTiltedObb: Boolean,
+    ): OverlayAntiOverlapSolver.OrientedBox {
+        if (!useTrueTiltedObb || item.merged || kotlin.math.abs(item.angle) <= 0.5f) {
+            return OverlayAntiOverlapSolver.OrientedBox.fromRect(
+                fallbackRect, item.angle, item.centerX, item.centerY
+            )
+        }
+        val members = item.sourceIndices.flatMap { idx ->
+            effectiveRegions.getOrNull(idx)?.originalGeometry?.takeIf { it.isReliable }?.members.orEmpty()
+        }
+        return resolveTiltedOrientedBox(
+            fallbackRect = fallbackRect,
+            angleDeg = item.angle,
+            pivotX = item.centerX,
+            pivotY = item.centerY,
+            ocrFontSize = item.fitFontSize,
+            memberQuads = members.map { it.points.toFloatArray() },
+        )
+    }
+
+    internal fun resolveTiltedOrientedBox(
+        fallbackRect: Rect,
+        angleDeg: Float,
+        pivotX: Float = -1f,
+        pivotY: Float = -1f,
+        ocrFontSize: Float = 0f,
+        memberQuads: List<FloatArray> = emptyList(),
+    ): OverlayAntiOverlapSolver.OrientedBox {
+        if (kotlin.math.abs(angleDeg) <= 0.5f) {
+            return OverlayAntiOverlapSolver.OrientedBox.fromRect(fallbackRect, angleDeg, pivotX, pivotY)
+        }
+        val rad = angleDeg.toDouble() * kotlin.math.PI / 180.0
+        val cosA = kotlin.math.cos(rad).toFloat()
+        val sinA = kotlin.math.sin(rad).toFloat()
+        if (memberQuads.isNotEmpty()) {
+            var minU = Float.POSITIVE_INFINITY
+            var maxU = Float.NEGATIVE_INFINITY
+            var minV = Float.POSITIVE_INFINITY
+            var maxV = Float.NEGATIVE_INFINITY
+            var validCount = 0
+            for (pts in memberQuads) {
+                if (pts.size < 8 || pts.any { !it.isFinite() }) continue
+                for (k in 0 until 4) {
+                    val x = pts[k * 2]
+                    val y = pts[k * 2 + 1]
+                    val u = x * cosA + y * sinA
+                    val v = -x * sinA + y * cosA
+                    if (u < minU) minU = u
+                    if (u > maxU) maxU = u
+                    if (v < minV) minV = v
+                    if (v > maxV) maxV = v
+                }
+                validCount++
+            }
+            if (validCount > 0 && maxU > minU && maxV > minV) {
+                val localW = (maxU - minU).coerceAtLeast(1f)
+                val localH = (maxV - minV).coerceAtLeast(1f)
+                val midU = (minU + maxU) * 0.5f
+                val midV = (minV + maxV) * 0.5f
+                val worldCx = midU * cosA - midV * sinA
+                val worldCy = midU * sinA + midV * cosA
+                return OverlayAntiOverlapSolver.OrientedBox(
+                    cx = worldCx,
+                    cy = worldCy,
+                    halfW = localW * 0.5f,
+                    halfH = localH * 0.5f,
+                    angleDeg = angleDeg,
+                )
+            }
+        }
+        // 无精确四边形的缓存倾斜框：反解 AABB 方程 W = w|cos| + h|sin|, H = w|sin| + h|cos|
+        val absCos = kotlin.math.abs(cosA)
+        val absSin = kotlin.math.abs(sinA)
+        val det = absCos * absCos - absSin * absSin
+        if (kotlin.math.abs(angleDeg) <= 35f && det > 0.34f) {
+            val aabbW = fallbackRect.width().toFloat()
+            val aabbH = fallbackRect.height().toFloat()
+            val trueW = (aabbW * absCos - aabbH * absSin) / det
+            val trueH = (aabbH * absCos - aabbW * absSin) / det
+            val minSide = maxOf(8f, ocrFontSize * 0.85f)
+            if (trueW >= minSide && trueH >= minSide && (trueW < aabbW * 0.98f || trueH < aabbH * 0.98f)) {
+                val cx = if (pivotX.isFinite() && pivotX >= 0f) pivotX else fallbackRect.exactCenterX()
+                val cy = if (pivotY.isFinite() && pivotY >= 0f) pivotY else fallbackRect.exactCenterY()
+                return OverlayAntiOverlapSolver.OrientedBox(
+                    cx = cx,
+                    cy = cy,
+                    halfW = trueW * 0.5f,
+                    halfH = trueH * 0.5f,
+                    angleDeg = angleDeg,
+                )
+            }
+        }
+        return OverlayAntiOverlapSolver.OrientedBox.fromRect(fallbackRect, angleDeg, pivotX, pivotY)
+    }
+
+    /**
+     * 渲染层异常大字号安全封顶（仅自动字号且整页 ≥ 4 个气泡时生效）：
+     * 仅当某气泡自动撑出的字号**同时**远超整页中位字号（> 2.6×）且远超自身 OCR 实测字号（> 2.2×）时温和封顶，
+     * 防止超大误粘框里的 2–3 个短字（如 `PGA`）被吹成巨型广告字；正常对话与强调大号吼叫台词完全不受影响。
+     */
+    internal fun capOutlierAutoFonts(rawFonts: FloatArray, ocrFonts: FloatArray): FloatArray {
+        val out = rawFonts.copyOf()
+        if (out.size < 4) return out
+        val positives = out.filter { it.isFinite() && it > 0f }.sorted()
+        if (positives.size < 4) return out
+        val mid = positives.size / 2
+        val pageMedian = if (positives.size % 2 == 0) {
+            (positives[mid - 1] + positives[mid]) * 0.5f
+        } else {
+            positives[mid]
+        }
+        if (pageMedian <= 0f) return out
+        val pageCap = pageMedian * 2.6f
+        for (i in out.indices) {
+            val raw = out[i]
+            val ocr = ocrFonts.getOrElse(i) { 0f }
+            if (ocr > 0f && raw > pageCap && raw > ocr * 2.2f) {
+                out[i] = minOf(raw, maxOf(ocr * 2.2f, pageCap))
+            }
+        }
+        return out
+    }
 
     /**
      * 渲染时的**竖排方向覆盖**（纯函数，供 [renderOverlay] 与单测共用）：

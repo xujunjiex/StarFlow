@@ -20,8 +20,14 @@ import kotlin.math.sin
  */
 internal object OverlayAntiOverlapSolver {
 
-    /** 原始框轻度叠角判定阈值（交集面积占较小框面积比例）。低于此值做受限微推，达到此值视为十字交叉。 */
+    /** 原始框轻度叠角判定阈值（交集面积占较小框面积比例）。低于此值做受限微推，达到此值视为深度重叠/交叉。 */
     internal const val LIGHT_OVERLAP_RATIO_MAX = 0.35f
+
+    /** Stage 1 窄框可微推分离上限：交集占比在此以内且穿透深度不超 Stage 1 微推预算时也允许轻推分离。 */
+    private const val MODERATE_OVERLAP_RATIO_MAX = 0.65f
+
+    /** Stage 1b（仅 allowDisplace=true）区分“真·同心十字交叉”与“偏心深重叠”的交集比例门槛。 */
+    private const val DEEP_CROSS_RATIO_MIN = 0.75f
 
     /** Stage 1 轻度叠角最大单泡位移比例（×自身短边）。 */
     private const val STAGE1_MAX_PUSH_SHORT_RATIO = 0.25f
@@ -44,6 +50,7 @@ internal object OverlayAntiOverlapSolver {
     private const val GROWTH_ROUNDS = 10
     private const val DISPLACE_ROUNDS = 2
     private const val STAGE1_ITERS = 4
+    private const val STAGE1B_ITERS = 6
     private const val TIGHTEN_ITERS = 6
     private const val EPS = 1e-4f
     private const val FONT_EPS = 0.15f
@@ -398,24 +405,23 @@ internal object OverlayAntiOverlapSolver {
         val baseFonts = FloatArray(n) { inputs[it].baseFontSize.coerceAtLeast(1f) }
         val targets = FloatArray(n) { inputs[it].targetFontSize.coerceAtLeast(1f) }
 
-        // -------------------- Stage 0: 角部嵌套大框裁剪（如 L 形气泡包住角落旁白框） --------------------
-        // 仅当小框 ≥60% 落在大框内且面积 < 大框 45% 时触发；从大框内部切出避开小框的最大子矩形，
-        // 严格保持在原大框范围内（不越界、不影响并排普通气泡）。
+        // -------------------- Stage 0: 角部嵌套大框裁剪（如 L 形气泡或旋转大框包住角落小框） --------------------
+        // 仅当小框 ≥60% 落在大框内且面积 < 大框 45% 时触发；在大框自身局部坐标系下切出避开小框的最大子矩形
+        // （直立与旋转框统一支持），严格保持在原大框范围内（不越界、不影响并排普通气泡与居中十字交叉）。
         val trimmed = BooleanArray(n)
         val trimGap = min(gap, 4f)
         repeat(2) {
             var trimmedAny = false
             val order = (0 until n).sortedByDescending { cur[it].area }
             for (big in order) {
-                if (!inputs[big].movable || cur[big].isRotated) continue
+                if (!inputs[big].movable) continue
                 val bigBox = cur[big]
                 val bigArea = bigBox.area
                 if (bigArea <= EPS) continue
-                val b = bigBox.aabb()
                 var bestSmall = -1
                 var bestOverlap = 0f
                 for (small in 0 until n) {
-                    if (small == big || cur[small].isRotated) continue
+                    if (small == big) continue
                     val smallArea = cur[small].area
                     if (smallArea <= EPS || smallArea >= bigArea * NESTED_AREA_RATIO_MAX) continue
                     val ratio = overlapRatio(bigBox, cur[small])
@@ -425,13 +431,34 @@ internal object OverlayAntiOverlapSolver {
                     }
                 }
                 if (bestSmall < 0) continue
-                val s = cur[bestSmall].aabb()
+                // 将小框 4 顶点投影到大框局部坐标 (u, v)（直立时退化为平移后的轴对齐矩形）
+                val sc = cur[bestSmall].corners()
+                val c = bigBox.cosA
+                val s = bigBox.sinA
+                var sMinU = Float.POSITIVE_INFINITY
+                var sMaxU = Float.NEGATIVE_INFINITY
+                var sMinV = Float.POSITIVE_INFINITY
+                var sMaxV = Float.NEGATIVE_INFINITY
+                for (k in 0 until 4) {
+                    val dx = sc[k * 2] - bigBox.cx
+                    val dy = sc[k * 2 + 1] - bigBox.cy
+                    val u = dx * c + dy * s
+                    val v = -dx * s + dy * c
+                    if (u < sMinU) sMinU = u
+                    if (u > sMaxU) sMaxU = u
+                    if (v < sMinV) sMinV = v
+                    if (v > sMaxV) sMaxV = v
+                }
+                val bL = -bigBox.halfW
+                val bR = bigBox.halfW
+                val bT = -bigBox.halfH
+                val bB = bigBox.halfH
                 val minDim = max(16f, baseFonts[big] * 1.1f)
                 val candidates = arrayOf(
-                    RectF(b.left, max(b.top, s.bottom + trimGap), b.right, b.bottom),   // 下方剩余区
-                    RectF(b.left, b.top, b.right, min(b.bottom, s.top - trimGap)),      // 上方剩余区
-                    RectF(max(b.left, s.right + trimGap), b.top, b.right, b.bottom),    // 右侧剩余区
-                    RectF(b.left, b.top, min(b.right, s.left - trimGap), b.bottom),     // 左侧剩余区
+                    RectF(bL, max(bT, sMaxV + trimGap), bR, bB),   // 下方剩余区 (+v)
+                    RectF(bL, bT, bR, min(bB, sMinV - trimGap)),   // 上方剩余区 (-v)
+                    RectF(max(bL, sMaxU + trimGap), bT, bR, bB),   // 右侧剩余区 (+u)
+                    RectF(bL, bT, min(bR, sMinU - trimGap), bB),   // 左侧剩余区 (-u)
                 )
                 var bestCand: OrientedBox? = null
                 var bestArea = 0f
@@ -443,12 +470,14 @@ internal object OverlayAntiOverlapSolver {
                     if (area < bigArea * NESTED_REMAINING_AREA_MIN) continue
                     if (area > bestArea) {
                         bestArea = area
+                        val midU = (r.left + r.right) * 0.5f
+                        val midV = (r.top + r.bottom) * 0.5f
                         bestCand = OrientedBox(
-                            cx = (r.left + r.right) * 0.5f,
-                            cy = (r.top + r.bottom) * 0.5f,
+                            cx = bigBox.cx + midU * c - midV * s,
+                            cy = bigBox.cy + midU * s + midV * c,
                             halfW = w * 0.5f,
                             halfH = h * 0.5f,
-                            angleDeg = 0f,
+                            angleDeg = bigBox.angleDeg,
                         )
                     }
                 }
@@ -481,13 +510,33 @@ internal object OverlayAntiOverlapSolver {
             for (j in i + 1 until n) {
                 val r = overlapRatio(cur[i], cur[j])
                 if (r > EPS) {
-                    if (r < LIGHT_OVERLAP_RATIO_MAX && (inputs[i].movable || inputs[j].movable)) {
+                    val canMoveAny = inputs[i].movable || inputs[j].movable
+                    val sep = if (canMoveAny && r >= LIGHT_OVERLAP_RATIO_MAX && r < MODERATE_OVERLAP_RATIO_MAX) {
+                        satOverlap(cur[i], cur[j], min(gap, 2f))
+                    } else null
+                    val maxPushSum = (if (inputs[i].movable) stage1MaxPush[i] else 0f) +
+                        (if (inputs[j].movable) stage1MaxPush[j] else 0f)
+                    if (canMoveAny && (r < LIGHT_OVERLAP_RATIO_MAX || (sep != null && sep.depth <= maxPushSum))) {
                         lightPairs += pairKey(i, j)
                     } else {
                         residualPairs += pairKey(i, j)
                     }
                 }
             }
+        }
+
+        fun createsWorseThirdOverlap(idx: Int, cand: OrientedBox, partner: Int): Boolean {
+            if (!fitsPageBoundary(cand, cur[idx], pw, ph)) return true
+            for (obs in unownedObstacles) {
+                if (satOverlap(cand, obs, 0f) != null && satOverlap(cur[idx], obs, 0f) == null) return true
+            }
+            for (k in 0 until n) {
+                if (k == idx || k == partner) continue
+                val before = overlapRatio(cur[idx], cur[k])
+                val after = overlapRatio(cand, cur[k])
+                if (after > before + 0.02f) return true
+            }
+            return false
         }
 
         if (lightPairs.isNotEmpty()) {
@@ -519,20 +568,6 @@ internal object OverlayAntiOverlapSolver {
                     val candI = cur[i].translated(dxI, dyI)
                     val candJ = cur[j].translated(dxJ, dyJ)
 
-                    fun createsWorseThirdOverlap(idx: Int, cand: OrientedBox, partner: Int): Boolean {
-                        if (!fitsPageBoundary(cand, cur[idx], pw, ph)) return true
-                        for (obs in unownedObstacles) {
-                            if (satOverlap(cand, obs, 0f) != null && satOverlap(cur[idx], obs, 0f) == null) return true
-                        }
-                        for (k in 0 until n) {
-                            if (k == idx || k == partner) continue
-                            val before = overlapRatio(cur[idx], cur[k])
-                            val after = overlapRatio(cand, cur[k])
-                            if (after > before + 0.02f) return true
-                        }
-                        return false
-                    }
-
                     val okI = (dxI != 0f || dyI != 0f) && !createsWorseThirdOverlap(i, candI, j)
                     val okJ = (dxJ != 0f || dyJ != 0f) && !createsWorseThirdOverlap(j, candJ, i)
                     if (okI) {
@@ -559,6 +594,80 @@ internal object OverlayAntiOverlapSolver {
                 if (satOverlap(cur[i], cur[j], 0f) != null) {
                     residualPairs += key
                 }
+            }
+        }
+
+        // -------------------- Stage 1b: 允许挪位模式下分离非同心深度重叠对 --------------------
+        // 仅当用户显式开启 allowDisplace 时执行：对偏心侧重叠/非同心嵌套对沿最小穿透轴做受限微移（<= 0.8× 自身尺寸），
+        // 真·同心十字交叉（交集 ≥ 75% 且中心紧贴）保持原地不动、交给上层对比底托兜底。
+        if (allowDisplace && residualPairs.isNotEmpty()) {
+            fun withinDisplaceLimit(idx: Int, cand: OrientedBox): Boolean {
+                val base = inputs[idx].baseBox
+                val dx = cand.cx - base.cx
+                val dy = cand.cy - base.cy
+                val maxRadial = max(base.width, base.height) * STAGE3_MAX_SHIFT_RATIO
+                if (hypot(dx.toDouble(), dy.toDouble()).toFloat() > maxRadial + EPS) return false
+                val localDx = abs(dx * base.cosA + dy * base.sinA)
+                val localDy = abs(-dx * base.sinA + dy * base.cosA)
+                return localDx <= base.width * STAGE3_MAX_SHIFT_RATIO + EPS &&
+                    localDy <= base.height * STAGE3_MAX_SHIFT_RATIO + EPS
+            }
+
+            val deepCandidates = residualPairs.filter { key ->
+                val i = (key ushr 32).toInt()
+                val j = (key and 0xffffffffL).toInt()
+                if (!inputs[i].movable && !inputs[j].movable) return@filter false
+                val r = overlapRatio(cur[i], cur[j])
+                val centerDist = hypot((cur[i].cx - cur[j].cx).toDouble(), (cur[i].cy - cur[j].cy).toDouble()).toFloat()
+                val minHalf = min(min(cur[i].halfW, cur[i].halfH), min(cur[j].halfW, cur[j].halfH))
+                !(r >= DEEP_CROSS_RATIO_MIN && centerDist < minHalf * 0.75f)
+            }
+            if (deepCandidates.isNotEmpty()) {
+                repeat(STAGE1B_ITERS) {
+                    var movedAny = false
+                    for (key in deepCandidates) {
+                        val i = (key ushr 32).toInt()
+                        val j = (key and 0xffffffffL).toInt()
+                        val sep = satOverlap(cur[i], cur[j], min(gap, 2f)) ?: continue
+                        val canI = inputs[i].movable
+                        val canJ = inputs[j].movable
+                        if (!canI && !canJ) continue
+                        val areaI = cur[i].area
+                        val areaJ = cur[j].area
+                        val (wI, wJ) = when {
+                            !canI -> 0f to 1f
+                            !canJ -> 1f to 0f
+                            areaI < areaJ * 0.7f -> 0.75f to 0.25f
+                            areaJ < areaI * 0.7f -> 0.25f to 0.75f
+                            else -> 0.5f to 0.5f
+                        }
+                        val dxI = sep.axisX * sep.depth * wI
+                        val dyI = sep.axisY * sep.depth * wI
+                        val dxJ = -sep.axisX * sep.depth * wJ
+                        val dyJ = -sep.axisY * sep.depth * wJ
+                        val candI = cur[i].translated(dxI, dyI)
+                        val candJ = cur[j].translated(dxJ, dyJ)
+                        val okI = (dxI != 0f || dyI != 0f) && withinDisplaceLimit(i, candI) && !createsWorseThirdOverlap(i, candI, j)
+                        val okJ = (dxJ != 0f || dyJ != 0f) && withinDisplaceLimit(j, candJ) && !createsWorseThirdOverlap(j, candJ, i)
+                        if (okI) {
+                            cur[i] = candI
+                            stage1Moved[i] = true
+                            movedAny = true
+                        }
+                        if (okJ) {
+                            cur[j] = candJ
+                            stage1Moved[j] = true
+                            movedAny = true
+                        }
+                    }
+                    if (!movedAny) return@repeat
+                }
+                val resolvedKeys = residualPairs.filter { key ->
+                    val i = (key ushr 32).toInt()
+                    val j = (key and 0xffffffffL).toInt()
+                    satOverlap(cur[i], cur[j], 0f) == null
+                }
+                residualPairs.removeAll(resolvedKeys.toSet())
             }
         }
 

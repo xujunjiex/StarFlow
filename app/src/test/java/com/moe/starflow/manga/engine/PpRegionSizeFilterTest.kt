@@ -108,4 +108,33 @@ class PpRegionSizeFilterTest {
         assertTrue(result.discarded.all { it.reason == PpRegionSizeFilter.Reason.INVALID_GEOMETRY })
         assertEquals(30.0, result.bounds!!.median, 0.001)
     }
+
+    @Test
+    fun extremeOversizeGuard_discardsGiantSfxOrFusedBlobWhileKeepingShoutingAndMixedPages() {
+        // 典型整页（1080×1600）：普通对话 ~25px、黑底强调大字 58px（2.3×），巨型拟声字/误粘大块 115px（4.6×）
+        val sizes = listOf(16.0, 24.0, 25.0, 25.0, 26.0, 28.0, 58.0, 115.0)
+        val res = PpRegionSizeFilter.selectPage(
+            boxes = sizes.map { box(it) },
+            config = PpRegionSizeFilter.Config(enabled = false),
+            tag = "Test",
+            pageWidth = 1080,
+            pageHeight = 1600,
+        )
+        assertTrue("58px 强调大字必须保留", 6 in res.keptIndices)
+        assertTrue("16px 正常小字/振假名不被极端巨框守卫误删", 0 in res.keptIndices)
+        assertEquals(listOf(7), res.discarded.map { it.index })
+        assertEquals(PpRegionSizeFilter.Reason.EXTREME_OVERSIZE, res.discarded.single().reason)
+
+        // 混合字号页（5×30 + 5×90）：不误杀
+        val mixed = (List(5) { box(30.0) } + List(5) { box(90.0) })
+        assertTrue(PpRegionSizeFilter.evaluateExtremeOversize(mixed, 1080, 1600).discarded.isEmpty())
+
+        // 少量框截图（< 5 框）：直接跳过不误杀
+        val sparse = listOf(20.0, 20.0, 20.0, 150.0).map { box(it) }
+        assertTrue(PpRegionSizeFilter.evaluateExtremeOversize(sparse, 1080, 1600).discarded.isEmpty())
+
+        // 游戏模式（config == null）：完全不触发
+        val gameRes = PpRegionSizeFilter.selectPage(sizes.map { box(it) }, config = null, tag = "Test", pageWidth = 1080, pageHeight = 1600)
+        assertTrue(gameRes.discarded.isEmpty())
+    }
 }

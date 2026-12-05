@@ -1005,4 +1005,62 @@ class OverlayRendererTest {
             com.moe.starflow.data.TranslationCacheManager.overlayRenderFingerprint(shifted)
         )
     }
+
+    @Test
+    fun resolveTiltedOrientedBox_recoversTrueRibbonDimensionsInsteadOfInflatedAabb() {
+        // 一条 400x30、斜 -15° 的标语：世界 AABB 高度会膨胀到 ~133px（4.4×真实行高）
+        val angleDeg = -15f
+        val rad = Math.toRadians(angleDeg.toDouble())
+        val cosA = kotlin.math.cos(rad).toFloat()
+        val sinA = kotlin.math.sin(rad).toFloat()
+        val cx = 300f
+        val cy = 180f
+        val hw = 200f
+        val hh = 15f
+        fun pt(lx: Float, ly: Float) = (cx + lx * cosA - ly * sinA) to (cy + lx * sinA + ly * cosA)
+        val corners = listOf(pt(-hw, -hh), pt(hw, -hh), pt(hw, hh), pt(-hw, hh))
+        val quad = floatArrayOf(
+            corners[0].first, corners[0].second,
+            corners[1].first, corners[1].second,
+            corners[2].first, corners[2].second,
+            corners[3].first, corners[3].second,
+        )
+        val aabb = Rect(
+            corners.minOf { it.first }.toInt(),
+            corners.minOf { it.second }.toInt(),
+            corners.maxOf { it.first }.toInt(),
+            corners.maxOf { it.second }.toInt(),
+        )
+        assertTrue("世界 AABB 高度应远大于真实行高 30px", aabb.height() > 120)
+
+        val fromQuad = OverlayRenderer.resolveTiltedOrientedBox(
+            fallbackRect = aabb,
+            angleDeg = angleDeg,
+            ocrFontSize = 30f,
+            memberQuads = listOf(quad),
+        )
+        assertEquals("精确四边形投影应恢复真实宽 400", 400f, fromQuad.width, 1.5f)
+        assertEquals("精确四边形投影应恢复真实高 30", 30f, fromQuad.height, 1.5f)
+
+        val fromAabbFallback = OverlayRenderer.resolveTiltedOrientedBox(
+            fallbackRect = aabb,
+            angleDeg = angleDeg,
+            ocrFontSize = 30f,
+            memberQuads = emptyList(),
+        )
+        assertEquals("缓存缺四边形时逆 AABB 反解也应恢复近似真实宽", 400f, fromAabbFallback.width, 5f)
+        assertEquals("缓存缺四边形时逆 AABB 反解也应恢复近似真实高", 30f, fromAabbFallback.height, 5f)
+    }
+
+    @Test
+    fun capOutlierAutoFonts_capsGiantGarbledOutlierWithoutTouchingNormalOrShoutingDialogue() {
+        // 4 个普通对话（20px）+ 1 个强调大字台词（44px，OCR 实测 40px）+ 1 个异常大框短字（150px，OCR 实测 32px）
+        val raw = floatArrayOf(18f, 20f, 20f, 22f, 44f, 150f)
+        val ocr = floatArrayOf(18f, 20f, 20f, 22f, 40f, 32f)
+        val capped = OverlayRenderer.capOutlierAutoFonts(raw, ocr)
+
+        assertEquals("普通对话字号不受影响", 20f, capped[1], 0.01f)
+        assertEquals("强调大字台词（2.2×中位、1.1×OCR）不受影响", 44f, capped[4], 0.01f)
+        assertTrue("异常巨字（7.5×中位、4.7×OCR）应被温和封顶: ${capped[5]}", capped[5] <= 75f && capped[5] >= 50f)
+    }
 }
