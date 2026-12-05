@@ -76,7 +76,7 @@ object MangaDebugSliders {
 
     // 两面板共用
     private val SCALE_UNCLIP = LinearScale(1.0f, 0.02f, 100)          // 1.0~3.0，默认 1.6 → 30
-    private val SCALE_TEXT_SCORE = LinearScale(0.1f, 0.008f, 100)     // 0.1~0.9，默认 0.5 → 50
+    private val SCALE_TEXT_SCORE = LinearScale(0.1f, 0.01f, 80)       // 0.10~0.90，默认 0.45 → 35
     private val SCALE_RATIO = LinearScale(0.3f, 0.005f, 100)          // 0.3~0.8，默认 0.6 → 60
     private val SCALE_LINE_GAP = LinearScale(0.30f, 0.05f, 24)        // 0.30~1.50，默认 0.65 → 7
     private val SCALE_ALIGN_TOL = LinearScale(0.30f, 0.05f, 30)       // 0.30~1.80，默认 0.75 → 9
@@ -85,7 +85,7 @@ object MangaDebugSliders {
     private val SCALE_BOX_V5 = LinearScale(0.01f, 0.005f, 98)         // 0.01~0.50，默认 0.3 → 58
     // v6 专有
     private val SCALE_DET_THRESH_V6 = LinearScale(0.1f, 0.004f, 100)  // 0.1~0.5，默认 0.3 → 50
-    private val SCALE_BOX_V6 = LinearScale(0f, 0.01f, 100)            // 0~1，默认 0.5 → 50
+    private val SCALE_BOX_V6 = LinearScale(0f, 0.01f, 100)            // 0~1，默认 0.45 → 45
     private val SCALE_BATCH = LinearScale(1f, 1f, 11)                 // 1~12，默认 6 → 5
     private val SCALE_MIN_HEIGHT = LinearScale(10f, 1f, 190)          // 10~200，默认 30 → 20
     private val SCALE_MAX_CANDIDATES = LinearScale(50f, 1f, 1950)     // 50~2000，默认 500 → 450
@@ -161,11 +161,11 @@ object MangaDebugSliders {
     private const val HELP_ERASE_FEATHER =
         "从擦除核边界向外做渐变羽化的像素宽度（0~12px，默认 2px）。0 为硬边，适当调大可柔化补丁接缝。拖动实时生效；已翻译旧页需重新翻译。"
     private const val HELP_BOX_THRESH =
-        "文本框最低置信度阈值（v5 默认 0.30，v6 默认 0.50）。调低可减少漏字，调高可减少把背景线条误检成文字。改完需点「重新分析」生效。"
+        "文本框最低置信度阈值（v5 默认 0.30，v6 默认 0.45）。调低可减少漏字，调高可减少把背景线条误检成文字。改完需点「重新分析」生效。"
     private const val HELP_UNCLIP_RATIO =
         "DBNet 检测框向外扩张比例（1.0~3.0，默认 1.6）。调大避免切掉字边，调小减少相邻气泡或两行文字粘连。改完需点「重新分析」生效。"
     private const val HELP_TEXT_SCORE =
-        "文字识别（REC）最低分数阈值（0.10~0.90，默认 0.50），用于过滤低分误识噪点。气泡边界调试跳过 REC，仅正常翻译和 OCR 调试图生效。"
+        "文字识别（REC）最低分数阈值（0.10~0.90，默认 0.45），用于过滤低分误识噪点。气泡边界调试跳过 REC，仅正常翻译和 OCR 调试图生效。"
     private const val HELP_MERGE_LINE_GAP =
         "相邻文字行/列允许合并的最大间距倍数（0.30~1.50×字号，默认 0.65，有无气泡模型均生效）。调大更容易把行距偏宽的同气泡文字合并成一段，调小可避免相邻两个气泡误粘。改完需点「重新分析」生效。"
     private const val HELP_MERGE_ALIGN_TOL =

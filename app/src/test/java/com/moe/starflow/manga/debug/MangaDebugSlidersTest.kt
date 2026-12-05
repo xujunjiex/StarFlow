@@ -149,17 +149,17 @@ class MangaDebugSlidersTest {
     @Test
     fun v5InitialProgressMatchesDefaultMapping() {
         // 擦除(置顶): threshold=0.60(10) · expand=0(10) · feather=2(2)
-        // 核心检测/合并: box(0.30=58) · unclip(1.6=30) · text(0.42=40) · lineGap(0.65=7) · alignTol(0.75=9)
+        // 核心检测/合并: box(0.30=58) · unclip(1.6=30) · text(0.45=35) · lineGap(0.65=7) · alignTol(0.75=9)
         // 高级工程(折叠): limit_side(1200=142) · ratio(0.6=60)
-        assertEquals(listOf(10, 10, 2, 58, 30, 40, 7, 9, 142, 60), progresses(v5Panel()))
+        assertEquals(listOf(10, 10, 2, 58, 30, 35, 7, 9, 142, 60), progresses(v5Panel()))
     }
 
     @Test
     fun v6InitialProgressMatchesDefaultMapping() {
         // 擦除(置顶): threshold=0.60(10) · expand=0(10) · feather=2(2)
-        // 核心检测/合并: box(0.40=40) · unclip(1.6=30) · text(0.42=40) · lineGap(0.65=7) · alignTol(0.75=9)
+        // 核心检测/合并: box(0.45=45) · unclip(1.6=30) · text(0.45=35) · lineGap(0.65=7) · alignTol(0.75=9)
         // 高级工程(折叠): thresh(0.30=50) · batch(6=5) · limit_side(1200=142) · min_height(30=20) · max_candidates(500=450) · ratio(0.6=60)
-        assertEquals(listOf(10, 10, 2, 40, 30, 40, 7, 9, 50, 5, 142, 20, 450, 60), progresses(v6Panel()))
+        assertEquals(listOf(10, 10, 2, 45, 30, 35, 7, 9, 50, 5, 142, 20, 450, 60), progresses(v6Panel()))
     }
 
     // ── 2b. 标签序列（锁住布局形态与刻度换算）──
@@ -176,7 +176,7 @@ class MangaDebugSlidersTest {
                 "── 检测与合并（重新分析生效）──",
                 "检测置信度\n0.30",
                 "扩展比例\n1.6",
-                "识别置信度\n0.42",
+                "识别置信度\n0.45",
                 "合并行距\n0.65",
                 "对齐宽松度\n0.75",
                 "▸ 高级工程参数（展开）",
@@ -200,9 +200,9 @@ class MangaDebugSlidersTest {
                 "边缘扩展\n0px",
                 "边缘羽化\n2px",
                 "── 检测与合并（重新分析生效）──",
-                "检测置信度\n0.40",
+                "检测置信度\n0.45",
                 "扩展比例\n1.6",
-                "识别置信度\n0.42",
+                "识别置信度\n0.45",
                 "合并行距\n0.65",
                 "对齐宽松度\n0.75",
                 "▸ 高级工程参数（展开）",
