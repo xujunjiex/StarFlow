@@ -838,14 +838,9 @@ object TextRegionMerger {
         val minCross = min(pa.crossLen, pb.crossLen)
         if (hiC - loC <= minCross * 0.7f) return false
 
-        // 优先在 a、b 实际正对的公共投影走廊内检查阻挡框（如 L 形气泡中，右上行与下方整行的公共走廊在右半边，
-        // 落在左半边角落的旁白框并未挡在两者之间）；仅当 a、b 沿主轴无重叠时退回并集范围。
-        val overlapStart = max(pa.start, pb.start)
-        val overlapEnd = min(pa.end, pb.end)
-        val hasSharedCorridor = overlapEnd > overlapStart
-        val corridorStart = if (hasSharedCorridor) overlapStart else min(pa.start, pb.start)
-        val corridorEnd = if (hasSharedCorridor) overlapEnd else max(pa.end, pb.end)
-        val corridorLen = if (hasSharedCorridor) (overlapEnd - overlapStart) else min(pa.len, pb.len)
+        val unionMajorStart = min(pa.start, pb.start)
+        val unionMajorEnd = max(pa.end, pb.end)
+        val minABMajor = min(pa.len, pb.len)
         val loCrossBound = loC + minCross * 0.35f
         val hiCrossBound = hiC - minCross * 0.35f
 
@@ -853,8 +848,8 @@ object TextRegionMerger {
             if (k == aIdx || k == bIdx) continue
             val pk = projected(lines[k].representative, vertical, angle)
             if (pk.crossCenter <= loCrossBound || pk.crossCenter >= hiCrossBound) continue
-            val majorOverlap = min(pk.end, corridorEnd) - max(pk.start, corridorStart)
-            val refLen = min(corridorLen, pk.len)
+            val majorOverlap = min(pk.end, unionMajorEnd) - max(pk.start, unionMajorStart)
+            val refLen = min(minABMajor, pk.len)
             if (refLen > 0f && majorOverlap >= refLen * 0.30f) {
                 return true
             }
