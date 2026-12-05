@@ -96,7 +96,7 @@ class PpRegionSizeFilterPreferencesTest {
         shadowOf(Looper.getMainLooper()).idle()
         val config = PpRegionSizeFilter.read(fragment.preferenceManager.sharedPreferences!!)
         assertEquals(3.5, config.smallTolerance, 0.0)
-        assertEquals(3.5, config.largeTolerance, 0.0)
+        assertEquals(5.0, config.largeTolerance, 0.0)
     }
 
     @Test

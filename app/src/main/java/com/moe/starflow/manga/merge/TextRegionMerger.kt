@@ -251,9 +251,7 @@ object TextRegionMerger {
             if (!validFontSize(smallFs)) continue
             if (!small.quad.isVertical && small.quad.aspectRatio >= 1.35f) continue
             if (isEnglishWordText(small.text)) continue
-            val sRect = small.quad.aabb
-            val sH = sRect.height().coerceAtLeast(1).toFloat()
-            val sCx = small.quad.centroidX
+            val sAabb = small.quad.aabb
             val pureKana = isPureJapaneseKana(small.text)
 
             var bestHost = -1
@@ -266,8 +264,16 @@ object TextRegionMerger {
                 val hostFs = host.quad.fontSize
                 if (!validFontSize(hostFs)) continue
 
-                val hRect = host.quad.aabb
-                val hH = hRect.height().coerceAtLeast(1).toFloat()
+                // 粗筛：AABB 明显远离时跳过投影计算，保零开销
+                val hAabb = host.quad.aabb
+                if (sAabb.bottom < hAabb.top - smallFs || sAabb.top > hAabb.bottom + smallFs) continue
+
+                // 沿宿主自身倾角投影到局部坐标系（直立列等价于 AABB；倾斜 4°–8° 的长竖列不再因 AABB 膨大误拒右侧振假名）
+                val hostAngle = quadTopEdgeAngle(host.quad)
+                val ph = projected(host, vertical = true, angle = hostAngle)
+                val ps = projected(small, vertical = true, angle = hostAngle)
+                val sH = ps.len.coerceAtLeast(1f)
+                val hH = ph.len.coerceAtLeast(1f)
                 if (sH > hH * 0.92f && smallFs > hostFs * 0.55f) continue
                 val hostHasRealText = hasRecText(host.text)
                 val hostHasKanji = hasCjkIdeograph(host.text)
@@ -283,22 +289,22 @@ object TextRegionMerger {
                 if (smallFs > hostFs * maxFsRatio) continue
 
                 // 纵向主轴需绝大部分落在宿主竖列内
-                val vOverlap = min(sRect.bottom, hRect.bottom) - max(sRect.top, hRect.top)
+                val vOverlap = min(ps.end, ph.end) - max(ps.start, ph.start)
                 if (vOverlap < sH * 0.78f) continue
-                if (sRect.top < hRect.top - smallFs * 0.40f || sRect.bottom > hRect.bottom + smallFs * 0.40f) continue
+                if (ps.start < ph.start - smallFs * 0.40f || ps.end > ph.end + smallFs * 0.40f) continue
 
-                // 横向位于宿主右侧（标准日漫振假名侧）：以宿主中轴与右沿做尺度不变锚定，避免被 unclip 膨胀切掉
-                if (sCx <= host.quad.centroidX) continue
-                if (sRect.left < host.quad.centroidX - hostFs * 0.08f) continue
-                if (sRect.right < hRect.right - smallFs * 0.25f) continue
-                val hGap = sRect.left - hRect.right
+                // 横向位于宿主右侧（标准日漫振假名侧）：沿宿主局部横轴锚定，消除倾斜导致的 AABB 右沿虚胖
+                if (ps.crossCenter <= ph.crossCenter) continue
+                if (ps.crossStart < ph.crossCenter - hostFs * 0.08f) continue
+                if (ps.crossEnd < ph.crossEnd - smallFs * 0.25f) continue
+                val hGap = ps.crossStart - ph.crossEnd
                 val minAllowedGap = -max(smallFs * 0.95f, hostFs * 0.45f)
                 val maxAllowedGap = if (smallFs > hostFs * 0.60f) smallFs * 0.40f else smallFs * 0.75f
                 if (hGap < minAllowedGap || hGap > maxAllowedGap) continue
 
                 if (bubbleComponents != null && bubbleComponents.inDistinctBubbles(sIdx, hIdx)) continue
                 if (barrier?.allows(sIdx, hIdx) == false) continue
-                val scoreDist = abs(hGap.toFloat())
+                val scoreDist = abs(hGap)
                 if (scoreDist < bestDist) {
                     bestDist = scoreDist
                     bestHost = hIdx

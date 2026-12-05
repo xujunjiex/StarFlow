@@ -26,8 +26,22 @@ class PpRegionSizeFilterTest {
         assertEquals(listOf(PpRegionSizeFilter.Reason.TOO_SMALL, PpRegionSizeFilter.Reason.TOO_LARGE),
             result.discarded.map { it.reason })
         assertEquals(15.0, result.bounds!!.lower, 0.001)
-        assertEquals(60.0, result.bounds!!.upper, 0.001)
+        assertEquals(30.0 * kotlin.math.exp(5.0 * kotlin.math.ln(2.0) / 3.5), result.bounds!!.upper, 0.01)
         boxes.indices.forEach { assertArrayEquals(before[it], boxes[it], 0f) }
+    }
+
+    @Test
+    fun emphaticDialogueOverTwoTimesMedianIsKeptAtDefaultWhileGiantSfxStillFiltered() {
+        // 日漫页内含多段振假名拉低中位数至 ~27px 时，58px 左右的强调大号台词（如黑底独白「今日はよく眠れそうだ」）
+        // 在默认配置下不应被误杀，而 120px 巨型拟声字仍被过滤。
+        val sizes = listOf(
+            14.0, 15.0, 16.0, 26.0, 27.0, 27.0, 28.0, 29.0, 30.0, 32.0,
+            58.0, 60.0, 120.0
+        )
+        val result = PpRegionSizeFilter.evaluate(sizes.map { box(it) }, enabled)
+        assertTrue("58px 大号台词应保留", 10 in result.keptIndices)
+        assertTrue("60px 大号台词应保留", 11 in result.keptIndices)
+        assertTrue("120px 巨型拟声字仍应过滤", result.discarded.any { it.index == 12 && it.reason == PpRegionSizeFilter.Reason.TOO_LARGE })
     }
 
     @Test

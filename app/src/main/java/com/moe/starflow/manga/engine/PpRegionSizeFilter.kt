@@ -17,6 +17,8 @@ object PpRegionSizeFilter {
     const val KEY_SMALL = "Manga_PP_Size_Filter_Small"
     const val KEY_LARGE = "Manga_PP_Size_Filter_Large"
     const val DEFAULT_TENTHS = 35
+    /** 大字默认容差放宽至 5.0（对应中位数约 2.7×），避免日漫含振假名压低中位数时误杀黑底大号台词/吼叫对白，仍可拦截 3×–4× 以上巨型拟声字。 */
+    const val DEFAULT_LARGE_TENTHS = 50
     const val MIN_TENTHS = 5
     const val MAX_TENTHS = 80
     private const val MIN_SAMPLES = 5
@@ -25,8 +27,8 @@ object PpRegionSizeFilter {
 
     data class Config(
         val enabled: Boolean = false,
-        val smallTolerance: Double = 3.5,
-        val largeTolerance: Double = 3.5
+        val smallTolerance: Double = DEFAULT_TENTHS / 10.0,
+        val largeTolerance: Double = DEFAULT_LARGE_TENTHS / 10.0
     ) {
         init {
             require(smallTolerance in 0.5..8.0 && largeTolerance in 0.5..8.0)
@@ -53,7 +55,7 @@ object PpRegionSizeFilter {
     fun read(prefs: SharedPreferences): Config = Config(
         enabled = prefs.getBoolean(KEY_ENABLED, false),
         smallTolerance = prefs.getInt(KEY_SMALL, DEFAULT_TENTHS).coerceIn(MIN_TENTHS, MAX_TENTHS) / 10.0,
-        largeTolerance = prefs.getInt(KEY_LARGE, DEFAULT_TENTHS).coerceIn(MIN_TENTHS, MAX_TENTHS) / 10.0
+        largeTolerance = prefs.getInt(KEY_LARGE, DEFAULT_LARGE_TENTHS).coerceIn(MIN_TENTHS, MAX_TENTHS) / 10.0
     )
 
     /** 无 Android 度量或引擎状态依赖，返回原始下标以保持框与分数、读序的对应关系。 */

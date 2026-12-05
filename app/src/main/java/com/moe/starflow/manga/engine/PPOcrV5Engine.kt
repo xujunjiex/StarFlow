@@ -904,24 +904,39 @@ object PPOcrV5Engine {
             val r = recResults[i]
             if (r.text.isNotBlank() && r.score >= 0.5f && i < rects.size) {
                 val rect = rects[i]
-                // 增量路径：det 后裁剪 + rec，RecResult 不带原始 box
-                // 只能从 angle 反推一个虚拟 quadPoints，让 TextLine 拿到方向信息
                 val angle = angles.getOrElse(i) { 0f }
                 val center = centers.getOrElse(i) { android.graphics.PointF(rect.exactCenterX(), rect.exactCenterY()) }
-                val quadPoints = aabbToTiltedQuad(rect, angle, center)
-                // 真实边长可从虚拟 quad 推出
-                val rad = Math.toRadians(angle.toDouble())
-                val w = rect.width().toFloat()
-                val h = rect.height().toFloat()
-                val realW = kotlin.math.abs(w * kotlin.math.cos(rad).toFloat() - h * kotlin.math.sin(rad).toFloat())
-                val realH = kotlin.math.abs(w * kotlin.math.sin(rad).toFloat() + h * kotlin.math.cos(rad).toFloat())
-                val isVertical = realH > realW * 1.5f
-                val fontSize = if (isVertical) realW else realH
+                val origGeom = originalGeometries.getOrNull(i)
+                // 优先直接复用 DET 原始 4 顶点多边形，避免对已膨大的 AABB 二次旋转放大（倾斜竖列合并与振假名归附口径与整页完全一致）
+                val exactMember = origGeom?.members?.singleOrNull()?.takeIf { it.isReliable && it.points.size == 8 }
+                val quadPoints = if (exactMember != null) {
+                    val p = exactMember.points
+                    arrayOf(
+                        android.graphics.PointF(p[0], p[1]),
+                        android.graphics.PointF(p[2], p[3]),
+                        android.graphics.PointF(p[4], p[5]),
+                        android.graphics.PointF(p[6], p[7]),
+                    )
+                } else {
+                    aabbToTiltedQuad(rect, angle, center)
+                }
+                val (isVertical, fontSize) = if (exactMember != null) {
+                    val q = QuadBox(quadPoints, text = r.text, prob = r.score)
+                    q.isVertical to q.fontSize
+                } else {
+                    val rad = Math.toRadians(angle.toDouble())
+                    val w = rect.width().toFloat()
+                    val h = rect.height().toFloat()
+                    val realW = kotlin.math.abs(w * kotlin.math.cos(rad).toFloat() - h * kotlin.math.sin(rad).toFloat())
+                    val realH = kotlin.math.abs(w * kotlin.math.sin(rad).toFloat() + h * kotlin.math.cos(rad).toFloat())
+                    val vert = realH > realW * 1.5f
+                    vert to (if (vert) realW else realH)
+                }
                 mergedInput.add(PPOcrTextLine(
                     rect = rect, text = r.text, fontSize = fontSize,
                     isVertical = isVertical, score = r.score,
                     angle = angle, quadPoints = quadPoints, center = center,
-                    originalGeometry = originalGeometries.getOrNull(i)
+                    originalGeometry = origGeom
                 ))
             }
         }

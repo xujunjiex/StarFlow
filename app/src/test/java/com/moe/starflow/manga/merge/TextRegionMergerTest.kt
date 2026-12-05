@@ -1107,4 +1107,35 @@ class TextRegionMergerTest {
             bmpColor.recycle()
         }
     }
+
+    @Test
+    fun tiltedVerticalColumnWithRightSideFurigana_attachesBothRubiesAndExcludesFromTexts() {
+        // 复现《间谍过家家》140话 P20 左下角：倾斜 -5° 的竖排大字「薬草が繫ぐ家族の絆」右侧贴着
+        // 「やくそうつな」「かぞく」两段振假名。旧实现用轴对齐 AABB 导致长竖列右沿虚胖 20px、把两段振假名全拒掉；
+        // 按宿主倾角投影后，两段振假名必须归附为主列成员（保留擦除几何）且从译文 texts 剔除，绝不再叠译三遍。
+        val rad = Math.toRadians(-5.0)
+        val cx = 70f
+        val cy = 1070f
+        fun tiltedV(text: String, l: Float, t: Float, r: Float, b: Float): TextRegion {
+            val pts = arrayOf(PointF(l, t), PointF(r, t), PointF(r, b), PointF(l, b)).map { p ->
+                val dx = p.x - cx
+                val dy = p.y - cy
+                PointF(
+                    (cx + dx * kotlin.math.cos(rad) - dy * kotlin.math.sin(rad)).toFloat(),
+                    (cy + dx * kotlin.math.sin(rad) + dy * kotlin.math.cos(rad)).toFloat()
+                )
+            }.toTypedArray()
+            return TextRegion(QuadBox(pts, text = text), text = text)
+        }
+
+        val regions = listOf(
+            tiltedV("薬草が繫ぐ家族の絆", 45f, 954f, 95f, 1186f), // 宽 50 高 232，倾角 -5°
+            tiltedV("やくそうつな", 92f, 958f, 112f, 1058f),     // 上半右侧振假名（轻度 unclip 重叠 3px）
+            tiltedV("かぞく", 93f, 1074f, 115f, 1134f),          // 下半右侧振假名
+        )
+        val groups = TextRegionMerger.merge(regions)
+        assertEquals("倾斜竖排主列与右侧两段振假名必须合为 1 组", 1, groups.size)
+        assertEquals("振假名必须从译文列表剔除，仅保留主文", listOf("薬草が繫ぐ家族の絆"), groups[0].texts)
+        assertEquals("擦除成员必须保留主列与两段振假名共 3 框", 3, groups[0].members.size)
+    }
 }
