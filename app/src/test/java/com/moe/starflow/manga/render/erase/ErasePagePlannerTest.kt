@@ -905,4 +905,247 @@ class ErasePagePlannerTest {
         verifyNoExteriorLeak(0xff8c8c8c.toInt(), 0xfffefefe.toInt(), "gray-bubble-on-white")
         verifyNoExteriorLeak(0xfffefefe.toInt(), 0xfffefefe.toInt(), "white-bubble-on-white")
     }
+
+    @Test fun narrowCaptionBox_adaptiveRimDoesNotFreezeEdgeGlyphsWhilePreservingBlackFrame() {
+        // 复现高分辨率页上的矮窄小地名框（总高 24px、2px 黑框、内部高 20px、含紧贴左缘的前导 * 与贴边字母）：
+        // 自适应 rimRadius 不得吞噬框内核心并把前导 * / 贴边笔尖误冻结进 wp，同时 2px 黑框与泡外画稿完好。
+        val w = 1200
+        val h = 1600
+        val yellow = 0xffecd53f.toInt()
+        val border = 0xff121212.toInt()
+        val outerArt = 0xff5a7d52.toInt()
+        val ink = 0xff141414.toInt()
+
+        val boxL = 100
+        val boxR = 260
+        val boxT = 200
+        val boxB = 223 // 总高 24px（黑框 200..201 & 222..223，内部黄底 202..221 共 20px）
+
+        val mask = ByteArray(w * h)
+        // 模拟 BubblePop 对矮窄框略微过冲 1px 到黑框内层（boxL+1..boxR-1, boxT+1..boxB-1）
+        for (y in (boxT + 1)..(boxB - 1)) {
+            for (x in (boxL + 1)..(boxR - 1)) {
+                mask[y * w + x] = 1
+            }
+        }
+        fun pixelAt(x: Int, y: Int): Int {
+            if (x !in boxL..boxR || y !in boxT..boxB) return outerArt
+            val isFrame = x <= boxL + 1 || x >= boxR - 1 || y <= boxT + 1 || y >= boxB - 1
+            if (isFrame) return border
+            // 前导 '*'（3x3..5x5 位于 x=104..108, y=209..213），紧贴左侧且略在 OCR 紧框外 2px
+            if (x in 104..108 && y in 209..213 && (x == 106 || y == 211 || (x - 104 == y - 209))) return ink
+            // 正文字母（高度贴近上下内壁 y=204..219，右侧贴近右壁 x=112..252）
+            if (x in 112..252 && y in 204..219 && ((x - 112) % 10) in 0..3) return ink
+            return yellow
+        }
+
+        // OCR 紧框覆盖主体文字（x=110..254, y=204..219），恰好漏掉左侧 2px 的前导 '*'
+        val quad = floatArrayOf(110f, 204f, 254f, 204f, 254f, 219f, 110f, 219f)
+        val region = TranslatedBubble(
+            Rect(110, 204, 254, 219), "*塞哥维亚", "*塞哥维亚", android.graphics.Color.WHITE, 16f,
+            originalGeometry = OcrSourceGeometry.fromBoxes(w, h, listOf(quad)).group(0, listOf(0))
+        )
+        val boundary = BubblePopBoundaryAdapter.build(w, h, listOf(region), BubbleMaskPage(w, h, mask))
+        val entry = ErasePagePlanner.planFromBoundary(w, h, listOf(region), boundary, { roi ->
+            IntArray(roi.area).also { out ->
+                for (yy in 0 until roi.height) {
+                    val py = roi.top + yy
+                    val rowOff = yy * roi.width
+                    for (xx in 0 until roi.width) {
+                        out[rowOff + xx] = pixelAt(roi.left + xx, py)
+                    }
+                }
+            }
+        }).entries.single()
+        assertEquals("${entry.reason}/${entry.boundaryReason}", EraseRefusal.ACCEPTED, entry.reason)
+        val roi = entry.roi!!
+        for (mode in listOf(EraserFactory.MODE_SOLID, EraserFactory.MODE_MASK)) {
+            val res = ErasePagePlanner.fillWithMask(entry, mode, EraseEdgeConfig.DEFAULT)!!
+            // 前导 '*' 与全部正文字母必须彻底清除为黄底
+            assertEquals("Leading '*' center must be erased in mode=$mode", yellow,
+                res.pixels[(211 - roi.top) * roi.width + (106 - roi.left)])
+            for (y in listOf(204, 211, 219)) {
+                for (x in listOf(113, 183, 252)) {
+                    assertEquals("Edge glyph at ($x,$y) must be erased in mode=$mode", yellow,
+                        res.pixels[(y - roi.top) * roi.width + (x - roi.left)])
+                }
+            }
+            // 四周 2px 黑框与框外画稿保持完好
+            assertEquals("Top black frame must stay intact in mode=$mode", border,
+                res.pixels[(boxT + 1 - roi.top) * roi.width + (180 - roi.left)])
+            assertEquals("Bottom black frame must stay intact in mode=$mode", border,
+                res.pixels[(boxB - 1 - roi.top) * roi.width + (180 - roi.left)])
+            assertEquals("Left black frame must stay intact in mode=$mode", border,
+                res.pixels[(211 - roi.top) * roi.width + (boxL + 1 - roi.left)])
+            assertEquals("Right black frame must stay intact in mode=$mode", border,
+                res.pixels[(211 - roi.top) * roi.width + (boxR - 1 - roi.left)])
+            assertEquals("Outside art above frame must stay intact in mode=$mode", outerArt,
+                res.pixels[(boxT - 4 - roi.top) * roi.width + (180 - roi.left)])
+        }
+    }
+
+    @Test fun clippedBubblePopCornerCuttingThroughLetter_erasesClippedLetterWithoutFreezingStrongBorder() {
+        // 复现黄底旁白框左上角 BubblePop 圆角内缩恰好切过首字母粗笔画：
+        // 首字母位于 own 内且掩膜边沿切过字母，不得被 strongBorder 误冻结，双模式均彻底擦净且左侧黑框无损。
+        val w = 360
+        val h = 150
+        val yellow = 0xffecd53f.toInt()
+        val border = 0xff141414.toInt()
+        val outerArt = 0xff6b8299.toInt()
+        val ink = 0xff161616.toInt()
+        val pixels = IntArray(w * h) { outerArt }
+        val mask = ByteArray(w * h)
+
+        // 黄底旁白框 (30..330, 24..104)，外围 2px 黑框
+        for (y in 24..104) {
+            for (x in 30..330) {
+                val isFrame = x <= 31 || x >= 329 || y <= 25 || y >= 103
+                pixels[y * w + x] = if (isFrame) border else yellow
+                if (!isFrame) {
+                    // 模拟左上角圆角内缩：切掉左侧 x < 43 且 y < 74 的区域，使掩膜边沿 x=43 恰好纵向切过首字母中间
+                    val clippedCorner = (x < 43 && y < 74)
+                    if (!clippedCorner) mask[y * w + x] = 1
+                }
+            }
+        }
+        // 首字母粗体笔画 (x=37..47, y=34..64)：左半 x=37..42 在掩膜外，右半 x=43..47 在掩膜内（x=43 为切边）
+        for (y in 34..64) {
+            for (x in 37..47) {
+                pixels[y * w + x] = ink
+            }
+        }
+        // 后续主体文字在掩膜内
+        for (y in 34..64) {
+            for (x in 58..310) {
+                if ((x % 14) in 2..7) pixels[y * w + x] = ink
+            }
+        }
+
+        val quad = floatArrayOf(35f, 32f, 314f, 32f, 314f, 68f, 35f, 68f)
+        val region = TranslatedBubble(
+            Rect(35, 32, 314, 68), "MEANWHILE", "与此同时", android.graphics.Color.WHITE, 28f,
+            originalGeometry = OcrSourceGeometry.fromBoxes(w, h, listOf(quad)).group(0, listOf(0))
+        )
+        val boundary = BubblePopBoundaryAdapter.build(w, h, listOf(region), BubbleMaskPage(w, h, mask))
+        val entry = ErasePagePlanner.planFromBoundary(w, h, listOf(region), boundary, { roi ->
+            IntArray(roi.area).also { out ->
+                for (yy in 0 until roi.height) {
+                    System.arraycopy(pixels, (roi.top + yy) * w + roi.left, out, yy * roi.width, roi.width)
+                }
+            }
+        }).entries.single()
+        assertEquals("${entry.reason}/${entry.boundaryReason}", EraseRefusal.ACCEPTED, entry.reason)
+        val roi = entry.roi!!
+        for (mode in listOf(EraserFactory.MODE_SOLID, EraserFactory.MODE_MASK)) {
+            val res = ErasePagePlanner.fillWithMask(entry, mode, EraseEdgeConfig.DEFAULT)!!
+            // 首字母被切开的左半、切边处、右半全部必须擦净为黄底
+            for (y in 34..64) {
+                for (x in 37..47) {
+                    assertEquals("Clipped first letter at ($x,$y) must be erased in mode=$mode", yellow,
+                        res.pixels[(y - roi.top) * roi.width + (x - roi.left)])
+                }
+            }
+            // 左侧 2px 黑框与框外画稿完好无损
+            assertEquals("Left black frame outer px must stay intact in mode=$mode", border,
+                res.pixels[(50 - roi.top) * roi.width + (30 - roi.left)])
+            assertEquals("Left black frame inner px must stay intact in mode=$mode", border,
+                res.pixels[(50 - roi.top) * roi.width + (31 - roi.left)])
+            assertEquals("Outside art left of frame must stay intact in mode=$mode", outerArt,
+                res.pixels[(50 - roi.top) * roi.width + (25 - roi.left)])
+        }
+    }
+
+    @Test fun letterTouchingInnerBlackFrameAntialias_erasesLetterWithoutDamagingOuterFrame() {
+        // 复现字母笔画紧贴矩形黑框内缘（含 1px 抗锯齿粘连），分别验证：
+        // 1) 黑框位于模型掩膜外侧、掩膜左侧整体内缩（经同色洪泛 + extFrameWall 隔离吸纳）；
+        // 2) 黑框内层已进入 writeProtection、字母缺口单侧紧贴 writeProtection 黑框（经 touchesProtectedFrame 吸纳）。
+        val w = 280
+        val h = 130
+        val yellow = 0xffecd53f.toInt()
+        val border = 0xff121212.toInt()
+        val aaEdge = 0xff8a7d28.toInt() // 字母贴框处 1px 抗锯齿粘连
+        val outerArt = 0xff705070.toInt()
+        val ink = 0xff141414.toInt()
+        val pixels = IntArray(w * h) { outerArt }
+
+        // 矩形黄底框 (30..250, 24..100)，2px 黑框 (30..31, 249..250, 24..25, 99..100)
+        for (y in 24..100) {
+            for (x in 30..250) {
+                val isFrame = x <= 31 || x >= 249 || y <= 25 || y >= 99
+                pixels[y * w + x] = if (isFrame) border else yellow
+            }
+        }
+        // 贴框首字母紧靠黑框内壁绘制 (x=33..44, y=46..72)，并在 x=32 处与黑框形成 1px 抗锯齿粘连
+        for (y in 46..72) {
+            pixels[y * w + 32] = aaEdge
+            for (x in 33..44) pixels[y * w + x] = ink
+        }
+        // 右侧后续文字
+        for (y in 46..72) for (x in 56..230) if ((x % 14) in 2..7) pixels[y * w + x] = ink
+
+        val quad = floatArrayOf(32f, 44f, 234f, 44f, 234f, 74f, 32f, 74f)
+        val region = TranslatedBubble(
+            Rect(32, 44, 234, 74), "AT LAST", "终于", android.graphics.Color.WHITE, 26f,
+            originalGeometry = OcrSourceGeometry.fromBoxes(w, h, listOf(quad)).group(0, listOf(0))
+        )
+        val readRoi: (BoundaryRoi) -> IntArray = { roi ->
+            IntArray(roi.area).also { out ->
+                for (yy in 0 until roi.height) {
+                    System.arraycopy(pixels, (roi.top + yy) * w + roi.left, out, yy * roi.width, roi.width)
+                }
+            }
+        }
+
+        fun assertResult(entry: ErasePlanEntry, label: String) {
+            assertEquals("$label: ${entry.reason}/${entry.boundaryReason}", EraseRefusal.ACCEPTED, entry.reason)
+            val roi = entry.roi!!
+            for (mode in listOf(EraserFactory.MODE_SOLID, EraserFactory.MODE_MASK)) {
+                val res = ErasePagePlanner.fillWithMask(entry, mode, EraseEdgeConfig.DEFAULT)!!
+                // 字母笔画与紧贴黑框的 1px 抗锯齿粘连必须彻底擦净
+                for (y in 46..72) {
+                    for (x in 32..44) {
+                        assertEquals("$label mode=$mode letter/aa at ($x,$y) must be erased", yellow,
+                            res.pixels[(y - roi.top) * roi.width + (x - roi.left)])
+                    }
+                }
+                // 2px 真实黑框与框外画稿 100% 保持原像素
+                for (y in 46..72) {
+                    assertEquals("$label mode=$mode outer black frame x=30 at y=$y must stay intact", border,
+                        res.pixels[(y - roi.top) * roi.width + (30 - roi.left)])
+                    assertEquals("$label mode=$mode inner black frame x=31 at y=$y must stay intact", border,
+                        res.pixels[(y - roi.top) * roi.width + (31 - roi.left)])
+                }
+                assertEquals("$label mode=$mode outside art must stay intact", outerArt,
+                    res.pixels[(60 - roi.top) * roi.width + (25 - roi.left)])
+            }
+        }
+
+        // 1. 黑框位于模型掩膜外侧：掩膜左侧整体内缩至 x=40，首字母与 1px 抗锯齿落在漏角内
+        val maskOutside = ByteArray(w * h)
+        for (y in 26..98) for (x in 40..248) maskOutside[y * w + x] = 1
+        val boundaryOutside = BubblePopBoundaryAdapter.build(w, h, listOf(region), BubbleMaskPage(w, h, maskOutside))
+        val entryOutside = ErasePagePlanner.planFromBoundary(w, h, listOf(region), boundaryOutside, readRoi).entries.single()
+        assertResult(entryOutside, "frame-outside-mask")
+
+        // 2. 黑框内层 x=31 进入 interior 并成为 writeProtection=1，同时字母贴框段 x=32..38 存在缺口
+        val maskInner = ByteArray(w * h)
+        for (y in 25..99) for (x in 31..249) maskInner[y * w + x] = 1
+        val baseBoundary = BubblePopBoundaryAdapter.build(w, h, listOf(region), BubbleMaskPage(w, h, maskInner))
+        val baseRes = baseBoundary.results.single()
+        val bRoi = baseRes.roi!!
+        val gapInterior = baseRes.interior!!.copyOf()
+        val gapProtection = baseRes.boundary!!.copyOf()
+        for (y in 44..74) {
+            for (x in 32..38) {
+                val idx = (y - bRoi.top) * bRoi.width + (x - bRoi.left)
+                gapInterior[idx] = 0
+                gapProtection[idx] = 0
+            }
+        }
+        val boundaryInner = baseBoundary.copy(
+            results = listOf(baseRes.copy(interior = gapInterior, boundary = gapProtection))
+        )
+        val entryInner = ErasePagePlanner.planFromBoundary(w, h, listOf(region), boundaryInner, readRoi).entries.single()
+        assertResult(entryInner, "frame-inner-in-writeProtection")
+    }
 }

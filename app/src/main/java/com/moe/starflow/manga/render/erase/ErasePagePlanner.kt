@@ -242,6 +242,7 @@ internal object ErasePagePlanner {
             bgCluster ?: (channelMedianColor(samples, sampleCount) to ErasePolicy.MAX_ADAPTIVE_BG_TOLERANCE)
         }
         val (bg, bgTolerance) = bgEstimate
+        val bgExpandTol = max(bgTolerance + 14, 38)
 
         // 实际写入保护带：
         // 1) 图片边沿（贴画幅裁切边）不当作气泡黑框；
@@ -251,6 +252,7 @@ internal object ErasePagePlanner {
         val pageWidth = geometry.source.width
         val pageHeight = geometry.source.height
         val enclosed = result.enclosedText?.takeIf { !unframed && it.size == roi.area }
+        var adaptiveRimRadius = 4
         val writeProtection = if (unframed) {
             protection
         } else {
@@ -281,11 +283,29 @@ internal object ErasePagePlanner {
                 }
             }
             val strongBorder = ByteArray(roi.area)
-            for (i in pixels.indices) {
-                if (i % 4096 == 0) check()
-                if (protection[i].toInt() != 0 && borderAdj[i].toInt() != 0 &&
-                    distance(pixels[i], bg) >= BoundaryPolicy.STRONG_EDGE
-                ) {
+            for (y in 0 until h) {
+                if (y % 64 == 0) check()
+                val row = y * w
+                for (x in 0 until w) {
+                    val i = row + x
+                    if (protection[i].toInt() == 0 || borderAdj[i].toInt() == 0 ||
+                        distance(pixels[i], bg) < BoundaryPolicy.STRONG_EDGE
+                    ) continue
+                    // 纯色气泡下，若 own 内的掩膜边沿在 interior==0 一侧紧邻同色框内背景，
+                    // 说明此处是掩膜在框内提前截断（切到字母笔画）而非真实外框，不作为 strongBorder 种子。
+                    if (bgCluster != null && own[i].toInt() != 0) {
+                        var adjSameBgOutside = false
+                        loop@ for (yy in max(0, y - 1)..min(h - 1, y + 1)) {
+                            for (xx in max(0, x - 1)..min(w - 1, x + 1)) {
+                                val nb = yy * w + xx
+                                if (interior[nb].toInt() == 0 && distance(pixels[nb], bg) <= bgExpandTol) {
+                                    adjSameBgOutside = true
+                                    break@loop
+                                }
+                            }
+                        }
+                        if (adjSameBgOutside) continue
+                    }
                     strongBorder[i] = 1
                 }
             }
@@ -293,9 +313,11 @@ internal object ErasePagePlanner {
             val wpQueue = IntArray(roi.area)
             var wpHead = 0
             var wpTail = 0
+            // 从真实外框种子（own == 0）出发沿连续强边保护带扩散；穿过过大 OCR 框的真实黑框仍因与外框连续而完整受保护，
+            // 纯色气泡下 own 内部不与外部强边相连的孤立笔画（如掩膜内缩切字）予以释放，不向 own 内蔓延。
             for (i in pixels.indices) {
                 if (i % 4096 == 0) check()
-                if (strongBorder[i].toInt() != 0) {
+                if (strongBorder[i].toInt() != 0 && own[i].toInt() == 0) {
                     wp[i] = 1
                     wpQueue[wpTail++] = i
                 }
@@ -308,21 +330,52 @@ internal object ErasePagePlanner {
                 for (yy in max(0, cy - 1)..min(h - 1, cy + 1)) {
                     for (xx in max(0, cx - 1)..min(w - 1, cx + 1)) {
                         val j = yy * w + xx
-                        if (wp[j].toInt() == 0 && protection[j].toInt() != 0 &&
-                            distance(pixels[j], bg) >= BoundaryPolicy.STRONG_EDGE
-                        ) {
-                            wp[j] = 1
-                            wpQueue[wpTail++] = j
-                        }
+                        if (wp[j].toInt() != 0 || protection[j].toInt() == 0 ||
+                            distance(pixels[j], bg) < BoundaryPolicy.STRONG_EDGE
+                        ) continue
+                        if (enclosed == null && bgCluster != null &&
+                            own[j].toInt() != 0 && borderAdj[j].toInt() == 0
+                        ) continue
+                        wp[j] = 1
+                        wpQueue[wpTail++] = j
+                    }
+                }
+            }
+            if (bgCluster == null) {
+                for (i in pixels.indices) {
+                    if (i % 4096 == 0) check()
+                    if (strongBorder[i].toInt() != 0 && wp[i].toInt() == 0) {
+                        wp[i] = 1
                     }
                 }
             }
 
-            // BubblePop 分支原图级外沿护边：在 rimRadius 环带内提取 8 连通强暗边分量（排除文字区 allText）；
-            // 仅保留贴近外缘（≤2px）或具备连续轮廓尺度（面积/跨度）的真实黑框线，避免把泡内孤立小标点误冻结为护边墙
+            // BubblePop 分支原图级外沿护边：在按气泡短边自适应收窄的 rimRadius 环带内提取 8 连通强暗边分量（排除文字区 allText）；
+            // 仅保留具备连续轮廓尺度（面积/跨度）或达到贴边像素门槛的真实黑框线，避免矮窄方框被护边环吃空或误冻孤立笔尖。
             if (enclosed == null) {
                 val origInterior = interior
-                val rimRadius = max(4, ceil(max(pageWidth, pageHeight) / 768f * 2.5f).toInt()).coerceIn(4, 9)
+                var intMinX = w
+                var intMaxX = -1
+                var intMinY = h
+                var intMaxY = -1
+                for (y in 0 until h) {
+                    if (y % 64 == 0) check()
+                    val row = y * w
+                    for (x in 0 until w) {
+                        if (origInterior[row + x].toInt() != 0) {
+                            if (x < intMinX) intMinX = x
+                            if (x > intMaxX) intMaxX = x
+                            if (y < intMinY) intMinY = y
+                            if (y > intMaxY) intMaxY = y
+                        }
+                    }
+                }
+                val interiorMinSide = if (intMaxX >= intMinX && intMaxY >= intMinY) {
+                    min(intMaxX - intMinX + 1, intMaxY - intMinY + 1)
+                } else 0
+                val baseRimRadius = max(4, ceil(max(pageWidth, pageHeight) / 768f * 2.5f).toInt()).coerceIn(4, 9)
+                val rimRadius = min(baseRimRadius, max(2, interiorMinSide / 6))
+                adaptiveRimRadius = rimRadius
                 val coreInside = erodeInteriorRespectingPageEdge(origInterior, roi, pageWidth, pageHeight, rimRadius, check)
                 val insideOuter2 = erodeInteriorRespectingPageEdge(origInterior, roi, pageWidth, pageHeight, min(2, rimRadius - 1).coerceAtLeast(1), check)
                 val rimCand = ByteArray(roi.area)
@@ -339,6 +392,7 @@ internal object ErasePagePlanner {
                 val rimQueue = IntArray(roi.area)
                 val minWallPixels = max(12, rimRadius * 3)
                 val minWallSpan = max(8, rimRadius * 2)
+                val minOuterTouchPixels = max(6, rimRadius * 2)
                 var hasRimWall = false
                 for (seed in pixels.indices) {
                     if (seed % 4096 == 0) check()
@@ -373,7 +427,7 @@ internal object ErasePagePlanner {
                         }
                     }
                     val span = max(maxX - minX + 1, maxY - minY + 1)
-                    if (touchesOuter || tail >= minWallPixels || span >= minWallSpan) {
+                    if (tail >= minWallPixels || span >= minWallSpan || (touchesOuter && tail >= minOuterTouchPixels)) {
                         for (k in 0 until tail) {
                             val idx = rimQueue[k]
                             rimWall[idx] = 1
@@ -469,21 +523,42 @@ internal object ErasePagePlanner {
         }
         // BubblePop 分支：严格以模型 interior（已由黑框墙线裁边）为安全基准，绝不做跨黑框的几何膨胀；
         // 仅对纯色聚类气泡（bgCluster != null）保留“沿同色背景安全洪泛、撞黑框/异色即停”的漏角补全，
-        // 并仅吸纳完全被该同色洪泛区包围的孤立文字笔画（绝不越过黑框保护带或触碰泡外画稿）。
+        // 并吸纳被该同色洪泛区包围（或单侧仅贴真实黑框内缘）的框内孤立文字笔画（绝不写入黑框本体或触碰泡外画稿）。
         val effectiveInterior = if (enclosed == null && !unframed) {
             val out = interior.copyOf()
             if (bgCluster != null) {
-                var hasUncoveredOwn = false
+                var hasUncoveredGap = false
                 for (i in pixels.indices) {
                     if (own[i].toInt() != 0 && out[i].toInt() == 0 && writeProtection[i].toInt() == 0 &&
                         untranslatedOwn[i].toInt() == 0 && otherTranslatedOwn[i].toInt() == 0
                     ) {
-                        hasUncoveredOwn = true
+                        hasUncoveredGap = true
                         break
                     }
                 }
-                if (hasUncoveredOwn) {
-                    val bgExpandTol = max(bgTolerance + 14, 38)
+                if (!hasUncoveredGap) {
+                    val nearOwn = dilateBox(own, w, h, 2, check)
+                    outer@ for (y in 0 until h) {
+                        if (y % 64 == 0) check()
+                        val row = y * w
+                        for (x in 0 until w) {
+                            val i = row + x
+                            if (nearOwn[i].toInt() == 0 || out[i].toInt() != 0 ||
+                                writeProtection[i].toInt() != 0 ||
+                                untranslatedOwn[i].toInt() != 0 || otherTranslatedOwn[i].toInt() != 0
+                            ) continue
+                            val adjOut = (x > 0 && out[i - 1].toInt() != 0 && writeProtection[i - 1].toInt() == 0) ||
+                                (x + 1 < w && out[i + 1].toInt() != 0 && writeProtection[i + 1].toInt() == 0) ||
+                                (y > 0 && out[i - w].toInt() != 0 && writeProtection[i - w].toInt() == 0) ||
+                                (y + 1 < h && out[i + w].toInt() != 0 && writeProtection[i + w].toInt() == 0)
+                            if (adjOut) {
+                                hasUncoveredGap = true
+                                break@outer
+                            }
+                        }
+                    }
+                }
+                if (hasUncoveredGap) {
                     val floodMargin = max(3, min(padPx / 2, 6))
                     val floodAllowed = dilateBox(own, w, h, floodMargin, check)
                     val floodBg = ByteArray(roi.area)
@@ -528,53 +603,131 @@ internal object ErasePagePlanner {
                                 out[i] = 1
                             }
                         }
-                        // 仅吸纳完全被气泡内区/同色洪泛区包围的孤立墨迹连通块（例如纯色方框漏角里的字母），
-                        // 凡触及黑框保护带、ROI 边界、泡外画稿或被黑框隔开的外部区域一律拒绝。
-                        val inkAllowed = dilateBox(own, w, h, 1, check)
-                        val visitedInk = ByteArray(roi.area)
-                        val maxInkCompArea = max(256, (fontSize * fontSize * 4f).roundToInt())
-                        val compQueue = IntArray(roi.area)
-                        fun isInkCandidate(idx: Int): Boolean =
-                            inkAllowed[idx].toInt() != 0 && out[idx].toInt() == 0 &&
-                                writeProtection[idx].toInt() == 0 && untranslatedOwn[idx].toInt() == 0 &&
-                                otherTranslatedOwn[idx].toInt() == 0 && distance(pixels[idx], bg) > bgExpandTol
-                        for (start in pixels.indices) {
-                            if (start % 4096 == 0) check()
-                            if (visitedInk[start].toInt() != 0 || !isInkCandidate(start)) continue
-                            var cHead = 0
-                            var cTail = 0
-                            var touchesOut = false
-                            var leaked = false
-                            visitedInk[start] = 1
-                            compQueue[cTail++] = start
-                            while (cHead < cTail) {
-                                val cur = compQueue[cHead++]
-                                val cx = cur % w
-                                val cy = cur / w
-                                if (cx == 0 || cx + 1 == w || cy == 0 || cy + 1 == h) {
-                                    leaked = true
-                                }
-                                fun inspectNb(nb: Int) {
-                                    if (out[nb].toInt() != 0) {
-                                        touchesOut = true
-                                    } else if (isInkCandidate(nb)) {
-                                        if (visitedInk[nb].toInt() == 0) {
-                                            visitedInk[nb] = 1
-                                            compQueue[cTail++] = nb
-                                        }
-                                    } else {
-                                        leaked = true
+                    }
+                    // 仅吸纳被同色内区包围（或单侧仅轻触真实黑框保护带且落于 own 内）的孤立墨迹连通块；
+                    // 凡触及 ROI 边界、泡外画稿或被黑框隔开的外部区域一律拒绝，且绝不写入真实黑框本体。
+                    val inkMargin = min(3, max(2, padPx / 3))
+                    val inkAllowed = dilateBox(own, w, h, inkMargin, check).also { arr ->
+                        for (i in arr.indices) {
+                            if (floodAllowed[i].toInt() == 0) arr[i] = 0
+                        }
+                    }
+                    // 仅识别紧贴 (out ∪ own) 外侧 1..3px 的细条状真实黑框线（排除向泡外大片延伸的外部背景/白底），
+                    // 避免把灰泡外的大片白底误标为保护墙，同时允许贴框字母单侧碰到黑框时识别为保护边界。
+                    val outOrOwn = ByteArray(roi.area) { i ->
+                        if (out[i].toInt() != 0 || own[i].toInt() != 0) 1 else 0
+                    }
+                    val nearOutFrame = dilateBox(outOrOwn, w, h, 3, check)
+                    val extFrameWall = ByteArray(roi.area)
+                    val extVisited = ByteArray(roi.area)
+                    val extQueue = IntArray(roi.area)
+                    val minExtFramePixels = max(12, adaptiveRimRadius * 3)
+                    val minExtFrameSpan = max(8, adaptiveRimRadius * 2)
+                    fun isExtFrameCand(idx: Int): Boolean =
+                        nearOutFrame[idx].toInt() != 0 && out[idx].toInt() == 0 &&
+                            writeProtection[idx].toInt() == 0 && allText[idx].toInt() == 0 &&
+                            distance(pixels[idx], bg) >= BoundaryPolicy.STRONG_EDGE
+                    for (seed in pixels.indices) {
+                        if (seed % 4096 == 0) check()
+                        if (extVisited[seed].toInt() != 0 || !isExtFrameCand(seed)) continue
+                        var eHead = 0
+                        var eTail = 0
+                        var beyondEdgePixels = 0
+                        var minX = seed % w
+                        var maxX = minX
+                        var minY = seed / w
+                        var maxY = minY
+                        extVisited[seed] = 1
+                        extQueue[eTail++] = seed
+                        while (eHead < eTail) {
+                            if (eHead % 4096 == 0) check()
+                            val cur = extQueue[eHead++]
+                            val curColor = pixels[cur]
+                            val cx = cur % w
+                            val cy = cur / w
+                            if (cx < minX) minX = cx
+                            if (cx > maxX) maxX = cx
+                            if (cy < minY) minY = cy
+                            if (cy > maxY) maxY = cy
+                            val touchesBeyond4 = (cx > 0 && nearOutFrame[cur - 1].toInt() == 0 && out[cur - 1].toInt() == 0 && distance(pixels[cur - 1], curColor) <= 36) ||
+                                (cx + 1 < w && nearOutFrame[cur + 1].toInt() == 0 && out[cur + 1].toInt() == 0 && distance(pixels[cur + 1], curColor) <= 36) ||
+                                (cy > 0 && nearOutFrame[cur - w].toInt() == 0 && out[cur - w].toInt() == 0 && distance(pixels[cur - w], curColor) <= 36) ||
+                                (cy + 1 < h && nearOutFrame[cur + w].toInt() == 0 && out[cur + w].toInt() == 0 && distance(pixels[cur + w], curColor) <= 36)
+                            if (touchesBeyond4) beyondEdgePixels++
+                            for (yy in max(0, cy - 1)..min(h - 1, cy + 1)) {
+                                for (xx in max(0, cx - 1)..min(w - 1, cx + 1)) {
+                                    val nb = yy * w + xx
+                                    if (isExtFrameCand(nb) && extVisited[nb].toInt() == 0 &&
+                                        distance(pixels[nb], curColor) <= 48
+                                    ) {
+                                        extVisited[nb] = 1
+                                        extQueue[eTail++] = nb
                                     }
                                 }
-                                if (cx > 0) inspectNb(cur - 1)
-                                if (cx + 1 < w) inspectNb(cur + 1)
-                                if (cy > 0) inspectNb(cur - w)
-                                if (cy + 1 < h) inspectNb(cur + w)
                             }
-                            if (touchesOut && !leaked && cTail <= maxInkCompArea) {
-                                for (k in 0 until cTail) {
-                                    out[compQueue[k]] = 1
+                        }
+                        val span = max(maxX - minX + 1, maxY - minY + 1)
+                        if (beyondEdgePixels <= 12 && beyondEdgePixels * 5 <= eTail &&
+                            (eTail >= minExtFramePixels || span >= minExtFrameSpan)
+                        ) {
+                            for (k in 0 until eTail) {
+                                extFrameWall[extQueue[k]] = 1
+                            }
+                        }
+                    }
+                    fun isProtectedFrame(idx: Int): Boolean =
+                        writeProtection[idx].toInt() != 0 || extFrameWall[idx].toInt() != 0
+
+                    val visitedInk = ByteArray(roi.area)
+                    val maxInkCompArea = max(256, (fontSize * fontSize * 4f).roundToInt())
+                    val compQueue = IntArray(roi.area)
+                    fun isInkCandidate(idx: Int): Boolean =
+                        inkAllowed[idx].toInt() != 0 && out[idx].toInt() == 0 &&
+                            !isProtectedFrame(idx) && untranslatedOwn[idx].toInt() == 0 &&
+                            otherTranslatedOwn[idx].toInt() == 0 && distance(pixels[idx], bg) > bgExpandTol
+                    for (start in pixels.indices) {
+                        if (start % 4096 == 0) check()
+                        if (visitedInk[start].toInt() != 0 || !isInkCandidate(start)) continue
+                        var cHead = 0
+                        var cTail = 0
+                        var touchesOut = false
+                        var touchesProtectedFrame = false
+                        var hasOwnPixel = false
+                        var leaked = false
+                        visitedInk[start] = 1
+                        compQueue[cTail++] = start
+                        while (cHead < cTail) {
+                            val cur = compQueue[cHead++]
+                            if (own[cur].toInt() != 0) hasOwnPixel = true
+                            val cx = cur % w
+                            val cy = cur / w
+                            if (cx == 0 || cx + 1 == w || cy == 0 || cy + 1 == h) {
+                                leaked = true
+                            }
+                            fun inspectNb(nb: Int) {
+                                if (out[nb].toInt() != 0) {
+                                    touchesOut = true
+                                } else if (isProtectedFrame(nb)) {
+                                    touchesProtectedFrame = true
+                                } else if (isInkCandidate(nb)) {
+                                    if (visitedInk[nb].toInt() == 0) {
+                                        visitedInk[nb] = 1
+                                        compQueue[cTail++] = nb
+                                    }
+                                } else {
+                                    leaked = true
                                 }
+                            }
+                            if (cx > 0) inspectNb(cur - 1)
+                            if (cx + 1 < w) inspectNb(cur + 1)
+                            if (cy > 0) inspectNb(cur - w)
+                            if (cy + 1 < h) inspectNb(cur + w)
+                        }
+                        if (touchesOut && !leaked && cTail <= maxInkCompArea &&
+                            (!touchesProtectedFrame || hasOwnPixel)
+                        ) {
+                            for (k in 0 until cTail) {
+                                out[compQueue[k]] = 1
                             }
                         }
                     }
