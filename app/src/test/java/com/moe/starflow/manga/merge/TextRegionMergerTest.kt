@@ -1063,4 +1063,48 @@ class TextRegionMergerTest {
         assertEquals("3 vs 3 平票成员应归为未知，不得误判为跨泡而拆开", 1, groups.size)
         assertEquals(listOf("TOP LINE", "BOT LINE"), groups[0].texts)
     }
+
+    @Test
+    fun boldLargeShoutBubbleWithThickStrokesAtProbeColumns_doesNotFalseSplitOnTightSeam() {
+        // 复现 P25 (page=24) 粗体大字吼叫气泡 (fs=53..68, overlapY=9..14 <= minH/4)：
+        // 粗体字母单根笔画宽达 10-12px，1px×6px 细针直接扎进黑墨水误报“异色背景突变”；
+        // 拓宽局部背景采样窗口后必须稳定拿到白纸底色、保持整泡合并，同时异色黄框紧贴白泡仍正常分离。
+        val w = 480
+        val h = 240
+        val bmp = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(android.graphics.Color.WHITE)
+        val ink = android.graphics.Color.rgb(18, 18, 18)
+        // 在上行 5 个探针列 (low=40, high=420 → fixed=103,166,230,293,356) 精确画 12px 宽的粗黑字母竖笔
+        val low = 40
+        val high = 420
+        for (probe in 1..5) {
+            val fx = low + (high - low) * probe / 6
+            for (x in (fx - 5)..(fx + 5)) {
+                for (y in 42..96) bmp.setPixel(x, y, ink)
+            }
+        }
+        val boldShout = listOf(
+            hRegion("WE'VE BEEN CRAWLING", 40, 40, 420, 100),
+            hRegion("ALONG LIKE THIS", 40, 88, 420, 148),
+        )
+        try {
+            val groups = TextRegionMerger.merge(boldShout, source = bmp)
+            assertEquals("粗体大字吼叫气泡不得因探针落入粗笔画而被拆开", 1, groups.size)
+            assertEquals(listOf("WE'VE BEEN CRAWLING", "ALONG LIKE THIS"), groups[0].texts)
+        } finally {
+            bmp.recycle()
+        }
+
+        // 正向对照：真实黄底旁白框紧贴白底气泡（同紧缝重叠），异色背景拦截仍须生效
+        val bmpColor = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+        bmpColor.eraseColor(android.graphics.Color.WHITE)
+        val yellow = android.graphics.Color.rgb(245, 232, 156)
+        for (y in 20..92) for (x in 40..420) bmpColor.setPixel(x, y, yellow)
+        try {
+            val colorGroups = TextRegionMerger.merge(boldShout, source = bmpColor)
+            assertEquals("黄底旁白框紧贴白底气泡时仍须按异色背景拆分", 2, colorGroups.size)
+        } finally {
+            bmpColor.recycle()
+        }
+    }
 }

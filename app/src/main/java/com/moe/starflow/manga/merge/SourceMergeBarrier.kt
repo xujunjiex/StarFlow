@@ -90,7 +90,7 @@ internal class SourceMergeBarrier(private val source: Bitmap, private val region
 
         val firstBox = if (horizontal) { if (a.right <= b.left) a else b } else { if (a.bottom <= b.top) a else b }
         val secondBox = if (firstBox === a) b else a
-        val edgePad = 8
+        val edgePad = 10
         val patch = if (horizontal) {
             readPatch(start - edgePad, low, end + edgePad, high)
         } else {
@@ -123,8 +123,8 @@ internal class SourceMergeBarrier(private val source: Bitmap, private val region
             }
             if (occluded || count < 2) continue
             if (crossing(values, count)) crossings++
-            val bgA = sampleEdgeBackground(patch, firstBox, horizontal, isEndSide = true, fixed = fixed)
-            val bgB = sampleEdgeBackground(patch, secondBox, horizontal, isEndSide = false, fixed = fixed)
+            val bgA = sampleEdgeBackground(patch, firstBox, horizontal, isEndSide = true, fixed = fixed, spanLow = low, spanHigh = high - 1)
+            val bgB = sampleEdgeBackground(patch, secondBox, horizontal, isEndSide = false, fixed = fixed, spanLow = low, spanHigh = high - 1)
             if (bgA != null && bgB != null && maxChannelDiff(bgA, bgB) >= COLOR_JUMP_THRESHOLD) {
                 colorJumps++
             }
@@ -142,7 +142,7 @@ internal class SourceMergeBarrier(private val source: Bitmap, private val region
         if (high - low < 4) return false
         val first = if (horizontal) { if (a.centerX() <= b.centerX()) a else b } else { if (a.centerY() <= b.centerY()) a else b }
         val second = if (first === a) b else a
-        val edgePad = 8
+        val edgePad = 10
         val firstAnchor = if (horizontal) min(first.right, second.left) else min(first.bottom, second.top)
         val secondAnchor = if (horizontal) max(first.right, second.left) else max(first.bottom, second.top)
         val patch = if (horizontal) {
@@ -154,8 +154,8 @@ internal class SourceMergeBarrier(private val source: Bitmap, private val region
         for (probe in 1..5) {
             OcrExecution.checkCancellation()
             val fixed = low + (high - low) * probe / 6
-            val bg1 = sampleEdgeBackground(patch, first, horizontal, isEndSide = true, fixed = fixed, anchorEdge = firstAnchor) ?: continue
-            val bg2 = sampleEdgeBackground(patch, second, horizontal, isEndSide = false, fixed = fixed, anchorEdge = secondAnchor) ?: continue
+            val bg1 = sampleEdgeBackground(patch, first, horizontal, isEndSide = true, fixed = fixed, anchorEdge = firstAnchor, spanLow = low, spanHigh = high - 1) ?: continue
+            val bg2 = sampleEdgeBackground(patch, second, horizontal, isEndSide = false, fixed = fixed, anchorEdge = secondAnchor, spanLow = low, spanHigh = high - 1) ?: continue
             if (maxChannelDiff(bg1, bg2) >= COLOR_JUMP_THRESHOLD) {
                 colorJumps++
             }
@@ -165,7 +165,9 @@ internal class SourceMergeBarrier(private val source: Bitmap, private val region
 
     /**
      * 采样框靠交界一侧的内沿背景代表色（取局部最亮像素以避开深色文字笔画）。
-     * [anchorEdge] 用于重叠场景下将采样锚定在非重叠区域边界，避免落入邻框内部。
+     * - [anchorEdge] 用于重叠场景下将采样锚定在非重叠区域边界，避免落入邻框内部；
+     * - 沿共享跨度 `spanLow..spanHigh` 在 `fixed ± halfSpread` 范围内取样，避免 50–70px 粗体大字
+     *   （单笔画宽 8–12px）把 1px 细针完全卡死在黑色墨迹中误判为异色背景突变。
      */
     private fun sampleEdgeBackground(
         patch: PixelPatch,
@@ -174,27 +176,37 @@ internal class SourceMergeBarrier(private val source: Bitmap, private val region
         isEndSide: Boolean,
         fixed: Int,
         anchorEdge: Int? = null,
+        spanLow: Int = fixed,
+        spanHigh: Int = fixed,
     ): Int? {
         val boxMin = if (horizontal) box.left else box.top
         val boxMax = if (horizontal) box.right else box.bottom
         val edge = anchorEdge ?: if (isEndSide) boxMax else boxMin
         val avail = if (isEndSide) (edge - boxMin) else (boxMax - edge)
         if (avail <= 0) return null
-        val depth = min(6, min(avail, max(3, (boxMax - boxMin) / 3)))
+        val depth = min(8, min(avail, max(3, (boxMax - boxMin) / 3)))
+        val halfSpread = min(10, max(0, (spanHigh - spanLow) / 12))
+        val sMin = max(spanLow, fixed - halfSpread)
+        val sMax = min(spanHigh, fixed + halfSpread)
+        val stepS = if (sMax - sMin >= 8) 2 else 1
         var bestColor = 0
         var bestLuma = -1
         var count = 0
-        for (d in 1..depth) {
-            val p = if (isEndSide) edge - d else edge + d
-            val x = if (horizontal) p else fixed
-            val y = if (horizontal) fixed else p
-            val c = patch.get(x, y) ?: continue
-            val l = luma(c)
-            if (l > bestLuma) {
-                bestLuma = l
-                bestColor = c
+        var s = sMin
+        while (s <= sMax) {
+            for (d in 1..depth) {
+                val p = if (isEndSide) edge - d else edge + d
+                val x = if (horizontal) p else s
+                val y = if (horizontal) s else p
+                val c = patch.get(x, y) ?: continue
+                val l = luma(c)
+                if (l > bestLuma) {
+                    bestLuma = l
+                    bestColor = c
+                }
+                count++
             }
-            count++
+            s += stepS
         }
         return if (count > 0) bestColor else null
     }
@@ -213,7 +225,7 @@ internal class SourceMergeBarrier(private val source: Bitmap, private val region
         val second = if (first === a) b else a
         val start = if (isH) min(a.right, b.right) else min(a.bottom, b.bottom)
         val end = if (isH) max(a.left, b.left) else max(a.top, b.top)
-        val edgePad = 8
+        val edgePad = 10
         val patch = if (isH) {
             readPatch(min(start, first.right) - edgePad, low, max(end, second.left) + edgePad, high)
         } else {
@@ -224,8 +236,8 @@ internal class SourceMergeBarrier(private val source: Bitmap, private val region
         for (probe in 1..5) {
             OcrExecution.checkCancellation()
             val fixed = low + (high - low) * probe / 6
-            val bg1 = sampleEdgeBackground(patch, first, isH, isEndSide = true, fixed = fixed) ?: continue
-            val bg2 = sampleEdgeBackground(patch, second, isH, isEndSide = false, fixed = fixed) ?: continue
+            val bg1 = sampleEdgeBackground(patch, first, isH, isEndSide = true, fixed = fixed, spanLow = low, spanHigh = high - 1) ?: continue
+            val bg2 = sampleEdgeBackground(patch, second, isH, isEndSide = false, fixed = fixed, spanLow = low, spanHigh = high - 1) ?: continue
             if (maxChannelDiff(bg1, bg2) > CLEAN_CORRIDOR_COLOR_DIFF) continue
             val localRef = refBg ?: bg1.also { refBg = it }
             if (maxChannelDiff(bg1, localRef) > CLEAN_CORRIDOR_COLOR_DIFF) continue
