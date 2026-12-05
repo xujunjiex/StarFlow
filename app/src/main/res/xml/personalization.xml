@@ -377,6 +377,13 @@
             android:title="@string/manga_overlap_merge_title"
             android:summary="@string/manga_overlap_merge_summary" />
 
+        <SwitchPreference
+            android:key="Manga_Overlap_Displace"
+            app:iconSpaceReserved="false"
+            android:defaultValue="false"
+            android:title="@string/manga_overlap_displace_title"
+            android:summary="@string/manga_overlap_displace_summary" />
+
         <!-- 译文替换表：二级面板（app:fragment 点进去换成子 Preference 屏，返回键回本页） -->
         <PreferenceScreen
             android:key="manga_translation_replacements"

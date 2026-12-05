@@ -33,10 +33,9 @@ class OverlayRendererTest {
     }
 
     @Test
-    fun largeFontNonAuto_overlappingBubbles_mergeWithSeparator() {
-        // 原图绿色背景，两个水平相邻气泡（间隙 x∈(80,90)），大字号 + VERTICAL_LR。
-        // 非自动大字号：文字超出气泡扩展后 neededRect 重叠 → 合并成一个白块，
-        // 组内用记号 ◇ 分隔（不截断、白块不叠白块）。
+    fun largeFontNonAuto_adjacentNonIntersectingBubbles_keepGapWithoutOverlapping() {
+        // 原图绿色背景，两个水平相邻但源框不相交的气泡（间隙 x∈(80,90)），固定大字号 + VERTICAL_LR。
+        // 源框不相交不会触发 mergeAllowed 合并；接入固定字号防重叠后，两个白块在间隙处留出安全缝隙、不再互相压盖。
         val green = Color.rgb(0, 255, 0)
         val bitmap = solidBitmap(200, 100, green)
 
@@ -66,9 +65,51 @@ class OverlayRendererTest {
             bgColor = Color.WHITE
         )
 
-        // 合并白块覆盖扩展区域与两气泡之间的间隙（合并成一个白块，文字完整不截断）
-        assertNotEquals("合并白块覆盖扩展区域（不截断）", green, out.getPixel(150, 50))
-        assertNotEquals("相邻气泡合并成一个白块（间隙被覆盖）", green, out.getPixel(85, 50))
+        assertNotEquals("左侧气泡仍正常绘制", green, out.getPixel(45, 50))
+        assertNotEquals("右侧气泡仍正常绘制", green, out.getPixel(125, 50))
+        // 两泡间隙中至少保留连续绿色安全缝隙，不互相压盖
+        val greenInGap = (80..90).count { x -> out.getPixel(x, 50) == green }
+        assertTrue("两个独立源框在固定大字号下必须保留安全间隙: greenInGap=$greenInGap", greenInGap >= 3)
+        bitmap.recycle()
+        out.recycle()
+    }
+
+    @Test
+    fun largeFontNonAuto_intersectingSourceBubbles_mergeWithSeparator() {
+        // 两个源框本身相交的同方向气泡，在 mergeOverlap = true 时合并为一个白块（严格等于源框并集）。
+        val green = Color.rgb(0, 255, 0)
+        val bitmap = solidBitmap(200, 100, green)
+
+        val bubbleA = TranslatedBubble(
+            rect = Rect(10, 20, 95, 80),
+            originalText = "ああああああ",
+            translatedText = "いいいいいいいい",
+            backgroundColor = Color.WHITE,
+            fontSize = 24f,
+            direction = TextDirection.VERTICAL_LR
+        )
+        val bubbleB = TranslatedBubble(
+            rect = Rect(85, 20, 160, 80),
+            originalText = "うううううう",
+            translatedText = "ええええええええ",
+            backgroundColor = Color.WHITE,
+            fontSize = 24f,
+            direction = TextDirection.VERTICAL_LR
+        )
+
+        val out = OverlayRenderer.renderOverlay(
+            original = bitmap,
+            regions = listOf(bubbleA, bubbleB),
+            fontSize = 24f,
+            autoFit = true,
+            textColor = Color.BLACK,
+            bgColor = Color.WHITE,
+            mergeOverlap = true,
+        )
+
+        assertNotEquals("并集区域内应绘制合并白块", green, out.getPixel(90, 50))
+        assertEquals("并集外左侧保持原图", green, out.getPixel(5, 50))
+        assertEquals("并集外右侧保持原图", green, out.getPixel(165, 50))
         bitmap.recycle()
         out.recycle()
     }
@@ -759,12 +800,141 @@ class OverlayRendererTest {
             // 左侧无障碍应明显向左扩展，同时上方也同步外扩（2D 均衡外扩）
             assertNotEquals("未擦除白块应向左外扩", green, scaled.getPixel(58, 95))
             assertNotEquals("未擦除白块应向上外扩", green, scaled.getPixel(95, 58))
-            // 右侧与邻泡(142)之间留有安全间隔，不应压穿到邻泡内部间隙
-            assertEquals("未擦除白块外扩应避让邻泡保留间隙", green, scaled.getPixel(140, 95))
+            // 两气泡之间经公平同步生长后应保留连续原图绿色安全间隔，互不压穿
+            val greenGapCount = (120..142).count { x -> scaled.getPixel(x, 95) == green }
+            assertTrue("两气泡外扩之间应保留安全绿色间隙: greenGapCount=$greenGapCount", greenGapCount >= 3)
         } finally {
             normal.recycle()
             scaled.recycle()
             bitmap.recycle()
         }
+    }
+
+    @Test
+    @org.robolectric.annotation.Config(shadows = [RecordingCanvasFixture::class])
+    fun erasedBubble_scaleStillInsideCertifiedInterior_skipsRedundantHalo() {
+        // 气泡认证内区(40..200)远大于原文字框(95..145)；1.3x 轻度放大扩框仍在内区内 → 不画多余柔边托底
+        val w = 240
+        val h = 240
+        val bubbleFill = Color.rgb(255, 245, 200)
+        val pixels = IntArray(w * h) { bubbleFill }
+        val quad = floatArrayOf(95f, 95f, 145f, 95f, 145f, 145f, 95f, 145f)
+        val region = TranslatedBubble(
+            rect = Rect(95, 95, 145, 145),
+            originalText = "你好世界",
+            translatedText = "稍微长一点的译文测试",
+            backgroundColor = Color.WHITE,
+            fontSize = 16f,
+            direction = TextDirection.VERTICAL_RL,
+            originalGeometry = OcrSourceGeometry.fromBoxes(w, h, listOf(quad)).group(0, listOf(0)),
+        )
+        val roi = com.moe.starflow.manga.render.erase.BoundaryRoi(40, 40, 200, 200)
+        val entry = com.moe.starflow.manga.render.erase.ErasePlanEntry(
+            regionIndex = 0,
+            frameId = region.originalGeometry?.source?.frameId,
+            groupId = 0,
+            roi = roi,
+            reason = com.moe.starflow.manga.render.erase.EraseRefusal.ACCEPTED,
+            interior = ByteArray(roi.area) { 1 },
+            protection = ByteArray(roi.area),
+            textMask = ByteArray(roi.area) { 1 },
+            safeBackground = ByteArray(roi.area) { 1 },
+            sourcePixels = IntArray(roi.area) { bubbleFill },
+            backgroundColor = bubbleFill,
+        )
+        val plan = com.moe.starflow.manga.render.erase.ErasePagePlan(
+            w, h, listOf(entry), com.moe.starflow.manga.render.erase.BoundaryPage(emptyList(), 0, 0, 0)
+        )
+        val source = Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
+        RecordingCanvasFixture.clear()
+        val out = OverlayRenderer.renderOverlay(
+            original = source,
+            regions = listOf(region),
+            autoFit = true,
+            eraser = com.moe.starflow.manga.render.erase.EraserFactory.fromMode(com.moe.starflow.manga.render.erase.EraserFactory.MODE_MASK),
+            eraseContext = com.moe.starflow.manga.render.erase.EraseRenderContext(source, precomputedPlan = plan),
+            fontScale = 1.3f,
+        )
+        try {
+            assertTrue("扩框仍在已认证擦除内区中时不应画多余柔边托底", RecordingCanvasFixture.roundRects.isEmpty())
+        } finally {
+            out.recycle()
+            source.recycle()
+        }
+    }
+
+    @Test
+    @org.robolectric.annotation.Config(shadows = [RecordingCanvasFixture::class])
+    fun erasedBubble_haloOutsideInterior_clipsOutNeighborTextArea() {
+        val w = 260
+        val h = 220
+        val bubbleFill = Color.rgb(250, 240, 200)
+        val source = Bitmap.createBitmap(IntArray(w * h) { 0xff223344.toInt() }, w, h, Bitmap.Config.ARGB_8888)
+        val quadA = floatArrayOf(70f, 80f, 116f, 80f, 116f, 126f, 70f, 126f)
+        val quadB = floatArrayOf(132f, 80f, 178f, 80f, 178f, 126f, 132f, 126f)
+        val geo = OcrSourceGeometry.fromBoxes(w, h, listOf(quadA, quadB))
+        val regionA = TranslatedBubble(
+            rect = Rect(70, 80, 116, 126),
+            originalText = "你好世界",
+            translatedText = "这一段稍微长一点需要更大空间排开",
+            backgroundColor = Color.WHITE,
+            fontSize = 16f,
+            direction = TextDirection.VERTICAL_RL,
+            originalGeometry = geo.group(0, listOf(0)),
+        )
+        val regionB = TranslatedBubble(
+            rect = Rect(132, 80, 178, 126),
+            originalText = "邻泡",
+            translatedText = "邻泡短句",
+            backgroundColor = Color.WHITE,
+            fontSize = 16f,
+            direction = TextDirection.VERTICAL_RL,
+            originalGeometry = geo.group(1, listOf(1)),
+        )
+        fun mkEntry(idx: Int, r: Rect) = com.moe.starflow.manga.render.erase.ErasePlanEntry(
+            regionIndex = idx,
+            frameId = geo.frameId,
+            groupId = idx,
+            roi = com.moe.starflow.manga.render.erase.BoundaryRoi(r.left - 4, r.top - 4, r.right + 4, r.bottom + 4),
+            reason = com.moe.starflow.manga.render.erase.EraseRefusal.ACCEPTED,
+            interior = ByteArray((r.width() + 8) * (r.height() + 8)) { 1 },
+            protection = ByteArray((r.width() + 8) * (r.height() + 8)),
+            textMask = ByteArray((r.width() + 8) * (r.height() + 8)) { 1 },
+            safeBackground = ByteArray((r.width() + 8) * (r.height() + 8)) { 1 },
+            sourcePixels = IntArray((r.width() + 8) * (r.height() + 8)) { bubbleFill },
+            backgroundColor = bubbleFill,
+        )
+        val plan = com.moe.starflow.manga.render.erase.ErasePagePlan(
+            w, h,
+            listOf(mkEntry(0, regionA.rect), mkEntry(1, regionB.rect)),
+            com.moe.starflow.manga.render.erase.BoundaryPage(emptyList(), 0, 0, 0)
+        )
+        RecordingCanvasFixture.clear()
+        val out = OverlayRenderer.renderOverlay(
+            original = source,
+            regions = listOf(regionA, regionB),
+            autoFit = true,
+            eraser = com.moe.starflow.manga.render.erase.EraserFactory.fromMode(com.moe.starflow.manga.render.erase.EraserFactory.MODE_MASK),
+            eraseContext = com.moe.starflow.manga.render.erase.EraseRenderContext(source, precomputedPlan = plan),
+            fontScale = 1.8f,
+        )
+        try {
+            assertTrue("外溢柔边托底应触发绘制", RecordingCanvasFixture.roundRects.any { it.hasBlurMask })
+            assertTrue("绘制邻近气泡柔边托底前必须调用 clipOutPath 裁除邻泡文字区", RecordingCanvasFixture.clipOutPaths.isNotEmpty())
+        } finally {
+            out.recycle()
+            source.recycle()
+        }
+    }
+
+    @Test
+    fun overlayRenderFingerprint_changesWhenAllowOverlapDisplaceToggles() {
+        val base = com.moe.starflow.data.TranslationCacheManager.OverlayConfig(allowOverlapDisplace = false)
+        val shifted = base.copy(allowOverlapDisplace = true)
+        assertNotEquals(
+            "切换防重叠挪位开关必须改变渲染指纹以作废缓存",
+            com.moe.starflow.data.TranslationCacheManager.overlayRenderFingerprint(base),
+            com.moe.starflow.data.TranslationCacheManager.overlayRenderFingerprint(shifted)
+        )
     }
 }

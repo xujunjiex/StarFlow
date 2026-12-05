@@ -181,7 +181,12 @@ PP 全量、REC 分批和调试合并借用当前干净源图。`SourceMergeBarr
 - **保底**：极小气泡塞不下时，**放弃用户间距再排一次**（而不是缩到看不见或溢出）
 - **CJK 避头尾（2026-11）**：`CjkLineBreak` 按 UAX #14 的 `CL/CP/OP` 子集，闭标点不落行首、开括号不落行尾。横排接入 `wrapByChar`（点串回退之后），竖排接入 `wrapVertical`；只按完整码点或整串省略号前移切点，单个单元占满预算时允许标点例外，不能拆开代理对或已受保护的点串。点串自身超出容量时仍按原规则硬切。回归：`LayoutEngineTest.horizontalCjk_*`、`verticalCjk_*`、`cjkBreakGuard_*`、`cjkPunctuationRetreat_*`。
 - **拉丁末行平衡（2026-11）**：`wrapByWord` 在末行只有一个词、上一行至少两个词时，搬一个整词到末行；重新量宽装不下就回滚，不拆音节、不引连字符。回归：`latinLastLine_movesOneWordToAvoidOrphan`。
-- **长译自动扩框（2026-11）**：自动模式、单气泡、`mergeOverlap` 关闭、译文非原文时，若译文非空白字符数 > 原文 × 1.15，**或按参考字号量出的自然宽度超过「框宽 × 可容纳行数」×1.05**，`OverlayRenderer.expandedAutoRect` 把绘制区最多放大 1.10×（以原中心为中心，夹在坐标空间内）再交给 `LayoutEngine`。短译/装得下的译文原样；`mergeOverlap` 开时跳过，**合并块仍严格等于成员矩形并集**。该扩框仅属于普通覆盖路径，增强擦除自动布局统一从原段落框分配。常量在 `OverlayRenderer.kt`，回归 `OverlayRendererTest.autoExpand_*`。
+- **长译自动扩框（2026-11）**：自动模式、单气泡、`mergeOverlap` 关闭、译文非原文时，若译文非空白字符数 > 原文 × 1.15，**或按参考字号量出的自然宽度超过「框宽 × 可容纳行数」×1.05**，在普通覆盖路径中经 `OverlayAntiOverlapSolver` 在 `1.10×` 上限内按无碰撞空隙扩框；短译/装得下的译文原样，`mergeOverlap` 开时跳过（**合并块仍严格等于成员矩形并集**）。增强擦除自动布局统一从原段落框分配。`OverlayRenderer.expandedAutoRect` 与常量保留在 `OverlayRenderer.kt`，回归 `OverlayRendererTest.autoExpand_*`。
+- **OBB 防重叠排版与双模式开关（`OverlayAntiOverlapSolver`，2026-12）**：普通覆盖与增强擦除渲染路径统一经 `OverlayAntiOverlapSolver.solve` 做 4 顶点旋转矩形（OBB）+ 2D SAT 防重叠求解，覆盖 100% 自动字号长译、倍率放大、固定大字号与倾斜框；擦除路径以已分配的 `plannedRects`（而非缩小前的 `reservations`）作为障碍基准。
+  - Stage 1 对原始交集 `< 35%` 较小框的轻度叠角执行受限 MTV 弹开（≤ 短边 25% 且 ≤ 1.2× 基准字号）；`>= 35%` 或弹不开的十字交叉记为残余交叉对，不强推乱飞，擦除模式下由上层较小气泡在画字前补一层紧凑对比底托压住下层。
+  - Stage 2 执行四边独立同步渐进生长（奇偶轮交替保证邻泡公平平分空隙，对残余交叉对仅锁死朝向对方中心之边），空间用尽后严格局部封顶字号（`<= targetFontSize` 且不截断）。
+  - 偏好开关 `Manga_Overlap_Displace`（`TranslationCacheManager.KEY_OVERLAP_DISPLACE`，默认 `false`，位于个性化页「重叠合并」下方，同步接入 `OverlayConfig` / `overlayRenderFingerprint` / 阅读器 / 悬浮窗 / 小说插图）：开启后执行 Stage 3，在四边生长仍达不到目标字号时允许向周边空白受限微移（单轴及径向均 `<= 0.8×` 气泡尺寸），仍装不下再局部封顶。
+  - 擦除模式超框柔边托底（`halo`）：若最终框仍完整落在成员已认证 `interior` 内则不画多余托底；确实外溢时收紧模糊半径与外扩边距，并在绘制前通过 `canvas.clipOutPath` 裁除邻泡最终文字区域。回归：`OverlayAntiOverlapSolverTest`、`OverlayRendererTest`。
 - **横排对齐（`manga_horizontal_align`，`0/1/2` = 左/中/右）—— 语义是「段落内行对齐」，不是文本块在选区里的锚点**：
   - `LayoutEngine` 先按最宽行把**文本块**在区域内水平居中，再按 `align` 摆**块内**各行：
     左 = 块左缘 / 中 = 块内居中 / 右 = 块右缘。绘制端 `VerticalTextRenderer.draw` 只按 `line.x` 落笔。

@@ -673,6 +673,8 @@
     <string name="manga_text_merge_summary">合并相邻文本行使翻译语义连贯；关闭后各行独立翻译，适合表格等场景</string>
     <string name="manga_overlap_merge_title">重叠合并</string>
     <string name="manga_overlap_merge_summary">译文区域重叠的气泡合并成一个白块显示；关闭后各自绘制（重叠处会互相覆盖）。</string>
+    <string name="manga_overlap_displace_title">防重叠允许挪位保字号</string>
+    <string name="manga_overlap_displace_summary">放大或固定大字号撞到邻近气泡时，允许向周边空白适度微移以尽量保住目标字号；关闭时仅原地向空闲方向扩展，装不下则局部封顶字号。</string>
     <string name="auto_translate_dismiss_delay">翻译结果消失后重新检测延迟（漫画翻译专用）</string>
     <string name="auto_translate_dismiss_delay_summary">当前延迟：%s ms\n漫画翻译自动翻译模式下，点击消除翻译结果后等待该时间再重新开始检测翻译</string>
     <string name="set_dismiss_delay">设置漫画翻译消除翻译结果后的重新检测延迟</string>

@@ -5453,6 +5453,7 @@ class ReaderTranslationController(
             trackingRatio = cfg.trackingRatio,
             leadingRatio = cfg.leadingRatio,
             mergeOverlap = cfg.mergeOverlap,
+            allowOverlapDisplace = cfg.allowOverlapDisplace,
             // 用户译文替换表（渲染时套用 → 改完规则返回阅读器即生效，见 refreshIfRulesChanged）
             replacementRules = cfg.replacementRules,
             density = context.resources.displayMetrics.density,

@@ -43,6 +43,7 @@ class TranslationCacheManager(private val context: Context) {
                 append(config.trackingRatio).append('|')
                 append(config.leadingRatio).append('|')
                 append(config.mergeOverlap).append('|')
+                append(config.allowOverlapDisplace).append('|')
                 append(fontName)
             }
 
@@ -59,6 +60,13 @@ class TranslationCacheManager(private val context: Context) {
          * 由传递性合并造成的异常（A∩B、B∩C 会让整个包围盒被并成一块）。
          */
         const val KEY_OVERLAP_MERGE = "Manga_Overlap_Merge"
+
+        /**
+         * 渲染阶段防重叠「允许挪位保字号」开关（个性化页「漫画翻译结果设置」，默认 false）。
+         * - 关闭：四边独立同步生长，空间用尽时局部封顶字号，不飘离原气泡；
+         * - 开启：原地扩不下目标字号时，允许向周边空白受限微移（上限约 0.8× 气泡尺寸），仍装不下再局部封顶。
+         */
+        const val KEY_OVERLAP_DISPLACE = "Manga_Overlap_Displace"
 
         /** 横排译文对齐方式（"0"=左 / "1"=居中 / "2"=右，默认居中）。 */
         const val KEY_MANGA_HORIZONTAL_ALIGN = "manga_horizontal_align"
@@ -153,7 +161,9 @@ class TranslationCacheManager(private val context: Context) {
         /** 是否使用 BubblePop 模型生成气泡 mask（总开关关闭或填充模式为 0 时恒为 false）。 */
         val bubbleModel: Boolean = false,
         /** 自动字号模式下的整体相对倍率（[com.moe.starflow.utils.MangaFontSize.KEY_SCALE]）。 */
-        val fontScale: Float = com.moe.starflow.utils.MangaFontSize.DEFAULT_SCALE
+        val fontScale: Float = com.moe.starflow.utils.MangaFontSize.DEFAULT_SCALE,
+        /** 防重叠时是否允许向周边空白受限微移保字号（见 [KEY_OVERLAP_DISPLACE]，默认 false）。 */
+        val allowOverlapDisplace: Boolean = false
     )
 
     /**
@@ -249,7 +259,8 @@ class TranslationCacheManager(private val context: Context) {
                             com.moe.starflow.manga.render.erase.EraseRenderContext(fullBitmap, precomputedPlan = fullPlan)
                         } else null,
                         density = context.resources.displayMetrics.density,
-                        fontScale = config.fontScale
+                        fontScale = config.fontScale,
+                        allowOverlapDisplace = config.allowOverlapDisplace
                     )
                 } finally {
                     // fullBitmap 由 OverlayRenderer 内部 copy 后返回，需要 recycle 原图
@@ -302,7 +313,8 @@ class TranslationCacheManager(private val context: Context) {
                             com.moe.starflow.manga.render.erase.EraseRenderContext(croppedBitmap, precomputedPlan = cropPlan)
                         } else null,
                         density = context.resources.displayMetrics.density,
-                        fontScale = config.fontScale
+                        fontScale = config.fontScale,
+                        allowOverlapDisplace = config.allowOverlapDisplace
                     )
                 }
             } catch (e: Exception) {
@@ -326,6 +338,7 @@ class TranslationCacheManager(private val context: Context) {
         val showCacheMarker = prefs.getBoolean(KEY_CACHE_MARKER, false)
         // 每次现读（与 showCacheMarker 同样口径）：个性化页改完立刻生效，不必重启服务
         val mergeOverlap = prefs.getBoolean(KEY_OVERLAP_MERGE, false)
+        val allowOverlapDisplace = prefs.getBoolean(KEY_OVERLAP_DISPLACE, false)
         val horizontalAlign = when (prefs.getString(KEY_MANGA_HORIZONTAL_ALIGN, "1")) {            "0" -> com.moe.starflow.manga.types.TextAlign.LEFT
             "2" -> com.moe.starflow.manga.types.TextAlign.RIGHT
             else -> com.moe.starflow.manga.types.TextAlign.CENTER
@@ -342,7 +355,8 @@ class TranslationCacheManager(private val context: Context) {
             replacementRules = com.moe.starflow.manga.config.TranslationTextRules.load(prefs),
             eraseMode = effectiveEraseMode,
             bubbleModel = bubbleModel,
-            fontScale = com.moe.starflow.utils.MangaFontSize.scaleFromPrefs(prefs)
+            fontScale = com.moe.starflow.utils.MangaFontSize.scaleFromPrefs(prefs),
+            allowOverlapDisplace = allowOverlapDisplace
         )
     }
 

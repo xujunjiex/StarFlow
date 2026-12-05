@@ -3329,6 +3329,7 @@ class MangaFloatingService : LifecycleService() {
                 leadingRatio = config.leadingRatio,
                 // 渲染阶段重叠合并开关（现读，改设置即刻生效）
                 mergeOverlap = prefs.getBoolean(com.moe.starflow.data.TranslationCacheManager.KEY_OVERLAP_MERGE, false),
+                allowOverlapDisplace = prefs.getBoolean(com.moe.starflow.data.TranslationCacheManager.KEY_OVERLAP_DISPLACE, false),
                 // 译文替换表：渲染时套用（现读 → 下次渲染/截屏即生效，与上面几个渲染项同口径）
                 replacementRules = TranslationTextRules.load(prefs.getSharedPreferences()),
                 density = resources.displayMetrics.density,
@@ -3445,6 +3446,7 @@ class MangaFloatingService : LifecycleService() {
                 leadingRatio = config.leadingRatio,
                 // 渲染阶段重叠合并开关（现读，改设置即刻生效）
                 mergeOverlap = prefs.getBoolean(com.moe.starflow.data.TranslationCacheManager.KEY_OVERLAP_MERGE, false),
+                allowOverlapDisplace = prefs.getBoolean(com.moe.starflow.data.TranslationCacheManager.KEY_OVERLAP_DISPLACE, false),
                 // 译文替换表：渲染时套用（现读）
                 replacementRules = TranslationTextRules.load(sp),
                 density = resources.displayMetrics.density,
@@ -4074,6 +4076,7 @@ class MangaFloatingService : LifecycleService() {
                         trackingRatio = config.trackingRatio,
                         leadingRatio = config.leadingRatio,
                         mergeOverlap = prefs.getBoolean(com.moe.starflow.data.TranslationCacheManager.KEY_OVERLAP_MERGE, false),
+                        allowOverlapDisplace = prefs.getBoolean(com.moe.starflow.data.TranslationCacheManager.KEY_OVERLAP_DISPLACE, false),
                         // 译文替换表：渲染时套用（现读）
                         replacementRules = TranslationTextRules.load(prefs.getSharedPreferences()),
                         density = resources.displayMetrics.density,

@@ -736,6 +736,8 @@
     <string name="manga_text_merge_summary">Merge adjacent text lines into one for coherent translation. Turn off for tables or multi-column layouts</string>
     <string name="manga_overlap_merge_title">Overlap merge</string>
     <string name="manga_overlap_merge_summary">Merge bubbles whose translated areas overlap into one block. Turn off to draw each bubble on its own (overlapping parts may cover each other).</string>
+    <string name="manga_overlap_displace_title">Allow shift to preserve font size</string>
+    <string name="manga_overlap_displace_summary">When enlarged or fixed-size text hits a neighbor, allow a bounded shift toward open space to keep the target font size; when off, expand in place and cap font size locally without overlapping.</string>
     <string name="auto_translate_dismiss_delay">Re-detect Delay After Dismiss (Manga only)</string>
     <string name="auto_translate_dismiss_delay_summary">Current delay: %s ms\nIn manga auto-translate mode, after tapping to dismiss the result, wait this duration before resuming detection</string>
     <string name="set_dismiss_delay">Set manga re-detect delay after dismissing result</string>

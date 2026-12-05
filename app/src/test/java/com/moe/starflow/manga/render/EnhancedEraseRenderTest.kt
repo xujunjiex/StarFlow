@@ -934,7 +934,7 @@ class EnhancedEraseRenderTest {
                 textColor = Color.BLACK,
                 bgColor = Color.argb(240, 255, 255, 255),
                 fontSize = 8f,
-                autoFit = false,
+                autoFit = true,
                 eraser = eraser,
                 eraseContext = EraseRenderContext(source),
             )
@@ -942,7 +942,7 @@ class EnhancedEraseRenderTest {
             assertTrue("No overlay background should cover erased dark bubble", RecordingCanvasFixture.backgrounds.isEmpty())
             assertTrue("Erased dark bubble must auto-select WHITE text even if textColor=BLACK",
                 RecordingCanvasFixture.textPaints.all { it.color == Color.WHITE })
-            assertTrue("Erased bubble must auto-fit instead of locking to tiny fixed 8f",
+            assertTrue("Auto-fit erased bubble must expand beyond tiny 8f",
                 RecordingCanvasFixture.textPaints.all { it.textSize > 10f })
             out.recycle()
         }

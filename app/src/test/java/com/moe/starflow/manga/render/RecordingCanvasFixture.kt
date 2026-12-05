@@ -36,6 +36,7 @@ class RecordingCanvasFixture:ShadowLegacyCanvas() {
         val operations=mutableListOf<String>()
         val backgrounds=mutableListOf<Background>()
         val roundRects=mutableListOf<RoundRectDraw>()
+        val clipOutPaths=mutableListOf<Path>()
 
         fun clear() {
             texts.clear()
@@ -45,6 +46,7 @@ class RecordingCanvasFixture:ShadowLegacyCanvas() {
             operations.clear()
             backgrounds.clear()
             roundRects.clear()
+            clipOutPaths.clear()
         }
     }
 
@@ -93,5 +95,11 @@ class RecordingCanvasFixture:ShadowLegacyCanvas() {
         operations += "halo"
         roundRects += RoundRectDraw(RectF(rect), rx, ry, paint.color, paint.maskFilter is BlurMaskFilter)
         super.drawRoundRect(rect, rx, ry, paint)
+    }
+
+    @Implementation fun clipOutPath(path: Path): Boolean {
+        operations += "clipOutPath"
+        clipOutPaths += Path(path)
+        return true
     }
 }
