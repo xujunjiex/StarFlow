@@ -382,6 +382,7 @@ object MangaDebugSliders {
     ): View {
         val dp = context.resources.displayMetrics.density
 
+        com.moe.starflow.manga.config.PPOcrPrefs.ensureDefaultsMigrated(prefs)
         // 默认值统一从 PPOcrDefault 取（单一来源，与 PPOcrV6Engine.refreshParams 一致）
         val DEF_DET_THRESH = PPOcrDefault.V6_DET_THRESH
         val DEF_BOX = PPOcrDefault.DET_BOX_THRESH_V6

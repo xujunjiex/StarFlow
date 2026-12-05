@@ -68,8 +68,8 @@ object PPOcrDefault {
     const val DET_BOX_THRESH_V5 = 0.3f
     /** Det.unclip_ratio：v5 默认值（v6 默认值同） */
     const val DET_UNCLIP_RATIO = 1.6f
-    /** Global.text_score：v5 默认值（v6 默认值同） */
-    const val TEXT_SCORE_THRESH = 0.5f
+    /** Global.text_score：v5/v6 默认识别置信度（0.42 落在滑块精确格点，减少日漫细笔画假名/省略号漏检） */
+    const val TEXT_SCORE_THRESH = 0.42f
     /** Det.limit_side_len：v5 默认值（v6 默认值同） */
     const val LIMIT_SIDE_LEN = 1200
     /** Det.limit_type：v5 默认值（v6 默认值同） */
@@ -81,8 +81,8 @@ object PPOcrDefault {
     // ── v6 引擎默认值（V6_ 前缀）──
     /** Det.thresh：v6 独有 */
     const val V6_DET_THRESH = 0.3f
-    /** Det.box_thresh：v6 默认值（与 v5 不同：v5 是 0.3，v6 是 0.5） */
-    const val DET_BOX_THRESH_V6 = 0.5f
+    /** Det.box_thresh：v6 默认检测框阈值（0.40 落在滑块精确格点，召回 0.40–0.49 的弱对比平假名/短句并过滤低分噪点） */
+    const val DET_BOX_THRESH_V6 = 0.40f
     /** Rec.rec_batch_num：v6 独有 */
     const val V6_REC_BATCH_NUM = 6
     /** Det.use_dilation：v6 独有 */
@@ -108,6 +108,35 @@ object PPOcrDefault {
  * 所有"读 prefs + 走默认"逻辑集中这里，引擎和 UI 都用它。
  */
 object PPOcrPrefs {
+
+    private const val KEY_THRESH_MIGRATED_V2 = "ppocr_thresh_migrated_v2"
+    private const val LEGACY_DEFAULT_THRESH = 0.5f
+
+    /**
+     * 一次性迁移旧默认阈值（0.50 → 0.40/0.42）：仅当 prefs 里显式存了旧默认值 0.50 时更新，
+     * 用户手动调过的其他自定义值原样保留。
+     */
+    fun ensureDefaultsMigrated(prefs: CustomPreference) {
+        val sp = prefs.getSharedPreferences()
+        if (sp.getBoolean(KEY_THRESH_MIGRATED_V2, false)) return
+        val editor = sp.edit()
+        if (sp.contains(PPOcrKey.V6_DET_BOX_THRESH) &&
+            kotlin.math.abs(sp.getFloat(PPOcrKey.V6_DET_BOX_THRESH, -1f) - LEGACY_DEFAULT_THRESH) < 1e-4f
+        ) {
+            editor.putFloat(PPOcrKey.V6_DET_BOX_THRESH, PPOcrDefault.DET_BOX_THRESH_V6)
+        }
+        if (sp.contains(PPOcrKey.V6_TEXT_SCORE) &&
+            kotlin.math.abs(sp.getFloat(PPOcrKey.V6_TEXT_SCORE, -1f) - LEGACY_DEFAULT_THRESH) < 1e-4f
+        ) {
+            editor.putFloat(PPOcrKey.V6_TEXT_SCORE, PPOcrDefault.TEXT_SCORE_THRESH)
+        }
+        if (sp.contains(PPOcrKey.TEXT_SCORE_THRESH) &&
+            kotlin.math.abs(sp.getFloat(PPOcrKey.TEXT_SCORE_THRESH, -1f) - LEGACY_DEFAULT_THRESH) < 1e-4f
+        ) {
+            editor.putFloat(PPOcrKey.TEXT_SCORE_THRESH, PPOcrDefault.TEXT_SCORE_THRESH)
+        }
+        editor.putBoolean(KEY_THRESH_MIGRATED_V2, true).apply()
+    }
 
     // ── 共享参数 ──
     fun boxThreshV5(prefs: CustomPreference) =

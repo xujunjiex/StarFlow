@@ -132,7 +132,10 @@ internal object MangaPageDebugRunner {
             )
         } else null
         val page = boundaryAnalysis?.page
-        val threshold = prefs.getFloat(if (v6) "ppocrv6_text_score" else "ppocr_text_score_thresh",.5f)
+        val threshold = prefs.getFloat(
+            if (v6) "ppocrv6_text_score" else "ppocr_text_score_thresh",
+            com.moe.starflow.manga.config.PPOcrDefault.TEXT_SCORE_THRESH,
+        )
         val render: ()->Bitmap
         val discarded: Triple<List<FloatArray>,List<Float>,List<String>>
         if (v6) {
@@ -158,9 +161,11 @@ internal object MangaPageDebugRunner {
         val info=MangaDebugOverlays.buildPPOcrInfoLines(
             diagnostics,
             ocr,merged,discarded.first,discarded.second,discarded.third,CustomPreference.getInstance(context),
-            if(v6) "ppocrv6_det_box_thresh" else "ppocr_det_box_thresh",if(v6) .5f else .3f,
+            if(v6) "ppocrv6_det_box_thresh" else "ppocr_det_box_thresh",
+            if(v6) com.moe.starflow.manga.config.PPOcrDefault.DET_BOX_THRESH_V6 else com.moe.starflow.manga.config.PPOcrDefault.DET_BOX_THRESH_V5,
             if(v6) "ppocrv6_det_unclip_ratio" else "ppocr_det_unclip_ratio",
-            if(v6) "ppocrv6_text_score" else "ppocr_text_score_thresh",.5f)+
+            if(v6) "ppocrv6_text_score" else "ppocr_text_score_thresh",
+            com.moe.starflow.manga.config.PPOcrDefault.TEXT_SCORE_THRESH)+
             (page?.let { BubbleBoundaryDebugOverlay.details(it, boundaryAnalysis.methodLabel) } ?: emptyList())
         return MangaPageDebugFrame(
             source = source,

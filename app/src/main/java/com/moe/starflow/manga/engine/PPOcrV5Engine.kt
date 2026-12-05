@@ -82,7 +82,7 @@ object PPOcrV5Engine {
     // -----------------------------------------------------------------------
     // 全局常量
     // -----------------------------------------------------------------------
-    private const val TEXT_SCORE_THRESH_DEFAULT = 0.5f   // must match PPOcrDefault.TEXT_SCORE_THRESH
+    private const val TEXT_SCORE_THRESH_DEFAULT = PPOcrDefault.TEXT_SCORE_THRESH   // must match PPOcrDefault.TEXT_SCORE_THRESH
 
     // -----------------------------------------------------------------------
     // 用户可调参数（从 SharedPreferences 动态读取）
@@ -101,6 +101,7 @@ object PPOcrV5Engine {
      */
     fun refreshParams(context: Context) {
         val prefs = CustomPreference.getInstance(context)
+        PPOcrPrefs.ensureDefaultsMigrated(prefs)
         // 默认值单一来源见 PPOcrDefault；prefs key 见 PPOcrKey。改默认值时只动 PPOcrParams.kt。
         detBoxThresh = PPOcrPrefs.boxThreshV5(prefs)
         detUnclipRatio = PPOcrPrefs.unclipRatio(prefs).toDouble()
@@ -902,7 +903,7 @@ object PPOcrV5Engine {
         val mergedInput = mutableListOf<PPOcrTextLine>()
         for (i in recResults.indices) {
             val r = recResults[i]
-            if (r.text.isNotBlank() && r.score >= 0.5f && i < rects.size) {
+            if (r.text.isNotBlank() && r.score >= textScoreThresh && i < rects.size) {
                 val rect = rects[i]
                 val angle = angles.getOrElse(i) { 0f }
                 val center = centers.getOrElse(i) { android.graphics.PointF(rect.exactCenterX(), rect.exactCenterY()) }

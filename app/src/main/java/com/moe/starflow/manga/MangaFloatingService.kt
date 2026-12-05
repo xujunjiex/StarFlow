@@ -4835,7 +4835,10 @@ class MangaFloatingService : LifecycleService() {
     }
 
     private fun showPPOcrV6DebugView(bitmap: Bitmap, ocrResult: OcrResult, mergedRegions: List<TextRegionGroup>, debugDet: PPOcrV6Engine.DebugDetResult? = null) {
-        val debugBitmap = MangaDebugOverlays.renderPPOcrV6DebugWithMerge(bitmap, ocrResult, mergedRegions, debugDet, prefs.getFloat("ppocrv6_text_score", 0.5f))
+        val debugBitmap = MangaDebugOverlays.renderPPOcrV6DebugWithMerge(
+            bitmap, ocrResult, mergedRegions, debugDet,
+            prefs.getFloat("ppocrv6_text_score", com.moe.starflow.manga.config.PPOcrDefault.TEXT_SCORE_THRESH),
+        )
         debugPanel.showDebugOverlay(
             debugBitmap, cropRect, getScreenSize(), initialCollapsed = true, errorTag = "PP-OCRv6 Debug"
         ) { container ->
@@ -4856,9 +4859,9 @@ class MangaFloatingService : LifecycleService() {
                 detDiscardScores = disc?.discardedScores ?: emptyList(),
                 detDiscardReasons = disc?.discardedReasons ?: emptyList(),
                 prefs = prefs,
-                detBoxKey = "ppocrv6_det_box_thresh", detBoxDefault = 0.5f,
+                detBoxKey = "ppocrv6_det_box_thresh", detBoxDefault = com.moe.starflow.manga.config.PPOcrDefault.DET_BOX_THRESH_V6,
                 unclipKey = "ppocrv6_det_unclip_ratio",
-                textKey = "ppocrv6_text_score", textDefault = 0.5f
+                textKey = "ppocrv6_text_score", textDefault = com.moe.starflow.manga.config.PPOcrDefault.TEXT_SCORE_THRESH
             )
             val infoPanel = MangaDebugOverlays.createInfoPanelView(this, infoLines, scrollable = true, maxHeight = getScreenSize().height / 2)
             val slidersView = MangaDebugSliders.createPPOcrV6ParamSlidersView(prefs, this)

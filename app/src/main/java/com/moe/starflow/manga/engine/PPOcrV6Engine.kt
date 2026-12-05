@@ -63,7 +63,7 @@ object PPOcrV6Engine {
     private val DET_MEAN = floatArrayOf(0.5f, 0.5f, 0.5f)  // same
     private val DET_STD = floatArrayOf(0.5f, 0.5f, 0.5f)   // same
     private const val DET_THRESH = 0.3f               // was 0.1f
-    private const val DET_BOX_THRESH_DEFAULT = 0.5f   // must match PPOcrDefault.DET_BOX_THRESH_V6
+    private const val DET_BOX_THRESH_DEFAULT = PPOcrDefault.DET_BOX_THRESH_V6   // must match PPOcrDefault.DET_BOX_THRESH_V6
     private const val DET_UNCLIP_RATIO_DEFAULT = 1.6  // must match PPOcrDefault.DET_UNCLIP_RATIO
     private const val DET_MAX_CANDIDATES_DEFAULT = 500  // must match PPOcrDefault.V6_MAX_CANDIDATES
     private const val DET_MIN_SIZE = 3                 // same
@@ -78,7 +78,7 @@ object PPOcrV6Engine {
     // -----------------------------------------------------------------------
     // 全局常量
     // -----------------------------------------------------------------------
-    private const val TEXT_SCORE_THRESH_DEFAULT = 0.5f   // must match PPOcrDefault.TEXT_SCORE_THRESH
+    private const val TEXT_SCORE_THRESH_DEFAULT = PPOcrDefault.TEXT_SCORE_THRESH   // must match PPOcrDefault.TEXT_SCORE_THRESH
 
     // -----------------------------------------------------------------------
     // 用户可调参数（从 SharedPreferences 动态读取）
@@ -110,6 +110,7 @@ object PPOcrV6Engine {
      */
     fun refreshParams(context: Context) {
         val prefs = CustomPreference.getInstance(context)
+        PPOcrPrefs.ensureDefaultsMigrated(prefs)
         // 默认值单一来源见 PPOcrDefault；prefs key 见 PPOcrKey。改默认值时只动 PPOcrParams.kt。
         detThresh = PPOcrPrefs.detThreshV6(prefs)
         detBoxThresh = PPOcrPrefs.boxThreshV6(prefs)
@@ -874,7 +875,7 @@ object PPOcrV6Engine {
         val mergedInput = mutableListOf<PPOcrTextLine>()
         for (i in recResults.indices) {
             val r = recResults[i]
-            if (r.text.isNotBlank() && r.score >= 0.5f && i < rects.size) {
+            if (r.text.isNotBlank() && r.score >= textScoreThresh && i < rects.size) {
                 val rect = rects[i]
                 val angle = angles.getOrElse(i) { 0f }
                 val center = centers.getOrElse(i) { android.graphics.PointF(rect.exactCenterX(), rect.exactCenterY()) }
