@@ -1,5 +1,8 @@
 package com.moe.starflow.utils
+import android.graphics.Bitmap
 import com.moe.starflow.translate.widget.*
+import kotlin.math.ceil
+import kotlin.math.sqrt
 
 /**
  * 逐像素图像比较工具（移植自 pixelmatch）
@@ -16,6 +19,43 @@ object PixelCompare {
 
     // YIQ 差异最大可能值
     private const val MAX_YIQ_DELTA = 35215f
+    /** 自动降采样目标像素上限（约 320×200），兼顾细小字幕变化灵敏度与毫秒级耗时。 */
+    const val DEFAULT_MAX_SAMPLE_PIXELS = 64_000
+
+    data class SampledPixels(
+        val pixels: IntArray,
+        val width: Int,
+        val height: Int
+    )
+
+    /**
+     * 从位图提取用于像素比较的 ARGB 样本：
+     * - 面积 <= [maxSamples] 时原分辨率直读；
+     * - 大面积裁剪区按最近邻（filter=false）降采样，同步缩减 getPixels 内存与像素计算量。
+     */
+    fun sampleBitmapPixels(bitmap: Bitmap, maxSamples: Int = DEFAULT_MAX_SAMPLE_PIXELS): SampledPixels {
+        val w = bitmap.width
+        val h = bitmap.height
+        val total = w.toLong() * h.toLong()
+        if (w <= 0 || h <= 0 || total <= maxSamples.toLong()) {
+            val pixels = IntArray(w * h)
+            if (w > 0 && h > 0) {
+                bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+            }
+            return SampledPixels(pixels, w, h)
+        }
+        val step = ceil(sqrt(total.toDouble() / maxSamples.toDouble())).toInt().coerceAtLeast(2)
+        val targetW = (w / step).coerceAtLeast(1)
+        val targetH = (h / step).coerceAtLeast(1)
+        val scaled = Bitmap.createScaledBitmap(bitmap, targetW, targetH, false)
+        return try {
+            val pixels = IntArray(targetW * targetH)
+            scaled.getPixels(pixels, 0, targetW, 0, 0, targetW, targetH)
+            SampledPixels(pixels, targetW, targetH)
+        } finally {
+            if (scaled !== bitmap) scaled.recycle()
+        }
+    }
 
     /**
      * 比较两帧像素数组的差异（推荐，避免 Bitmap.copy() 共享缓冲区问题）
@@ -25,12 +65,24 @@ object PixelCompare {
      * @param height 图像高度
      * @param yiqThreshold YIQ 颜色差异阈值 (0~1)，控制单个像素颜色差异灵敏度
      * @param diffThreshold diffRatio 阈值 (0~1)，超过此值认为画面变化，默认 0.05 (5%)
+     * @param earlyExit 达到变化阈值后是否立即提前退出（默认 true，加速画面变化判定）
      * @return CompareResult
      */
-    fun comparePixels(prevPixels: IntArray, currPixels: IntArray, width: Int, height: Int, yiqThreshold: Float = 0.1f, diffThreshold: Float = 0.05f): CompareResult {
+    fun comparePixels(
+        prevPixels: IntArray,
+        currPixels: IntArray,
+        width: Int,
+        height: Int,
+        yiqThreshold: Float = 0.1f,
+        diffThreshold: Float = 0.05f,
+        earlyExit: Boolean = true
+    ): CompareResult {
         val totalPixels = width * height
         require(prevPixels.size >= totalPixels && currPixels.size >= totalPixels) {
             "Pixel array size mismatch: need $totalPixels, got prev=${prevPixels.size} curr=${currPixels.size}"
+        }
+        if (totalPixels <= 0) {
+            return CompareResult(0, 0, 0f, true)
         }
 
         // 快速路径：32位比较，完全相同直接返回
@@ -47,6 +99,12 @@ object PixelCompare {
 
         // 最大可接受的 YIQ 差异平方值
         val maxDelta = MAX_YIQ_DELTA * yiqThreshold * yiqThreshold
+        // 严格等价于 diff / totalPixels >= diffThreshold 的最小差异像素数
+        val breakAtDiff = if (earlyExit) {
+            ceil(totalPixels.toDouble() * diffThreshold.toDouble()).toInt().coerceAtLeast(1)
+        } else {
+            Int.MAX_VALUE
+        }
         var diff = 0
 
         // 逐像素比较
@@ -65,6 +123,10 @@ object PixelCompare {
                            antialiased(currPixels, x, y, width, height, currPixels, prevPixels)
                 if (!isAA) {
                     diff++
+                    if (diff >= breakAtDiff) {
+                        val ratio = diff.toFloat() / totalPixels
+                        return CompareResult(diff, totalPixels, ratio, false)
+                    }
                 }
             }
         }

@@ -23,15 +23,22 @@ class AccessibilityEventHandler(
 
     enum class Mode { MANGA }
     private var currentMode = Mode.MANGA
+    @Volatile private var active = false
 
     companion object {
-        private const val DEBOUNCE_SCROLL_MS = 500L
-        private const val DEBOUNCE_CONTENT_CHANGE_MS = 300L
+        private const val DEBOUNCE_SCROLL_MS = 200L
+        private const val DEBOUNCE_CONTENT_CHANGE_MS = 150L
 
         private val mangaDebounceTimes = mapOf(
             AccessibilityEvent.TYPE_VIEW_SCROLLED to DEBOUNCE_SCROLL_MS,
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED to DEBOUNCE_CONTENT_CHANGE_MS
         )
+    }
+
+    fun setActive(enabled: Boolean) {
+        if (active == enabled) return
+        active = enabled
+        if (!enabled) cancel()
     }
 
     fun setMode(mode: Mode) {
@@ -42,14 +49,14 @@ class AccessibilityEventHandler(
     }
 
     fun onEvent(event: AccessibilityEvent) {
+        if (!active) return
         val eventType = event.eventType
         val debounceTime = mangaDebounceTimes[eventType] ?: return
 
         val label = eventTypeToString(eventType)
-        LogCollector.d("EventHandler", "收到事件: $label, 去抖: ${debounceTime}ms")
-
         debounceRunnables[eventType]?.let { handler.removeCallbacks(it) }
         val runnable = Runnable {
+            if (!active) return@Runnable
             LogCollector.d("EventHandler", "去抖触发: $label")
             onTriggerDetection(label)
         }

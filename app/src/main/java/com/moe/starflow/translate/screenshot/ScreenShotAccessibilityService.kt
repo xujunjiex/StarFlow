@@ -28,6 +28,7 @@ import android.graphics.Bitmap
 import android.graphics.Point
 import android.graphics.RectF
 import android.os.Build
+import android.os.SystemClock
 import com.moe.starflow.R
 import com.moe.starflow.utils.LogCollector
 import android.view.Display.DEFAULT_DISPLAY
@@ -38,10 +39,15 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 class ScreenShotAccessibilityService: AccessibilityService() {
     companion object {
         private const val TAG = "AccessibilityScreenshot"
+        /** 上次无障碍截图成功时的单调时间戳，用于按需补齐系统 350ms 冷却。 */
+        @Volatile
+        var lastSuccessElapsedMs: Long = 0L
+            private set
     }
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var statusOverlay: TranslationStatusOverlay
@@ -55,6 +61,7 @@ class ScreenShotAccessibilityService: AccessibilityService() {
             takeScreenshotImpl(mRectF, offset, target, requestId)
         } else {
             LogCollector.w(TAG, "Screenshot requires API 30; sdk=${Build.VERSION.SDK_INT}")
+            ScreenshotManager.emitFailure(ScreenshotFailure(target, requestId, -1))
         }
     }
 
@@ -70,44 +77,52 @@ class ScreenShotAccessibilityService: AccessibilityService() {
                 mainExecutor,
                 object : TakeScreenshotCallback {
                     override fun onSuccess(screenshot: ScreenshotResult) {
-                        var fullBitmap: Bitmap? = null
-                        var croppedBitmap: Bitmap? = null
-                        var delivered = false
-                        try {
-                            val hardwareBitmap = Bitmap.wrapHardwareBuffer(
-                                screenshot.hardwareBuffer,
-                                screenshot.colorSpace
-                            ) ?: error("Cannot wrap screenshot hardware buffer")
-                            val full = try {
-                                hardwareBitmap.copy(Bitmap.Config.ARGB_8888, true)
-                                    ?: error("Cannot copy screenshot bitmap")
-                            } finally {
-                                hardwareBitmap.recycle()
-                            }
-                            fullBitmap = full
-                            // cropBitmap 裁不出有效区域时返回 null（不再退化成返回 fullBitmap 本身）
-                            val data = if (requestedGeometry == com.moe.starflow.utils.DisplaySize.geometry(this@ScreenShotAccessibilityService)) {
-                                ScreenshotManager.createData(CapturedScreen(full, requestedGeometry), requestedCrop, requestedOffset, requestId)
-                            } else ScreenshotData(full, null, requestId = requestId)
-                            val cropped = data.croppedBitmap
-                            croppedBitmap = cropped
+                        lastSuccessElapsedMs = SystemClock.elapsedRealtime()
+                        // 在后台线程执行 GPU→CPU 整屏回读与裁剪，避免阻塞主线程
+                        serviceScope.launch(Dispatchers.Default) {
+                            var fullBitmap: Bitmap? = null
+                            var croppedBitmap: Bitmap? = null
+                            var delivered = false
+                            try {
+                                val hardwareBitmap = Bitmap.wrapHardwareBuffer(
+                                    screenshot.hardwareBuffer,
+                                    screenshot.colorSpace
+                                ) ?: error("Cannot wrap screenshot hardware buffer")
+                                val full = try {
+                                    hardwareBitmap.copy(Bitmap.Config.ARGB_8888, true)
+                                        ?: error("Cannot copy screenshot bitmap")
+                                } finally {
+                                    hardwareBitmap.recycle()
+                                }
+                                fullBitmap = full
+                                // cropBitmap 裁不出有效区域时返回 null（不再退化成返回 fullBitmap 本身）
+                                val data = if (requestedGeometry == com.moe.starflow.utils.DisplaySize.geometry(this@ScreenShotAccessibilityService)) {
+                                    ScreenshotManager.createData(CapturedScreen(full, requestedGeometry), requestedCrop, requestedOffset, requestId)
+                                } else ScreenshotData(full, null, requestId = requestId)
+                                val cropped = data.croppedBitmap
+                                croppedBitmap = cropped
 
-                            //使用sharedflow，发送截图完成信号以及全屏+裁剪bitmap
-                            LogCollector.d(TAG, "success: full=${full.width}x${full.height} cropped=${cropped?.let { "${it.width}x${it.height}" }}")
-                            ScreenshotManager.emitScreenshot(data, target)
-                            delivered = true
-                        } catch (e: OutOfMemoryError) {
-                            LogCollector.e(TAG, "Screenshot bitmap allocation failed", e)
-                            showToast(getString(R.string.error_screenshot_memory))
-                        } catch (e: Exception) {
-                            LogCollector.e(TAG, "Error processing screenshot", e)
-                            showToast(getString(R.string.toast_screenshot_failed_format, e.message.orEmpty()))
-                        } finally {
-                            if (!delivered) {
-                                croppedBitmap?.takeIf { it !== fullBitmap && !it.isRecycled }?.recycle()
-                                fullBitmap?.takeIf { !it.isRecycled }?.recycle()
+                                // 使用 sharedflow 发送截图完成信号以及全屏+裁剪 bitmap
+                                LogCollector.d(TAG, "success: full=${full.width}x${full.height} cropped=${cropped?.let { "${it.width}x${it.height}" }}")
+                                ScreenshotManager.emitScreenshot(data, target)
+                                delivered = true
+                            } catch (e: OutOfMemoryError) {
+                                LogCollector.e(TAG, "Screenshot bitmap allocation failed", e)
+                                ScreenshotManager.emitFailure(ScreenshotFailure(target, requestId, ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR))
+                                launch(Dispatchers.Main) { showToast(getString(R.string.error_screenshot_memory)) }
+                            } catch (e: Exception) {
+                                LogCollector.e(TAG, "Error processing screenshot", e)
+                                ScreenshotManager.emitFailure(ScreenshotFailure(target, requestId, ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR))
+                                launch(Dispatchers.Main) {
+                                    showToast(getString(R.string.toast_screenshot_failed_format, e.message.orEmpty()))
+                                }
+                            } finally {
+                                if (!delivered) {
+                                    croppedBitmap?.takeIf { it !== fullBitmap && !it.isRecycled }?.recycle()
+                                    fullBitmap?.takeIf { !it.isRecycled }?.recycle()
+                                }
+                                screenshot.hardwareBuffer.close()
                             }
-                            screenshot.hardwareBuffer.close()
                         }
                     }
 
@@ -119,13 +134,20 @@ class ScreenShotAccessibilityService: AccessibilityService() {
                             ERROR_TAKE_SCREENSHOT_INVALID_DISPLAY -> getString(R.string.error_screenshot_display)
                             else -> getString(R.string.error_screenshot_code, errorCode)
                         }
-                        LogCollector.e(TAG, "onFailure: errorCode=$errorCode, $errorText", null)
-                        showToast(errorText)
+                        val delivered = ScreenshotManager.emitFailure(ScreenshotFailure(target, requestId, errorCode))
+                        if (errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT && delivered) {
+                            // 频率限流已交由宿主自动退避，不再反复弹 Toast 刷屏
+                            LogCollector.w(TAG, "onFailure(rate-limited): errorCode=$errorCode, $errorText")
+                        } else {
+                            LogCollector.e(TAG, "onFailure: errorCode=$errorCode, $errorText", null)
+                            showToast(errorText)
+                        }
                     }
                 }
             )
         } catch (e: Exception) {
             LogCollector.e(TAG, "Screenshot request failed", e)
+            ScreenshotManager.emitFailure(ScreenshotFailure(target, requestId, -1))
             showToast(getString(com.moe.starflow.R.string.toast_screenshot_failed_format, e.toString()))
         }
     }

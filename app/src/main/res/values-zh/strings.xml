@@ -876,8 +876,6 @@
     <string name="pixel_stability_summary">开启：画面稳定后才触发翻译，适合经常跳过大片文本的场景。关闭：检测到变化立即翻译，会翻译到连续跳过的文本，但延迟更低，适合自动字幕或视频场景。</string>
     <string name="pixel_threshold_title">像素变化阈值</string>
     <string name="pixel_threshold_summary">当前: %s。diffRatio 低于此值认为画面没变化</string>
-    <string name="pixel_check_interval_title">检测间隔</string>
-    <string name="pixel_check_interval_summary">当前: %s。像素快检的间隔时间</string>
     <string name="game_context_title">AI 上下文</string>
     <string name="game_context_summary">默认关闭。开启后在游戏、漫画整章及「一页分两次」模式下保留前文（受「上下文长度」上限裁剪），提升称呼与语境连贯性，但会明显增加输入 token 消耗且不减少请求次数；「逐气泡」模式因并发独立请求，开启后也无法在同页气泡间共享上下文。</string>
     <string name="game_context_budget_title">上下文长度</string>

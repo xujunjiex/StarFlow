@@ -182,6 +182,12 @@ class PersonalizationSectionsTest {
             val bgStylePref = fragment.findPreference<Preference>(com.moe.starflow.manga.config.MangaOverlayBgStyle.KEY_PREF)
             assertNotNull("原始覆盖背景圆角与羽化入口应存在", bgStylePref)
             assertEquals(app.getString(R.string.manga_bg_style_summary_none), bgStylePref!!.summary.toString())
+            assertNull(
+                "游戏自动翻译检测间隔已改为自适应调度，个性化页不再暴露手动毫秒选项",
+                fragment.findPreference<Preference>("pixel_check_interval"),
+            )
+            assertNotNull(fragment.findPreference<Preference>("pixel_stability_check"))
+            assertNotNull(fragment.findPreference<Preference>("pixel_threshold"))
         } finally {
             sp.edit().clear().commit()
         }

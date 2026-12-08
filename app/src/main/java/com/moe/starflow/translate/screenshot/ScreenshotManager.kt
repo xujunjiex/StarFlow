@@ -34,6 +34,13 @@ data class ScreenshotData(val fullBitmap: Bitmap, val croppedBitmap: Bitmap?, va
 
 enum class ScreenshotTarget { GAME, MANGA }
 
+/** 异步截图失败通知（如无障碍截图触发系统频率限制），避免自动翻译永远干等或假死。 */
+data class ScreenshotFailure(
+    val target: ScreenshotTarget,
+    val requestId: Long,
+    val errorCode: Int
+)
+
 /**
  * 截图管理器 - 解耦截图生产者和消费者
  * 从 ScreenShotAccessibilityService 中提取，支持多种截图方式
@@ -48,10 +55,22 @@ object ScreenshotManager {
     private val _screenshotFlow = MutableSharedFlow<ScreenshotData>(extraBufferCapacity = 1)
     val screenshotFlow = _screenshotFlow.asSharedFlow()
     private val gameScreenshots = MutableSharedFlow<ScreenshotData>(extraBufferCapacity = 1)
+    private val mangaFailures = MutableSharedFlow<ScreenshotFailure>(extraBufferCapacity = 4)
+    private val gameFailures = MutableSharedFlow<ScreenshotFailure>(extraBufferCapacity = 4)
 
     fun screenshotsFor(target: ScreenshotTarget) = when (target) {
         ScreenshotTarget.MANGA -> screenshotFlow
         ScreenshotTarget.GAME -> gameScreenshots.asSharedFlow()
+    }
+
+    fun failuresFor(target: ScreenshotTarget) = when (target) {
+        ScreenshotTarget.MANGA -> mangaFailures.asSharedFlow()
+        ScreenshotTarget.GAME -> gameFailures.asSharedFlow()
+    }
+
+    fun emitFailure(failure: ScreenshotFailure): Boolean {
+        val stream = if (failure.target == ScreenshotTarget.GAME) gameFailures else mangaFailures
+        return stream.subscriptionCount.value > 0 && stream.tryEmit(failure)
     }
 
     private val _eventTriggerFlow = MutableSharedFlow<String>(extraBufferCapacity = 2)
@@ -64,6 +83,9 @@ object ScreenshotManager {
     private var eventModeHandler: AccessibilityEventHandler? = null
     fun setEventMode(mode: AccessibilityEventHandler.Mode) {
         eventModeHandler?.setMode(mode)
+    }
+    fun setEventTriggerActive(active: Boolean) {
+        eventModeHandler?.setActive(active)
     }
     fun registerEventHandler(handler: AccessibilityEventHandler) {
         eventModeHandler = handler

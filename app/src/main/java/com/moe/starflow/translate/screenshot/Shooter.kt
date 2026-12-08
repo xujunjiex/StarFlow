@@ -20,34 +20,49 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.graphics.Point
+import android.graphics.Rect
+import android.os.SystemClock
 import android.view.WindowManager
 import java.nio.ByteBuffer
 import com.moe.starflow.utils.LogCollector
-import com.moe.starflow.utils.PerceptualHash
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
 
 /**
  * MediaProjection 截图器
  *
- * 关键设计：OnImageAvailableListener 必须在独立后台线程上运行，
- * 不能用主线程 Handler —— 主线程被 OCR/翻译/渲染阻塞时，listener 回调
- * 无法执行，导致 imageAvailable 永远不会被设为 true → 超时。
+ * 关键设计：
+ * 1. OnImageAvailableListener 运行在独立后台线程，仅通过 `acquireLatestImage()` 持有最新一帧
+ *    `Image` 引用（零堆分配、零像素拷贝），避免 60/120fps 下每帧全屏转换引发内存带宽与 GC 风暴。
+ * 2. 上层按需拉取：
+ *    - 自动检测走 [captureLatestFrame] / [captureLatestCropped]：0ms 等待，且 `frameSeq` 未变时直接返回
+ *      [FramePollResult.Unchanged]，跳过一切转换与拷贝；裁剪模式仅拷贝目标行区间。
+ *    - 手动截屏 / 藏球重截走 [captureFreshFrame]：事件唤醒等待下一帧到达，不再固定 `delay(50ms)`。
  */
 class Shooter(private val context: Context) {
-    companion object {
-        private const val TAG = "Shooter"
-        private const val IMAGE_BUFFER_COUNT = 2
-        private const val WAIT_IMAGE_TIMEOUT_MS = 200L
-        private const val WAIT_IMAGE_DELAY_MS = 10L
-        private const val FRAME_READY_DELAY_MS = 50L
-        private const val FRAME_CHANGE_CHECK_INTERVAL_MS = 300L  // 帧变化检查节流间隔
-        private const val FRAME_CHANGE_THRESHOLD = 0.95f         // 低于此相似度视为帧变化
+    sealed class FramePollResult {
+        data class Unchanged(val frameSeq: Long) : FramePollResult()
+        data class Frame(val screen: CapturedScreen, val frameSeq: Long) : FramePollResult()
+        data object Unavailable : FramePollResult()
     }
 
-    private var lastFrameHash: Long = 0L
-    private var lastFrameChangeCheckTime: Long = 0L
+    sealed class CroppedPollResult {
+        data class Unchanged(val frameSeq: Long) : CroppedPollResult()
+        data class Cropped(val bitmap: Bitmap, val mapping: ScreenshotMapping, val frameSeq: Long) : CroppedPollResult()
+        data object Unavailable : CroppedPollResult()
+    }
+
+    companion object {
+        private const val TAG = "Shooter"
+        // latestImage 占 1 槽，SurfaceFlinger 仍保留 2 槽双缓冲，避免 acquireLatestImage 触碰 maxImages 上限
+        private const val IMAGE_BUFFER_COUNT = 3
+        private const val FRESH_FRAME_TIMEOUT_MS = 150L
+        private const val FRAME_NOTIFY_THROTTLE_MS = 100L
+    }
 
     @Volatile private var mediaProjection: MediaProjection? = null
     private var imageReader: ImageReader? = null
@@ -55,10 +70,22 @@ class Shooter(private val context: Context) {
     private var lastBitmap: Bitmap? = null
     @Volatile private var bufferGeometry: DisplayGeometry? = null
     private var lastBitmapGeometry: DisplayGeometry? = null
+    private var lastBitmapSeq: Long = 0L
     private var listenerThread: HandlerThread? = null
     private var listenerHandler: Handler? = null
     private val bitmapLock = Any()  // 保护 lastBitmap 的并发访问
 
+    // 以下字段严格仅由 listenerThread 读写与关闭，避免跨线程访问 native Image 引发 SIGSEGV
+    private var latestImage: Image? = null
+    private var latestImageGeometry: DisplayGeometry? = null
+    private var latestImageSeq: Long = 0L
+    private var lastFrameNotifyElapsedMs: Long = 0L
+
+    private val waiterLock = Any()
+    private var freshFrameWaiter: CompletableDeferred<Long>? = null
+    private var freshFrameMinSeq: Long = 0L
+
+    @Volatile private var onFrameAvailable: ((Long) -> Unit)? = null
     @Volatile private var imageAvailable = false
 
     private var initRotation = -1  // init 时的屏幕方向，用于检测旋转
@@ -76,58 +103,75 @@ class Shooter(private val context: Context) {
     @Volatile var lastFrameSeqChangeTime: Long = 0L
         private set
 
+    fun setOnFrameAvailableListener(listener: ((Long) -> Unit)?) {
+        onFrameAvailable = listener
+    }
+
+    private fun closeLatestImageOnListenerThread() {
+        try {
+            latestImage?.close()
+        } catch (_: Exception) {
+        }
+        latestImage = null
+        latestImageGeometry = null
+        latestImageSeq = 0L
+    }
+
+    private fun notifyFreshFrameWaiter(seq: Long) {
+        val waiter = synchronized(waiterLock) {
+            val w = freshFrameWaiter
+            if (w != null && seq > freshFrameMinSeq) {
+                freshFrameWaiter = null
+                w
+            } else null
+        }
+        waiter?.complete(seq)
+    }
+
+    private fun cancelFreshFrameWaiter() {
+        val waiter = synchronized(waiterLock) {
+            val w = freshFrameWaiter
+            freshFrameWaiter = null
+            w
+        }
+        waiter?.cancel()
+    }
+
     /**
-     * ImageReader 回调：后台线程 acquire + convert + 缓存。
-     * 提取为字段，供 init() 复用。
+     * ImageReader 回调：仅在后台线程换入最新 Image 引用并递增 frameSeq，不分配堆内存/Bitmap。
      */
     private val imageListener = ImageReader.OnImageAvailableListener { reader ->
-        // 在后台线程直接 acquire 并缓存，避免主线程阻塞导致丢帧
         try {
-            val image = reader.acquireLatestImage()
-            if (image != null) {
-                val geometry = bufferGeometry
-                val newBitmap = try { convert(image) } finally { image.close() }
-                if (newBitmap == null) {
-                    LogCollector.w(TAG, "convert returned null, skipping frame")
-                    imageAvailable = true  // 唤醒等待的 shot()，避免永久超时
-                    return@OnImageAvailableListener
-                }
+            if (reader !== imageReader) return@OnImageAvailableListener
+            val image = reader.acquireLatestImage() ?: return@OnImageAvailableListener
+            val geometry = bufferGeometry
+            if (geometry == null || !ready) {
+                image.close()
+                return@OnImageAvailableListener
+            }
 
-                // P1: 帧变化检测 — 用局部引用 newBitmap 计算，必须在存入 lastBitmap 之前。
-                // 否则 release() 在主线程 recycle lastBitmap(==newBitmap) 会与此处竞态，
-                // 导致 PerceptualHash.compute 抛 "Bitmap is recycled"。
-                // 节流：最多每 300ms 检查一次，避免 60fps 下频繁计算 pHash
-                val now = System.currentTimeMillis()
-                if (now - lastFrameChangeCheckTime >= FRAME_CHANGE_CHECK_INTERVAL_MS && !newBitmap.isRecycled) {
-                    lastFrameChangeCheckTime = now
+            closeLatestImageOnListenerThread()
+            latestImage = image
+            latestImageGeometry = geometry
+            val seq = frameSeq + 1L
+            frameSeq = seq
+            latestImageSeq = seq
+            imageAvailable = true
+            lastFrameSeqChangeTime = System.currentTimeMillis()
+
+            notifyFreshFrameWaiter(seq)
+
+            val listener = onFrameAvailable
+            if (listener != null) {
+                val nowElapsed = SystemClock.elapsedRealtime()
+                if (nowElapsed - lastFrameNotifyElapsedMs >= FRAME_NOTIFY_THROTTLE_MS) {
+                    lastFrameNotifyElapsedMs = nowElapsed
                     try {
-                        val currentHash = PerceptualHash.compute(newBitmap, centerCrop = true)
-                        val prevHash = lastFrameHash
-                        lastFrameHash = currentHash
-                        if (prevHash != 0L) {
-                            val sim = PerceptualHash.similarity(prevHash, currentHash)
-                            if (sim < FRAME_CHANGE_THRESHOLD) {
-                                // 内容发生显著变化，通知上层加速检测
-                                ScreenshotManager.notifyEventTrigger("content_changed")
-                            }
-                        }
+                        listener.invoke(seq)
                     } catch (e: Exception) {
-                        LogCollector.w(TAG, "frame-change pHash skipped: ${e.message}")
+                        LogCollector.w(TAG, "onFrameAvailable callback failed: ${e.message}")
                     }
                 }
-
-                synchronized(bitmapLock) {
-                    if (reader !== imageReader || geometry == null || geometry != bufferGeometry) {
-                        newBitmap.recycle()
-                        return@OnImageAvailableListener
-                    }
-                    lastBitmap?.recycle()
-                    lastBitmap = newBitmap
-                    lastBitmapGeometry = geometry
-                }
-                imageAvailable = true
-                frameSeq++
-                lastFrameSeqChangeTime = System.currentTimeMillis()
             }
         } catch (e: Exception) {
             LogCollector.e(TAG, "Listener acquire failed", e)
@@ -219,52 +263,223 @@ class Shooter(private val context: Context) {
      */
     suspend fun shot(): Bitmap? = captureFrame()?.bitmap
 
-    suspend fun captureFrame(): CapturedScreen? = withContext(Dispatchers.IO) {
+    /**
+     * 捕获最新可用帧（手动截图默认入口）：若当前已有未消费的新帧则立即转换返回，
+     * 否则等待下一帧到达（最多 [FRESH_FRAME_TIMEOUT_MS]），超时回退当前缓存帧。
+     */
+    suspend fun captureFrame(): CapturedScreen? = captureFreshFrame(requireNewFrame = !imageAvailable)
+
+    /**
+     * 等待一帧新画面到达并立即返回（用于藏悬浮球后重截干净图或手动截图）。
+     * 通过事件唤醒，不再无条件 `delay(50ms)`。
+     */
+    suspend fun captureFreshFrame(
+        timeoutMs: Long = FRESH_FRAME_TIMEOUT_MS,
+        requireNewFrame: Boolean = true
+    ): CapturedScreen? = withContext(Dispatchers.IO) {
         if (!ready) {
             LogCollector.w(TAG, "Not ready, returning null")
             return@withContext null
         }
-
-        // 屏幕旋转后重建 buffer 使其与当前屏幕坐标系一致
         if (!ensureBufferOrientation()) return@withContext null
 
-        // 等待 imageAvailable（listener 在后台线程设置此标志）
-        val startTime = System.currentTimeMillis()
-        while (!imageAvailable && System.currentTimeMillis() - startTime < WAIT_IMAGE_TIMEOUT_MS) {
-            delay(WAIT_IMAGE_DELAY_MS)
+        if (requireNewFrame) {
+            val baseSeq = frameSeq
+            val waiter = CompletableDeferred<Long>()
+            synchronized(waiterLock) {
+                if (frameSeq > baseSeq) {
+                    waiter.complete(frameSeq)
+                } else {
+                    freshFrameWaiter?.cancel()
+                    freshFrameWaiter = waiter
+                    freshFrameMinSeq = baseSeq
+                }
+            }
+            try {
+                val arrivedSeq = withTimeoutOrNull(timeoutMs) { waiter.await() }
+                if (arrivedSeq == null) {
+                    LogCollector.d(TAG, "captureFreshFrame timeout (${timeoutMs}ms), falling back to latest frameSeq=$frameSeq")
+                }
+            } finally {
+                synchronized(waiterLock) {
+                    if (freshFrameWaiter === waiter) freshFrameWaiter = null
+                }
+            }
         }
 
-        if (!imageAvailable) {
-            // 超时：VirtualDisplay 在等待窗口内未产新帧。仍返回 lastBitmap（可用）。
-            // 必须重置 imageAvailable，否则下次 shot() 进来看到 false 会立即再次超时，
-            // 即使此时 listener 早已产了新帧。该标志由 listener 下一次回调重新置 true。
-            imageAvailable = false
-            LogCollector.w(TAG, "shot TIMEOUT: no new frame in ${WAIT_IMAGE_TIMEOUT_MS}ms, lastFrameSeq=$frameSeq, ready=$ready")
-            return@withContext copyCurrentFrame()
-        }
-
-        // 额外延迟确保帧就绪
-        delay(FRAME_READY_DELAY_MS)
-
-        // listener 已经在后台线程完成了 acquire + convert，直接复制结果
         imageAvailable = false
-        val currentSeq = frameSeq
-        copyCurrentFrame()?.also {
-            LogCollector.d(TAG, "shot OK: frameSeq=$currentSeq, size=${it.bitmap.width}x${it.bitmap.height} rotation=${it.display.rotation}")
+        val result = captureLatestFrame(knownFrameSeq = -1L)
+        when (result) {
+            is FramePollResult.Frame -> {
+                LogCollector.d(
+                    TAG,
+                    "shot OK: frameSeq=${result.frameSeq}, size=${result.screen.bitmap.width}x${result.screen.bitmap.height} rotation=${result.screen.display.rotation}"
+                )
+                result.screen
+            }
+            else -> null
         }
     }
 
     /**
-     * 不等待新帧，直接返回最新缓存帧。
-     * 游戏模式用：像素对比不要求绝对最新帧，避免画面静止时白等 200ms。
+     * 不等待新帧，直接返回最新缓存帧（自动检测全屏用）。
+     * 若 [knownFrameSeq] > 0 且与当前 [frameSeq] 相同且几何未变，直接返回 [FramePollResult.Unchanged]，
+     * 跳过一切 Image 转换与 Bitmap 拷贝。
      */
-    suspend fun shotNoWait(): Bitmap? = withContext(Dispatchers.IO) {
+    suspend fun captureLatestFrame(knownFrameSeq: Long = -1L): FramePollResult = withContext(Dispatchers.IO) {
         if (!ready) {
-            LogCollector.w(TAG, "Not ready, returning null")
-            return@withContext null
+            LogCollector.w(TAG, "Not ready, returning Unavailable")
+            return@withContext FramePollResult.Unavailable
         }
-        if (!ensureBufferOrientation()) return@withContext null
-        copyCurrentFrame()?.bitmap
+        if (!ensureBufferOrientation()) return@withContext FramePollResult.Unavailable
+
+        val currentDisplay = com.moe.starflow.utils.DisplaySize.geometry(context)
+        val seqSnapshot = frameSeq
+        if (knownFrameSeq > 0L && seqSnapshot == knownFrameSeq && bufferGeometry == currentDisplay) {
+            return@withContext FramePollResult.Unchanged(seqSnapshot)
+        }
+
+        val handler = listenerHandler
+        if (handler == null) {
+            val fallback = copyCurrentFrame() ?: return@withContext FramePollResult.Unavailable
+            return@withContext FramePollResult.Frame(fallback, frameSeq)
+        }
+
+        val (screen, seq) = runOnListenerThread(handler) {
+            materializeFullFrameOnListener(currentDisplay)
+        } ?: return@withContext FramePollResult.Unavailable
+
+        if (screen == null) FramePollResult.Unavailable
+        else FramePollResult.Frame(screen, seq)
+    }
+
+    /**
+     * 不等待新帧，直接按裁剪框从最新 `Image` 局部转换（游戏自动检测专用）。
+     * 相比整屏拷贝再裁剪，仅拷贝裁剪区域对应行区间，极大减少内存分配与带宽占用。
+     */
+    suspend fun captureLatestCropped(
+        crop: android.graphics.RectF,
+        offset: Point,
+        knownFrameSeq: Long = -1L
+    ): CroppedPollResult = withContext(Dispatchers.IO) {
+        if (!ready) {
+            LogCollector.w(TAG, "Not ready, returning Unavailable")
+            return@withContext CroppedPollResult.Unavailable
+        }
+        if (!ensureBufferOrientation()) return@withContext CroppedPollResult.Unavailable
+
+        val currentDisplay = com.moe.starflow.utils.DisplaySize.geometry(context)
+        val mapping = ScreenshotMapping.create(currentDisplay, crop, offset)
+            ?: return@withContext CroppedPollResult.Unavailable
+        val seqSnapshot = frameSeq
+        if (knownFrameSeq > 0L && seqSnapshot == knownFrameSeq && bufferGeometry == currentDisplay) {
+            return@withContext CroppedPollResult.Unchanged(seqSnapshot)
+        }
+
+        val handler = listenerHandler
+        if (handler == null) {
+            val fallback = copyCurrentFrame() ?: return@withContext CroppedPollResult.Unavailable
+            val cropped = ScreenshotManager.cropBitmap(fallback.bitmap, crop, offset)
+            fallback.bitmap.recycle()
+            return@withContext if (cropped != null) CroppedPollResult.Cropped(cropped, mapping, frameSeq)
+            else CroppedPollResult.Unavailable
+        }
+
+        val bounds = mapping.rect()
+        val (bitmap, seq) = runOnListenerThread(handler) {
+            materializeCroppedOnListener(currentDisplay, bounds)
+        } ?: return@withContext CroppedPollResult.Unavailable
+
+        if (bitmap == null) CroppedPollResult.Unavailable
+        else CroppedPollResult.Cropped(bitmap, mapping, seq)
+    }
+
+    /**
+     * 不等待新帧，直接返回最新缓存帧。
+     * 保留供既有调用方与单测使用。
+     */
+    suspend fun shotNoWait(): Bitmap? = when (val r = captureLatestFrame()) {
+        is FramePollResult.Frame -> r.screen.bitmap
+        else -> null
+    }
+
+    private suspend fun <T> runOnListenerThread(handler: Handler, block: () -> T): T? =
+        suspendCancellableCoroutine { cont ->
+            val posted = handler.post {
+                if (!cont.isActive) return@post
+                val res = try {
+                    block()
+                } catch (e: Exception) {
+                    LogCollector.e(TAG, "Listener task failed: ${e.message}", e)
+                    null
+                }
+                if (cont.isActive) cont.resume(res)
+            }
+            if (!posted && cont.isActive) {
+                cont.resume(null)
+            }
+        }
+
+    private fun materializeFullFrameOnListener(currentDisplay: DisplayGeometry): Pair<CapturedScreen?, Long> {
+        val img = latestImage
+        val imgGeom = latestImageGeometry
+        val imgSeq = latestImageSeq
+        if (img != null && imgGeom == currentDisplay && imgGeom == bufferGeometry) {
+            // 若该帧已缓存为全屏 lastBitmap，直接复制，避免重复 convert
+            val cachedMatches = synchronized(bitmapLock) {
+                lastBitmap != null && lastBitmapGeometry == currentDisplay && lastBitmapSeq == imgSeq
+            }
+            if (!cachedMatches) {
+                val converted = convert(img, null)
+                if (converted != null) {
+                    synchronized(bitmapLock) {
+                        if (imgGeom == bufferGeometry) {
+                            lastBitmap?.recycle()
+                            lastBitmap = converted
+                            lastBitmapGeometry = imgGeom
+                            lastBitmapSeq = imgSeq
+                        } else {
+                            converted.recycle()
+                        }
+                    }
+                }
+            }
+        }
+        return copyCurrentFrame() to frameSeq
+    }
+
+    private fun materializeCroppedOnListener(
+        currentDisplay: DisplayGeometry,
+        bounds: Rect
+    ): Pair<Bitmap?, Long> {
+        val img = latestImage
+        val imgGeom = latestImageGeometry
+        if (img != null && imgGeom == currentDisplay && imgGeom == bufferGeometry) {
+            val cropped = convert(img, bounds)
+            if (cropped != null) {
+                return cropped to latestImageSeq
+            }
+        }
+        // 回退到已缓存的全屏 lastBitmap 裁剪
+        val fallback = copyCurrentFrame() ?: return null to frameSeq
+        return try {
+            val cropped = Bitmap.createBitmap(
+                fallback.bitmap,
+                bounds.left,
+                bounds.top,
+                bounds.width(),
+                bounds.height()
+            )
+            val safe = if (cropped === fallback.bitmap) {
+                fallback.bitmap.copy(fallback.bitmap.config ?: Bitmap.Config.ARGB_8888, false)
+            } else cropped
+            safe to frameSeq
+        } catch (e: Exception) {
+            LogCollector.w(TAG, "Fallback crop failed: ${e.message}")
+            null to frameSeq
+        } finally {
+            fallback.bitmap.recycle()
+        }
     }
 
     private fun copyCurrentFrame(): CapturedScreen? = synchronized(bitmapLock) {
@@ -308,10 +523,13 @@ class Shooter(private val context: Context) {
 
             reader.setOnImageAvailableListener(null, null)
 
-            // 等待正在执行中的回调完成，防止 reader.close() 释放 native buffer
-            // 时 imageListener 的 buffer.get() 还在读 → SIGSEGV
+            // 等待正在执行中的回调完成并在 listenerThread 关闭 latestImage，
+            // 防止 reader.close() 释放 native buffer 时还有未关闭的 Image 或并发读取 → SIGSEGV
             val latch = java.util.concurrent.CountDownLatch(1)
-            handler.post { latch.countDown() }
+            handler.post {
+                closeLatestImageOnListenerThread()
+                latch.countDown()
+            }
             try {
                 if (!latch.await(500, java.util.concurrent.TimeUnit.MILLISECONDS)) {
                     // 旧回调仍可能读 native buffer；本轮保留 reader，下轮截图重试。
@@ -344,12 +562,13 @@ class Shooter(private val context: Context) {
             imageReader = newReader
             bufferGeometry = geometry
             imageAvailable = false
+            cancelFreshFrameWaiter()
             synchronized(bitmapLock) {
                 lastBitmap?.recycle()
                 lastBitmap = null
                 lastBitmapGeometry = null
+                lastBitmapSeq = 0L
             }
-            lastFrameHash = 0L
             lastFrameSeqChangeTime = System.currentTimeMillis()
             initRotation = currentRotation
             newReader.setOnImageAvailableListener(imageListener, handler)
@@ -361,33 +580,78 @@ class Shooter(private val context: Context) {
     }
 
     /**
-     * 将 Image 转换为 Bitmap。
+     * 将 Image 转换为 Bitmap。支持可选 [cropBounds] 局部行拷贝，避免整屏 13MB 分配。
      *
-     * ⚠️ Image.planes[0].buffer 是 DirectByteBuffer，先 get() 拷贝到 Java 堆
-     * byte[]，再用 ByteBuffer.wrap 包装后调用 copyPixelsFromBuffer，避免
-     * DirectByteBuffer native 指针失效导致 memcpy crash。
+     * ⚠️ Image.planes[0].buffer 是 DirectByteBuffer，使用 `duplicate()` 并拷贝到 Java 堆
+     * byte[]，再用 ByteBuffer.wrap 包装后调用 copyPixelsFromBuffer，既避免 DirectByteBuffer
+     * native 指针失效导致 memcpy crash，又保持原 Image buffer 位置不变、可重复读取。
      *
      * ⚠️ pixelStride 单位是**字节**（不是像素），RGBA_8888 = 4 bytes/pixel。
      */
-    private fun convert(image: Image): Bitmap? {
+    private fun convert(image: Image, cropBounds: Rect?): Bitmap? {
         val width = image.width
         val height = image.height
         val planes = image.planes
         if (planes.isEmpty()) {
             LogCollector.e(TAG, "No planes in image")
-            return lastKnownGoodBitmap()
+            return if (cropBounds == null) lastKnownGoodBitmap() else null
         }
 
         val plane = planes[0]
-        val buffer = plane.buffer
+        val dup = plane.buffer.duplicate()
         val pixelStride = plane.pixelStride   // 字节/像素，RGBA_8888 = 4
         val rowStride = plane.rowStride        // 字节/行
+        if (pixelStride != 4 || rowStride < width * pixelStride) {
+            LogCollector.e(TAG, "Unexpected stride: pixelStride=$pixelStride, rowStride=$rowStride, w=$width")
+            return if (cropBounds == null) lastKnownGoodBitmap() else null
+        }
+
+        // 局部裁剪路径：只拷贝目标行区间 [top, bottom) 的有效像素
+        if (cropBounds != null) {
+            val left = cropBounds.left
+            val top = cropBounds.top
+            val right = cropBounds.right
+            val bottom = cropBounds.bottom
+            if (left < 0 || top < 0 || right > width || bottom > height || right <= left || bottom <= top) {
+                LogCollector.w(TAG, "convert cropped out of bounds: crop=$cropBounds, image=${width}x${height}")
+                return null
+            }
+            val cropW = right - left
+            val cropH = bottom - top
+            val cropRowBytes = cropW * pixelStride
+            val requiredLimit = (bottom - 1) * rowStride + right * pixelStride
+            if (dup.limit() < requiredLimit) {
+                LogCollector.e(TAG, "Buffer too small for crop: limit=${dup.limit()}, required=$requiredLimit")
+                return null
+            }
+            val bytes = ByteArray(cropRowBytes * cropH)
+            try {
+                for (row in 0 until cropH) {
+                    val srcOffset = (top + row) * rowStride + left * pixelStride
+                    dup.position(srcOffset)
+                    dup.get(bytes, row * cropRowBytes, cropRowBytes)
+                }
+            } catch (e: Exception) {
+                LogCollector.e(TAG, "Failed to read cropped buffer: ${e.message}", e)
+                return null
+            }
+            val bitmap = Bitmap.createBitmap(cropW, cropH, Bitmap.Config.ARGB_8888)
+            return try {
+                bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(bytes))
+                bitmap
+            } catch (e: Exception) {
+                LogCollector.e(TAG, "copyPixelsFromBuffer (cropped) failed: ${e.message}", e)
+                bitmap.recycle()
+                null
+            }
+        }
 
         val rowPadding = (rowStride - pixelStride * width) / pixelStride
         val bitmapWidth = width + rowPadding
         val expectedBytes = bitmapWidth * height * 4
 
-        val remaining = buffer.remaining()
+        dup.rewind()
+        val remaining = dup.remaining()
         if (remaining < expectedBytes) {
             LogCollector.e(TAG, "Buffer too small: remaining=$remaining, expected=$expectedBytes")
             return lastKnownGoodBitmap()
@@ -396,8 +660,7 @@ class Shooter(private val context: Context) {
         // 先拷到 Java 堆 byte[]，避免 DirectByteBuffer native 指针问题
         val bytes = ByteArray(expectedBytes)
         try {
-            buffer.rewind()
-            buffer.get(bytes)
+            dup.get(bytes)
         } catch (e: Exception) {
             LogCollector.e(TAG, "Failed to read buffer to byte array: ${e.message}", e)
             return lastKnownGoodBitmap()
@@ -437,14 +700,15 @@ class Shooter(private val context: Context) {
     @Synchronized
     fun release() {
         LogCollector.d(TAG, "Releasing")
+        onFrameAvailable = null
+        cancelFreshFrameWaiter()
         synchronized(bitmapLock) {
             lastBitmap?.recycle()
             lastBitmap = null
             lastBitmapGeometry = null
+            lastBitmapSeq = 0L
         }
-        lastFrameHash = 0L
         lastFrameSeqChangeTime = 0L
-        lastFrameChangeCheckTime = 0L
         imageAvailable = false
         ready = false
         capturedSize = null
@@ -457,10 +721,8 @@ class Shooter(private val context: Context) {
         virtualDisplay?.release()
         virtualDisplay = null
 
-        // 3. 退出 listener 线程并等待其真正终止（必须在 imageReader.close() 之前）
-        //    ⚠️ quitSafely() 立即返回，不会阻塞等待正在执行的回调。
-        //    必须 join() 等待 listener 线程里正在跑的 convert()/buffer.get() 完成，
-        //    否则第 4 步 close() 释放 native buffer 时 convert() 还在读 → SIGSEGV。
+        // 3. 在 listener 线程关闭持有的 latestImage，再退出线程并 join（必须在 imageReader.close() 之前）
+        listenerHandler?.post { closeLatestImageOnListenerThread() }
         listenerThread?.quitSafely()
         try {
             listenerThread?.join(1000)
@@ -470,7 +732,7 @@ class Shooter(private val context: Context) {
         listenerThread = null
         listenerHandler = null
 
-        // 4. 安全关闭 ImageReader——此时确保没有回调在访问其 Image
+        // 4. 安全关闭 ImageReader——此时确保没有回调或 latestImage 在访问其 native buffer
         imageReader?.close()
         imageReader = null
 

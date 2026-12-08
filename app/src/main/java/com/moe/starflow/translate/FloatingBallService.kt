@@ -283,6 +283,11 @@ class FloatingBallService : LifecycleService() {
     private var isMenuShowing = false
     private var wasAutoTranslatingBeforeCrop = false  // 框选前的自动翻译状态
     private val autoTranslateHandler = Handler(Looper.getMainLooper())
+    private val isAwaitingScreenshot = AtomicBoolean(false)
+    private var lastAutoFrameSeq: Long = -1L
+    private var idleSinceElapsedMs: Long = 0L
+    @Volatile private var lastFrameWakeElapsedMs: Long = 0L
+    private var accessibilityBackoffMs: Long = 0L
 
 
     // 截图提供者
@@ -293,8 +298,18 @@ class FloatingBallService : LifecycleService() {
         private const val AUTO_EMPTY_NOTICE_AT = 3
         /** 自动翻译下连续多少次 OCR 空就关闭自动翻译（判定为无内容/受保护区域，避免空转） */
         private const val AUTO_EMPTY_ABORT_COUNT = 20
-        private const val DEFAULT_PIXEL_CHECK_INTERVAL_MS = 300L
-        private const val OCR_TIMEOUT_MS = 3000L
+        /** 录屏模式活跃检测间隔（画面变化/稳定确认/刚完成翻译期） */
+        private const val MP_ACTIVE_INTERVAL_MS = 150L
+        /** 录屏模式连续静止多久后降频省电 */
+        private const val MP_IDLE_BACKOFF_AFTER_MS = 3000L
+        /** 录屏模式静止省电兜底间隔（新帧到达会即时唤醒） */
+        private const val MP_IDLE_INTERVAL_MS = 500L
+        /** 无障碍模式基础检测间隔（避开 Android 11+ ~333ms 系统截图限流） */
+        private const val A11Y_BASE_INTERVAL_MS = 400L
+        /** 单次截图请求等待返回超时（仅重置截图等待态，不干扰正在运行的 OCR/翻译） */
+        private const val CAPTURE_TIMEOUT_MS = 2500L
+        /** 录屏新帧唤醒节流间隔 */
+        private const val FRAME_WAKE_THROTTLE_MS = 100L
         private const val DOUBLE_CLICK_DELAY = 300L
         private const val FOREGROUND_NOTIFICATION_ID = 34765
         private const val NOTIFICATION_CHANNEL_ID = "screen_capture"
@@ -423,10 +438,11 @@ class FloatingBallService : LifecycleService() {
                 } else {
                     // 普通截图失败
                     LogCollector.w(TAG, "Screenshot returned null, retrying")
+                    isAwaitingScreenshot.set(false)
                     isTranslating.set(false)
                     if (isAutoTranslating) {
                         autoTranslateHandler.removeCallbacksAndMessages(null)
-                        scheduleNextDetection(getPixelCheckInterval())
+                        scheduleNextDetection(getAdaptiveDetectIntervalMs())
                     } else {
                         showToast(getString(R.string.toast_capture_failed), true)
                     }
@@ -444,8 +460,23 @@ class FloatingBallService : LifecycleService() {
         }
     }
 
-    private fun getPixelCheckInterval(): Long {
-        return prefs.getInt("Game_Pixel_Check_Interval", 300).toLong().coerceAtLeast(300L)
+    /**
+     * 自适应检测间隔：
+     * - 录屏模式：活跃/变化期 150ms，连续静止 3s 后降频 500ms 省电（新帧到达即时唤醒）；
+     * - 无障碍模式：基础 400ms，触发系统限流时自动退避，成功后恢复。
+     */
+    private fun getAdaptiveDetectIntervalMs(): Long {
+        if (screenshotProvider is MediaProjectionProvider) {
+            val engine = autoTranslateEngine
+            if (engine != null && engine.isIdleState() && idleSinceElapsedMs > 0L) {
+                val idleFor = android.os.SystemClock.elapsedRealtime() - idleSinceElapsedMs
+                if (idleFor >= MP_IDLE_BACKOFF_AFTER_MS) {
+                    return MP_IDLE_INTERVAL_MS
+                }
+            }
+            return MP_ACTIVE_INTERVAL_MS
+        }
+        return if (accessibilityBackoffMs > 0L) accessibilityBackoffMs else A11Y_BASE_INTERVAL_MS
     }
 
     /**
@@ -1550,13 +1581,44 @@ class FloatingBallService : LifecycleService() {
         showDebugOverlay()
         updateDebugStatus("【空闲】自动翻译已启动")
 
+        lastAutoFrameSeq = -1L
+        idleSinceElapsedMs = 0L
+        accessibilityBackoffMs = 0L
+        isAwaitingScreenshot.set(false)
+        if (isMediaProjection) {
+            (screenshotProvider as MediaProjectionProvider).setOnFrameAvailableListener {
+                onMediaProjectionFrameAvailable()
+            }
+        }
+
         isAutoTranslating = true
         scheduleNextDetection(0L)
         showToast(getString(R.string.auto_translate_start))
     }
 
+    private fun onMediaProjectionFrameAvailable() {
+        if (!isAutoTranslating || isMenuShowing) return
+        if (isTranslating.get() || isAwaitingScreenshot.get()) return
+        val engine = autoTranslateEngine ?: return
+        if (!engine.isIdleState()) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastFrameWakeElapsedMs < FRAME_WAKE_THROTTLE_MS) return
+        lastFrameWakeElapsedMs = now
+        autoTranslateHandler.post {
+            if (isAutoTranslating && !isMenuShowing && !isTranslating.get() && !isAwaitingScreenshot.get()) {
+                idleSinceElapsedMs = 0L
+                scheduleNextDetection(0L)
+            }
+        }
+    }
+
     private fun stopAutoTranslate() {
         isAutoTranslating = false
+        isAwaitingScreenshot.set(false)
+        lastAutoFrameSeq = -1L
+        idleSinceElapsedMs = 0L
+        accessibilityBackoffMs = 0L
+        (screenshotProvider as? MediaProjectionProvider)?.setOnFrameAvailableListener(null)
         autoTranslateEngine?.stop()
         autoTranslateEngine = null
         autoTranslateHandler.removeCallbacksAndMessages(null)
@@ -1579,26 +1641,129 @@ class FloatingBallService : LifecycleService() {
             scheduleNextDetection(1000L)
             return
         }
-        if (isTranslating.get()) {
-            // 翻译还在进行中（API 未返回），调度下一次检查
-            scheduleNextDetection(getPixelCheckInterval())
+        if (isTranslating.get() || isAwaitingScreenshot.get()) {
+            // 翻译或截图仍在进行中，稍后再检
+            scheduleNextDetection(getAdaptiveDetectIntervalMs())
             return
         }
-        // 设置超时：如果截图失败或没有响应，也要继续检测
-        autoTranslateHandler.postDelayed({
-            if (isAutoTranslating && isTranslating.get()) {
-                LogCollector.d("FloatingBallService", "截图超时，重置状态")
-                isTranslating.set(false)
-                scheduleNextDetection(getPixelCheckInterval())
+
+        val provider = screenshotProvider
+        val crop = mRectF
+        if (provider is MediaProjectionProvider && crop != null) {
+            runMediaProjectionAutoDetect(provider, RectF(crop), Point(cropView.absolutePointOffset))
+            return
+        }
+
+        // 无障碍或兜底路径：仅对「截图未返回」设置超时，不干扰已进入 OCR/翻译的 isTranslating
+        isAwaitingScreenshot.set(true)
+        val timeoutGuard = Runnable {
+            if (isAutoTranslating && isAwaitingScreenshot.compareAndSet(true, false)) {
+                LogCollector.w(TAG, "截图等待超时(${CAPTURE_TIMEOUT_MS}ms)，重置截图状态并重试")
+                scheduleNextDetection(getAdaptiveDetectIntervalMs())
             }
-        }, OCR_TIMEOUT_MS)
+        }
+        autoTranslateHandler.postDelayed(timeoutGuard, CAPTURE_TIMEOUT_MS)
         val screenshotStarted = takeScreenshotWithProvider(mRectF, cropView.absolutePointOffset)
         if (!screenshotStarted) {
             LogCollector.w(TAG, "Screenshot not started in runAutoDetect, resetting state")
-            isTranslating.set(false)
+            isAwaitingScreenshot.set(false)
             autoTranslateHandler.removeCallbacksAndMessages(null)
             if (isAutoTranslating) {
-                scheduleNextDetection(getPixelCheckInterval())
+                scheduleNextDetection(getAdaptiveDetectIntervalMs())
+            }
+        }
+    }
+
+    /**
+     * 录屏自动检测快路径：
+     * - 0ms 取最新缓存帧，直接从 Image 局部拷贝裁剪区（免 13MB 整屏分配）；
+     * - frameSeq 未变化且无需进 OCR 时零拷贝推进状态机。
+     */
+    private fun runMediaProjectionAutoDetect(
+        provider: MediaProjectionProvider,
+        requestedCrop: RectF,
+        requestedOffset: Point
+    ) {
+        if (!provider.ensureInitialized()) {
+            LogCollector.w(TAG, "MediaProjection not initialized in auto-detect, stopping auto-translate")
+            showToast(getString(R.string.toast_capture_disconnected), true)
+            stopAutoTranslate()
+            return
+        }
+        val engine = autoTranslateEngine ?: return
+        val requestedDisplay = com.moe.starflow.utils.DisplaySize.geometry(this)
+        val requestId = ScreenshotManager.newRequestId().also { activeCaptureRequest = it }
+        val knownSeq = if (!engine.needsFrameForNextUnchangedStep() && !engine.isManualForceTranslate) {
+            lastAutoFrameSeq
+        } else {
+            -1L
+        }
+
+        isAwaitingScreenshot.set(true)
+        lifecycleScope.launch {
+            try {
+                when (val poll = provider.captureLatestCropped(requestedCrop, requestedOffset, knownFrameSeq = knownSeq)) {
+                    is Shooter.CroppedPollResult.Unchanged -> {
+                        isAwaitingScreenshot.set(false)
+                        if (requestId != activeCaptureRequest || !isAutoTranslating) return@launch
+                        when (val decision = engine.checkUnchangedFrame()) {
+                            is AutoTranslateEngine.Decision.Idle -> {
+                                if (idleSinceElapsedMs == 0L) {
+                                    idleSinceElapsedMs = android.os.SystemClock.elapsedRealtime()
+                                }
+                                scheduleNextDetection(getAdaptiveDetectIntervalMs())
+                            }
+                            is AutoTranslateEngine.Decision.PixelStabilizing -> {
+                                idleSinceElapsedMs = 0L
+                                if (decision.stableCount < 2) {
+                                    updateDebugStatus("【像素稳定】${decision.stableCount}/2", diffRatio = 0f)
+                                    scheduleNextDetection(getAdaptiveDetectIntervalMs())
+                                } else {
+                                    // 保险兜底：需要位图触发 OCR 时立刻拉真实帧
+                                    lastAutoFrameSeq = -1L
+                                    scheduleNextDetection(0L)
+                                }
+                            }
+                            else -> scheduleNextDetection(getAdaptiveDetectIntervalMs())
+                        }
+                    }
+                    is Shooter.CroppedPollResult.Cropped -> {
+                        isAwaitingScreenshot.set(false)
+                        if (requestId != activeCaptureRequest) {
+                            poll.bitmap.recycle()
+                            return@launch
+                        }
+                        val currentDisplay = com.moe.starflow.utils.DisplaySize.geometry(this@FloatingBallService)
+                        if (poll.mapping.display != currentDisplay || poll.mapping.display != requestedDisplay || ensureCropStillValid()) {
+                            poll.bitmap.recycle()
+                            if (poll.mapping.display != currentDisplay) {
+                                if (isTranslating.get()) cancelInFlightTranslation(showMessage = false)
+                                clearCropForScreenChange()
+                            }
+                            isTranslating.set(false)
+                            return@launch
+                        }
+                        lastAutoFrameSeq = poll.frameSeq
+                        handleCapturedBitmap(poll.bitmap)
+                    }
+                    Shooter.CroppedPollResult.Unavailable -> {
+                        isAwaitingScreenshot.set(false)
+                        if (requestId != activeCaptureRequest) return@launch
+                        if (!provider.ensureInitialized()) {
+                            showToast(getString(R.string.toast_capture_disconnected), true)
+                            stopAutoTranslate()
+                        } else if (isAutoTranslating) {
+                            scheduleNextDetection(getAdaptiveDetectIntervalMs())
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                isAwaitingScreenshot.set(false)
+                if (requestId != activeCaptureRequest) return@launch
+                LogCollector.e(TAG, "Auto-detect cropped capture failed", e)
+                if (isAutoTranslating) {
+                    scheduleNextDetection(getAdaptiveDetectIntervalMs())
+                }
             }
         }
     }
@@ -1658,6 +1823,8 @@ class FloatingBallService : LifecycleService() {
             return
         }
         mRectF = RectF(cropView.mRect)
+        lastAutoFrameSeq = -1L
+        idleSinceElapsedMs = 0L
         cropDisplayGeometry = com.moe.starflow.utils.DisplaySize.geometry(this)
         // ⚠️ 记的必须是 `getScreenSize()`（= DisplaySize.size()），**不能**用 cropView 尺寸。
         // 二者不是同一个量：窗口会被系统缩小以避开手势条（1220x2660），而 DisplaySize 会与
@@ -2024,6 +2191,9 @@ class FloatingBallService : LifecycleService() {
                     data.recycle()
                     return@collect
                 }
+                isAwaitingScreenshot.set(false)
+                accessibilityBackoffMs = 0L
+                autoTranslateHandler.removeCallbacksAndMessages(null)
                 if (!data.isCurrent(com.moe.starflow.utils.DisplaySize.geometry(this@FloatingBallService))) {
                     data.recycle()
                     if (isTranslating.get()) cancelInFlightTranslation(showMessage = false)
@@ -2042,36 +2212,60 @@ class FloatingBallService : LifecycleService() {
                 }
                 val bitmap = data.croppedBitmap ?: data.fullBitmap
                 if (data.croppedBitmap != null) data.fullBitmap.recycle()
-                try {
-                    enterScreenshotBusy()
-                    isTranslating.set(true)
-                    translationCancelled = false  // 每次新截图翻译重置取消标志
-                    partialResultShown = false    // 每次新截图翻译重置部分结果标志
-                    processScreenshot(bitmap)
-                } catch (e: kotlinx.coroutines.CancellationException) {
-                    if (!kotlinx.coroutines.currentCoroutineContext().isActive) throw e
-                    isTranslating.set(false)
-                    LogCollector.d(TAG, "Screenshot OCR cancelled")
-                } catch (e: OcrMemoryException) {
-                    isTranslating.set(false)
-                    LogCollector.e(TAG, e.diagnostic, e)
-                    if (isAutoTranslating) stopAutoTranslate()
-                    statusOverlay.showError(getString(R.string.error_ocr_memory))
-                    ballStateManager?.setState(BallStateManager.State.Error)
-                } catch (e: Exception) {
-                    isTranslating.set(false)
-                    updateDebugStatus("【错误】截图处理失败: ${e.message?.take(30)}")
-                    statusOverlay.showError(getString(R.string.ocr_failed, e.toString()))
-                    ballStateManager?.setState(BallStateManager.State.Error)
-                } finally {
-                    if (!isTranslating.get()) {
-                        releaseLocalTranslationLock()
-                        exitScreenshotBusy()
+                handleCapturedBitmap(bitmap)
+            }
+        }
+
+        // 无障碍截图失败/限流恢复：重置截图等待态并按退避间隔重试，避免自动翻译永久卡死
+        lifecycleScope.launch {
+            ScreenshotManager.failuresFor(ScreenshotTarget.GAME).collect { failure ->
+                if (failure.requestId != activeCaptureRequest) return@collect
+                isAwaitingScreenshot.set(false)
+                autoTranslateHandler.removeCallbacksAndMessages(null)
+                if (isAutoTranslating) {
+                    accessibilityBackoffMs = when {
+                        accessibilityBackoffMs < 500L -> 500L
+                        accessibilityBackoffMs < 800L -> 800L
+                        else -> 1200L
                     }
-                    if (isAutoTranslating) {
-                        scheduleNextDetection(getPixelCheckInterval())
-                    }
+                    LogCollector.w(TAG, "无障碍截图失败(code=${failure.errorCode})，退避 ${accessibilityBackoffMs}ms 后重试")
+                    scheduleNextDetection(accessibilityBackoffMs)
+                } else {
+                    isTranslating.set(false)
                 }
+            }
+        }
+    }
+
+    private suspend fun handleCapturedBitmap(bitmap: Bitmap) {
+        try {
+            enterScreenshotBusy()
+            isTranslating.set(true)
+            translationCancelled = false  // 每次新截图翻译重置取消标志
+            partialResultShown = false    // 每次新截图翻译重置部分结果标志
+            processScreenshot(bitmap)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            if (!kotlinx.coroutines.currentCoroutineContext().isActive) throw e
+            isTranslating.set(false)
+            LogCollector.d(TAG, "Screenshot OCR cancelled")
+        } catch (e: OcrMemoryException) {
+            isTranslating.set(false)
+            LogCollector.e(TAG, e.diagnostic, e)
+            if (isAutoTranslating) stopAutoTranslate()
+            statusOverlay.showError(getString(R.string.error_ocr_memory))
+            ballStateManager?.setState(BallStateManager.State.Error)
+        } catch (e: Exception) {
+            isTranslating.set(false)
+            updateDebugStatus("【错误】截图处理失败: ${e.message?.take(30)}")
+            statusOverlay.showError(getString(R.string.ocr_failed, e.toString()))
+            ballStateManager?.setState(BallStateManager.State.Error)
+        } finally {
+            if (!isTranslating.get()) {
+                releaseLocalTranslationLock()
+                exitScreenshotBusy()
+            }
+            if (isAutoTranslating) {
+                scheduleNextDetection(getAdaptiveDetectIntervalMs())
             }
         }
     }
@@ -2120,14 +2314,19 @@ class FloatingBallService : LifecycleService() {
             if (!TranslationExecutionMode.isImage(this)) {
                 val engine = autoTranslateEngine
                 if (engine != null && isAutoTranslating) {
-                    // 第一步：像素快检
+                    // 第一步：后台线程执行降采样 + 早退像素快检，不阻塞主线程
                     translateStartTime = System.currentTimeMillis()
-                    when (val pixelDecision = engine.checkPixel(bitmap)) {
+                    val pixelDecision = withContext(Dispatchers.Default) { engine.checkPixel(bitmap) }
+                    when (pixelDecision) {
                         is AutoTranslateEngine.Decision.Idle -> {
                             // 已翻译，像素不变，跳过 OCR
+                            if (idleSinceElapsedMs == 0L) {
+                                idleSinceElapsedMs = android.os.SystemClock.elapsedRealtime()
+                            }
                             isTranslating.set(false)
                         }
                         is AutoTranslateEngine.Decision.Empty -> {
+                            idleSinceElapsedMs = 0L
                             // 跑了 OCR 但没识别到内容。自动翻译是每 DETECT_INTERVAL_MS 一轮的
                             // 轮询，同一张空页面会持续命中 —— 每轮都弹会刷屏，故节流提示；
                             // 连续 AUTO_EMPTY_ABORT_COUNT 次则判定为「无有效内容/受保护区域」，
@@ -2148,10 +2347,12 @@ class FloatingBallService : LifecycleService() {
                             }
                         }
                         is AutoTranslateEngine.Decision.PixelChanging -> {
+                            idleSinceElapsedMs = 0L
                             updateDebugStatus("【像素变化】", diffRatio = pixelDecision.diffRatio)
                             isTranslating.set(false)
                         }
                         is AutoTranslateEngine.Decision.PixelStabilizing -> {
+                            idleSinceElapsedMs = 0L
                             if (pixelDecision.stableCount >= 2) {
                                 // 达到稳定阈值，触发 OCR
                                 val ocrStartElapsed = android.os.SystemClock.elapsedRealtime()
@@ -2543,21 +2744,28 @@ class FloatingBallService : LifecycleService() {
 
         val engine = autoTranslateEngine
         if (engine != null && isAutoTranslating) {
-            when (val decision = engine.checkPixel(bitmap)) {
+            val decision = withContext(Dispatchers.Default) { engine.checkPixel(bitmap) }
+            when (decision) {
                 is AutoTranslateEngine.Decision.Idle -> {
+                    if (idleSinceElapsedMs == 0L) {
+                        idleSinceElapsedMs = android.os.SystemClock.elapsedRealtime()
+                    }
                     updateDebugStatus("【IDLE】图片内容未变化，跳过上传")
                     isTranslating.set(false)
                 }
                 is AutoTranslateEngine.Decision.Empty -> {
+                    idleSinceElapsedMs = 0L
                     // 图片模式不做 OCR，正常不会走到这里；保留兜底避免状态卡死。
                     updateDebugStatus("【无内容】图片翻译")
                     isTranslating.set(false)
                 }
                 is AutoTranslateEngine.Decision.PixelChanging -> {
+                    idleSinceElapsedMs = 0L
                     updateDebugStatus("【像素变化】", diffRatio = decision.diffRatio)
                     isTranslating.set(false)
                 }
                 is AutoTranslateEngine.Decision.PixelStabilizing -> {
+                    idleSinceElapsedMs = 0L
                     if (decision.stableCount < 2) {
                         updateDebugStatus("【像素稳定】${decision.stableCount}/2", diffRatio = decision.diffRatio)
                         isTranslating.set(false)
@@ -2771,6 +2979,11 @@ class FloatingBallService : LifecycleService() {
                 }
                 isTranslating.set(false)
                 exitScreenshotBusy()
+                // 翻译完成后立即检查翻译期间是否已切到下一句台词（未变时录屏零拷贝跳过）
+                if (isAutoTranslating) {
+                    idleSinceElapsedMs = 0L
+                    scheduleNextDetection(0L)
+                }
             }
             }
             )
@@ -2867,6 +3080,10 @@ class FloatingBallService : LifecycleService() {
                 }
                 isTranslating.set(false)
                 exitScreenshotBusy()
+                if (isAutoTranslating) {
+                    idleSinceElapsedMs = 0L
+                    scheduleNextDetection(0L)
+                }
             }
         }
     }
@@ -3065,6 +3282,7 @@ class FloatingBallService : LifecycleService() {
         }
         iconChangeReceiver = null
         // 释放截图提供者
+        (screenshotProvider as? MediaProjectionProvider)?.setOnFrameAvailableListener(null)
         screenshotProvider?.release()
         stopForegroundForScreenshot()
         // 注销 SharedPreferences listener

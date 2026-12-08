@@ -55,19 +55,6 @@
         <item>20</item>
     </string-array>
 
-    <string-array name="pixel_check_interval_entries">
-        <item>300ms</item>
-        <item>400ms</item>
-        <item>500ms</item>
-    </string-array>
-
-    <string-array name="pixel_check_interval_values">
-        <item>300</item>
-        <item>400</item>
-        <item>500</item>
-    </string-array>
-
-
     <string-array name="manga_menu_items">
         <item>Translation Area</item>
         <item>Font Size</item>

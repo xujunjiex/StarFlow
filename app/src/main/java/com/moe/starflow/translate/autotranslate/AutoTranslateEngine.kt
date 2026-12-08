@@ -117,15 +117,15 @@ class AutoTranslateEngine(
 
     /**
      * 像素快检：仅比较像素，返回当前像素状态。
-     * 不执行 OCR，由 FloatingBallService 根据返回值决定是否触发 OCR。
+     * 不执行 OCR，由 FloatingBallService 在后台线程调用。
      */
     fun checkPixel(bitmap: Bitmap): Decision {
         if (!isRunning) return Decision.PixelChanging(0f)
 
-        val w = bitmap.width
-        val h = bitmap.height
-        val currPixels = IntArray(w * h)
-        bitmap.getPixels(currPixels, 0, w, 0, 0, w, h)
+        val sampled = PixelCompare.sampleBitmapPixels(bitmap)
+        val w = sampled.width
+        val h = sampled.height
+        val currPixels = sampled.pixels
 
         // 读取用户设置的像素阈值
         val prefs = CustomPreference.getInstance(context)
@@ -134,7 +134,14 @@ class AutoTranslateEngine(
 
         val prevPixels = lastPixels
         if (prevPixels != null && lastWidth == w && lastHeight == h) {
-            val result = PixelCompare.comparePixels(prevPixels, currPixels, w, h, diffThreshold = diffThreshold)
+            val result = PixelCompare.comparePixels(
+                prevPixels,
+                currPixels,
+                w,
+                h,
+                diffThreshold = diffThreshold,
+                earlyExit = true
+            )
             lastDiffRatio = result.diffRatio
             lastPixels = currPixels
 
@@ -169,11 +176,46 @@ class AutoTranslateEngine(
             lastPixels = currPixels
             lastWidth = w
             lastHeight = h
+            val stabilityCheck = prefs.getBoolean("pixel_stability_check", false)
+            if (!stabilityCheck) {
+                stableCount = STABLE_FRAMES
+                pixelState = PixelState.STABLE_2
+                LogCollector.d(TAG, "【首次截图·跳过稳定检测立即OCR】")
+                return Decision.PixelStabilizing(STABLE_FRAMES, 0f)
+            }
             stableCount = 0
             pixelState = PixelState.CHANGED
             LogCollector.d(TAG, "【首次截图·保存像素】")
             return Decision.PixelChanging(0f)
         }
+    }
+
+    /** 当前是否处于已翻译静止态（供服务决定是否降频省电与新帧即时唤醒）。 */
+    fun isIdleState(): Boolean = pixelState == PixelState.IDLE
+
+    /**
+     * 在 `frameSeq` 未变化时，下一次判定是否仍需要实际位图（首次无基线或即将触发 OCR 时需要位图）。
+     */
+    fun needsFrameForNextUnchangedStep(): Boolean {
+        if (lastPixels == null) return true
+        if (pixelState == PixelState.IDLE) return false
+        return (stableCount + 1) >= STABLE_FRAMES
+    }
+
+    /**
+     * 录屏 `frameSeq` 未变时的零拷贝状态推进：
+     * 屏幕自上一轮检测以来无任何像素刷新，数学上等价于与上一帧 100% 相同。
+     */
+    fun checkUnchangedFrame(): Decision {
+        if (!isRunning) return Decision.PixelChanging(0f)
+        lastDiffRatio = 0f
+        if (pixelState == PixelState.IDLE) {
+            return Decision.Idle(0f)
+        }
+        stableCount++
+        pixelState = if (stableCount >= STABLE_FRAMES) PixelState.STABLE_2 else PixelState.STABLE_1
+        LogCollector.d(TAG, "【帧号未变·稳定推进】count=$stableCount")
+        return Decision.PixelStabilizing(stableCount, 0f)
     }
 
     /**

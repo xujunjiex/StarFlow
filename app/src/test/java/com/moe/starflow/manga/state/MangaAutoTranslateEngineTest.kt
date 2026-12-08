@@ -119,4 +119,40 @@ class MangaAutoTranslateEngineTest {
         org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
         assertTrue(triggers > 0)
     }
+
+    @Test
+    fun onFrameActivity_wakesIdleImmediately() {
+        engine.start()
+        val mainShadow = org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+        mainShadow.idle()
+        val before = triggers
+        engine.lastTranslatedHash = 0xABCDL
+        assertFalse(engine.processAutoDetectPHash(0xABCDL))
+        // 处于 IDLE 等待 500ms 兜底时，帧活动通知应立刻唤醒检测，无需等满 500ms
+        engine.onFrameActivity()
+        mainShadow.runToEndOfTasks()
+        assertTrue("帧活动应立即触发检测", triggers > before)
+    }
+
+    @Test
+    fun unchangedFrameShortcut_skipsIdleAndAdvancesMotionUntilFinalConfirm() {
+        engine.start()
+        // 首帧未建基线时不跳过
+        assertFalse(engine.canSkipUnchangedFrame())
+        engine.lastTranslatedHash = 0x0001L
+        assertFalse(engine.processAutoDetectPHash(0x0001L))
+        // IDLE 且有基线时可零拷贝跳过
+        assertTrue(engine.canSkipUnchangedFrame())
+        engine.onUnchangedFrameSkipped()
+        assertEquals(DetectState.IDLE, engine.detectState)
+
+        // 进入 MOTION（stableCount = 0）：第 1 次稳定可零拷贝推进到 1，第 2 次需真实帧触发翻译故返回 false
+        assertFalse(engine.processAutoDetectPHash(-1L))
+        assertEquals(DetectState.MOTION, engine.detectState)
+        assertTrue(engine.canSkipUnchangedFrame())
+        engine.onUnchangedFrameSkipped()
+        assertFalse("到达最终稳定确认步时应拉真实帧", engine.canSkipUnchangedFrame())
+        assertTrue(engine.processAutoDetectPHash(-1L))
+        assertEquals(DetectState.STABLE, engine.detectState)
+    }
 }

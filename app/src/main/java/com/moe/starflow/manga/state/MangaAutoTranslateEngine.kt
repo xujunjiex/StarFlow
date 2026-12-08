@@ -12,6 +12,7 @@ import com.moe.starflow.manga.config.*
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import com.moe.starflow.R
 import com.moe.starflow.utils.LogCollector
 import com.moe.starflow.utils.PerceptualHash
@@ -37,7 +38,9 @@ class MangaAutoTranslateEngine(
     private val onDismissProgress: () -> Unit,
     private val onTriggerTranslation: () -> Unit,
     private val onClearRegionCache: () -> Unit,
-    private val onShowToast: (String) -> Unit
+    private val onShowToast: (String) -> Unit,
+    private val getIdleIntervalMs: () -> Long = { DETECT_INTERVAL_MS },
+    private val getMotionIntervalMs: () -> Long = { MOTION_INTERVAL_MEDIA_PROJECTION_MS }
 ) {
     private val TAG = "MangaAutoTranslateEngine"
 
@@ -45,7 +48,10 @@ class MangaAutoTranslateEngine(
         const val PHASH_STABLE_THRESHOLD = 0.95f   // >= 此值认为画面没变
         const val PHASH_NEW_PAGE_THRESHOLD = 0.60f  // < 此值认为是全新页面
         const val STABLE_CONFIRM_COUNT = 2          // 连续稳定次数
-        const val DETECT_INTERVAL_MS = 500L         // 运动中检测间隔
+        const val DETECT_INTERVAL_MS = 500L         // IDLE 兜底检测间隔
+        const val MOTION_INTERVAL_MEDIA_PROJECTION_MS = 200L  // 录屏模式翻页期快检间隔
+        const val MOTION_INTERVAL_ACCESSIBILITY_MS = 350L     // 无障碍模式翻页期快检间隔（贴合系统冷却）
+        private const val ACTIVITY_WAKE_THROTTLE_MS = 150L
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -58,6 +64,7 @@ class MangaAutoTranslateEngine(
     private var stableCount = 0
     private var motionStartTime = 0L
     private var previousScreenshotHash = 0L
+    private var lastActivityWakeElapsedMs = 0L
 
     /** 开始自动翻译：初始化状态 + 清 region 缓存 + 触发首检。权限门由服务先执行。 */
     fun start() {
@@ -67,6 +74,7 @@ class MangaAutoTranslateEngine(
         previousScreenshotHash = 0L
         lastTranslatedHash = 0L
         lastTranslatedTime = 0L
+        lastActivityWakeElapsedMs = 0L
         onClearRegionCache()
         scheduleNextDetection(0L)
         LogCollector.d(TAG, "Auto-translate started")
@@ -79,6 +87,7 @@ class MangaAutoTranslateEngine(
         detectState = DetectState.IDLE
         stableCount = 0
         previousScreenshotHash = 0L
+        lastActivityWakeElapsedMs = 0L
         handler.removeCallbacksAndMessages(null)
         onClearRegionCache()
         onDismissProgress()
@@ -96,6 +105,49 @@ class MangaAutoTranslateEngine(
         detectState = DetectState.IDLE
         stableCount = 0
         scheduleNextDetection(0L)
+    }
+
+    /**
+     * 外部帧到达或无障碍滚动/内容变化事件唤醒：
+     * 仅在 IDLE 且空闲无浮层时立即调度一次检测（节流避免事件风暴重复重置）。
+     */
+    fun onFrameActivity() {
+        if (!isAutoTranslating || detectState != DetectState.IDLE) return
+        if (isProcessing() || isResultOrMenuShowing()) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastActivityWakeElapsedMs < ACTIVITY_WAKE_THROTTLE_MS) return
+        lastActivityWakeElapsedMs = now
+        scheduleNextDetection(0L)
+    }
+
+    /**
+     * 当前是否允许直接走「帧序号未变」零拷贝快捷分支：
+     * - IDLE 且已有 lastTranslatedHash：画面未刷新必然与已翻译页相同，跳过拷贝；
+     * - MOTION 且推进一次稳定计数仍未达到 STABLE_CONFIRM_COUNT：直接计数跳过拷贝。
+     * （到达最后一次稳定确认时返回 false，促使服务取出实际帧走完整稳定→翻译路径。）
+     */
+    fun canSkipUnchangedFrame(): Boolean = when (detectState) {
+        DetectState.IDLE -> lastTranslatedHash != 0L && previousScreenshotHash != 0L
+        DetectState.MOTION -> previousScreenshotHash != 0L && (stableCount + 1) < STABLE_CONFIRM_COUNT
+        DetectState.STABLE -> false
+    }
+
+    /** 在 [canSkipUnchangedFrame] 为 true 且 `frameSeq` 未变化时推进状态并安排下次检测。 */
+    fun onUnchangedFrameSkipped() {
+        when (detectState) {
+            DetectState.IDLE -> {
+                scheduleNextDetection(getIdleIntervalMs())
+            }
+            DetectState.MOTION -> {
+                stableCount++
+                LogCollector.d(TAG, "AutoDetect[MOTION]: frameSeq unchanged, count=$stableCount")
+                scheduleNextDetection(getMotionIntervalMs())
+            }
+            DetectState.STABLE -> {
+                detectState = DetectState.IDLE
+                scheduleNextDetection(getIdleIntervalMs())
+            }
+        }
     }
 
     /** 调度下一次检测（服务翻译流程共用）。 */
@@ -133,7 +185,7 @@ class MangaAutoTranslateEngine(
                     // 画面没变或回到了已翻译的页面，跳过
                     LogCollector.d(TAG, "AutoDetect[IDLE]: simToTranslated=$simToTranslated → skip")
                     previousScreenshotHash = currentHash
-                    scheduleNextDetection(DETECT_INTERVAL_MS)
+                    scheduleNextDetection(getIdleIntervalMs())
                     return false
                 } else {
                     // 画面和已翻译页不同 — 可能翻页/滚动，进入 MOTION 等稳定
@@ -143,7 +195,7 @@ class MangaAutoTranslateEngine(
                     motionStartTime = System.currentTimeMillis()
                     LogCollector.d(TAG, "AutoDetect[IDLE→MOTION]: simToTranslated=$simToTranslated, motion detected")
                     onShowProgress(context.getString(R.string.detecting))
-                    scheduleNextDetection(DETECT_INTERVAL_MS)
+                    scheduleNextDetection(getMotionIntervalMs())
                     return false
                 }
             }
@@ -162,13 +214,13 @@ class MangaAutoTranslateEngine(
                         return onMotionStabilized(currentHash)
                     } else {
                         LogCollector.d(TAG, "AutoDetect[MOTION]: stabilizing... consecutive sim=$simConsecutive, count=$stableCount")
-                        scheduleNextDetection(DETECT_INTERVAL_MS)
+                        scheduleNextDetection(getMotionIntervalMs())
                         return false
                     }
                 } else {
                     // 还在动，重置计数继续等
                     stableCount = 0
-                    scheduleNextDetection(DETECT_INTERVAL_MS)
+                    scheduleNextDetection(getMotionIntervalMs())
                     return false
                 }
             }
@@ -176,7 +228,7 @@ class MangaAutoTranslateEngine(
             DetectState.STABLE -> {
                 // 不应该停留在此状态，回到 IDLE
                 detectState = DetectState.IDLE
-                scheduleNextDetection(DETECT_INTERVAL_MS)
+                scheduleNextDetection(getIdleIntervalMs())
                 return false
             }
         }
@@ -189,7 +241,7 @@ class MangaAutoTranslateEngine(
             return
         }
         if (isProcessing()) {
-            scheduleNextDetection(DETECT_INTERVAL_MS)
+            scheduleNextDetection(getMotionIntervalMs())
             return
         }
         // 请求截图 — 截图到达后由 collector 处理 pHash 状态机
@@ -207,7 +259,7 @@ class MangaAutoTranslateEngine(
             // 与已翻译页面相同，跳过
             LogCollector.d(TAG, "onMotionStabilized: same as translated page → skip")
             detectState = DetectState.IDLE
-            scheduleNextDetection(1000L)
+            scheduleNextDetection(getIdleIntervalMs())
             return false
         }
 

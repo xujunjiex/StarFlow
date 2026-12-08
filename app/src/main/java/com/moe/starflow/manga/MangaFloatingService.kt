@@ -248,6 +248,8 @@ class MangaFloatingService : LifecycleService() {
     private var pendingEmptyNoticeRes: Int? = null
     private var pendingPartialFailureNotice: String? = null
     private var pendingAutoStart = false   // 等待权限授权后自动启动
+    private var lastAutoFrameSeq: Long = -1L  // 自动检测上次读取的 VirtualDisplay 帧号
+    private var accessibilityBackoffMs: Long = 0L  // 无障碍截图限流退避延迟
     private lateinit var autoTranslateEngine: MangaAutoTranslateEngine
     private lateinit var engineManager: MangaEngineManager
     // 区域级翻译缓存（TranslatedRegion/translatedRegions 移入 RegionCacheManager）
@@ -423,9 +425,17 @@ class MangaFloatingService : LifecycleService() {
             isProcessing = { isProcessing },
             onShowProgress = { showProgressOverlay(it) },
             onDismissProgress = { dismissProgressOverlay() },
-            onTriggerTranslation = { triggerTranslation() },
+            onTriggerTranslation = { triggerAutoDetectCapture() },
             onClearRegionCache = { regionCache.clear() },
-            onShowToast = { showToast(it) }
+            onShowToast = { showToast(it) },
+            getIdleIntervalMs = { MangaAutoTranslateEngine.DETECT_INTERVAL_MS },
+            getMotionIntervalMs = {
+                if (screenshotProvider is MediaProjectionProvider) {
+                    MangaAutoTranslateEngine.MOTION_INTERVAL_MEDIA_PROJECTION_MS
+                } else {
+                    MangaAutoTranslateEngine.MOTION_INTERVAL_ACCESSIBILITY_MS
+                }
+            }
         )
         // OCR 引擎初始化/释放管理器（引擎为静态单例，UI 副作用经回调）
         engineManager = MangaEngineManager(
@@ -623,6 +633,8 @@ class MangaFloatingService : LifecycleService() {
         translatorText?.release()
         translatorPic?.release()
         autoTranslateEngine.clearScheduled()
+        (screenshotProvider as? MediaProjectionProvider)?.setOnFrameAvailableListener(null)
+        ScreenshotManager.setEventTriggerActive(false)
         regionCache.clear()
 
         // 等待正在执行的 ONNX 推理完成后再释放资源
@@ -1427,12 +1439,26 @@ class MangaFloatingService : LifecycleService() {
         }
         pendingAutoStart = false
         consecutiveEmptyCount = 0
+        lastAutoFrameSeq = -1L
+        accessibilityBackoffMs = 0L
+        if (isMediaProjection) {
+            (screenshotProvider as MediaProjectionProvider).setOnFrameAvailableListener {
+                autoTranslateEngine.onFrameActivity()
+            }
+            ScreenshotManager.setEventTriggerActive(false)
+        } else {
+            ScreenshotManager.setEventTriggerActive(true)
+        }
         // 状态初始化/首检调度/region 缓存清空/toast 由状态机处理
         autoTranslateEngine.start()
     }
 
     private fun stopAutoTranslate() {
         consecutiveEmptyCount = 0
+        lastAutoFrameSeq = -1L
+        accessibilityBackoffMs = 0L
+        (screenshotProvider as? MediaProjectionProvider)?.setOnFrameAvailableListener(null)
+        ScreenshotManager.setEventTriggerActive(false)
         autoTranslateEngine.stop()
         // 自动翻译中强制关闭：若有翻译在途，同样丢弃部分结果不保存
         if (isProcessing) {
@@ -1713,16 +1739,19 @@ class MangaFloatingService : LifecycleService() {
         partialRenderShown = false    // 每次翻译开始重置部分结果标志
 
         // 先关闭所有overlay再截图，避免截到进度条/翻译结果
+        val hadOverlay = isResultShowing || isTextResultShowing || statusOverlay.currentScreenBounds() != null
         dismissResultOverlay()
         dismissProgressOverlay()
 
-        // 延迟截图，确保 overlay 从屏幕上完全消失（需要等下一帧渲染）
+        // 仅当确实关闭了可见浮层时等待一个 VSYNC 周期让画面刷新干净，否则立即截图
         val requestGeneration = translationGeneration.get()
         lifecycleScope.launch {
-            kotlinx.coroutines.delay(150)
-            if (translationCancelled || requestGeneration != translationGeneration.get()) {
-                if (requestGeneration == translationGeneration.get()) isProcessing = false
-                return@launch
+            if (hadOverlay) {
+                kotlinx.coroutines.delay(50)
+                if (translationCancelled || requestGeneration != translationGeneration.get()) {
+                    if (requestGeneration == translationGeneration.get()) isProcessing = false
+                    return@launch
+                }
             }
             LogCollector.d(TAG, "triggerTranslation: translatorText=${translatorText?.effectiveEngineName}")
             LogCollector.d(TAG, "triggerTranslation: cropRect=$cropRect")
@@ -1738,6 +1767,161 @@ class MangaFloatingService : LifecycleService() {
             }
             LogCollector.d(TAG, "========== triggerTranslation END ==========")
         }
+    }
+
+    /**
+     * 自动翻译专用检测取帧路径：
+     * - 不关闭 MOTION 阶段的进度条、不重读配置、不无条件 delay(150ms)；
+     * - 录屏模式使用 `captureLatestFrame`（0ms 等待），`frameSeq` 未变时直接零拷贝跳过或推进稳定计数。
+     */
+    private fun triggerAutoDetectCapture() {
+        if (!autoTranslateEngine.isAutoTranslating || isProcessing || isCropActive) return
+        if (isResultShowing || isMenuShowing || isTextResultShowing) return
+        if (ensureCropStillValid()) return
+
+        val provider = screenshotProvider ?: return
+        if (provider !is MediaProjectionProvider) {
+            if (AccessibilityServiceManager.getService() == null) {
+                showToast(getString(R.string.accessibility_recycle), true)
+                stopAutoTranslate()
+                return
+            }
+            isProcessing = true
+            translationCancelled = false
+            partialRenderShown = false
+            val screenshotStarted = takeScreenshotWithProvider(cropRect, cropView.absolutePointOffset)
+            if (!screenshotStarted) {
+                isProcessing = false
+            }
+            return
+        }
+
+        if (!provider.ensureInitialized()) {
+            LogCollector.w(TAG, "triggerAutoDetectCapture: MediaProjection not ready, stopping auto-translate")
+            showToast(getString(R.string.toast_capture_disconnected), true)
+            stopAutoTranslate()
+            return
+        }
+
+        isProcessing = true
+        translationCancelled = false
+        partialRenderShown = false
+        val requestedCrop = cropRect?.let { RectF(it) }
+        val requestedOffset = Point(cropView.absolutePointOffset)
+        val requestedDisplay = com.moe.starflow.utils.DisplaySize.geometry(this)
+        val requestId = ScreenshotManager.newRequestId().also { activeCaptureRequest = it }
+        val knownSeq = if (autoTranslateEngine.canSkipUnchangedFrame()) lastAutoFrameSeq else -1L
+
+        lifecycleScope.launch {
+            try {
+                when (val poll = provider.captureLatestFrame(knownFrameSeq = knownSeq)) {
+                    is Shooter.FramePollResult.Unchanged -> {
+                        if (requestId != activeCaptureRequest || !autoTranslateEngine.isAutoTranslating) {
+                            isProcessing = false
+                            return@launch
+                        }
+                        if (checkAutoTranslateTimeout()) {
+                            isProcessing = false
+                            return@launch
+                        }
+                        isProcessing = false
+                        autoTranslateEngine.onUnchangedFrameSkipped()
+                    }
+                    is Shooter.FramePollResult.Frame -> {
+                        if (requestId != activeCaptureRequest) {
+                            poll.screen.bitmap.recycle()
+                            return@launch
+                        }
+                        lastAutoFrameSeq = poll.frameSeq
+                        val emitted = ScreenshotManager.emitScreenshot(
+                            if (poll.screen.display == requestedDisplay) {
+                                ScreenshotManager.createData(poll.screen, requestedCrop, requestedOffset, requestId)
+                            } else {
+                                ScreenshotData(poll.screen.bitmap, null, requestId = requestId)
+                            }
+                        )
+                        if (!emitted) {
+                            isProcessing = false
+                            if (autoTranslateEngine.isAutoTranslating) {
+                                autoTranslateEngine.scheduleNextDetection(MangaAutoTranslateEngine.MOTION_INTERVAL_MEDIA_PROJECTION_MS)
+                            }
+                        }
+                    }
+                    Shooter.FramePollResult.Unavailable -> {
+                        if (requestId != activeCaptureRequest) return@launch
+                        isProcessing = false
+                        if (!provider.ensureInitialized()) {
+                            showToast(getString(R.string.toast_capture_disconnected), true)
+                            stopAutoTranslate()
+                        } else if (autoTranslateEngine.isAutoTranslating) {
+                            autoTranslateEngine.scheduleNextDetection(MangaAutoTranslateEngine.DETECT_INTERVAL_MS)
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                if (requestId != activeCaptureRequest) return@launch
+                LogCollector.e(TAG, "Auto-detect capture exception", e)
+                isProcessing = false
+                if (autoTranslateEngine.isAutoTranslating) {
+                    autoTranslateEngine.scheduleNextDetection(MangaAutoTranslateEngine.DETECT_INTERVAL_MS)
+                }
+            }
+        }
+    }
+
+    /** 40s 超时省电检测：同一页面超过 40s 未变化自动停止并弹窗提示。返回 true 表示已超时停止。 */
+    private fun checkAutoTranslateTimeout(): Boolean {
+        if (autoTranslateEngine.lastTranslatedTime > 0 &&
+            System.currentTimeMillis() - autoTranslateEngine.lastTranslatedTime > 40_000
+        ) {
+            LogCollector.d(TAG, "Auto-translate: 40s 超时，页面未变化，停止自动翻译")
+            stopAutoTranslate()
+            val timeoutCtx = ThemeManager.dialogContext(this@MangaFloatingService)
+            AlertDialog.Builder(timeoutCtx)
+                .setTitle(timeoutCtx.getString(R.string.dlg_manga_auto_timeout_title))
+                .setMessage(timeoutCtx.getString(R.string.dlg_manga_auto_timeout_msg))
+                .setCancelable(false)
+                .setPositiveButton(timeoutCtx.getString(R.string.confirm_ok), null)
+                .create()
+                .apply {
+                    window?.setType(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY)
+                    show()
+                    window?.setBackgroundDrawableResource(
+                        ThemeManager.dialogBackgroundRes(this@MangaFloatingService)
+                    )
+                }
+            return true
+        }
+        return false
+    }
+
+    /**
+     * 判断悬浮球或状态提示条是否遮挡当前待翻译区域：
+     * - 全屏模式（cropRect == null）保守视为必然重叠，仍隐藏重截干净图；
+     * - 框选模式下精算物理矩形交集，无重叠时可直接复用检测帧，省掉一次重截与等待。
+     */
+    private fun doesOverlayOverlapCapture(mapping: ScreenshotMapping?): Boolean {
+        if (cropRect == null || mapping == null) return true
+        val targetRect = mapping.rect()
+        if (::floatingBallView.isInitialized &&
+            isViewAdded(floatingBallView) &&
+            floatingBallView.visibility == View.VISIBLE &&
+            floatingBallView.width > 0 &&
+            floatingBallView.height > 0
+        ) {
+            val ballOrigin = IntArray(2)
+            floatingBallView.getLocationOnScreen(ballOrigin)
+            val ballRect = Rect(
+                ballOrigin[0],
+                ballOrigin[1],
+                ballOrigin[0] + floatingBallView.width,
+                ballOrigin[1] + floatingBallView.height
+            )
+            if (Rect.intersects(ballRect, targetRect)) return true
+        }
+        val statusRect = statusOverlay.currentScreenBounds()
+        if (statusRect != null && Rect.intersects(statusRect, targetRect)) return true
+        return false
     }
 
     // 使用 ScreenshotProvider 截图
@@ -1904,6 +2088,7 @@ class MangaFloatingService : LifecycleService() {
                     data.recycle()
                     return@collect
                 }
+                accessibilityBackoffMs = 0L
                 if (!data.isCurrent(com.moe.starflow.utils.DisplaySize.geometry(this@MangaFloatingService))) {
                     data.recycle()
                     invalidateDisplayGeometry()
@@ -1938,46 +2123,32 @@ class MangaFloatingService : LifecycleService() {
                     if (pendingCleanScreenshot) {
                         pendingCleanScreenshot = false
                         val detectionPHash = pendingDetectionPHash
-                        val detectionExtHashes = pendingDetectionExtHashes
                         pendingDetectionPHash = 0L
                         pendingDetectionExtHashes = null
                         pendingFullBitmap = data.fullBitmap
+                        val cleanExtHashes = withContext(Dispatchers.Default) {
+                            PerceptualHash.computeExtended(data.fullBitmap, centerCrop = true)
+                        }
                         showProgressOverlay(getString(R.string.manga_translating))
-                        processMangaScreenshot(ocrBitmap, detectionPHash, detectionExtHashes)
+                        processMangaScreenshot(ocrBitmap, detectionPHash, cleanExtHashes)
                         return@collect
                     }
 
                     // 自动翻译模式：pHash 门控（手动翻译时跳过）
                     if (autoTranslateEngine.isAutoTranslating && !autoTranslateEngine.isManualTranslating) {
                         // 40s 超时省电检测：同一页面超过 40s 未变化，自动停止翻译
-                        if (autoTranslateEngine.lastTranslatedTime > 0 && System.currentTimeMillis() - autoTranslateEngine.lastTranslatedTime > 40_000) {
-                            LogCollector.d(TAG, "Screenshot collector: 40s 超时，页面未变化，停止自动翻译")
+                        if (checkAutoTranslateTimeout()) {
                             ocrBitmap.recycle()
                             pendingFullBitmap?.recycle()
                             pendingFullBitmap = null
                             if (data.croppedBitmap != null) data.fullBitmap.recycle()
                             isProcessing = false
-                            stopAutoTranslate()
-                            val timeoutCtx = ThemeManager.dialogContext(this@MangaFloatingService)
-                            AlertDialog.Builder(timeoutCtx)
-                                .setTitle(timeoutCtx.getString(R.string.dlg_manga_auto_timeout_title))
-                                .setMessage(timeoutCtx.getString(R.string.dlg_manga_auto_timeout_msg))
-                                .setCancelable(false)
-                                .setPositiveButton(timeoutCtx.getString(R.string.confirm_ok), null)
-                                .create()
-                                .apply {
-                                    window?.setType(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY)
-                                    show()
-                                    window?.setBackgroundDrawableResource(
-                                        ThemeManager.dialogBackgroundRes(this@MangaFloatingService)
-                                    )
-                                }
                             return@collect
                         }
-                        // 用全屏截图计算稳定的 pHash（不受框选偏移影响）
-                        val pHash = PerceptualHash.compute(data.fullBitmap, centerCrop = true)
-                        // 256-bit 扩展哈希（用于缓存精确匹配）
-                        val extHashes = PerceptualHash.computeExtended(data.fullBitmap, centerCrop = true)
+                        // 在后台线程用全屏截图计算 64-bit pHash；256-bit 扩展哈希延迟到确认翻译后再算
+                        val pHash = withContext(Dispatchers.Default) {
+                            PerceptualHash.compute(data.fullBitmap, centerCrop = true)
+                        }
                         // 保存全屏 bitmap 引用用于缓存（不要在翻译前释放）
                         pendingFullBitmap = data.fullBitmap
                         val shouldTranslate = autoTranslateEngine.processAutoDetectPHash(pHash)
@@ -1989,8 +2160,15 @@ class MangaFloatingService : LifecycleService() {
                             // 不关闭进度条，保持"自动检测中"显示
                             return@collect
                         }
-                        // pHash 通过门控 → 确认翻译，重截干净图（无悬浮球、无进度条）
-                        if (screenshotProvider is MediaProjectionProvider) {
+                        // pHash 通过门控 → 若框选区域未被悬浮球/状态条遮挡，直接复用当前帧，免重截
+                        if (!doesOverlayOverlapCapture(data.mapping)) {
+                            LogCollector.d(TAG, "Auto STABLE: 框选区域无遮挡，直接复用当前帧跳过重截")
+                            val extHashes = withContext(Dispatchers.Default) {
+                                PerceptualHash.computeExtended(data.fullBitmap, centerCrop = true)
+                            }
+                            showProgressOverlay(getString(R.string.manga_translating))
+                            processMangaScreenshot(ocrBitmap, pHash, extHashes)
+                        } else if (screenshotProvider is MediaProjectionProvider) {
                             val mpProvider = screenshotProvider as MediaProjectionProvider
                             val offset = cropView.absolutePointOffset
 
@@ -2002,12 +2180,10 @@ class MangaFloatingService : LifecycleService() {
                                 floatingBallView.visibility = View.GONE
                                 LogCollector.d(TAG, "Auto STABLE: 隐藏悬浮球准备重截干净图")
                             }
-                            // 等 VD 产新帧（无球的画面），50ms 通常足够 SurfaceFlinger 刷新
-                            delay(50)
 
-                            // 截图拿干净图
+                            // 隐藏浮层后直接事件唤醒等下一 VSYNC 新帧（~16~50ms），不再先 delay(50) 再白等 50~200ms
                             val cleanRequest = data.requestId
-                            val cleanFrame = mpProvider.captureFrame()
+                            val cleanFrame = mpProvider.captureFreshFrame(timeoutMs = 120L, requireNewFrame = true)
                             val cleanFull = cleanFrame?.bitmap
                             if (ballWasShowing) floatingBallView.visibility = View.VISIBLE
                             if (cleanRequest != activeCaptureRequest || translationCancelled) {
@@ -2017,6 +2193,7 @@ class MangaFloatingService : LifecycleService() {
                             }
 
                             if (cleanFull != null) {
+                                lastAutoFrameSeq = mpProvider.frameSeq
                                 showProgressOverlay(getString(R.string.manga_translating))
                                 ocrBitmap.recycle()
                                 if (data.croppedBitmap != null) data.fullBitmap.recycle()
@@ -2030,21 +2207,27 @@ class MangaFloatingService : LifecycleService() {
                                 processingMapping = cleanData.mapping
                                 pendingFullBitmap = cleanFull
                                 val cleanOcr = cleanData.croppedBitmap ?: cleanFull
-                                val cleanExtHashes = PerceptualHash.computeExtended(cleanFull, centerCrop = true)
+                                val cleanExtHashes = withContext(Dispatchers.Default) {
+                                    PerceptualHash.computeExtended(cleanFull, centerCrop = true)
+                                }
                                 processMangaScreenshot(cleanOcr, pHash, cleanExtHashes)
                             } else {
                                 LogCollector.w(TAG, "Auto STABLE: 干净截图返回 null，降级到检测截图")
                                 if (ballWasShowing) floatingBallView.visibility = View.VISIBLE
+                                val extHashes = withContext(Dispatchers.Default) {
+                                    PerceptualHash.computeExtended(data.fullBitmap, centerCrop = true)
+                                }
                                 showProgressOverlay(getString(R.string.manga_translating))
                                 processMangaScreenshot(ocrBitmap, pHash, extHashes)
                             }
                         } else {
-                            // 无障碍异步重截：等冷却 → 隐藏球 → 触发截图 → 设标志等下一张 flow
-                            // 无障碍 takeScreenshot API 需至少 350ms 冷却，否则系统限流返回失败
+                            // 无障碍异步重截：仅补齐距上次成功截图不足 350ms 的剩余冷却时间
                             val cleanRequest = ScreenshotManager.newRequestId().also { activeCaptureRequest = it }
+                            val sinceLastShot = android.os.SystemClock.elapsedRealtime() - ScreenShotAccessibilityService.lastSuccessElapsedMs
+                            val remainCooldown = (350L - sinceLastShot).coerceAtLeast(0L)
                             lifecycleScope.launch cleanScreenshot@ {
-                                delay(350)
-                                if (cleanRequest != activeCaptureRequest || translationCancelled) return@cleanScreenshot // 无障碍截图 API 冷却期（Android 12+ 后台截图频率限制）
+                                if (remainCooldown > 0L) delay(remainCooldown)
+                                if (cleanRequest != activeCaptureRequest || translationCancelled) return@cleanScreenshot
                                 dismissProgressOverlay()  // 关掉 MOTION 阶段的"检测中..."，避免被截入
                                 val ballWasShowing = ::floatingBallView.isInitialized &&
                                     isViewAdded(floatingBallView) &&
@@ -2053,13 +2236,13 @@ class MangaFloatingService : LifecycleService() {
                                     floatingBallView.visibility = View.GONE
                                     LogCollector.d(TAG, "Auto STABLE: 无障碍隐藏悬浮球准备重截")
                                 }
-                                delay(50)
+                                delay(35)
                                 if (cleanRequest != activeCaptureRequest || translationCancelled) {
                                     if (ballWasShowing) floatingBallView.visibility = View.VISIBLE
                                     return@cleanScreenshot
                                 }
                                 pendingDetectionPHash = pHash
-                                pendingDetectionExtHashes = extHashes
+                                pendingDetectionExtHashes = null
                                 pendingCleanScreenshot = true
                                 screenshotProvider!!.takeScreenshot(cropRect?.let { RectF(it) }, Point(cropView.absolutePointOffset), cleanRequest)
                                 if (ballWasShowing) {
@@ -2074,10 +2257,11 @@ class MangaFloatingService : LifecycleService() {
                             if (data.croppedBitmap != null) data.fullBitmap.recycle()
                         }
                     } else {
-                        // 手动模式：用全屏截图计算稳定的缓存 pHash
-                        val cachePHash = PerceptualHash.compute(data.fullBitmap, centerCrop = true)
-                        // 256-bit 扩展哈希（用于缓存精确匹配）
-                        val extHashes = PerceptualHash.computeExtended(data.fullBitmap, centerCrop = true)
+                        // 手动模式：在后台线程计算缓存 pHash 与 256-bit 扩展哈希
+                        val (cachePHash, extHashes) = withContext(Dispatchers.Default) {
+                            PerceptualHash.compute(data.fullBitmap, centerCrop = true) to
+                                PerceptualHash.computeExtended(data.fullBitmap, centerCrop = true)
+                        }
                         // 保存全屏 bitmap 引用用于缓存（不要在翻译前释放）
                         pendingFullBitmap = data.fullBitmap
                         showProgressOverlay(getString(R.string.detecting))
@@ -2146,12 +2330,32 @@ class MangaFloatingService : LifecycleService() {
             LogCollector.e(TAG, "Screenshot collector: collect() returned unexpectedly", null)
         }
 
-        // 无障碍事件辅助：滚动/内容变化时加速检测（事件经 EventHandler 去抖后到达）
+        // 无障碍事件辅助：滚动/内容变化时立即唤醒 IDLE 检测（事件经 EventHandler 去抖后到达）
         lifecycleScope.launch {
             ScreenshotManager.eventTriggerFlow.collect { eventType ->
                 if (autoTranslateEngine.isAutoTranslating && autoTranslateEngine.detectState == DetectState.IDLE && !isProcessing) {
                     LogCollector.d(TAG, "事件触发 [$eventType]: 立即检测")
-                    autoTranslateEngine.scheduleNextDetection(500L)
+                    autoTranslateEngine.onFrameActivity()
+                }
+            }
+        }
+
+        // 无障碍截图失败/限流恢复：重置 isProcessing 并按退避间隔重试，避免自动翻译永久卡死
+        lifecycleScope.launch {
+            ScreenshotManager.failuresFor(ScreenshotTarget.MANGA).collect { failure ->
+                if (failure.requestId != activeCaptureRequest) return@collect
+                pendingCleanScreenshot = false
+                pendingDetectionPHash = 0L
+                pendingDetectionExtHashes = null
+                isProcessing = false
+                if (autoTranslateEngine.isAutoTranslating) {
+                    accessibilityBackoffMs = when {
+                        accessibilityBackoffMs < 500L -> 500L
+                        accessibilityBackoffMs < 800L -> 800L
+                        else -> 1200L
+                    }
+                    LogCollector.w(TAG, "无障碍截图失败(code=${failure.errorCode})，退避 ${accessibilityBackoffMs}ms 后重试")
+                    autoTranslateEngine.scheduleNextDetection(accessibilityBackoffMs)
                 }
             }
         }
@@ -3765,6 +3969,7 @@ class MangaFloatingService : LifecycleService() {
 
             // 重置自动翻译状态，但不清楚文本缓存（文本缓存跨页面有效）
             if (autoTranslateEngine.isAutoTranslating) {
+                lastAutoFrameSeq = -1L
                 autoTranslateEngine.resetToIdle()
             }
         }
@@ -3898,6 +4103,7 @@ class MangaFloatingService : LifecycleService() {
 
             // 重置自动翻译：清除区域缓存，立刻恢复检测
             if (autoTranslateEngine.isAutoTranslating) {
+                lastAutoFrameSeq = -1L
                 regionCache.clear()
                 autoTranslateEngine.resetToIdle()
             }

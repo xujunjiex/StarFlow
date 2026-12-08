@@ -32,6 +32,7 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -361,5 +362,67 @@ class PipelineFixesVerificationTest {
             frameA.recycle()
             frameB.recycle()
         }
+    }
+
+    @Test
+    fun autoTranslateEngine_stabilityOffTriggersOnFirstFrameAndSupportsUnchangedShortcut() {
+        val prefs = CustomPreference.getInstance(ctx).getSharedPreferences()
+        prefs.edit().putBoolean("pixel_stability_check", false).commit()
+        val cacheManager = com.moe.starflow.data.TranslationCacheManager(ctx)
+        val engine = AutoTranslateEngine(
+            context = ctx,
+            cacheManager = cacheManager,
+            scope = kotlinx.coroutines.CoroutineScope(Dispatchers.Default),
+            getSourceLanguage = { "ja" },
+            getTargetLanguage = { "zh" },
+        )
+        engine.start()
+        val frameA = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.BLACK) }
+        try {
+            assertTrue(engine.needsFrameForNextUnchangedStep())
+            val first = engine.checkPixel(frameA)
+            assertTrue(
+                "关闭稳定检测时首帧应直接触发首次 OCR",
+                first is AutoTranslateEngine.Decision.PixelStabilizing && first.stableCount == 2
+            )
+
+            engine.markIdle()
+            assertTrue(engine.isIdleState())
+            assertFalse(engine.needsFrameForNextUnchangedStep())
+            assertTrue(engine.checkUnchangedFrame() is AutoTranslateEngine.Decision.Idle)
+        } finally {
+            engine.stop()
+            frameA.recycle()
+        }
+    }
+
+    @Test
+    fun pixelCompare_downsamplesLargeBitmapsAndEarlyExitsAtThreshold() {
+        val large = Bitmap.createBitmap(1000, 400, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.BLACK) }
+        try {
+            val sampled = com.moe.starflow.utils.PixelCompare.sampleBitmapPixels(large)
+            assertTrue(
+                "大裁剪区应自动降采样到阈值内，实际=${sampled.width * sampled.height}",
+                sampled.width * sampled.height <= com.moe.starflow.utils.PixelCompare.DEFAULT_MAX_SAMPLE_PIXELS
+            )
+        } finally {
+            large.recycle()
+        }
+
+        val w = 100
+        val h = 100
+        val black = IntArray(w * h) { Color.BLACK }
+        val white = IntArray(w * h) { Color.WHITE }
+        val result = com.moe.starflow.utils.PixelCompare.comparePixels(
+            black,
+            white,
+            w,
+            h,
+            diffThreshold = 0.05f,
+            earlyExit = true
+        )
+        assertFalse(result.isSimilar)
+        assertTrue("早退时 diffRatio 必须严格达到阈值", result.diffRatio >= 0.05f)
+        assertTrue("早退后不应继续遍历全部像素", result.diffPixels < w * h)
     }
 }

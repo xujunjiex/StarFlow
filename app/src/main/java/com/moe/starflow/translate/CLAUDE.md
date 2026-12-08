@@ -163,12 +163,14 @@ IDLE（跳过OCR）──像素变化──→ CHANGED ──稳定1帧──→
 
 **LRU 缓存：** `LruCache<String, String>(20)`，OCR 文本精确匹配，命中直接返回翻译结果
 
-**像素比较（PixelCompare）：** YIQ 感知色彩差异（移植自 pixelmatch），`diffThreshold` 控制页面变化判定（默认 1%）
+**像素比较（PixelCompare）：** YIQ 感知色彩差异（移植自 pixelmatch），在 `Dispatchers.Default` 上按 `sampleBitmapPixels`（≤64k 像素自动降采样）+ 达到 `diffThreshold`（默认 1%）即早退执行。
 
-**设置：**
+**自适应调度与设置：**
+- **不再提供手动检测间隔**（已移除 `pixel_check_interval` / `Game_Pixel_Check_Interval`）：
+  - 录屏模式：活跃/稳定期 `150ms`、连续 `IDLE` 3s 后降频 `500ms` 兜底，新帧到达通过 `Shooter` 回调即时唤醒；`frameSeq` 未变时零拷贝跳过或推进状态；裁剪区直接局部拷贝，免 13MB 整屏分配；翻译完成后立即衔接下轮检测；关闭稳定性检测时首帧即翻。
+  - 无障碍模式：基础 `400ms`，截图回调在后台线程拷贝位图；限流或失败通过 `ScreenshotManager.failuresFor(GAME)` 自动退避（`500→800→1200ms`），避免永久卡死。
 - `Game_Pixel_Similar_Threshold`：像素变化阈值（默认 1%）
-- `Game_Pixel_Check_Interval`：检测间隔（最低 300ms）
-- `pixel_stability_check`：翻页稳定性检测开关
+- `pixel_stability_check`：翻页稳定性检测开关（默认关）
 
 **OCR 引擎（游戏模式）：**
 - ML Kit、PP-OCRv5、PP-OCRv6；选中共享组 RT-MANGA 时，游戏/视频路径固定解析为纯 ML Kit
@@ -365,9 +367,9 @@ IDLE（跳过OCR）──像素变化──→ CHANGED ──稳定1帧──→
 
 ⚠️ **无障碍截图依赖 API 30**：`AccessibilityService.takeScreenshot()` 从 Android 11 才有。Android 10 机型（含底层仍是 API 29 的 HarmonyOS 3.0 老机型）只有录屏一条路：`checkScreenshotMethod()` 在低版本遇到 `Screenshot_Method=1` 时弹窗拦截并引导用户自己切到录屏，**不做静默回落**（偏好值不改写，服务仍按存储值创建 provider）。
 
-截图、框选与漫画结果使用默认显示屏的同一物理像素空间。Android 14+ 请求整屏 MediaProjection，`Shooter` 在每次取帧时核对真实旋转角度、尺寸、密度和投影内容尺寸；180° 翻转同样重建缓冲并清除旧帧。调整失败不能返回旧帧。
+截图、框选与漫画结果使用默认显示屏的同一物理像素空间。Android 14+ 请求整屏 MediaProjection，`Shooter` 在每次取帧时核对真实旋转角度、尺寸、密度和投影内容尺寸；180° 翻转同样重建缓冲并清除旧帧。调整失败不能返回旧帧。`Shooter` 的 `imageListener` 仅在 `listenerThread` 上持有最新一帧 `Image`（`maxImages = 3`，零堆分配与像素拷贝），由上层按需拉取：自动检测走零等待的 `captureLatestFrame` / `captureLatestCropped`（`frameSeq` 未变返回 `Unchanged`），手动截屏与藏球重截走事件唤醒的 `captureFreshFrame`。
 
-截图结果携带唯一请求编号和不可变裁剪映射，游戏／漫画使用独立流。无障碍截图在请求和回调之间再次检查几何；旧请求不进入新任务。裁剪越界或帧尺寸不符时，不回退成另一种坐标空间。
+截图结果携带唯一请求编号和不可变裁剪映射，游戏／漫画使用独立流（含失败流 `failuresFor`）。无障碍截图在后台线程执行位图拷贝与裁剪，在请求和回调之间再次检查几何；旧请求不进入新任务。裁剪越界或帧尺寸不符时，不回退成另一种坐标空间。
 
 `OverlayWindow.context` 复用独立显示屏窗口 Context，`DisplaySize` 从其最大边界查询整屏尺寸。框选和漫画结果共用 `fullDisplayParams`；结果图片清除密度、保持像素 1:1。绘制前的实际窗口校验及结果生命周期见[漫画模块指南](../manga/CLAUDE.md#截图几何与结果对齐)。
 

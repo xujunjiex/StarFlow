@@ -413,14 +413,6 @@
             android:summary="@string/pixel_stability_summary"/>
 
         <ListPreference
-            android:key="pixel_check_interval"
-            app:iconSpaceReserved="false"
-            android:defaultValue="300"
-            android:title="@string/pixel_check_interval_title"
-            android:entries="@array/pixel_check_interval_entries"
-            android:entryValues="@array/pixel_check_interval_values"/>
-
-        <ListPreference
             android:key="pixel_threshold"
             app:iconSpaceReserved="false"
             android:defaultValue="1"

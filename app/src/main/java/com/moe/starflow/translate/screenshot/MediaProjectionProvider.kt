@@ -61,6 +61,24 @@ class MediaProjectionProvider(private val context: Context) : ScreenshotProvider
 
     suspend fun captureFrame(): CapturedScreen? = if (ensureInitialized()) shooter.captureFrame() else null
 
+    suspend fun captureFreshFrame(timeoutMs: Long = 150L, requireNewFrame: Boolean = true): CapturedScreen? =
+        if (ensureInitialized()) shooter.captureFreshFrame(timeoutMs, requireNewFrame) else null
+
+    suspend fun captureLatestFrame(knownFrameSeq: Long = -1L): Shooter.FramePollResult =
+        if (ensureInitialized()) shooter.captureLatestFrame(knownFrameSeq) else Shooter.FramePollResult.Unavailable
+
+    suspend fun captureLatestCropped(
+        crop: RectF,
+        offset: Point,
+        knownFrameSeq: Long = -1L
+    ): Shooter.CroppedPollResult =
+        if (ensureInitialized()) shooter.captureLatestCropped(crop, offset, knownFrameSeq)
+        else Shooter.CroppedPollResult.Unavailable
+
+    fun setOnFrameAvailableListener(listener: ((Long) -> Unit)?) {
+        shooter.setOnFrameAvailableListener(listener)
+    }
+
     override fun release() {
         shooter.release()
         isInitialized = false

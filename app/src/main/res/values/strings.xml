@@ -931,8 +931,6 @@
     <string name="pixel_stability_summary">On: translates after screen stabilizes, good for skipping large text blocks. Off: translates immediately on change, may catch skipped text but lower latency, good for auto subtitles or video.</string>
     <string name="pixel_threshold_title">Pixel Change Threshold</string>
     <string name="pixel_threshold_summary">Current: %s. Below this diffRatio = no change</string>
-    <string name="pixel_check_interval_title">Check Interval</string>
-    <string name="pixel_check_interval_summary">Current: %s. Pixel check interval</string>
     <string name="game_context_title">AI Context</string>
     <string name="game_context_summary">Off by default. Retains prior context (trimmed to Context Length) in Game, Manga chapter, and Split ×2 modes for consistent names and tone, at higher input token cost without reducing API calls. Does not share context across bubbles in Per-bubble mode because bubbles are sent concurrently.</string>
     <string name="game_context_budget_title">Context Length</string>

@@ -466,6 +466,15 @@ class TranslationStatusOverlay private constructor(private val context: Context)
 
     // ========== Internal ==========
 
+    /** 返回当前可见提示容器在屏幕上的物理边界；不可见或未附着时返回 null。 */
+    fun currentScreenBounds(): android.graphics.Rect? {
+        val layout = container ?: return null
+        if (!isShowing || !layout.isAttachedToWindow || layout.width <= 0 || layout.height <= 0) return null
+        val origin = IntArray(2)
+        layout.getLocationOnScreen(origin)
+        return android.graphics.Rect(origin[0], origin[1], origin[0] + layout.width, origin[1] + layout.height)
+    }
+
     private fun activeCount(): Int = container?.childCount ?: 0
 
     /**

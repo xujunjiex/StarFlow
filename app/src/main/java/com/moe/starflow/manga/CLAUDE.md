@@ -397,8 +397,10 @@ PP-OCRv5 检测框可能倾斜（QuadBox 4 顶点非正交），全链路处理�
 ```text
 IDLE（等变化）──sim<0.95──→ MOTION（等稳定）──连续2次sim≥0.95──→ STABLE（翻译）→ IDLE
 ```
-- IDLE：比较 `currentHash vs lastTranslatedHash`，相同则跳过
-- MOTION：比较连续两次截图 hash，用户停翻后 ~1s 内稳定
+- IDLE：`500ms` 兜底 + 事件即时唤醒（录屏由 `Shooter` 帧到达回调、无障碍由 `AccessibilityEventHandler` 滚动/内容变化事件触发 `onFrameActivity()`）；比较 `currentHash vs lastTranslatedHash`，录屏 `frameSeq` 未变时零拷贝跳过
+- MOTION：录屏 `200ms` / 无障碍 `350ms` 快检，自动检测路径不睡 `150ms` 也不闪烁关闭进度条；连续 2 次一致即稳定
+- STABLE 重截策略：框选模式且悬浮球与状态提示条均不与裁剪区重叠时直接复用当前帧；全屏或有重叠时，录屏隐藏浮层后走 `captureFreshFrame` 等下一 VSYNC 帧，无障碍按 `ScreenShotAccessibilityService.lastSuccessElapsedMs` 仅补齐剩余 350ms 冷却；256-bit 扩展哈希延后至确认翻译后在后台线程计算
+- 失败恢复：无障碍截图失败/限流经 `ScreenshotManager.failuresFor(MANGA)` 重置 `isProcessing` 并退避重试
 - 手动翻译标志 `isManualTranslating`：自动翻译中点击悬浮球 → 跳过 pHash 门控，强制翻译
 
 **关键变量：**
