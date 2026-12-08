@@ -245,10 +245,9 @@ object LlamaCppModelStore {
     /**
      * 补种**可下载的内置模型**（不打进 APK，只是内置于「模型管理」里可一键下载的条目）。
      *
-     * 目前两个都是腾讯 Hy-MT2 1.8B，来自官方 HuggingFace 仓库
-     * `https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF`：
-     *  - 1.25-bit（私有量化，下载后由 GgufTypeRetag 重打标 42→43）
-     *  - Q4_K_M（标准量化，无需重打标）
+     * 目前两个都是腾讯 Hy-MT2 1.8B，来自 ModelScope 腾讯混元官方仓库：
+     *  - 1.25-bit（`Tencent-Hunyuan/Hy-MT2-1.8B-1.25Bit-GGUF`，私有量化，下载后由 GgufTypeRetag 重打标 42→43）
+     *  - Q4_K_M（`Tencent-Hunyuan/Hy-MT2-1.8B-GGUF`，标准量化，无需重打标）
      * 文件信息（文件名/大小/MD5）一律取自 `assets/models/downloadinfo.json` —— 与下载流水线同一份真值。
      */
     private data class BuiltinSpec(

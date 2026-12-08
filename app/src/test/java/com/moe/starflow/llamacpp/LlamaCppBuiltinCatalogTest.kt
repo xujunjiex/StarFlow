@@ -20,7 +20,7 @@ import org.robolectric.RuntimeEnvironment
  *
  * 1. `downloadinfo.json` 里每个 `builtinModelKeys()` 都必须有且只有 1 个 `.gguf` 文件条目，
  *    且带 32 位 MD5 / 正数大小 / https 地址（否则下载页会显示成「未下载」且永远校验失败）；
- * 2. Q4_K_M 的清单值钉死到官方 HuggingFace 发布的实测值（MD5 由整文件下载计算）；
+ * 2. Q4_K_M 的清单值钉死到 ModelScope 官方仓库发布的实测值（MD5 由整文件下载计算）；
  * 3. 补种出的两个内置模型各自带**自己的**下载 key、都是 `hyProfile`（= 走 hy 专用通道）；
  * 4. 选中**任一**内置模型都要把 `PREF_ACTIVE_IS_BUILTIN` 镜像置 true。
  *
@@ -65,24 +65,25 @@ class LlamaCppBuiltinCatalogTest {
         }
     }
 
-    /** Q4_K_M 来自官方 HF 仓库（原始文件 MD5 实测 436f3ec…）；清单写错会「下载完成即被当成损坏删掉」。 */
+    /** Q4_K_M 来自 ModelScope 腾讯混元官方仓库（原始文件 MD5 实测 436f3ec…）；清单写错会「下载完成即被当成损坏删掉」。 */
     @Test
-    fun q4KmPinnedToOfficialHuggingFaceRelease() {
+    fun q4KmPinnedToOfficialModelScopeRelease() {
         assertEquals(
             listOf(ModelKey.HY_MT2_GROUP, ModelKey.HY_MT2_Q4_KM),
             LlamaCppModelStore.builtinModelKeys(),
         )
         val entry = entries()["HY_MT2_Q4_KM"] ?: error("downloadinfo.json 缺少 HY_MT2_Q4_KM")
         assertEquals(
-            "https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF/tree/main",
+            "https://modelscope.cn/models/Tencent-Hunyuan/Hy-MT2-1.8B-GGUF",
             entry.getString("browser_url"),
         )
         val f = entry.getJSONArray("files").getJSONObject(0)
         assertEquals("Hy-MT2-1.8B-Q4_K_M.gguf", f.getString("file_name"))
         assertEquals(1_133_080_448L, f.getLong("file_size"))
         assertEquals("436f3ec23b236b2ac1d05dd7a713f8ae", f.getString("checksum"))
-        assertTrue(
-            f.getString("download_url").endsWith("/Hy-MT2-1.8B-Q4_K_M.gguf"),
+        assertEquals(
+            "https://modelscope.cn/models/Tencent-Hunyuan/Hy-MT2-1.8B-GGUF/resolve/master/Hy-MT2-1.8B-Q4_K_M.gguf",
+            f.getString("download_url"),
         )
     }
 

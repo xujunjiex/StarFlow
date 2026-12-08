@@ -21,7 +21,7 @@
 | **manga-ocr** | 竖排日文识别 | ~135MB | HuggingFace | getExternalFilesDir/manga_ocr_download/ 下载 |
 | **BubblePop** | 漫画气泡掩膜分割（可选，用于原文擦除） | ~1.9MB | GitHub `letmutex/bubble-pop` | getExternalFilesDir/bubblepop/ 下载 |
 | **Hy-MT2 1.8B 1.25-bit**（LlamaCpp 预制模型） | 本地翻译 | ~440MB | ModelScope（腾讯官方） | **getExternalFilesDir/models/** 需下载 + 设备端重打标 |
-| **Hy-MT2 1.8B Q4_K_M**（LlamaCpp 预制模型） | 本地翻译 | ~1.08GB | HuggingFace `tencent/Hy-MT2-1.8B-GGUF` | **getExternalFilesDir/models/** 需下载（标准量化，无需重打标） |
+| **Hy-MT2 1.8B Q4_K_M**（LlamaCpp 预制模型） | 本地翻译 | ~1.08GB | ModelScope（腾讯官方 `Tencent-Hunyuan/Hy-MT2-1.8B-GGUF`） | **getExternalFilesDir/models/** 需下载（标准量化，无需重打标） |
 | **导入的任意 GGUF**（LlamaCpp） | 本地翻译 | 用户自定 | 用户本地文件（SAF） | **getExternalFilesDir/llamacpp/** |
 | **简繁转换表**（OpenCC 词典，8 个 txt） | 简繁互转（不走模型） | ~1.2MB | BYVoid/OpenCC（固定 commit） | **getExternalFilesDir/cc/** 需下载 |
 
