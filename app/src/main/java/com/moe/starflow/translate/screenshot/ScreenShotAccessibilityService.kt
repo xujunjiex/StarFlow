@@ -39,7 +39,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 class ScreenShotAccessibilityService: AccessibilityService() {
     companion object {
@@ -51,9 +53,30 @@ class ScreenShotAccessibilityService: AccessibilityService() {
     }
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var statusOverlay: TranslationStatusOverlay
-    private val eventHandler = AccessibilityEventHandler {
-        ScreenshotManager.notifyEventTrigger(it)
-    }.also { ScreenshotManager.registerEventHandler(it) }
+    private val eventHandler = AccessibilityEventHandler(
+        onTriggerDetection = { ScreenshotManager.notifyEventTrigger(it) },
+        onActiveChanged = { enabled -> updateDynamicEventSubscription(enabled) }
+    )
+
+    private fun updateDynamicEventSubscription(active: Boolean) {
+        try {
+            val info = serviceInfo ?: return
+            val targetTypes = if (active) {
+                AccessibilityEvent.TYPE_VIEW_FOCUSED or
+                    AccessibilityEvent.TYPE_VIEW_SCROLLED or
+                    AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+            } else {
+                AccessibilityEvent.TYPE_VIEW_FOCUSED
+            }
+            if (info.eventTypes != targetTypes) {
+                info.eventTypes = targetTypes
+                serviceInfo = info
+                LogCollector.d(TAG, "Dynamic accessibility eventTypes updated: active=$active, mask=$targetTypes")
+            }
+        } catch (e: Exception) {
+            LogCollector.w(TAG, "Failed to update dynamic eventTypes: ${e.message}")
+        }
+    }
 
     // 当用户点击悬浮球时调用此方法
     fun takeScreenshot(mRectF: RectF?, offset: Point, target: ScreenshotTarget = ScreenshotTarget.MANGA, requestId: Long = 0) {
@@ -78,8 +101,23 @@ class ScreenShotAccessibilityService: AccessibilityService() {
                 object : TakeScreenshotCallback {
                     override fun onSuccess(screenshot: ScreenshotResult) {
                         lastSuccessElapsedMs = SystemClock.elapsedRealtime()
-                        // 在后台线程执行 GPU→CPU 整屏回读与裁剪，避免阻塞主线程
-                        serviceScope.launch(Dispatchers.Default) {
+                        val bufferClosed = AtomicBoolean(false)
+                        val closeBufferOnce = {
+                            if (bufferClosed.compareAndSet(false, true)) {
+                                try {
+                                    screenshot.hardwareBuffer.close()
+                                } catch (_: Exception) {
+                                }
+                            }
+                        }
+                        if (!serviceScope.isActive) {
+                            closeBufferOnce()
+                            ScreenshotManager.emitFailure(ScreenshotFailure(target, requestId, ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR))
+                            return
+                        }
+                        // 在后台线程执行 GPU→CPU 整屏回读与裁剪，避免阻塞主线程；
+                        // invokeOnCompletion 兜底确保即使协程未启动即被取消，hardwareBuffer 也精确关闭一次
+                        val job = serviceScope.launch(Dispatchers.Default) {
                             var fullBitmap: Bitmap? = null
                             var croppedBitmap: Bitmap? = null
                             var delivered = false
@@ -93,6 +131,7 @@ class ScreenShotAccessibilityService: AccessibilityService() {
                                         ?: error("Cannot copy screenshot bitmap")
                                 } finally {
                                     hardwareBitmap.recycle()
+                                    closeBufferOnce()
                                 }
                                 fullBitmap = full
                                 // cropBitmap 裁不出有效区域时返回 null（不再退化成返回 fullBitmap 本身）
@@ -104,8 +143,12 @@ class ScreenShotAccessibilityService: AccessibilityService() {
 
                                 // 使用 sharedflow 发送截图完成信号以及全屏+裁剪 bitmap
                                 LogCollector.d(TAG, "success: full=${full.width}x${full.height} cropped=${cropped?.let { "${it.width}x${it.height}" }}")
-                                ScreenshotManager.emitScreenshot(data, target)
+                                val accepted = ScreenshotManager.emitScreenshot(data, target)
+                                // emitScreenshot 返回 false 时已自行回收 data 内 bitmap，此处仅在未投递时通知宿主失败防止卡死
                                 delivered = true
+                                if (!accepted) {
+                                    ScreenshotManager.emitFailure(ScreenshotFailure(target, requestId, ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR))
+                                }
                             } catch (e: OutOfMemoryError) {
                                 LogCollector.e(TAG, "Screenshot bitmap allocation failed", e)
                                 ScreenshotManager.emitFailure(ScreenshotFailure(target, requestId, ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR))
@@ -121,9 +164,10 @@ class ScreenShotAccessibilityService: AccessibilityService() {
                                     croppedBitmap?.takeIf { it !== fullBitmap && !it.isRecycled }?.recycle()
                                     fullBitmap?.takeIf { !it.isRecycled }?.recycle()
                                 }
-                                screenshot.hardwareBuffer.close()
+                                closeBufferOnce()
                             }
                         }
+                        job.invokeOnCompletion { closeBufferOnce() }
                     }
 
                     override fun onFailure(errorCode: Int) {
@@ -161,6 +205,7 @@ class ScreenShotAccessibilityService: AccessibilityService() {
         super.onServiceConnected()
         statusOverlay = TranslationStatusOverlay.getInstance(this)
         AccessibilityServiceManager.setService(this)
+        ScreenshotManager.registerEventHandler(eventHandler)
         LogCollector.d(TAG, "Service connected: sdk=${Build.VERSION.SDK_INT} capabilities=${serviceInfo?.capabilities}")
     }
 
@@ -181,7 +226,8 @@ class ScreenShotAccessibilityService: AccessibilityService() {
         if (::statusOverlay.isInitialized) {
             statusOverlay.release()
         }
-        // 取消事件处理
+        // 取消事件处理并从 ScreenshotManager 注销
+        ScreenshotManager.unregisterEventHandler(eventHandler)
         eventHandler.cancel()
         // 取消所有协程
         serviceScope.cancel()

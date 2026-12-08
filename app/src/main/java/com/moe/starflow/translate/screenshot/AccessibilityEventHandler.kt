@@ -16,7 +16,8 @@ import com.moe.starflow.utils.LogCollector
  * 漫画模式监听滚动停止、屏幕内容变化等事件，去抖后触发检测。
  */
 class AccessibilityEventHandler(
-    private val onTriggerDetection: (String) -> Unit
+    private val onTriggerDetection: (String) -> Unit,
+    private val onActiveChanged: ((Boolean) -> Unit)? = null
 ) {
     private val handler = Handler(Looper.getMainLooper())
     private val debounceRunnables = mutableMapOf<Int, Runnable>()
@@ -39,6 +40,7 @@ class AccessibilityEventHandler(
         if (active == enabled) return
         active = enabled
         if (!enabled) cancel()
+        handler.post { onActiveChanged?.invoke(enabled) }
     }
 
     fun setMode(mode: Mode) {

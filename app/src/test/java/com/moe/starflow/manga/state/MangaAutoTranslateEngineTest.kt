@@ -121,17 +121,25 @@ class MangaAutoTranslateEngineTest {
     }
 
     @Test
-    fun onFrameActivity_wakesIdleImmediately() {
+    fun onFrameActivity_wakesIdleImmediatelyAfterThrottleGap() {
         engine.start()
         val mainShadow = org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
         mainShadow.idle()
         val before = triggers
         engine.lastTranslatedHash = 0xABCDL
         assertFalse(engine.processAutoDetectPHash(0xABCDL))
-        // 处于 IDLE 等待 500ms 兜底时，帧活动通知应立刻唤醒检测，无需等满 500ms
+        // 刚检完的 300ms 节流窗口内，不应立刻击穿触发忙轮询
         engine.onFrameActivity()
-        mainShadow.runToEndOfTasks()
-        assertTrue("帧活动应立即触发检测", triggers > before)
+        mainShadow.idle()
+        assertEquals("节流窗口内不应被动态帧击穿为忙轮询", before, triggers)
+
+        // 推进时钟超过节流窗口（但仍小于 500ms 兜底），新帧活动应立即唤醒
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(
+            java.time.Duration.ofMillis(MangaAutoTranslateEngine.ACTIVITY_WAKE_THROTTLE_MS)
+        )
+        engine.onFrameActivity()
+        mainShadow.idle()
+        assertTrue("超过节流间隔后帧活动应立即触发检测", triggers > before)
     }
 
     @Test

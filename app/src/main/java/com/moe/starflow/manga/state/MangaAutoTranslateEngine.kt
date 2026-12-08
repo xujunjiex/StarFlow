@@ -51,20 +51,22 @@ class MangaAutoTranslateEngine(
         const val DETECT_INTERVAL_MS = 500L         // IDLE 兜底检测间隔
         const val MOTION_INTERVAL_MEDIA_PROJECTION_MS = 200L  // 录屏模式翻页期快检间隔
         const val MOTION_INTERVAL_ACCESSIBILITY_MS = 350L     // 无障碍模式翻页期快检间隔（贴合系统冷却）
-        private const val ACTIVITY_WAKE_THROTTLE_MS = 150L
+        /** IDLE 态帧活动唤醒最小间隔：静止看图翻页可 0ms 唤醒，动态页面下防止退化为高频忙轮询。 */
+        const val ACTIVITY_WAKE_THROTTLE_MS = 300L
     }
 
     private val handler = Handler(Looper.getMainLooper())
 
     @Volatile var isAutoTranslating = false
     @Volatile var isManualTranslating = false
-    var detectState = DetectState.IDLE
+    @Volatile var detectState = DetectState.IDLE
     var lastTranslatedHash = 0L        // 上次翻译页的哈希（IDLE 判断是否需翻译）
     var lastTranslatedTime = 0L       // 上次翻译时间戳（40s 超时省电检测，服务读）
     private var stableCount = 0
     private var motionStartTime = 0L
     private var previousScreenshotHash = 0L
     private var lastActivityWakeElapsedMs = 0L
+    private var lastIdleCheckElapsedMs = 0L
 
     /** 开始自动翻译：初始化状态 + 清 region 缓存 + 触发首检。权限门由服务先执行。 */
     fun start() {
@@ -75,6 +77,7 @@ class MangaAutoTranslateEngine(
         lastTranslatedHash = 0L
         lastTranslatedTime = 0L
         lastActivityWakeElapsedMs = 0L
+        lastIdleCheckElapsedMs = 0L
         onClearRegionCache()
         scheduleNextDetection(0L)
         LogCollector.d(TAG, "Auto-translate started")
@@ -88,6 +91,7 @@ class MangaAutoTranslateEngine(
         stableCount = 0
         previousScreenshotHash = 0L
         lastActivityWakeElapsedMs = 0L
+        lastIdleCheckElapsedMs = 0L
         handler.removeCallbacksAndMessages(null)
         onClearRegionCache()
         onDismissProgress()
@@ -109,15 +113,20 @@ class MangaAutoTranslateEngine(
 
     /**
      * 外部帧到达或无障碍滚动/内容变化事件唤醒：
-     * 仅在 IDLE 且空闲无浮层时立即调度一次检测（节流避免事件风暴重复重置）。
+     * 统一 post 到主线程后复查状态，避免后台线程并发打断 MOTION 定时或读取非同步状态；
+     * 仅在距上次 IDLE 检测已满 [ACTIVITY_WAKE_THROTTLE_MS] 时才提前唤醒，防止动态页面忙轮询。
      */
     fun onFrameActivity() {
         if (!isAutoTranslating || detectState != DetectState.IDLE) return
-        if (isProcessing() || isResultOrMenuShowing()) return
-        val now = SystemClock.elapsedRealtime()
-        if (now - lastActivityWakeElapsedMs < ACTIVITY_WAKE_THROTTLE_MS) return
-        lastActivityWakeElapsedMs = now
-        scheduleNextDetection(0L)
+        handler.post {
+            if (!isAutoTranslating || detectState != DetectState.IDLE) return@post
+            if (isProcessing() || isResultOrMenuShowing()) return@post
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastActivityWakeElapsedMs < ACTIVITY_WAKE_THROTTLE_MS) return@post
+            if (lastIdleCheckElapsedMs > 0L && now - lastIdleCheckElapsedMs < ACTIVITY_WAKE_THROTTLE_MS) return@post
+            lastActivityWakeElapsedMs = now
+            scheduleNextDetection(0L)
+        }
     }
 
     /**
@@ -136,6 +145,7 @@ class MangaAutoTranslateEngine(
     fun onUnchangedFrameSkipped() {
         when (detectState) {
             DetectState.IDLE -> {
+                lastIdleCheckElapsedMs = SystemClock.elapsedRealtime()
                 scheduleNextDetection(getIdleIntervalMs())
             }
             DetectState.MOTION -> {
@@ -185,6 +195,7 @@ class MangaAutoTranslateEngine(
                     // 画面没变或回到了已翻译的页面，跳过
                     LogCollector.d(TAG, "AutoDetect[IDLE]: simToTranslated=$simToTranslated → skip")
                     previousScreenshotHash = currentHash
+                    lastIdleCheckElapsedMs = SystemClock.elapsedRealtime()
                     scheduleNextDetection(getIdleIntervalMs())
                     return false
                 } else {

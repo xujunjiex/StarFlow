@@ -277,15 +277,15 @@ class FloatingBallService : LifecycleService() {
     }
 
     // 自动翻译相关属性
-    private var isAutoTranslating = false
+    @Volatile private var isAutoTranslating = false
     private var pendingAutoStart = false   // 等待权限授权后自动启动
     private var isFullyInitialized = false  // 悬浮球和收集器是否已初始化
-    private var isMenuShowing = false
+    @Volatile private var isMenuShowing = false
     private var wasAutoTranslatingBeforeCrop = false  // 框选前的自动翻译状态
     private val autoTranslateHandler = Handler(Looper.getMainLooper())
     private val isAwaitingScreenshot = AtomicBoolean(false)
     private var lastAutoFrameSeq: Long = -1L
-    private var idleSinceElapsedMs: Long = 0L
+    @Volatile private var idleSinceElapsedMs: Long = 0L
     @Volatile private var lastFrameWakeElapsedMs: Long = 0L
     private var accessibilityBackoffMs: Long = 0L
 
@@ -526,7 +526,7 @@ class FloatingBallService : LifecycleService() {
     private lateinit var cacheManager: TranslationCacheManager
 
     // 自动翻译引擎
-    private var autoTranslateEngine: AutoTranslateEngine? = null
+    @Volatile private var autoTranslateEngine: AutoTranslateEngine? = null
 
     // OCR 引擎（手动翻译时使用）
     private lateinit var ocrEngine: GameOcrEngine
@@ -1602,10 +1602,16 @@ class FloatingBallService : LifecycleService() {
         val engine = autoTranslateEngine ?: return
         if (!engine.isIdleState()) return
         val now = android.os.SystemClock.elapsedRealtime()
+        // 仅在已进入 500ms 省电降频期后才由新帧提前唤醒；60fps 动态背景维持 150ms 正常节拍，不被压成忙轮询
+        val idleStart = idleSinceElapsedMs
+        if (idleStart <= 0L || now - idleStart < MP_IDLE_BACKOFF_AFTER_MS) return
         if (now - lastFrameWakeElapsedMs < FRAME_WAKE_THROTTLE_MS) return
         lastFrameWakeElapsedMs = now
         autoTranslateHandler.post {
-            if (isAutoTranslating && !isMenuShowing && !isTranslating.get() && !isAwaitingScreenshot.get()) {
+            val currentEngine = autoTranslateEngine
+            if (isAutoTranslating && !isMenuShowing && !isTranslating.get() &&
+                !isAwaitingScreenshot.get() && currentEngine != null && currentEngine.isIdleState()
+            ) {
                 idleSinceElapsedMs = 0L
                 scheduleNextDetection(0L)
             }
@@ -1701,11 +1707,20 @@ class FloatingBallService : LifecycleService() {
 
         isAwaitingScreenshot.set(true)
         lifecycleScope.launch {
+            var releasedInPath = false
             try {
-                when (val poll = provider.captureLatestCropped(requestedCrop, requestedOffset, knownFrameSeq = knownSeq)) {
+                val poll = kotlinx.coroutines.withTimeoutOrNull(CAPTURE_TIMEOUT_MS) {
+                    provider.captureLatestCropped(requestedCrop, requestedOffset, knownFrameSeq = knownSeq)
+                }
+                if (requestId != activeCaptureRequest) {
+                    if (poll is Shooter.CroppedPollResult.Cropped) poll.bitmap.recycle()
+                    return@launch
+                }
+                isAwaitingScreenshot.set(false)
+                releasedInPath = true
+                when (poll) {
                     is Shooter.CroppedPollResult.Unchanged -> {
-                        isAwaitingScreenshot.set(false)
-                        if (requestId != activeCaptureRequest || !isAutoTranslating) return@launch
+                        if (!isAutoTranslating) return@launch
                         when (val decision = engine.checkUnchangedFrame()) {
                             is AutoTranslateEngine.Decision.Idle -> {
                                 if (idleSinceElapsedMs == 0L) {
@@ -1728,11 +1743,6 @@ class FloatingBallService : LifecycleService() {
                         }
                     }
                     is Shooter.CroppedPollResult.Cropped -> {
-                        isAwaitingScreenshot.set(false)
-                        if (requestId != activeCaptureRequest) {
-                            poll.bitmap.recycle()
-                            return@launch
-                        }
                         val currentDisplay = com.moe.starflow.utils.DisplaySize.geometry(this@FloatingBallService)
                         if (poll.mapping.display != currentDisplay || poll.mapping.display != requestedDisplay || ensureCropStillValid()) {
                             poll.bitmap.recycle()
@@ -1741,14 +1751,18 @@ class FloatingBallService : LifecycleService() {
                                 clearCropForScreenChange()
                             }
                             isTranslating.set(false)
+                            if (isAutoTranslating) {
+                                scheduleNextDetection(getAdaptiveDetectIntervalMs())
+                            }
                             return@launch
                         }
                         lastAutoFrameSeq = poll.frameSeq
                         handleCapturedBitmap(poll.bitmap)
                     }
-                    Shooter.CroppedPollResult.Unavailable -> {
-                        isAwaitingScreenshot.set(false)
-                        if (requestId != activeCaptureRequest) return@launch
+                    Shooter.CroppedPollResult.Unavailable, null -> {
+                        if (poll == null) {
+                            LogCollector.w(TAG, "Auto-detect cropped capture timed out (${CAPTURE_TIMEOUT_MS}ms)")
+                        }
                         if (!provider.ensureInitialized()) {
                             showToast(getString(R.string.toast_capture_disconnected), true)
                             stopAutoTranslate()
@@ -1758,11 +1772,14 @@ class FloatingBallService : LifecycleService() {
                     }
                 }
             } catch (e: Exception) {
-                isAwaitingScreenshot.set(false)
                 if (requestId != activeCaptureRequest) return@launch
                 LogCollector.e(TAG, "Auto-detect cropped capture failed", e)
                 if (isAutoTranslating) {
                     scheduleNextDetection(getAdaptiveDetectIntervalMs())
+                }
+            } finally {
+                if (!releasedInPath && requestId == activeCaptureRequest) {
+                    isAwaitingScreenshot.set(false)
                 }
             }
         }
@@ -2163,18 +2180,26 @@ class FloatingBallService : LifecycleService() {
                     showResultView()
                 }
 
-                // 手动翻译：如果自动翻译中，强制翻译当前页面
+                // 手动翻译：如果自动翻译中，取消排队的自动检测并强制翻译当前页面
+                autoTranslateHandler.removeCallbacksAndMessages(null)
                 if (isAutoTranslating) {
                     autoTranslateEngine?.isManualForceTranslate = true
+                    lastAutoFrameSeq = -1L
                 }
                 if (isGameDebugEnabled() && !isAutoTranslating) {
                     showDebugOverlay()
                     updateDebugStatus("【检测中】手动翻译")
                 }
+                isAwaitingScreenshot.set(true)
                 val screenshotStarted = takeScreenshotWithProvider(mRectF, cropView.absolutePointOffset)
                 if (!screenshotStarted) {
                     LogCollector.w(TAG, "Screenshot not started in manual translate, resetting state")
+                    isAwaitingScreenshot.set(false)
+                    autoTranslateEngine?.isManualForceTranslate = false
                     isTranslating.set(false)
+                    if (isAutoTranslating) {
+                        scheduleNextDetection(getAdaptiveDetectIntervalMs())
+                    }
                 }
             }
             is BallStatus.Crop -> {
@@ -2263,9 +2288,9 @@ class FloatingBallService : LifecycleService() {
             if (!isTranslating.get()) {
                 releaseLocalTranslationLock()
                 exitScreenshotBusy()
-            }
-            if (isAutoTranslating) {
-                scheduleNextDetection(getAdaptiveDetectIntervalMs())
+                if (isAutoTranslating) {
+                    scheduleNextDetection(getAdaptiveDetectIntervalMs())
+                }
             }
         }
     }
@@ -2770,6 +2795,7 @@ class FloatingBallService : LifecycleService() {
                         updateDebugStatus("【像素稳定】${decision.stableCount}/2", diffRatio = decision.diffRatio)
                         isTranslating.set(false)
                     } else {
+                        engine.isManualForceTranslate = false
                         updateDebugStatus("【上传图片】", diffRatio = decision.diffRatio)
                         statusOverlay.showImmediate(getString(R.string.image_translating))
                         ballStateManager?.setState(BallStateManager.State.Translating)

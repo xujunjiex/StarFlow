@@ -1,7 +1,6 @@
 package com.moe.starflow.utils
 import android.graphics.Bitmap
 import com.moe.starflow.translate.widget.*
-import kotlin.math.ceil
 import kotlin.math.sqrt
 
 /**
@@ -31,9 +30,10 @@ object PixelCompare {
     /**
      * 从位图提取用于像素比较的 ARGB 样本：
      * - 面积 <= [maxSamples] 时原分辨率直读；
-     * - 大面积裁剪区按最近邻（filter=false）降采样，同步缩减 getPixels 内存与像素计算量。
+     * - 大面积裁剪区按连续缩放比例降采样（消除整数 step 的样本数断崖），同步缩减 getPixels 内存与计算量。
      */
     fun sampleBitmapPixels(bitmap: Bitmap, maxSamples: Int = DEFAULT_MAX_SAMPLE_PIXELS): SampledPixels {
+        require(maxSamples > 0) { "maxSamples must be positive, got $maxSamples" }
         val w = bitmap.width
         val h = bitmap.height
         val total = w.toLong() * h.toLong()
@@ -44,9 +44,9 @@ object PixelCompare {
             }
             return SampledPixels(pixels, w, h)
         }
-        val step = ceil(sqrt(total.toDouble() / maxSamples.toDouble())).toInt().coerceAtLeast(2)
-        val targetW = (w / step).coerceAtLeast(1)
-        val targetH = (h / step).coerceAtLeast(1)
+        val scale = sqrt(maxSamples.toDouble() / total.toDouble())
+        val targetW = (w * scale).toInt().coerceIn(1, w)
+        val targetH = (h * scale).toInt().coerceIn(1, h)
         val scaled = Bitmap.createScaledBitmap(bitmap, targetW, targetH, false)
         return try {
             val pixels = IntArray(targetW * targetH)
@@ -99,12 +99,6 @@ object PixelCompare {
 
         // 最大可接受的 YIQ 差异平方值
         val maxDelta = MAX_YIQ_DELTA * yiqThreshold * yiqThreshold
-        // 严格等价于 diff / totalPixels >= diffThreshold 的最小差异像素数
-        val breakAtDiff = if (earlyExit) {
-            ceil(totalPixels.toDouble() * diffThreshold.toDouble()).toInt().coerceAtLeast(1)
-        } else {
-            Int.MAX_VALUE
-        }
         var diff = 0
 
         // 逐像素比较
@@ -123,7 +117,8 @@ object PixelCompare {
                            antialiased(currPixels, x, y, width, height, currPixels, prevPixels)
                 if (!isAA) {
                     diff++
-                    if (diff >= breakAtDiff) {
+                    // 与末尾 diffRatio < diffThreshold 使用完全一致的 Float 精度判断，避免 IEEE-754 1 像素偏差
+                    if (earlyExit && diff.toFloat() / totalPixels >= diffThreshold) {
                         val ratio = diff.toFloat() / totalPixels
                         return CompareResult(diff, totalPixels, ratio, false)
                     }

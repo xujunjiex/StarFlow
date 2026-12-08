@@ -390,6 +390,15 @@ class PipelineFixesVerificationTest {
             assertTrue(engine.isIdleState())
             assertFalse(engine.needsFrameForNextUnchangedStep())
             assertTrue(engine.checkUnchangedFrame() is AutoTranslateEngine.Decision.Idle)
+
+            // 自动翻译 IDLE 下手动点击强制翻译：必须穿透像素门控直接触发 OCR
+            engine.isManualForceTranslate = true
+            assertTrue(engine.needsFrameForNextUnchangedStep())
+            val forced = engine.checkPixel(frameA)
+            assertTrue(
+                "IDLE 态手动强制翻译必须穿透像素门控触发 OCR",
+                forced is AutoTranslateEngine.Decision.PixelStabilizing && forced.stableCount == 2
+            )
         } finally {
             engine.stop()
             frameA.recycle()

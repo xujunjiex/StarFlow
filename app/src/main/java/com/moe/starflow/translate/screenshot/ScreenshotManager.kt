@@ -79,16 +79,28 @@ object ScreenshotManager {
     /** 框选区域（用于事件过滤） */
     var cropRect: RectF? = null
 
-    /** 事件模式设置 */
-    private var eventModeHandler: AccessibilityEventHandler? = null
+    /** 事件模式与激活状态由单例持久化，确保无障碍服务重启重连后自动同步给新 handler。 */
+    @Volatile private var eventModeHandler: AccessibilityEventHandler? = null
+    @Volatile private var currentEventMode: AccessibilityEventHandler.Mode = AccessibilityEventHandler.Mode.MANGA
+    @Volatile private var eventTriggerActive: Boolean = false
+
     fun setEventMode(mode: AccessibilityEventHandler.Mode) {
+        currentEventMode = mode
         eventModeHandler?.setMode(mode)
     }
     fun setEventTriggerActive(active: Boolean) {
+        eventTriggerActive = active
         eventModeHandler?.setActive(active)
     }
     fun registerEventHandler(handler: AccessibilityEventHandler) {
         eventModeHandler = handler
+        handler.setMode(currentEventMode)
+        handler.setActive(eventTriggerActive)
+    }
+    fun unregisterEventHandler(handler: AccessibilityEventHandler) {
+        if (eventModeHandler === handler) {
+            eventModeHandler = null
+        }
     }
 
     /**

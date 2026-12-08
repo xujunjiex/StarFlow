@@ -250,6 +250,7 @@ class MangaFloatingService : LifecycleService() {
     private var pendingAutoStart = false   // 等待权限授权后自动启动
     private var lastAutoFrameSeq: Long = -1L  // 自动检测上次读取的 VirtualDisplay 帧号
     private var accessibilityBackoffMs: Long = 0L  // 无障碍截图限流退避延迟
+    private var ballHiddenForCleanCapture = false  // 无障碍干净重截期间是否隐藏了悬浮球
     private lateinit var autoTranslateEngine: MangaAutoTranslateEngine
     private lateinit var engineManager: MangaEngineManager
     // 区域级翻译缓存（TranslatedRegion/translatedRegions 移入 RegionCacheManager）
@@ -1816,7 +1817,8 @@ class MangaFloatingService : LifecycleService() {
             try {
                 when (val poll = provider.captureLatestFrame(knownFrameSeq = knownSeq)) {
                     is Shooter.FramePollResult.Unchanged -> {
-                        if (requestId != activeCaptureRequest || !autoTranslateEngine.isAutoTranslating) {
+                        if (requestId != activeCaptureRequest) return@launch
+                        if (!autoTranslateEngine.isAutoTranslating) {
                             isProcessing = false
                             return@launch
                         }
@@ -2119,9 +2121,10 @@ class MangaFloatingService : LifecycleService() {
                 }
 
                 try {
-                    // 无障碍重截图拦截：干净截图到达后直接用保存的检测 hash 处理
+                    // 无障碍重截图拦截：干净截图到达后立即恢复悬浮球并用保存的检测 hash 处理
                     if (pendingCleanScreenshot) {
                         pendingCleanScreenshot = false
+                        restoreBallAfterCleanCapture()
                         val detectionPHash = pendingDetectionPHash
                         pendingDetectionPHash = 0L
                         pendingDetectionExtHashes = null
@@ -2181,14 +2184,22 @@ class MangaFloatingService : LifecycleService() {
                                 LogCollector.d(TAG, "Auto STABLE: 隐藏悬浮球准备重截干净图")
                             }
 
-                            // 隐藏浮层后直接事件唤醒等下一 VSYNC 新帧（~16~50ms），不再先 delay(50) 再白等 50~200ms
+                            // 必须用 try/finally 保证悬浮球一定恢复；先等 ~1.5 个 VSYNC 让 View.GONE 提交给 WMS，
+                            // 再等待新帧到达，避免在状态条刚消失、悬浮球尚未提交的半成品帧处提前唤醒
                             val cleanRequest = data.requestId
-                            val cleanFrame = mpProvider.captureFreshFrame(timeoutMs = 120L, requireNewFrame = true)
+                            val cleanFrame = try {
+                                if (ballWasShowing) delay(24)
+                                mpProvider.captureFreshFrame(timeoutMs = 120L, requireNewFrame = true)
+                            } finally {
+                                if (ballWasShowing) floatingBallView.visibility = View.VISIBLE
+                            }
                             val cleanFull = cleanFrame?.bitmap
-                            if (ballWasShowing) floatingBallView.visibility = View.VISIBLE
                             if (cleanRequest != activeCaptureRequest || translationCancelled) {
                                 cleanFull?.recycle()
                                 data.recycle()
+                                if (activeCaptureRequest == -1L || cleanRequest == activeCaptureRequest) {
+                                    isProcessing = false
+                                }
                                 return@collect
                             }
 
@@ -2213,7 +2224,6 @@ class MangaFloatingService : LifecycleService() {
                                 processMangaScreenshot(cleanOcr, pHash, cleanExtHashes)
                             } else {
                                 LogCollector.w(TAG, "Auto STABLE: 干净截图返回 null，降级到检测截图")
-                                if (ballWasShowing) floatingBallView.visibility = View.VISIBLE
                                 val extHashes = withContext(Dispatchers.Default) {
                                     PerceptualHash.computeExtended(data.fullBitmap, centerCrop = true)
                                 }
@@ -2227,28 +2237,36 @@ class MangaFloatingService : LifecycleService() {
                             val remainCooldown = (350L - sinceLastShot).coerceAtLeast(0L)
                             lifecycleScope.launch cleanScreenshot@ {
                                 if (remainCooldown > 0L) delay(remainCooldown)
-                                if (cleanRequest != activeCaptureRequest || translationCancelled) return@cleanScreenshot
+                                if (cleanRequest != activeCaptureRequest || translationCancelled) {
+                                    if (activeCaptureRequest == -1L || cleanRequest == activeCaptureRequest) {
+                                        isProcessing = false
+                                    }
+                                    return@cleanScreenshot
+                                }
                                 dismissProgressOverlay()  // 关掉 MOTION 阶段的"检测中..."，避免被截入
                                 val ballWasShowing = ::floatingBallView.isInitialized &&
                                     isViewAdded(floatingBallView) &&
                                     floatingBallView.visibility == View.VISIBLE
                                 if (ballWasShowing) {
                                     floatingBallView.visibility = View.GONE
+                                    ballHiddenForCleanCapture = true
                                     LogCollector.d(TAG, "Auto STABLE: 无障碍隐藏悬浮球准备重截")
                                 }
-                                delay(35)
+                                delay(50)
                                 if (cleanRequest != activeCaptureRequest || translationCancelled) {
-                                    if (ballWasShowing) floatingBallView.visibility = View.VISIBLE
+                                    restoreBallAfterCleanCapture()
+                                    if (activeCaptureRequest == -1L || cleanRequest == activeCaptureRequest) {
+                                        isProcessing = false
+                                    }
                                     return@cleanScreenshot
                                 }
                                 pendingDetectionPHash = pHash
                                 pendingDetectionExtHashes = null
                                 pendingCleanScreenshot = true
                                 screenshotProvider!!.takeScreenshot(cropRect?.let { RectF(it) }, Point(cropView.absolutePointOffset), cleanRequest)
-                                if (ballWasShowing) {
-                                    floatingBallView.visibility = View.VISIBLE
-                                    LogCollector.d(TAG, "Auto STABLE: 无障碍恢复悬浮球")
-                                }
+                                // 异步截图返回（collector/failure）时会立刻恢复悬浮球；此处加 250ms 兜底防永久隐藏
+                                delay(250)
+                                restoreBallAfterCleanCapture()
                             }
                             // 回收当前带球截图，等干净截图到达
                             ocrBitmap.recycle()
@@ -2347,8 +2365,12 @@ class MangaFloatingService : LifecycleService() {
                 pendingCleanScreenshot = false
                 pendingDetectionPHash = 0L
                 pendingDetectionExtHashes = null
+                restoreBallAfterCleanCapture()
                 isProcessing = false
                 if (autoTranslateEngine.isAutoTranslating) {
+                    if (autoTranslateEngine.detectState == DetectState.STABLE) {
+                        autoTranslateEngine.detectState = DetectState.IDLE
+                    }
                     accessibilityBackoffMs = when {
                         accessibilityBackoffMs < 500L -> 500L
                         accessibilityBackoffMs < 800L -> 800L
@@ -2358,6 +2380,15 @@ class MangaFloatingService : LifecycleService() {
                     autoTranslateEngine.scheduleNextDetection(accessibilityBackoffMs)
                 }
             }
+        }
+    }
+
+    private fun restoreBallAfterCleanCapture() {
+        if (!ballHiddenForCleanCapture) return
+        ballHiddenForCleanCapture = false
+        if (::floatingBallView.isInitialized && isViewAdded(floatingBallView)) {
+            floatingBallView.visibility = View.VISIBLE
+            LogCollector.d(TAG, "Auto STABLE: 无障碍恢复悬浮球")
         }
     }
 
@@ -3821,12 +3852,19 @@ class MangaFloatingService : LifecycleService() {
     }
 
     private fun dismissTextResult() {
+        val wasShowing = isTextResultShowing
         isTextResultShowing = false
-        val view = textResultView ?: return
-        try {
-            if (isViewAdded(view)) windowManager.removeView(view)
-        } catch (e: Exception) {
-            LogCollector.e(TAG, "移除图片文本结果窗口失败", e)
+        val view = textResultView
+        if (view != null) {
+            try {
+                if (isViewAdded(view)) windowManager.removeView(view)
+            } catch (e: Exception) {
+                LogCollector.e(TAG, "移除图片文本结果窗口失败", e)
+            }
+        }
+        if (wasShowing && autoTranslateEngine.isAutoTranslating) {
+            lastAutoFrameSeq = -1L
+            autoTranslateEngine.resetToIdle()
         }
     }
 
