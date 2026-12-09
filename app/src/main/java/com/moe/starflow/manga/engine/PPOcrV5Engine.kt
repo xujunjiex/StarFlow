@@ -385,9 +385,9 @@ object PPOcrV5Engine {
                 ortEnv = null
                 dictionary = emptyMap()
                 isInitialized = false
+                com.moe.starflow.model.ModelLifecycleManager.notifyUnloaded(com.moe.starflow.model.ModelSlotId.OCR_PPOCR_V5)
             }
         }
-        com.moe.starflow.model.ModelLifecycleManager.notifyUnloaded(com.moe.starflow.model.ModelSlotId.OCR_PPOCR_V5)
     }
 
     /**

@@ -368,9 +368,9 @@ object PPOcrV6Engine {
                 loadedFingerprint = ""; loadedRecStamp = ""
                 lastDetSize = ""; lastRecInputCount = 0
                 isInitialized = false
+                com.moe.starflow.model.ModelLifecycleManager.notifyUnloaded(com.moe.starflow.model.ModelSlotId.OCR_PPOCR_V6)
             }
         }
-        com.moe.starflow.model.ModelLifecycleManager.notifyUnloaded(com.moe.starflow.model.ModelSlotId.OCR_PPOCR_V6)
     }
 
     // ========================================================================

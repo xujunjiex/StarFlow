@@ -94,6 +94,9 @@ class NLLBTranslation internal constructor(
     @Volatile var released: Boolean = false
         private set
 
+    override val isReleased: Boolean
+        get() = released
+
     /** 正在初始化、排队或推理中时为 true，供进程级回收器避免误杀。 */
     val isBusy: Boolean
         get() = inFlight.get() > 0 || requests.isNotEmpty() || (!core.isInitialized && core.initError == null && !released)
@@ -141,9 +144,15 @@ class NLLBTranslation internal constructor(
     override fun release() {
         cancelTranslation()
         if (keepAlive) return
+        destroyFromHolder()
+    }
+
+    /** 仅供共享持有器在拆离实例后调用：无条件取消在途任务并串行关闭原生核心。 */
+    internal fun destroyFromHolder() {
+        keepAlive = false
         released = true
+        cancelTranslation()
         if (!coreClosed.compareAndSet(false, true)) return
-        // 等待在途 native 推理退出，再经 nativeGate 串行关闭 4 个 ONNX Session 与 SentencePiece。
         val deadline = System.currentTimeMillis() + 5_000L
         while (inFlight.get() > 0 && System.currentTimeMillis() < deadline) {
             try {
@@ -159,7 +168,10 @@ class NLLBTranslation internal constructor(
             }
         } catch (e: Throwable) {
             LogCollector.w("NLLBTranslation", "释放 NLLB 原生资源失败: ${e.message}", e)
-            runCatching { core.close() }
+            // 仅确认无在途推理时才在互斥外兜底关闭，避免对仍在运行中的 native Session 触发 UAF。
+            if (inFlight.get() == 0) {
+                runCatching { core.close() }
+            }
         }
     }
 }

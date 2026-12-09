@@ -88,18 +88,27 @@ object NLLBSharedHolder {
         }
         if (detached == null) return false
         LogCollector.i(TAG, "空闲回收：释放 NLLB 共享实例")
-        detached.release()
+        detached.destroyFromHolder()
         return true
     }
 
-    private fun detachAndReleaseAsync(cur: NLLBTranslation) {
+    /** 删除模型前同步等待后台释放结束，避免删除文件与销毁/重建竞态。 */
+    @Synchronized
+    fun releaseAndAwaitForDelete(timeoutMs: Long = 5_000L) {
+        val cur = instance ?: return
+        val t = detachAndReleaseAsync(cur)
+        runCatching { t.join(timeoutMs) }
+    }
+
+    private fun detachAndReleaseAsync(cur: NLLBTranslation): Thread {
         instance = null
         cur.keepAlive = false
         com.moe.starflow.model.ModelLifecycleManager.notifyUnloaded(com.moe.starflow.model.ModelSlotId.TRANSLATE_NLLB)
-        Thread { cur.release() }.apply {
+        return Thread { cur.destroyFromHolder() }.apply {
             name = "NLLB-Release"
             isDaemon = true
-        }.start()
+            start()
+        }
     }
 
     /** 仅供单测重置状态。 */
@@ -107,8 +116,7 @@ object NLLBSharedHolder {
     internal fun resetForTest() {
         val cur = instance
         instance = null
-        cur?.keepAlive = false
-        cur?.release()
+        cur?.destroyFromHolder()
         instanceFactory = { ctx -> NLLBTranslation(ctx) }
     }
 }

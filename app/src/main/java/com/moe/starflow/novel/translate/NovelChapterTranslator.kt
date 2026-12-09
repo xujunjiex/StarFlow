@@ -343,6 +343,9 @@ class NovelChapterTranslator(
         engine?.release()
     }
 
+    /** 底层翻译引擎是否仍处于可用态（排除已被进程级空闲回收的共享实例）。 */
+    fun isEngineAlive(): Boolean = engine?.isAlive() == true
+
     /** 清理指定章的分母补齐缓存（与外部存储实例删章后保持同步）。 */
     fun forgetChapter(book: ImportedNovel, chapterIndex: Int) {
         ensuredChapters.remove(ensureKey(book, chapterIndex, includeImages = false))

@@ -303,4 +303,31 @@ class ModelLifecycleManagerTest {
         assertFalse("Vision model should reclaim promptly after floating host closes", det.loaded)
         assertTrue("Foreground activity still open, LLM stays warm until its TTL", llm.loaded)
     }
+
+    @Test
+    fun hostUnregisterRetryPreservesFastReclaimWhenVisionWasBusy() {
+        val vs = VirtualScheduler()
+        val coordinator = ModelReclaimCoordinator(
+            clockMs = { vs.nowMs },
+            scheduler = vs.scheduler,
+            hostClosedGraceMs = 15_000L,
+            busyRetryDelayMs = 30_000L,
+            logger = {},
+        )
+        val det = FakeSlot(ModelSlotId.DET_BUBBLE, loaded = true, busy = true)
+        coordinator.registerSlot(det.toSlot())
+        coordinator.onActivityStarted()
+        coordinator.registerHost("manga_floating")
+        coordinator.touch(ModelSlotId.DET_BUBBLE)
+
+        coordinator.unregisterHost("manga_floating")
+        vs.advanceBy(15_000L)
+        assertTrue("Busy vision model skips first sweep", det.loaded)
+        assertEquals(1, det.reclaimCalls)
+
+        det.busy = false
+        vs.advanceBy(30_000L)
+        assertFalse("Retry after 30s must still honor host-closed fast reclaim even with Activity open", det.loaded)
+        assertEquals(2, det.reclaimCalls)
+    }
 }

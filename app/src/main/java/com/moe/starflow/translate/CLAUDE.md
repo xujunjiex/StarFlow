@@ -23,7 +23,7 @@
 
 ### 图片直传的日志与排障
 
-图片直传的失败**几乎都发生在一次 HTTP 往返里**，而用户能提供的只有「关于 → 日志 → 导出」的 `starflow.log`（300 行滚动）。所以三个接口类（百度/腾讯/自定义）**不再用 `android.util.Log`**，统一走 `LogCollector` 的 `ImageTranslationLog`，tag = **`ImageTranslate`**。
+图片直传的失败**几乎都发生在一次 HTTP 往返里**，而用户能提供的只有「关于 → 日志 → 导出」的 `starflow.log`（按 `LogCollector.MAX_ENTRIES` 滚动）。所以三个接口类（百度/腾讯/自定义）**不再用 `android.util.Log`**，统一走 `LogCollector` 的 `ImageTranslationLog`，tag = **`ImageTranslate`**。
 
 **每条请求恰好两行**（`Session` 负责收尾，`ok/fail/cancelled` 只生效一次）：
 

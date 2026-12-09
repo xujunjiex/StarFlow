@@ -185,25 +185,24 @@ object BubblePopMaskDetector {
     fun release() {
         sessionLock.withLock {
             releaseLocked()
+            com.moe.starflow.model.ModelLifecycleManager.notifyUnloaded(com.moe.starflow.model.ModelSlotId.ERASE_BUBBLEPOP)
         }
-        com.moe.starflow.model.ModelLifecycleManager.notifyUnloaded(com.moe.starflow.model.ModelSlotId.ERASE_BUBBLEPOP)
     }
 
     /** 非阻塞空闲回收：仅在无人持 sessionLock 推理时卸载，绝不阻塞或打断 preEraseJob。 */
     fun tryReleaseIfIdle(): Boolean {
         if (session == null) return false
         if (!sessionLock.tryLock()) return false
-        val hadSession = try {
+        return try {
             val loaded = session != null
-            if (loaded) releaseLocked()
+            if (loaded) {
+                releaseLocked()
+                com.moe.starflow.model.ModelLifecycleManager.notifyUnloaded(com.moe.starflow.model.ModelSlotId.ERASE_BUBBLEPOP)
+            }
             loaded
         } finally {
             sessionLock.unlock()
         }
-        if (hadSession) {
-            com.moe.starflow.model.ModelLifecycleManager.notifyUnloaded(com.moe.starflow.model.ModelSlotId.ERASE_BUBBLEPOP)
-        }
-        return hadSession
     }
 
     private fun releaseLocked() {

@@ -607,50 +607,52 @@ class MangaFloatingService : LifecycleService() {
     }
 
     override fun onDestroy() {
-        dismissBoundaryDebug()
-        displayMonitor?.close()
-        displayMonitor = null
-        super.onDestroy()
-        // 服务停止 = 一次翻译会话结束 → 清空上下文（用户口径：「关闭截屏翻译进程等待」）。
-        // 关键是**引擎侧**那份：LlamaCpp 是进程级共享实例，服务重建后还是同一个对象，
-        // 不清就会把上一个会话的历史接着当上下文用。本字段随 Service 实例一起销毁，清它只是顺带。
-        clearContext()
-        // 注销悬浮球图标变更广播
-        iconChangeReceiver?.let {
-            androidx.localbroadcastmanager.content.LocalBroadcastManager.getInstance(this).unregisterReceiver(it)
-        }
-        iconChangeReceiver = null
-        // 释放截图提供者
-        screenshotProvider?.release()
-        stopForegroundForScreenshot()
-        // 注销 SharedPreferences listener
-        prefChangeListener?.let {
-            prefs.getSharedPreferences().unregisterOnSharedPreferenceChangeListener(it)
-        }
-        prefChangeListener = null
-        // 先取消协程，防止 View 清理后又由协程回调添加新 View
-        lifecycleScope.cancel()
-        removeAllViews()
-        statusOverlay.release()
-        ballStateManager?.release()
-        ballStateManager = null
-        imageBusyToken?.release()
-        imageBusyToken = null
-        translatorText?.release()
-        translatorPic?.release()
-        autoTranslateEngine.clearScheduled()
-        (screenshotProvider as? MediaProjectionProvider)?.setOnFrameAvailableListener(null)
-        ScreenshotManager.setEventTriggerActive(false)
-        regionCache.clear()
+        try {
+            dismissBoundaryDebug()
+            displayMonitor?.close()
+            displayMonitor = null
+            super.onDestroy()
+            // 服务停止 = 一次翻译会话结束 → 清空上下文（用户口径：「关闭截屏翻译进程等待」）。
+            // 关键是**引擎侧**那份：LlamaCpp 是进程级共享实例，服务重建后还是同一个对象，
+            // 不清就会把上一个会话的历史接着当上下文用。本字段随 Service 实例一起销毁，清它只是顺带。
+            clearContext()
+            // 注销悬浮球图标变更广播
+            iconChangeReceiver?.let {
+                androidx.localbroadcastmanager.content.LocalBroadcastManager.getInstance(this).unregisterReceiver(it)
+            }
+            iconChangeReceiver = null
+            // 释放截图提供者
+            screenshotProvider?.release()
+            stopForegroundForScreenshot()
+            // 注销 SharedPreferences listener
+            prefChangeListener?.let {
+                prefs.getSharedPreferences().unregisterOnSharedPreferenceChangeListener(it)
+            }
+            prefChangeListener = null
+            // 先取消协程，防止 View 清理后又由协程回调添加新 View
+            lifecycleScope.cancel()
+            removeAllViews()
+            statusOverlay.release()
+            ballStateManager?.release()
+            ballStateManager = null
+            imageBusyToken?.release()
+            imageBusyToken = null
+            translatorText?.release()
+            translatorPic?.release()
+            autoTranslateEngine.clearScheduled()
+            (screenshotProvider as? MediaProjectionProvider)?.setOnFrameAvailableListener(null)
+            ScreenshotManager.setEventTriggerActive(false)
+            regionCache.clear()
 
-        // 交由进程级 ModelLifecycleManager 在后台经非阻塞锁统一回收空闲视觉/OCR/擦除模型，
-        // 避免在主线程阻塞或误杀同时仍在阅读器中运行的后台章节任务。
-        com.moe.starflow.model.ModelLifecycleManager.unregisterHost("manga_floating")
-
-        // 发送广播通知 UI 更新按钮状态
-        val stopIntent = Intent(com.moe.starflow.translate.BroadcastAction.ACTION_MANGA_SERVICE_STOPPED)
-        androidx.localbroadcastmanager.content.LocalBroadcastManager.getInstance(this).sendBroadcast(stopIntent)
-        LogCollector.d(TAG, "MangaFloatingService destroyed")
+            // 发送广播通知 UI 更新按钮状态
+            val stopIntent = Intent(com.moe.starflow.translate.BroadcastAction.ACTION_MANGA_SERVICE_STOPPED)
+            androidx.localbroadcastmanager.content.LocalBroadcastManager.getInstance(this).sendBroadcast(stopIntent)
+            LogCollector.d(TAG, "MangaFloatingService destroyed")
+        } finally {
+            // 交由进程级 ModelLifecycleManager 在后台经非阻塞锁统一回收空闲视觉/OCR/擦除模型，
+            // 避免在主线程阻塞或误杀同时仍在阅读器中运行的后台章节任务。
+            com.moe.starflow.model.ModelLifecycleManager.unregisterHost("manga_floating")
+        }
     }
 
     // ---------- Initialization ----------

@@ -164,4 +164,27 @@ class NLLBSharedHolderTest {
         assertTrue(NLLBSharedHolder.tryReleaseIfIdle())
         assertEquals(1, core.closeCount.get())
     }
+
+    @Test
+    fun reclaimedInstanceMarksIsReleasedAndNovelAdapterRefreshesWhenRecreated() {
+        val cores = mutableListOf<FakeCore>()
+        NLLBSharedHolder.instanceFactory = {
+            val core = FakeCore().also { cores += it }
+            NLLBTranslation({ "not ready" }, core)
+        }
+        val ctx = fakeContext()
+
+        val first = NLLBSharedHolder.get(ctx)
+        val adapter = com.moe.starflow.novel.translate.TranslationTextApiAdapter(first)
+        assertFalse(first.isReleased)
+        assertFalse(adapter.isReleased)
+
+        assertTrue(NLLBSharedHolder.tryReleaseIfIdle())
+        assertTrue(first.isReleased)
+        assertTrue("Adapter must reflect reclaimed underlying engine", adapter.isReleased)
+
+        val second = NLLBSharedHolder.get(ctx)
+        assertNotSame(first, second)
+        assertFalse(second.isReleased)
+    }
 }

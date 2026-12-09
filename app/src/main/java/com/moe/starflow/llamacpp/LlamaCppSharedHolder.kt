@@ -97,6 +97,7 @@ object LlamaCppSharedHolder {
         }
         if (detached == null) return false
         LogCollector.i(TAG, "空闲回收：释放 LlamaCpp 共享实例")
+        ModelLifecycleManager.notifyUnloaded(ModelSlotId.TRANSLATE_LLAMACPP)
         detached.release()
         return true
     }

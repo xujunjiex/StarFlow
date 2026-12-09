@@ -3309,72 +3309,75 @@ class FloatingBallService : LifecycleService() {
     }
 
     override fun onDestroy() {
-        displayMonitor?.close()
-        displayMonitor = null
-        cancelInFlightTranslation(showMessage = false)
-        LogCollector.d(TAG, "FloatingBallService onDestroy")
-        super.onDestroy()
-        // 服务停止 = 一次翻译会话结束 → 清空上下文（用户口径：「关闭截屏翻译进程」时重置）
-        clearContext()
-        // 最近译文只活在本次服务会话里，随服务结束清空（下次启动重新累积）
-        recentResults.clear()
-        // 注销悬浮球图标变更广播
-        iconChangeReceiver?.let {
-            androidx.localbroadcastmanager.content.LocalBroadcastManager.getInstance(this).unregisterReceiver(it)
+        try {
+            displayMonitor?.close()
+            displayMonitor = null
+            cancelInFlightTranslation(showMessage = false)
+            LogCollector.d(TAG, "FloatingBallService onDestroy")
+            super.onDestroy()
+            // 服务停止 = 一次翻译会话结束 → 清空上下文（用户口径：「关闭截屏翻译进程」时重置）
+            clearContext()
+            // 最近译文只活在本次服务会话里，随服务结束清空（下次启动重新累积）
+            recentResults.clear()
+            // 注销悬浮球图标变更广播
+            iconChangeReceiver?.let {
+                androidx.localbroadcastmanager.content.LocalBroadcastManager.getInstance(this).unregisterReceiver(it)
+            }
+            iconChangeReceiver = null
+            // 释放截图提供者
+            (screenshotProvider as? MediaProjectionProvider)?.setOnFrameAvailableListener(null)
+            screenshotProvider?.release()
+            stopForegroundForScreenshot()
+            // 注销 SharedPreferences listener
+            prefChangeListener?.let {
+                prefs.getSharedPreferences().unregisterOnSharedPreferenceChangeListener(it)
+            }
+            prefChangeListener = null
+
+            // 停止自动翻译引擎
+            autoTranslateEngine?.stop()
+            autoTranslateEngine = null
+
+            // 停止自动翻译
+            if (isAutoTranslating) {
+                stopAutoTranslate()
+            }
+
+            // 隐藏调试浮窗
+            hideDebugOverlay()
+            gameDebugOverlay = null
+
+            // 释放状态提示条
+            statusOverlay.release()
+
+            // 释放悬浮球状态机
+            ballStateManager?.release()
+            ballStateManager = null
+
+            // 清理 handler
+            autoTranslateHandler.removeCallbacksAndMessages(null)
+
+            // 移除所有窗口
+            if (::floatingBallView.isInitialized && isViewInWindow(floatingBallView)) {
+                windowManager.removeView(floatingBallView)
+            }
+            ballViewAdded = false
+            if (::translationResultView.isInitialized && isViewInWindow(translationResultView)) {
+                windowManager.removeView(translationResultView)
+            }
+            if (::cropView.isInitialized && isViewInWindow(cropView)) {
+                windowManager.removeView(cropView)
+            }
+
+            // 清理资源
+            OCRTextRecognizer.cleanup()
+            translatorText?.release()
+            translatorPic?.release()
+            handler.removeCallbacks(longPressRunnable)
+            lifecycleScope.cancel()
+            LogCollector.d(TAG, "FloatingBallService destroyed")
+        } finally {
+            com.moe.starflow.model.ModelLifecycleManager.unregisterHost("floating_ball")
         }
-        iconChangeReceiver = null
-        // 释放截图提供者
-        (screenshotProvider as? MediaProjectionProvider)?.setOnFrameAvailableListener(null)
-        screenshotProvider?.release()
-        stopForegroundForScreenshot()
-        // 注销 SharedPreferences listener
-        prefChangeListener?.let {
-            prefs.getSharedPreferences().unregisterOnSharedPreferenceChangeListener(it)
-        }
-        prefChangeListener = null
-
-        // 停止自动翻译引擎
-        autoTranslateEngine?.stop()
-        autoTranslateEngine = null
-
-        // 停止自动翻译
-        if (isAutoTranslating) {
-            stopAutoTranslate()
-        }
-
-        // 隐藏调试浮窗
-        hideDebugOverlay()
-        gameDebugOverlay = null
-
-        // 释放状态提示条
-        statusOverlay.release()
-
-        // 释放悬浮球状态机
-        ballStateManager?.release()
-        ballStateManager = null
-
-        // 清理 handler
-        autoTranslateHandler.removeCallbacksAndMessages(null)
-
-        // 移除所有窗口
-        if (::floatingBallView.isInitialized && isViewInWindow(floatingBallView)) {
-            windowManager.removeView(floatingBallView)
-        }
-        ballViewAdded = false
-        if (::translationResultView.isInitialized && isViewInWindow(translationResultView)) {
-            windowManager.removeView(translationResultView)
-        }
-        if (::cropView.isInitialized && isViewInWindow(cropView)) {
-            windowManager.removeView(cropView)
-        }
-
-        // 清理资源
-        OCRTextRecognizer.cleanup()
-        translatorText?.release()
-        translatorPic?.release()
-        handler.removeCallbacks(longPressRunnable)
-        lifecycleScope.cancel()
-        com.moe.starflow.model.ModelLifecycleManager.unregisterHost("floating_ball")
-        LogCollector.d(TAG, "FloatingBallService destroyed")
     }
 }

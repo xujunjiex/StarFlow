@@ -11,6 +11,7 @@ import com.moe.starflow.utils.LogCollector
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -48,9 +49,24 @@ class Anime4kEngine(
     private var surface: OffscreenSurface? = null
     private var isInitialized = false
     private val inFlight = AtomicInteger(0)
+    private var leases = 0
+    private var closing = false
 
     val isBusy: Boolean
-        get() = inFlight.get() > 0
+        @Synchronized get() = inFlight.get() > 0 || leases > 0
+
+    @Synchronized fun retain(): Boolean {
+        if (closing) return false
+        leases++
+        return true
+    }
+
+    @Synchronized fun releaseLease() {
+        if (leases > 0) leases--
+        if (leases == 0 && closing) releaseNow()
+    }
+
+    @Synchronized fun hasActiveLeases(): Boolean = leases > 0
 
     private val passes = mutableListOf<Anime4kPass>()
     private val programs = mutableListOf<Int>()
@@ -98,6 +114,7 @@ void main() {
 
     /** 在 GL 线程上初始化（读资产 + 建上下文 + 编译所有 pass）。失败返回 false，并关闭 GL 线程避免泄漏。 */
     fun initialize(): Boolean {
+        synchronized(this) { if (closing) return false }
         val ok = (runOnGl {
             if (isInitialized) return@runOnGl true
             try {
@@ -145,6 +162,7 @@ void main() {
             }
         }) ?: false
         if (!ok) {
+            synchronized(this) { closing = true }
             glThread.shutdown()
         }
         return ok
@@ -297,7 +315,13 @@ void main() {
         }
     }
 
-    override fun release() {
+    @Synchronized override fun release() {
+        closing = true
+        if (leases == 0) releaseNow()
+    }
+
+    private fun releaseNow() {
+        if (glThread.isShutdown) return
         runOnGl { releaseOnGl() }
         // ⚠️ 必须关掉 executor：它是**非 daemon** 线程，只清 GL 资源的话它会永远 park 在
         // 工作队列上。`obtainAnime4k` 每次换档位都 releaseAnime4k() + 新建一个引擎
@@ -335,8 +359,11 @@ void main() {
      * —— 对非空返回类型（如 initialize 的 Boolean）返回 null 会在调用点拆箱 NPE。
      */
     private fun <T> runOnGl(block: () -> T): T? {
+        if (glThread.isShutdown) return null
         return try {
             glThread.submit(block).get()
+        } catch (_: RejectedExecutionException) {
+            null
         } catch (e: Throwable) {
             LogCollector.e(TAG, "GL 线程执行失败: ${e.message}", e)
             null

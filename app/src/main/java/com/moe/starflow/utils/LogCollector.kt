@@ -15,14 +15,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * 统一日志收集器（内存缓冲 + 文件持久化，固定 [MAX_ENTRIES] 条滚动）
  *
- * 日志文件 `getExternalFilesDir/logs/starflow.log` 持久化最近 [MAX_ENTRIES] 条日志
- * （所有级别）：追加写入，超过 300 条自动换出最旧的；**闪退/进程死亡后文件仍保留**，
+ * 日志文件 `getExternalFilesDir/logs/starflow.log` 持久化最近 [MAX_ENTRIES]（当前 1500）条日志
+ * （所有级别）：异步批追加写入，超过 [MAX_ENTRIES] 自动换出最旧的；**闪退/进程死亡后文件仍保留**，
  * 重开 app 时 init 载入缓冲，日志查看器能看到上次（含多次）崩溃的记录。用户可手动清理。
  *
- * - 内存缓冲：日志查看器实时查看最近 300 条（进程死亡即清空）
- * - 文件落盘：所有级别追加写入，超 300 行丢最旧；native 崩溃块由 hymt2_bridge 信号
+ * - 内存缓冲：日志查看器实时查看最近 [MAX_ENTRIES] 条（进程死亡即清空）
+ * - 文件落盘：后台单线程按批追加写入，超限丢最旧；native 崩溃块由 llamacpp 信号
  *   处理器追加写入同一文件（滚动由 Java 侧维护，处理器内不做读文件解析）
- * - 启动时把文件内容（最近 300 行）载入内存缓冲，崩溃后重开 app 查看器也能看到
+ * - 启动时把文件内容（最近 [MAX_ENTRIES] 行）载入内存缓冲，崩溃后重开 app 查看器也能看到
  *
  * ⚠️ 必须在 Application.onCreate 调用 [init] 后才能落盘（否则只有内存缓冲）。
  */
@@ -203,15 +203,25 @@ object LogCollector {
         return sb.toString()
     }
 
+    /** 入队优先命令（Flush / Clear / W / E）：队列满时只淘汰最老的普通 Append，不误删同步控制命令。 */
+    private fun offerPreservingControl(cmd: WriteCommand): Boolean {
+        if (writeQueue.offer(cmd)) return true
+        val it = writeQueue.iterator()
+        while (it.hasNext()) {
+            if (it.next() is WriteCommand.Append) {
+                it.remove()
+                break
+            }
+        }
+        return writeQueue.offer(cmd)
+    }
+
     /** 阻塞等待当前已入队的异步日志全部落盘（崩溃前与文件读取/单测使用）。 */
     fun flush(timeoutMs: Long = 2_000L): Boolean {
         if (!writerStarted.get()) return true
         val latch = CountDownLatch(1)
         val cmd = WriteCommand.Flush(latch)
-        if (!writeQueue.offer(cmd)) {
-            writeQueue.poll()
-            if (!writeQueue.offer(cmd)) return false
-        }
+        if (!offerPreservingControl(cmd)) return false
         return try {
             latch.await(timeoutMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
         } catch (_: InterruptedException) {
@@ -522,13 +532,7 @@ object LogCollector {
             ensureWriterStarted()
             val cmd = WriteCommand.Append(entry, primary, mirror)
             if (level == "E" || level == "W") {
-                if (!writeQueue.offer(cmd)) {
-                    writeQueue.poll()
-                    writeQueue.offer(cmd)
-                }
-                if (level == "E") {
-                    flush(500L)
-                }
+                offerPreservingControl(cmd)
             } else {
                 writeQueue.offer(cmd)
             }
@@ -717,8 +721,16 @@ object LogCollector {
         val mirror = externalLogFile
         if (writerStarted.get()) {
             val latch = CountDownLatch(1)
-            writeQueue.clear()
-            writeQueue.offer(WriteCommand.Clear(primary, mirror, latch))
+            val drained = ArrayList<WriteCommand>()
+            writeQueue.drainTo(drained)
+            for (cmd in drained) {
+                when (cmd) {
+                    is WriteCommand.Flush -> cmd.latch.countDown()
+                    is WriteCommand.Clear -> cmd.latch.countDown()
+                    is WriteCommand.Append -> Unit
+                }
+            }
+            offerPreservingControl(WriteCommand.Clear(primary, mirror, latch))
             runCatching { latch.await(1_000L, TimeUnit.MILLISECONDS) }
             return
         }

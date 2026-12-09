@@ -379,7 +379,7 @@ class ModelDownloadRepository private constructor(private val context: Context) 
                 com.moe.starflow.manga.engine.PPOcrV6Engine.release()
             }
             ModelKey.NLLB_GROUP -> {
-                translationapi.nllbtranslation.NLLBSharedHolder.releaseAsync()
+                translationapi.nllbtranslation.NLLBSharedHolder.releaseAndAwaitForDelete()
                 true
             }
             ModelKey.HY_MT2_GROUP,

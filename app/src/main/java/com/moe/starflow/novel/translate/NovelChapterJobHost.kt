@@ -149,12 +149,18 @@ class NovelChapterJobHost(
 
     // ===== 翻译器（按值缓存：本地引擎每造一次都要重载模型，别每批现造）=====
 
+    @Volatile
     private var translatorCache: NovelChapterTranslator? = null
 
-    private fun translator(): NovelChapterTranslator = translatorCache ?: run {
+    @Synchronized
+    private fun translator(): NovelChapterTranslator {
+        translatorCache?.let { cached ->
+            if (cached.isEngineAlive()) return cached
+            translatorCache = null
+        }
         val api = TranslatorFactory.createForText(app, CustomPreference.getInstance(app))
             ?: throw IllegalStateException("no translation engine")
-        NovelChapterTranslator(
+        return NovelChapterTranslator(
             dao = com.moe.starflow.library.LibrarySessions.current(app).novelParagraphTranslationDao(),
             engine = NovelTranslationEngine(TranslationTextApiAdapter(api)),
             splitVersion = NovelParagraphSplitter.SPLIT_VERSION,
@@ -235,6 +241,12 @@ class NovelChapterJobHost(
         old?.release()
         imagePipeline?.release()
         imagePipeline = null
+    }
+
+    /** 清理指定章的分母补齐缓存（供阅读器清章后同步失效后台缓存）。 */
+    @Synchronized
+    fun forgetChapterCache(book: ImportedNovel, chapterIndex: Int) {
+        translatorCache?.forgetChapter(book, chapterIndex)
     }
 
     // ===== 流水线 =====

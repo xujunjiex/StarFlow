@@ -266,10 +266,6 @@ class ModelReclaimCoordinator(
                     due.add(slot)
                 }
             }
-            if (hostClosedVisionDue) {
-                hostClosedDeadlineMs = null
-                hostClosedAtMs = null
-            }
             candidates = due
         }
 
@@ -293,6 +289,16 @@ class ModelReclaimCoordinator(
             val afterNow = clockMs()
             for (id in busySlots) {
                 retryAfterMs[id] = afterNow + busyRetryDelayMs
+            }
+            // 若本次仍有 VISION 槽位因正忙延后重试，保留宿主关闭标记以便 30s 后重试仍享快速回收。
+            if (hostClosedDeadlineMs != null &&
+                activeHosts.isEmpty() &&
+                !safeHasBackgroundJobs() &&
+                afterNow >= hostClosedDeadlineMs!! &&
+                busySlots.none { it.category == ModelCategory.VISION }
+            ) {
+                hostClosedDeadlineMs = null
+                hostClosedAtMs = null
             }
             rescheduleLocked()
         }

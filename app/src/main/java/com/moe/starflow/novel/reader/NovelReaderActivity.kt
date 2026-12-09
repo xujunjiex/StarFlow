@@ -816,12 +816,14 @@ class NovelReaderActivity : AppCompatActivity() {
         old?.release()
     }
 
-    /** 按引擎配置指纹缓存复用翻译器；配置变更或退出阅读器时显式 release()。 */
+    /** 按引擎配置指纹缓存复用翻译器；若共享底层已被回收则重新获取，配置变更或退出阅读器时显式 release()。 */
     private fun translatorOrNull(): NovelChapterTranslator? {
         val customPrefs = CustomPreference.getInstance(this)
         val fp = TranslatorFactory.textConfigFingerprint(this, customPrefs)
         val existing = cachedTranslator
-        if (existing != null && cachedTranslatorFingerprint == fp) return existing
+        if (existing != null && cachedTranslatorFingerprint == fp && existing.isEngineAlive()) {
+            return existing
+        }
         val api = runCatching { TranslatorFactory.createForText(this, customPrefs) }.getOrNull() ?: return null
         releaseCachedTranslator()
         val created = NovelChapterTranslator(
@@ -2383,6 +2385,7 @@ class NovelReaderActivity : AppCompatActivity() {
     private fun isImagePara(paraIndex: Int): Boolean =
         imagesEnabled() && content?.images?.containsKey(paraIndex) == true
 
+    @Volatile
     private var paragraphsByIndex: Map<Int, com.moe.starflow.novel.translate.NovelParagraph> = emptyMap()
 
     /** 当前视野里要参与翻译的段（文本 + 开关开启时的插图）。 */
@@ -3423,14 +3426,17 @@ class NovelReaderActivity : AppCompatActivity() {
         val customPrefs = CustomPreference.getInstance(this)
         val fp = TranslatorFactory.textConfigFingerprint(this, customPrefs)
         val existingQueue = queue
-        if (existingQueue != null && cachedTranslator != null && cachedTranslatorFingerprint == fp) {
+        val existingTranslator = cachedTranslator
+        if (existingQueue != null && existingTranslator != null &&
+            cachedTranslatorFingerprint == fp && existingTranslator.isEngineAlive()
+        ) {
             return existingQueue
         }
-        val t = translatorOrNull() ?: return null
         if (existingQueue != null) {
             existingQueue.stop()
             queue = null
         }
+        val t = translatorOrNull() ?: return null
         return ensureQueue(t)
     }
 
@@ -3948,6 +3954,7 @@ class NovelReaderActivity : AppCompatActivity() {
         lifecycleScope.launch {
             runCatching { chapterStore().clearChapter(b, index) }
             cachedTranslator?.forgetChapter(b, index)
+            chapterHost?.forgetChapterCache(b, index)
             // 只清当前章时才动屏幕上的这份译文（清别的章不该把读者这一章的内容抽掉）
             if (index == chapterIndex) {
                 translations = emptyMap()

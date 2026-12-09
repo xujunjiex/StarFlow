@@ -666,8 +666,8 @@ object MangaOcrRecognizer {
             ortEnv = null
             tokenizer = null
             isInitialized = false
+            com.moe.starflow.model.ModelLifecycleManager.notifyUnloaded(com.moe.starflow.model.ModelSlotId.OCR_MANGA)
             sessionLock.unlock()
         }
-        com.moe.starflow.model.ModelLifecycleManager.notifyUnloaded(com.moe.starflow.model.ModelSlotId.OCR_MANGA)
     }
 }

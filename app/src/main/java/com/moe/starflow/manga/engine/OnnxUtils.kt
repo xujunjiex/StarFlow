@@ -46,6 +46,7 @@ object OnnxUtils {
         setCPUArenaAllocator(cpuArena)
         setIntraOpNumThreads(recommendedIntraOpThreads(intraOpThreads))
         runCatching { addConfigEntry("session.intra_op.allow_spinning", "0") }
+            .onFailure { LogCollector.w(TAG, "关闭 ORT 自旋失败: ${it.message}") }
     }
 
     /**

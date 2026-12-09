@@ -50,13 +50,13 @@ public class SentencePieceProcessorJava implements AutoCloseable {
         return ptr;
     }
 
-    public void Load(String vocab_file){
+    public synchronized void Load(String vocab_file){
         LoadNative(requirePointer(),vocab_file);
     }
-    public int[] encode(String text){
+    public synchronized int[] encode(String text){
         return encodeNative(requirePointer(),text);
     }
-    public int PieceToID(String token){
+    public synchronized int PieceToID(String token){
         for (int i=0; i < specialTokens.length; i++){
             if(token.equals(specialTokens[i])){
                 return i;
@@ -65,12 +65,12 @@ public class SentencePieceProcessorJava implements AutoCloseable {
         return PieceToIDNative(requirePointer(),token)+1;
     }
 
-    public String IDToPiece(int id){
+    public synchronized String IDToPiece(int id){
         return IDToPieceNative(requirePointer(),id);
     }
 
     @Override
-    public void close() {
+    public synchronized void close() {
         long ptr = spProcessorPointer.getAndSet(0L);
         if (ptr != 0L) {
             DestroyNative(ptr);

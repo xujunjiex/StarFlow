@@ -396,8 +396,8 @@ object ComicBubbleDetector {
             ortEnv = null
             loadedModelStamp = ""
             isInitialized = false
+            com.moe.starflow.model.ModelLifecycleManager.notifyUnloaded(com.moe.starflow.model.ModelSlotId.DET_BUBBLE)
             sessionLock.unlock()
         }
-        com.moe.starflow.model.ModelLifecycleManager.notifyUnloaded(com.moe.starflow.model.ModelSlotId.DET_BUBBLE)
     }
 }

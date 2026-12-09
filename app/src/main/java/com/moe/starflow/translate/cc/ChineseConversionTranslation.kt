@@ -217,6 +217,9 @@ class ChineseConversionTranslation(
         delegate?.cancelTranslation()
     }
 
+    override val isReleased: Boolean
+        get() = released
+
     override fun release() {
         released = true
         live.forEach { it.set(true) }
@@ -309,9 +312,10 @@ class ChineseConversionTranslation(
 
     private fun delegateOrCreate(): TranslationTextAPI? {
         if (released) return null
-        delegate?.let { return it }
+        delegate?.let { if (!it.isReleased) return it }
         synchronized(delegateLock) {
-            delegate?.let { return it }
+            delegate?.let { if (!it.isReleased) return it }
+            delegate = null
             if (released) return null
             val created = try {
                 delegateFactory()

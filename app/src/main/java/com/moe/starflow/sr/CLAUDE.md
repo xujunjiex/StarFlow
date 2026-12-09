@@ -37,4 +37,4 @@ SrStore 使用书籍身份 + 稳定源页键，每页保留一个有效超分结
 
 紫色进度条以实际可用产物为准，与 OCR/翻译成功无关。缺失/损坏文件显示结果已丢失。保存、删除由 `ReaderSuperResolution` 更新记录和底图，并通知原控制器作废译图缓存；渲染缓存签名含真实产物修订，渲染中签名变化丢弃结果。预览不得回收缓存自持的 bitmap。
 
-全局历史数据库保留旧 schema v24，活动书库使用按目录分离的 `LibraryDatabase` v1：v21→22 增加小说 imagePayload；v22→23 增加 SR sourcePageKey/executionJson；v23→24 兼容性补列。两表页序重排使用同一个 Room 事务。记录包含请求与有效参数、尺寸、MP、后端、解码/等待/初始化/预处理/RGB/推理/保存/总耗时。修改状态字面量须同步 DAO 查询。
+全局历史数据库当前 schema 为 v25（详见[数据模块指南](../data/CLAUDE.md)），活动书库使用按目录分离的 `LibraryDatabase` v1：v21→22 增加小说 imagePayload；v22→23 增加 SR sourcePageKey/executionJson；v23→24 兼容性补列。两表页序重排使用同一个 Room 事务。记录包含请求与有效参数、尺寸、MP、后端、解码/等待/初始化/预处理/RGB/推理/保存/总耗时。修改状态字面量须同步 DAO 查询。

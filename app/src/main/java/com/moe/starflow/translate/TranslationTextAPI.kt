@@ -117,6 +117,9 @@ interface TranslationTextAPI {
     // 释放资源
     fun release()
 
+    /** 实例是否已被底层释放（进程级共享实例被空闲回收后返回 true，供缓存方重建）。 */
+    val isReleased: Boolean get() = false
+
     companion object {
         /**
          * 默认空局部回调哨兵：未显式订阅流式增量（如小说后台批、多页后台批）的调用方传它，

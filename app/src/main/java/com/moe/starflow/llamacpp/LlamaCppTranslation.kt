@@ -60,6 +60,9 @@ class LlamaCppTranslation(
     @Volatile var released = false
     @Volatile var keepAlive = false
 
+    override val isReleased: Boolean
+        get() = released
+
     val isLoaded: Boolean
         get() = !released && handle != 0L
 
@@ -295,63 +298,63 @@ class LlamaCppTranslation(
         synchronized(initLock) {
             if (released) return 0L
             if (handle != 0L) return handle
-            val file: File = model.absoluteFile
-            if (!file.isFile) {
-                statusOverlay.showError(ctx.getString(R.string.llamacpp_model_file_missing, model.displayName))
-                return 0L
-            }
-            // 一次头部扫描同时拿到「兼容性结论」与「张量布局」：原先是 check 与 ensureRetagged
-            // 各自解析一遍同一个文件（头部要读整段元数据，含 12 万个 vocab token），没必要读两遍。
-            val analysis = GgufQuantCheck.analyze(file)
-            // 不支持的量化（如腾讯 2-bit 私有格式）直接给明确提示，不喂给 native ——
-            // 喂了只会得到一个看不懂的加载失败，或更糟：按错类型解出垃圾
-            if (analysis.compat == GgufQuantCheck.Compat.UNSUPPORTED) {
-                LogCollector.e(TAG, "$modelName 量化类型不被当前引擎支持：${file.name}")
-                statusOverlay.showError(ctx.getString(R.string.llamacpp_error_unsupported_quant))
-                return 0L
-            }
-            // 内置 1.25-bit（以及用户导入的同款文件）：设备端把张量类型 42 改写成 43。
-            // 幂等；判定看**文件内容**而不是标记文件，见 GgufTypeRetag / patches/README.md。
-            val retagged = GgufTypeRetag.ensureRetagged(file, analysis)
-            if (retagged) {
-                GgufTypeRetag.retaggedMd5(file)?.let { md5 ->
-                    Thread { runCatching { LlamaCppModelStore.markRetagged(model.id, md5) } }.start()
-                }
-            }
-
-            val params = currentParams()
-            val epochAtEntry = currentEpoch
             initializing = true
             try {
+                val file: File = model.absoluteFile
+                if (!file.isFile) {
+                    statusOverlay.showError(ctx.getString(R.string.llamacpp_model_file_missing, model.displayName))
+                    return 0L
+                }
+                // 一次头部扫描同时拿到「兼容性结论」与「张量布局」：原先是 check 与 ensureRetagged
+                // 各自解析一遍同一个文件（头部要读整段元数据，含 12 万个 vocab token），没必要读两遍。
+                val analysis = GgufQuantCheck.analyze(file)
+                // 不支持的量化（如腾讯 2-bit 私有格式）直接给明确提示，不喂给 native ——
+                // 喂了只会得到一个看不懂的加载失败，或更糟：按错类型解出垃圾
+                if (analysis.compat == GgufQuantCheck.Compat.UNSUPPORTED) {
+                    LogCollector.e(TAG, "$modelName 量化类型不被当前引擎支持：${file.name}")
+                    statusOverlay.showError(ctx.getString(R.string.llamacpp_error_unsupported_quant))
+                    return 0L
+                }
+                // 内置 1.25-bit（以及用户导入的同款文件）：设备端把张量类型 42 改写成 43。
+                // 幂等；判定看**文件内容**而不是标记文件，见 GgufTypeRetag / patches/README.md。
+                val retagged = GgufTypeRetag.ensureRetagged(file, analysis)
+                if (retagged) {
+                    GgufTypeRetag.retaggedMd5(file)?.let { md5 ->
+                        Thread { runCatching { LlamaCppModelStore.markRetagged(model.id, md5) } }.start()
+                    }
+                }
+
+                val params = currentParams()
+                val epochAtEntry = currentEpoch
                 handle = LlamaCppNative.nativeInit(file.absolutePath, params.threads, params.batchThreads, params.contextSize)
+                if (handle == 0L) {
+                    statusOverlay.showError(ctx.getString(R.string.llamacpp_init_failed))
+                    return 0L
+                }
+                com.moe.starflow.model.ModelLifecycleManager.touch(com.moe.starflow.model.ModelSlotId.TRANSLATE_LLAMACPP)
+                if (currentEpoch != epochAtEntry) {
+                    HyMt2StyleRelease(handle)
+                    handle = 0L
+                    return 0L
+                }
+                // 运行时读模型元信息：架构、是否含 hy 角色标记（决定用哪条通道）
+                runCatching {
+                    val info = LlamaCppNative.nativeModelInfo(handle)
+                    info.lineSequence().filter { it.contains('=') }.forEach { line ->
+                        val k = line.substringBefore('=')
+                        val v = line.substringAfter('=')
+                        when (k) {
+                            "arch" -> modelArch = v
+                            "name" -> modelDisplayFromGguf = v
+                            "has_hy" -> hyProfile = v == "1"
+                        }
+                    }
+                    LogCollector.d(TAG, "$modelName 模型信息 arch=$modelArch name=$modelDisplayFromGguf hy=$hyProfile")
+                }.onFailure { LogCollector.w(TAG, "读取模型信息失败：${it.message}") }
+                return handle
             } finally {
                 initializing = false
             }
-            if (handle == 0L) {
-                statusOverlay.showError(ctx.getString(R.string.llamacpp_init_failed))
-                return 0L
-            }
-            com.moe.starflow.model.ModelLifecycleManager.touch(com.moe.starflow.model.ModelSlotId.TRANSLATE_LLAMACPP)
-            if (currentEpoch != epochAtEntry) {
-                HyMt2StyleRelease(handle)
-                handle = 0L
-                return 0L
-            }
-            // 运行时读模型元信息：架构、是否含 hy 角色标记（决定用哪条通道）
-            runCatching {
-                val info = LlamaCppNative.nativeModelInfo(handle)
-                info.lineSequence().filter { it.contains('=') }.forEach { line ->
-                    val k = line.substringBefore('=')
-                    val v = line.substringAfter('=')
-                    when (k) {
-                        "arch" -> modelArch = v
-                        "name" -> modelDisplayFromGguf = v
-                        "has_hy" -> hyProfile = v == "1"
-                    }
-                }
-                LogCollector.d(TAG, "$modelName 模型信息 arch=$modelArch name=$modelDisplayFromGguf hy=$hyProfile")
-            }.onFailure { LogCollector.w(TAG, "读取模型信息失败：${it.message}") }
-            return handle
         }
     }
 

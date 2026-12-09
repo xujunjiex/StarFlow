@@ -138,6 +138,12 @@ public class TranslationCore implements AutoCloseable {
                         mainHandler.post(() -> initListener.onInitializationError(new IllegalStateException("NLLB closed during initialization")));
                         return;
                     }
+                    // 所有权已移交实例字段：清空局部变量，避免后续 SessionOptions.close() 异常触发 catch 误关已安装会话。
+                    createdDecoder = null;
+                    createdEncoder = null;
+                    createdCacheInit = null;
+                    createdEmbedAndLmHead = null;
+                    createdTokenizer = null;
 
                     // 告知初始化完成
                     mainHandler.post(() -> initListener.onInitializationComplete());
@@ -265,9 +271,11 @@ public class TranslationCore implements AutoCloseable {
     }
 
     public String translateBlocking(String text, CustomLocale source, CustomLocale target, Runnable progress) {
-        if (closed || decoderSession == null || encoderSession == null || cacheInitSession == null ||
-                embedAndLmHeadSession == null || tokenizer == null) {
-            throw new IllegalStateException("NLLB TranslationCore is closed or not initialized");
+        synchronized (lifecycleLock) {
+            if (closed || decoderSession == null || encoderSession == null || cacheInitSession == null ||
+                    embedAndLmHeadSession == null || tokenizer == null) {
+                throw new IllegalStateException("NLLB TranslationCore is closed or not initialized");
+            }
         }
         ArrayList<AutoCloseable> resources = new ArrayList<>();
         requestResources.set(resources);
