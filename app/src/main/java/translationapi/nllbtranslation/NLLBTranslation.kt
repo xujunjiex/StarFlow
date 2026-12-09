@@ -112,6 +112,7 @@ class NLLBTranslation internal constructor(
         requests.add(request)
         request.start(onFinished = { requests.remove(request) }) { task ->
             inFlight.incrementAndGet()
+            com.moe.starflow.model.ModelLifecycleManager.touch(com.moe.starflow.model.ModelSlotId.TRANSLATE_NLLB)
             try {
                 check(!released) { "NLLB translation engine has been released" }
                 check(core.awaitReady(120_000L)) { notReadyMessage() }
@@ -129,6 +130,7 @@ class NLLBTranslation internal constructor(
                 TranslationResult.Success(textOut)
             } finally {
                 inFlight.decrementAndGet()
+                com.moe.starflow.model.ModelLifecycleManager.touch(com.moe.starflow.model.ModelSlotId.TRANSLATE_NLLB)
             }
         }
         return request

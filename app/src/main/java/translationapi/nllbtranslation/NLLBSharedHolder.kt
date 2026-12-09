@@ -27,9 +27,13 @@ object NLLBSharedHolder {
     @Synchronized
     fun get(context: Context): NLLBTranslation {
         val cur = instance
-        if (cur != null && !cur.released) return cur
+        if (cur != null && !cur.released) {
+            com.moe.starflow.model.ModelLifecycleManager.touch(com.moe.starflow.model.ModelSlotId.TRANSLATE_NLLB)
+            return cur
+        }
         val created = instanceFactory(context.applicationContext).also { it.keepAlive = true }
         instance = created
+        com.moe.starflow.model.ModelLifecycleManager.touch(com.moe.starflow.model.ModelSlotId.TRANSLATE_NLLB)
         LogCollector.d(TAG, "新建 NLLB 共享实例")
         return created
     }
@@ -91,6 +95,7 @@ object NLLBSharedHolder {
     private fun detachAndReleaseAsync(cur: NLLBTranslation) {
         instance = null
         cur.keepAlive = false
+        com.moe.starflow.model.ModelLifecycleManager.notifyUnloaded(com.moe.starflow.model.ModelSlotId.TRANSLATE_NLLB)
         Thread { cur.release() }.apply {
             name = "NLLB-Release"
             isDaemon = true

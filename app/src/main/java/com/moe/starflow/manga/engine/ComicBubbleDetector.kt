@@ -85,15 +85,18 @@ object ComicBubbleDetector {
                 ortEnv = OrtEnvironment.getEnvironment()
 
                 LogCollector.d(TAG, "从 filesDir 加载模型: ${modelFile.absolutePath}")
-                session = OrtSession.SessionOptions().use { sessionOptions ->
-                    sessionOptions.setMemoryPatternOptimization(false)
-                    sessionOptions.setCPUArenaAllocator(false)
-                    sessionOptions.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT)
+                session = OnnxUtils.createSessionOptions(
+                    intraOpThreads = 4,
+                    optLevel = OrtSession.SessionOptions.OptLevel.NO_OPT,
+                    memoryPattern = false,
+                    cpuArena = false,
+                ).use { sessionOptions ->
                     ortEnv!!.createSession(modelFile.absolutePath, sessionOptions)
                 }
 
                 loadedModelStamp = stamp
                 isInitialized = true
+                com.moe.starflow.model.ModelLifecycleManager.touch(com.moe.starflow.model.ModelSlotId.DET_BUBBLE)
                 LogCollector.d(TAG, "RT-DETR-v2 气泡检测模型初始化完成")
             } catch (e: Exception) {
                 LogCollector.e(TAG, "RT-DETR-v2 初始化失败", e)
@@ -114,6 +117,7 @@ object ComicBubbleDetector {
         if (!isInitialized) {
             throw IllegalStateException("ComicBubbleDetector 未初始化")
         }
+        com.moe.starflow.model.ModelLifecycleManager.touch(com.moe.starflow.model.ModelSlotId.DET_BUBBLE)
 
         try {
             val origW = bitmap.width
@@ -141,6 +145,7 @@ object ComicBubbleDetector {
         if (!isInitialized) {
             throw IllegalStateException("ComicBubbleDetector 未初始化")
         }
+        com.moe.starflow.model.ModelLifecycleManager.touch(com.moe.starflow.model.ModelSlotId.DET_BUBBLE)
 
         try {
             val origW = bitmap.width
@@ -393,5 +398,6 @@ object ComicBubbleDetector {
             isInitialized = false
             sessionLock.unlock()
         }
+        com.moe.starflow.model.ModelLifecycleManager.notifyUnloaded(com.moe.starflow.model.ModelSlotId.DET_BUBBLE)
     }
 }

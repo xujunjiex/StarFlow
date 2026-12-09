@@ -36,7 +36,12 @@ object SuperResolutionEngines {
         if(error != null) return EnginePick(null, if(error.contains("missing")) SrFailReason.MODEL_FILE_MISSING else SrFailReason.MODEL_CORRUPT,error)
         val cacheKey=key.name+"#"+request.weightRevision+"#"+request.options.engineKey()
         synchronized(this) {
-            cachedEngine?.let { if(cachedKey==cacheKey && (!retain || it.retain()))return EnginePick(it) }
+            cachedEngine?.let {
+                if(cachedKey==cacheKey && (!retain || it.retain())) {
+                    com.moe.starflow.model.ModelLifecycleManager.touch(com.moe.starflow.model.ModelSlotId.SR_NCNN)
+                    return EnginePick(it)
+                }
+            }
         }
         val family=when(info.srFamily) {
             "waifu2x" -> SrNcnnNative.FAMILY_WAIFU2X
@@ -56,6 +61,7 @@ object SuperResolutionEngines {
             if(retain)engine.retain()
             if(old!=null)releases.execute { old.release() }
         }
+        com.moe.starflow.model.ModelLifecycleManager.touch(com.moe.starflow.model.ModelSlotId.SR_NCNN)
         return EnginePick(engine)
     }
     fun upscaleForReader(context: Context,prefs: SharedPreferences,src: Bitmap): SrOutcome {
@@ -69,20 +75,46 @@ object SuperResolutionEngines {
 
     @Synchronized fun obtainAnime4k(context: Context,prefs: SharedPreferences): EnginePick {
         val mode=Anime4kMode.fromPrefs(prefs)
-        cachedAnime?.let { if(cachedAnimeMode==mode)return EnginePick(it) }
+        cachedAnime?.let {
+            if(cachedAnimeMode==mode) {
+                com.moe.starflow.model.ModelLifecycleManager.touch(com.moe.starflow.model.ModelSlotId.SR_ANIME4K)
+                return EnginePick(it)
+            }
+        }
         releaseAnime4k()
         val engine=Anime4kEngine(context.applicationContext,mode)
         if(!engine.initialize())return EnginePick(null,SrFailReason.ANIME4K_INIT_FAILED,mode.id)
         cachedAnime=engine;cachedAnimeMode=mode
+        com.moe.starflow.model.ModelLifecycleManager.touch(com.moe.starflow.model.ModelSlotId.SR_ANIME4K)
         return EnginePick(engine)
     }
     fun enhanceWithAnime4k(context: Context,prefs: SharedPreferences,src: Bitmap): SrOutcome {
         val pick=obtainAnime4k(context,prefs)
         val engine=pick.engine ?: return SrOutcome.fail(pick.reason ?: SrFailReason.ANIME4K_INIT_FAILED,pick.detail)
         if(src.width.toLong()*src.height>engine.maxInputPixels)return SrOutcome.fail(SrFailReason.ANIME4K_SOURCE_TOO_LARGE)
-        return engine.upscale(src)?.let { SrOutcome.ok(it) } ?: SrOutcome.fail(SrFailReason.INFERENCE_FAILED,engine.lastFailDetail())
+        val out = engine.upscale(src)?.let { SrOutcome.ok(it) } ?: SrOutcome.fail(SrFailReason.INFERENCE_FAILED,engine.lastFailDetail())
+        com.moe.starflow.model.ModelLifecycleManager.touch(com.moe.starflow.model.ModelSlotId.SR_ANIME4K)
+        return out
     }
-    @Synchronized fun releaseSrModel() { val old=cachedEngine;cachedEngine=null;cachedKey=null;if(old!=null)releases.execute { old.release() } }
-    @Synchronized fun releaseAnime4k() { val old=cachedAnime;cachedAnime=null;cachedAnimeMode=null;if(old!=null)releases.execute { old.release() } }
+    @Synchronized fun isSrModelLoaded(): Boolean = cachedEngine?.isLoaded == true
+    @Synchronized fun isAnime4kLoaded(): Boolean = cachedAnime != null
+    @Synchronized fun tryReleaseSrModelIfIdle(): Boolean {
+        val cur = cachedEngine ?: return false
+        if (SrProcessor.isBusy() || cur.hasActiveLeases()) return false
+        cachedEngine = null
+        cachedKey = null
+        releases.execute { cur.release() }
+        return true
+    }
+    @Synchronized fun tryReleaseAnime4kIfIdle(): Boolean {
+        val cur = cachedAnime ?: return false
+        if (cur.isBusy) return false
+        cachedAnime = null
+        cachedAnimeMode = null
+        releases.execute { cur.release() }
+        return true
+    }
+    @Synchronized fun releaseSrModel() { val old=cachedEngine;cachedEngine=null;cachedKey=null;com.moe.starflow.model.ModelLifecycleManager.notifyUnloaded(com.moe.starflow.model.ModelSlotId.SR_NCNN);if(old!=null)releases.execute { old.release() } }
+    @Synchronized fun releaseAnime4k() { val old=cachedAnime;cachedAnime=null;cachedAnimeMode=null;com.moe.starflow.model.ModelLifecycleManager.notifyUnloaded(com.moe.starflow.model.ModelSlotId.SR_ANIME4K);if(old!=null)releases.execute { old.release() } }
     @Synchronized fun release() { releaseSrModel();releaseAnime4k() }
 }

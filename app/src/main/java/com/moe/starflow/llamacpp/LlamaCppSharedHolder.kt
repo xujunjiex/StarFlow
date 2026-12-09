@@ -1,7 +1,11 @@
 package com.moe.starflow.llamacpp
 
 import android.content.Context
+import com.moe.starflow.model.ModelLifecycleManager
+import com.moe.starflow.model.ModelSlotId
+import com.moe.starflow.utils.LocalTranslationCoordinator
 import com.moe.starflow.utils.LogCollector
+import com.moe.starflow.utils.TranslationBusyRegistry
 
 /**
  * LlamaCpp 引擎的进程级共享实例持有器（沿用老 `HyMT2SharedHolder` 的语义）。
@@ -42,15 +46,59 @@ object LlamaCppSharedHolder {
     fun get(context: Context, model: LlamaCppModel): LlamaCppTranslation {
         val key = keyOf(model)
         val cur = instance
-        if (cur != null && !cur.released && key == instanceKey) return cur
+        if (cur != null && !cur.released && key == instanceKey) {
+            ModelLifecycleManager.touch(ModelSlotId.TRANSLATE_LLAMACPP)
+            return cur
+        }
         // 模型/参数变了，或实例已释放 → 换出旧实例（后台释放，理由见 detachAndRelease）
         if (cur != null) LogCollector.d(TAG, "实例指纹变化：旧实例交后台释放（$instanceKey → $key）")
         detachAndRelease(cur)
         val created = LlamaCppTranslation(context.applicationContext, model).also { it.keepAlive = true }
         instance = created
         instanceKey = key
+        ModelLifecycleManager.touch(ModelSlotId.TRANSLATE_LLAMACPP)
         LogCollector.d(TAG, "新建共享实例：${model.displayName}")
         return created
+    }
+
+    fun isLoaded(): Boolean = instance?.isLoaded == true
+
+    /**
+     * 非阻塞空闲回收：供进程级模型回收器在后台线程调用。
+     * 正在加载（initializing）、推理（inFlight/requests）或本地翻译互斥锁被占时跳过并返回 false。
+     */
+    fun tryReleaseIfIdle(): Boolean {
+        val cur = instance ?: return false
+        if (cur.released) {
+            synchronized(this) {
+                if (instance === cur) {
+                    instance = null
+                    instanceKey = null
+                }
+            }
+            return false
+        }
+        if (!cur.isLoaded || cur.isBusy || TranslationBusyRegistry.isBusy) return false
+        val lease = LocalTranslationCoordinator.tryAcquire() ?: return false
+        val detached = try {
+            synchronized(this) {
+                val active = instance
+                if (active !== cur || active.released || !active.isLoaded || active.isBusy || TranslationBusyRegistry.isBusy) {
+                    null
+                } else {
+                    instance = null
+                    instanceKey = null
+                    active.keepAlive = false
+                    active
+                }
+            }
+        } finally {
+            lease.close()
+        }
+        if (detached == null) return false
+        LogCollector.i(TAG, "空闲回收：释放 LlamaCpp 共享实例")
+        detached.release()
+        return true
     }
 
     /**
@@ -84,6 +132,7 @@ object LlamaCppSharedHolder {
         instance = null
         instanceKey = null
         cur.keepAlive = false
+        ModelLifecycleManager.notifyUnloaded(ModelSlotId.TRANSLATE_LLAMACPP)
         // 后台完整释放（join + nativeRelease + 状态浮层），不阻塞调用线程
         Thread { cur.release() }.apply {
             name = "LlamaCpp-Release"

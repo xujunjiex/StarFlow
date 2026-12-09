@@ -99,36 +99,23 @@ public class TranslationCore implements AutoCloseable {
                 OrtSession createdCacheInit = null;
                 OrtSession createdEmbedAndLmHead = null;
                 Tokenizer createdTokenizer = null;
-                try (OrtSession.SessionOptions decoderOptions = new OrtSession.SessionOptions();
-                     OrtSession.SessionOptions encoderOptions = new OrtSession.SessionOptions();
-                     OrtSession.SessionOptions cacheInitOptions = new OrtSession.SessionOptions();
-                     OrtSession.SessionOptions embedAndLmHeadOptions = new OrtSession.SessionOptions()) {
+                try (OrtSession.SessionOptions decoderOptions = com.moe.starflow.manga.engine.OnnxUtils.createSessionOptions(4, OrtSession.SessionOptions.OptLevel.NO_OPT, false, false);
+                     OrtSession.SessionOptions encoderOptions = com.moe.starflow.manga.engine.OnnxUtils.createSessionOptions(4, OrtSession.SessionOptions.OptLevel.NO_OPT, false, false);
+                     OrtSession.SessionOptions cacheInitOptions = com.moe.starflow.manga.engine.OnnxUtils.createSessionOptions(4, OrtSession.SessionOptions.OptLevel.NO_OPT, false, false);
+                     OrtSession.SessionOptions embedAndLmHeadOptions = com.moe.starflow.manga.engine.OnnxUtils.createSessionOptions(4, OrtSession.SessionOptions.OptLevel.NO_OPT, false, false)) {
                     if (closed) {
                         mainHandler.post(() -> initListener.onInitializationError(new IllegalStateException("NLLB closed before initialization")));
                         return;
                     }
                     onnxEnv = OrtEnvironment.getEnvironment();
-                    decoderOptions.setMemoryPatternOptimization(false);
-                    decoderOptions.setCPUArenaAllocator(false);
-                    decoderOptions.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT);
                     createdDecoder = onnxEnv.createSession(decoderPath, decoderOptions);
                     if (closed) throw new IllegalStateException("NLLB closed during initialization");
 
-                    encoderOptions.setMemoryPatternOptimization(false);
-                    encoderOptions.setCPUArenaAllocator(false);
-                    encoderOptions.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT);
                     createdEncoder = onnxEnv.createSession(encoderPath, encoderOptions);
                     if (closed) throw new IllegalStateException("NLLB closed during initialization");
 
-                    cacheInitOptions.setMemoryPatternOptimization(false);
-                    cacheInitOptions.setCPUArenaAllocator(false);
-                    cacheInitOptions.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT);
                     createdCacheInit = onnxEnv.createSession(cacheInitializerPath, cacheInitOptions);
                     if (closed) throw new IllegalStateException("NLLB closed during initialization");
-
-                    embedAndLmHeadOptions.setMemoryPatternOptimization(false);
-                    embedAndLmHeadOptions.setCPUArenaAllocator(false);
-                    embedAndLmHeadOptions.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT);
 
                     createdEmbedAndLmHead = onnxEnv.createSession(embedAndLmHeadPath, embedAndLmHeadOptions);
                     if (closed) throw new IllegalStateException("NLLB closed during initialization");

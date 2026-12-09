@@ -56,8 +56,15 @@ class LlamaCppTranslation(
     @Volatile private var currentEpoch = 0L
     /** 正在 native 调用中的任务数：release() 等它归零后才释放模型，杜绝 use-after-free */
     @Volatile private var inFlight = 0
+    @Volatile private var initializing = false
     @Volatile var released = false
     @Volatile var keepAlive = false
+
+    val isLoaded: Boolean
+        get() = !released && handle != 0L
+
+    val isBusy: Boolean
+        get() = initializing || inFlight > 0 || requests.isNotEmpty()
 
     /** 运行时判定：该模型是否含 hy 角色标记（以模型元数据为准，不信清单里的提示位） */
     @Volatile private var hyProfile: Boolean = model.hyProfile
@@ -168,9 +175,13 @@ class LlamaCppTranslation(
             }
             if (nativeHandle == 0L) return@start TranslationResult.Error(Exception(ctx.getString(R.string.llamacpp_released_translate)))
             try {
+                com.moe.starflow.model.ModelLifecycleManager.touch(com.moe.starflow.model.ModelSlotId.TRANSLATE_LLAMACPP)
                 task.ensureActive()
                 block(nativeHandle, task).also { task.ensureActive() }
-            } finally { synchronized(initLock) { inFlight-- } }
+            } finally {
+                synchronized(initLock) { inFlight-- }
+                com.moe.starflow.model.ModelLifecycleManager.touch(com.moe.starflow.model.ModelSlotId.TRANSLATE_LLAMACPP)
+            }
         }
         return request
     }
@@ -310,11 +321,17 @@ class LlamaCppTranslation(
 
             val params = currentParams()
             val epochAtEntry = currentEpoch
-            handle = LlamaCppNative.nativeInit(file.absolutePath, params.threads, params.batchThreads, params.contextSize)
+            initializing = true
+            try {
+                handle = LlamaCppNative.nativeInit(file.absolutePath, params.threads, params.batchThreads, params.contextSize)
+            } finally {
+                initializing = false
+            }
             if (handle == 0L) {
                 statusOverlay.showError(ctx.getString(R.string.llamacpp_init_failed))
                 return 0L
             }
+            com.moe.starflow.model.ModelLifecycleManager.touch(com.moe.starflow.model.ModelSlotId.TRANSLATE_LLAMACPP)
             if (currentEpoch != epochAtEntry) {
                 HyMt2StyleRelease(handle)
                 handle = 0L

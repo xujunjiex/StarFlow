@@ -659,6 +659,7 @@ class FloatingBallService : LifecycleService() {
     override fun onCreate() {
         super.onCreate()
         LogCollector.d(TAG, "FloatingBallService onCreate")
+        com.moe.starflow.model.ModelLifecycleManager.registerHost("floating_ball")
         prefs = CustomPreference.getInstance(this)
 
         // 注册悬浮球图标变更广播（Personalization 设置页改图标时实时刷新）
@@ -3373,6 +3374,7 @@ class FloatingBallService : LifecycleService() {
         translatorPic?.release()
         handler.removeCallbacks(longPressRunnable)
         lifecycleScope.cancel()
+        com.moe.starflow.model.ModelLifecycleManager.unregisterHost("floating_ball")
         LogCollector.d(TAG, "FloatingBallService destroyed")
     }
 }

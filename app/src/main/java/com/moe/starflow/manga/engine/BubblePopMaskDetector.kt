@@ -68,9 +68,12 @@ object BubblePopMaskDetector {
 
     private val sessionLock = ReentrantLock()
     private var ortEnv: OrtEnvironment? = null
+    @Volatile
     private var session: OrtSession? = null
     private var loadedFileStamp: Long = 0L
     private val cache = WeakHashMap<Bitmap, CachedEntry>()
+
+    fun isLoaded(): Boolean = session != null
 
     /**
      * 无推理查询：判断该源图是否已命中同阈值、同模型版本的有效 BubblePop 掩膜缓存。
@@ -153,8 +156,10 @@ object BubblePopMaskDetector {
 
             try {
                 val activeSession = ensureSessionLocked(modelFile, stamp)
+                com.moe.starflow.model.ModelLifecycleManager.touch(com.moe.starflow.model.ModelSlotId.ERASE_BUBBLEPOP)
                 check()
                 val page = inferMaskLocked(activeSession, bitmap, width, height, stamp, resolvedThreshold, check)
+                com.moe.starflow.model.ModelLifecycleManager.touch(com.moe.starflow.model.ModelSlotId.ERASE_BUBBLEPOP)
                 synchronized(cache) {
                     cache[bitmap] = CachedEntry(width, height, bitmap.generationId, stamp, resolvedThreshold, page)
                 }
@@ -181,6 +186,24 @@ object BubblePopMaskDetector {
         sessionLock.withLock {
             releaseLocked()
         }
+        com.moe.starflow.model.ModelLifecycleManager.notifyUnloaded(com.moe.starflow.model.ModelSlotId.ERASE_BUBBLEPOP)
+    }
+
+    /** 非阻塞空闲回收：仅在无人持 sessionLock 推理时卸载，绝不阻塞或打断 preEraseJob。 */
+    fun tryReleaseIfIdle(): Boolean {
+        if (session == null) return false
+        if (!sessionLock.tryLock()) return false
+        val hadSession = try {
+            val loaded = session != null
+            if (loaded) releaseLocked()
+            loaded
+        } finally {
+            sessionLock.unlock()
+        }
+        if (hadSession) {
+            com.moe.starflow.model.ModelLifecycleManager.notifyUnloaded(com.moe.starflow.model.ModelSlotId.ERASE_BUBBLEPOP)
+        }
+        return hadSession
     }
 
     private fun releaseLocked() {
@@ -219,15 +242,13 @@ object BubblePopMaskDetector {
         modelFile: File,
         optimized: Boolean
     ): OrtSession {
-        val options = OrtSession.SessionOptions().apply {
-            setMemoryPatternOptimization(optimized)
-            setCPUArenaAllocator(optimized)
-            setOptimizationLevel(
-                if (optimized) OrtSession.SessionOptions.OptLevel.ALL_OPT
-                else OrtSession.SessionOptions.OptLevel.NO_OPT
-            )
-            setIntraOpNumThreads(4)
-        }
+        val options = OnnxUtils.createSessionOptions(
+            intraOpThreads = 4,
+            optLevel = if (optimized) OrtSession.SessionOptions.OptLevel.ALL_OPT
+            else OrtSession.SessionOptions.OptLevel.NO_OPT,
+            memoryPattern = optimized,
+            cpuArena = optimized,
+        )
         return options.use { env.createSession(modelFile.absolutePath, it) }
     }
 

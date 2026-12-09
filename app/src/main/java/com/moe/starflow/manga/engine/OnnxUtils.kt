@@ -9,6 +9,7 @@ import com.moe.starflow.manga.merge.*
 import com.moe.starflow.manga.types.*
 import com.moe.starflow.manga.config.*
 import ai.onnxruntime.OnnxTensor
+import ai.onnxruntime.OrtSession
 import android.content.Context
 import com.moe.starflow.utils.LogCollector
 import java.io.File
@@ -20,6 +21,32 @@ import java.io.File
 object OnnxUtils {
 
     private const val TAG = "OnnxUtils"
+
+    /** 移动端单会话线程数上限（最多 4 核，避免全核满载发烫与小核拖尾）。 */
+    @JvmStatic
+    fun recommendedIntraOpThreads(requested: Int = 4): Int {
+        val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+        return requested.coerceAtLeast(1).coerceAtMost(cores.coerceAtMost(4))
+    }
+
+    /**
+     * 统一 ONNX Runtime SessionOptions 工厂：
+     * 强制关闭 `session.intra_op.allow_spinning`，消除推理间隙与结束后的线程忙等自旋。
+     */
+    @JvmStatic
+    @JvmOverloads
+    fun createSessionOptions(
+        intraOpThreads: Int = 4,
+        optLevel: OrtSession.SessionOptions.OptLevel = OrtSession.SessionOptions.OptLevel.ALL_OPT,
+        memoryPattern: Boolean = true,
+        cpuArena: Boolean = true,
+    ): OrtSession.SessionOptions = OrtSession.SessionOptions().apply {
+        setOptimizationLevel(optLevel)
+        setMemoryPatternOptimization(memoryPattern)
+        setCPUArenaAllocator(cpuArena)
+        setIntraOpNumThreads(recommendedIntraOpThreads(intraOpThreads))
+        runCatching { addConfigEntry("session.intra_op.allow_spinning", "0") }
+    }
 
     /**
      * 从 OnnxTensor 提取 FloatArray

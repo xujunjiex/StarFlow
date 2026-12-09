@@ -119,6 +119,8 @@ class NcnnSrEngine(
     }
     private var leases=0
     private var closing=false
+    val isLoaded: Boolean get() = handle != 0L
+    @Synchronized fun hasActiveLeases(): Boolean = leases > 0
     @Synchronized fun retain(): Boolean { if(closing)return false;leases++;return true }
     @Synchronized fun releaseLease() { leases--;if(leases==0 && closing)releaseNow() }
     @Synchronized override fun release() { closing=true;if(leases==0)releaseNow() }

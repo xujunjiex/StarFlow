@@ -1,17 +1,23 @@
 package com.moe.starflow
 import com.moe.starflow.translate.widget.*
 
+import android.app.Activity
 import android.app.ActivityManager
 import android.app.Application
 import android.app.ApplicationExitInfo
 import android.content.Context
 import android.os.Build
+import android.os.Bundle
 import androidx.annotation.RequiresApi
 import com.moe.starflow.download.ModelDownloadRepository
+import com.moe.starflow.model.ModelLifecycleManager
+import com.moe.starflow.model.ModelSlotRegistry
+import com.moe.starflow.translate.batch.TranslationJobRegistry
 import com.moe.starflow.utils.LogCollector
 import com.moe.starflow.utils.ThemeManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.GlobalScope
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import translationapi.llamacpp.LlamaCppNative
 
@@ -66,6 +72,27 @@ class StarFlowApplication : Application() {
         // LlamaCpp 模型清单/路径尽早就位：TranslatorFactory 是同步调用，需要立刻能读到激活模型
         com.moe.starflow.llamacpp.LlamaCppModelStore.init(this)
 
+        // 进程级本地模型生命周期与统一回收：追踪前后台切换、悬浮球宿主、后台整章任务与内存压力
+        ModelSlotRegistry.registerAll()
+        registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
+            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {}
+            override fun onActivityStarted(activity: Activity) {
+                ModelLifecycleManager.onActivityStarted()
+            }
+            override fun onActivityResumed(activity: Activity) {}
+            override fun onActivityPaused(activity: Activity) {}
+            override fun onActivityStopped(activity: Activity) {
+                ModelLifecycleManager.onActivityStopped()
+            }
+            override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
+            override fun onActivityDestroyed(activity: Activity) {}
+        })
+        GlobalScope.launch(Dispatchers.Default) {
+            TranslationJobRegistry.hasActiveJobs.collect { active ->
+                ModelLifecycleManager.onBackgroundJobsChanged(active)
+            }
+        }
+
         // 记录上次进程退出原因（Android 11+）：崩溃/ANR/被杀/内存不足一律写入日志
         logPreviousExitReasons()
 
@@ -79,6 +106,11 @@ class StarFlowApplication : Application() {
                 LogCollector.e("StarFlowApp", "Failed to init model download repo", e)
             }
         }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        ModelLifecycleManager.onTrimMemory(level)
     }
 
     /**

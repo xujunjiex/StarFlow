@@ -400,6 +400,7 @@ class MangaFloatingService : LifecycleService() {
 
     override fun onCreate() {
         super.onCreate()
+        com.moe.starflow.model.ModelLifecycleManager.registerHost("manga_floating")
         prefs = CustomPreference.getInstance(this)
 
         // 注册悬浮球图标变更广播（Personalization 设置页改图标时实时刷新）
@@ -642,27 +643,9 @@ class MangaFloatingService : LifecycleService() {
         ScreenshotManager.setEventTriggerActive(false)
         regionCache.clear()
 
-        // 等待正在执行的 ONNX 推理完成后再释放资源
-        // 防止 session.close() 和 session.run() 并发导致 native 内存损坏
-        runBlocking(Dispatchers.IO) {
-            coroutineContext[Job]?.children?.forEach { it.join() }
-        }
-
-        // 释放 OCR 引擎资源
-        when (config.ocrEngine) {
-            OcrEngine.MLKit -> {}
-            OcrEngine.MangaOcr -> engineManager.releaseMangaOcr()
-            OcrEngine.PPOcrV5 -> engineManager.releasePPOcrV5()
-            OcrEngine.PPOcrV6 -> engineManager.releasePPOcrV6()
-        }
-
-        // 释放检测引擎资源
-        when (config.detEngine) {
-            DetEngine.MLKIT -> {}
-            DetEngine.RT_DETR_V2 -> engineManager.releaseRTDetrV2()
-            DetEngine.PP_OCR_V5 -> engineManager.releasePPOcrV5()
-            DetEngine.PP_OCR_V6 -> engineManager.releasePPOcrV6()
-        }
+        // 交由进程级 ModelLifecycleManager 在后台经非阻塞锁统一回收空闲视觉/OCR/擦除模型，
+        // 避免在主线程阻塞或误杀同时仍在阅读器中运行的后台章节任务。
+        com.moe.starflow.model.ModelLifecycleManager.unregisterHost("manga_floating")
 
         // 发送广播通知 UI 更新按钮状态
         val stopIntent = Intent(com.moe.starflow.translate.BroadcastAction.ACTION_MANGA_SERVICE_STOPPED)

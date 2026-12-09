@@ -225,11 +225,12 @@ object PPOcrV5Engine {
                     // det（从 filesDir 加载）
                     LogCollector.d(TAG, "加载 det 模型...")
                     val detBytes = detFile.readBytes()
-                    detSession = OrtSession.SessionOptions().use { sessionOpts ->
-                        sessionOpts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                        sessionOpts.setMemoryPatternOptimization(true)
-                        sessionOpts.setCPUArenaAllocator(true)
-                        sessionOpts.setIntraOpNumThreads(4)
+                    detSession = OnnxUtils.createSessionOptions(
+                        intraOpThreads = 4,
+                        optLevel = OrtSession.SessionOptions.OptLevel.ALL_OPT,
+                        memoryPattern = true,
+                        cpuArena = true,
+                    ).use { sessionOpts ->
                         ortEnv!!.createSession(detBytes, sessionOpts)
                     }
                     LogCollector.d(TAG, "det 模型加载完成 (${detBytes.size / 1024}KB)")
@@ -241,6 +242,7 @@ object PPOcrV5Engine {
 
                     loadedDetStamp = targetDetStamp
                     isInitialized = true
+                    com.moe.starflow.model.ModelLifecycleManager.touch(com.moe.starflow.model.ModelSlotId.OCR_PPOCR_V5)
                     LogCollector.d(TAG, "PP-OCRv5 引擎初始化完成")
 
                 } catch (e: OutOfMemoryError) {
@@ -288,11 +290,12 @@ object PPOcrV5Engine {
             return try {
                 LogCollector.d(TAG, "懒加载 rec 模型: ${lang.code} ($currentStamp)...")
                 val bytes = currentFile.readBytes()
-                val session = OrtSession.SessionOptions().use { opts ->
-                    opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                    opts.setMemoryPatternOptimization(true)
-                    opts.setCPUArenaAllocator(true)
-                    opts.setIntraOpNumThreads(4)
+                val session = OnnxUtils.createSessionOptions(
+                    intraOpThreads = 4,
+                    optLevel = OrtSession.SessionOptions.OptLevel.ALL_OPT,
+                    memoryPattern = true,
+                    cpuArena = true,
+                ).use { opts ->
                     ortEnv!!.createSession(bytes, opts)
                 }
                 recSessions[lang] = session
@@ -384,6 +387,7 @@ object PPOcrV5Engine {
                 isInitialized = false
             }
         }
+        com.moe.starflow.model.ModelLifecycleManager.notifyUnloaded(com.moe.starflow.model.ModelSlotId.OCR_PPOCR_V5)
     }
 
     /**
@@ -655,6 +659,7 @@ object PPOcrV5Engine {
 
     /** 识别批量按实际输出内存动态缩小，结果仍与输入图片一一对应。 */
     fun recognizeBatch(context: Context, imgList: List<Bitmap>, lang: RecLang): List<RecResult> = synchronized(lock) {
+        com.moe.starflow.model.ModelLifecycleManager.touch(com.moe.starflow.model.ModelSlotId.OCR_PPOCR_V5)
         PpRecRecognizer.withMemoryGuard(context, TAG) {
             if (imgList.isEmpty()) return@withMemoryGuard emptyList()
             val dict = ensureDictionaryForLang(context, lang) ?: return@withMemoryGuard imgList.map { RecResult("", 0f) }
@@ -690,6 +695,7 @@ object PPOcrV5Engine {
     ): OcrResult = PpRecRecognizer.withMemoryGuard(context, TAG) {
         if (!isInitialized) throw IllegalStateException("PPOcrV5Engine 未初始化")
         if (bitmap.isRecycled) throw IllegalArgumentException("Bitmap 已回收")
+        com.moe.starflow.model.ModelLifecycleManager.touch(com.moe.starflow.model.ModelSlotId.OCR_PPOCR_V5)
 
         refreshParams(context)
         val t0 = System.currentTimeMillis()

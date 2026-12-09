@@ -80,13 +80,12 @@ object MangaOcrRecognizer {
                     val env = OrtEnvironment.getEnvironment()
                     ortEnv = env
 
-                    OrtSession.SessionOptions().use { sessionOptions ->
-                        sessionOptions.apply {
-                            setMemoryPatternOptimization(true)
-                            setCPUArenaAllocator(true)
-                            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
-                            setIntraOpNumThreads(2)
-                        }
+                    OnnxUtils.createSessionOptions(
+                        intraOpThreads = 2,
+                        optLevel = OrtSession.SessionOptions.OptLevel.BASIC_OPT,
+                        memoryPattern = true,
+                        cpuArena = true,
+                    ).use { sessionOptions ->
 
                         // 加载 encoder（1 个 session，支持动态 batch_size）
                         val encoderPath = if (useAssets) {
@@ -123,6 +122,7 @@ object MangaOcrRecognizer {
                         LogCollector.d(TAG, "Tokenizer 加载完成")
 
                         isInitialized = true
+                        com.moe.starflow.model.ModelLifecycleManager.touch(com.moe.starflow.model.ModelSlotId.OCR_MANGA)
                         LogCollector.d(TAG, "manga-ocr 模型初始化完成 ($sessionCount sessions)")
                     }
                 }
@@ -143,6 +143,7 @@ object MangaOcrRecognizer {
      */
     fun recognize(bitmap: Bitmap): String {
         val context = appContext ?: throw IllegalStateException("MangaOcrRecognizer 未初始化")
+        com.moe.starflow.model.ModelLifecycleManager.touch(com.moe.starflow.model.ModelSlotId.OCR_MANGA)
         return PpRecRecognizer.withMemoryGuard(context, TAG, "manga-ocr recognition") {
             recognizeWithSession(bitmap, 0)
         }
@@ -198,6 +199,7 @@ object MangaOcrRecognizer {
         if (!isInitialized) {
             throw IllegalStateException("MangaOcrRecognizer 未初始化")
         }
+        com.moe.starflow.model.ModelLifecycleManager.touch(com.moe.starflow.model.ModelSlotId.OCR_MANGA)
         if (bitmaps.isEmpty()) return emptyList()
         if (bitmaps.size == 1) return listOf(recognize(bitmaps[0]))
 
@@ -666,5 +668,6 @@ object MangaOcrRecognizer {
             isInitialized = false
             sessionLock.unlock()
         }
+        com.moe.starflow.model.ModelLifecycleManager.notifyUnloaded(com.moe.starflow.model.ModelSlotId.OCR_MANGA)
     }
 }
