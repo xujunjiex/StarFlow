@@ -37,7 +37,14 @@ jstring stringToJstring(JNIEnv* env, std::string str);
 
 extern "C" jlong
 Java_translationapi_nllbtranslation_SentencePieceProcessorJava_SentencePieceProcessorNative(JNIEnv* env,jobject){
-    return (long)(new SentencePieceProcessor());
+    return reinterpret_cast<jlong>(new SentencePieceProcessor());
+}
+
+extern "C" void
+Java_translationapi_nllbtranslation_SentencePieceProcessorJava_DestroyNative(JNIEnv* env,jobject,jlong processor){
+    if (processor != 0) {
+        delete reinterpret_cast<SentencePieceProcessor*>(processor);
+    }
 }
 
 extern "C" void

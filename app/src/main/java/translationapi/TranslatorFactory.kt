@@ -20,6 +20,7 @@ import com.moe.starflow.llamacpp.LlamaCppModelStore
 import com.moe.starflow.llamacpp.LlamaCppSharedHolder
 import com.moe.starflow.llamacpp.LlamaCppTranslation
 import translationapi.niutrans.NiuTranslation
+import translationapi.nllbtranslation.NLLBSharedHolder
 import translationapi.nllbtranslation.NLLBTranslation
 import com.moe.starflow.me.apiconfig.BuiltinProviders
 import com.moe.starflow.me.apiconfig.ConfigurationStorage
@@ -126,6 +127,7 @@ object TranslatorFactory {
             // （原本这件事由 createDelegate 顶部做；走替换表时 delegate 根本不会被创建，必须在这里补一次。
             //  只有「当前偏好语向就是简繁」才动手，否则会把用户接下来要用的模型误释放。）
             LlamaCppSharedHolder.releaseIfNotCurrent(null)
+            NLLBSharedHolder.releaseIfNotCurrent(false)
             return ChineseConversionTranslation(
                 context = context,
                 prefs = shared,
@@ -162,15 +164,17 @@ object TranslatorFactory {
         val textApi = prefs.getInt("Text_API", Constants.TextApi.BING.id)
         val textAi = prefs.getInt("Text_AI", Constants.TextAI.NLLB.id)
         val isLlamaSelected = textApi == Constants.TextApi.AI.id && textAi == Constants.TextAI.HYMT2.id
+        val isNllbSelected = textApi == Constants.TextApi.AI.id && (textAi == Constants.TextAI.NLLB.id || textAi == 1)
         val activeModel = if (isLlamaSelected) LlamaCppModelStore.active() else null
         LlamaCppSharedHolder.releaseIfNotCurrent(activeModel)
+        NLLBSharedHolder.releaseIfNotCurrent(isNllbSelected)
         return try {
             when (textApi) {
                 Constants.TextApi.AI.id -> {
                     when (prefs.getInt("Text_AI", Constants.TextAI.NLLB.id)) {
                         Constants.TextAI.NLLB.id, 1 -> {  // 1 = 升级前 NLLB 旧值
                             LogCollector.d(TAG, "引擎初始化: NLLB Translation")
-                            NLLBTranslation(context)
+                            NLLBSharedHolder.get(context)
                         }
                         // 本地 GGUF 引擎（原 Hy-MT2 分支；Text_AI 持久化值 2 保持不变，老用户配置不失配）
                         Constants.TextAI.HYMT2.id -> {

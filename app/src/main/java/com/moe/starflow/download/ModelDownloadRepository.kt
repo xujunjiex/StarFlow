@@ -378,6 +378,10 @@ class ModelDownloadRepository private constructor(private val context: Context) 
             ModelKey.PP_OCR_V6_MEDIUM_REC -> com.moe.starflow.manga.OcrLock.tryRunExclusive {
                 com.moe.starflow.manga.engine.PPOcrV6Engine.release()
             }
+            ModelKey.NLLB_GROUP -> {
+                translationapi.nllbtranslation.NLLBSharedHolder.releaseAsync()
+                true
+            }
             ModelKey.HY_MT2_GROUP,
             ModelKey.HY_MT2_Q4_KM -> {
                 com.moe.starflow.llamacpp.LlamaCppSharedHolder.releaseIfNotCurrent(null)

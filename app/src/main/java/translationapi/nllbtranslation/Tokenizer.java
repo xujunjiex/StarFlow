@@ -27,7 +27,7 @@ package translationapi.nllbtranslation;
 
 import java.util.Arrays;
 
-public class Tokenizer {
+public class Tokenizer implements AutoCloseable {
     public static final int NLLB = 0;
     public static final int NLLB_FIXED = 1;
     public static final int SEAMLESS = 2;
@@ -182,6 +182,14 @@ public class Tokenizer {
             output = output.substring(1);
         }
         return output.replace('▁', ' ');
+    }
+
+    @Override
+    public synchronized void close() {
+        if (spProcessor != null) {
+            spProcessor.close();
+            spProcessor = null;
+        }
     }
 }
 

@@ -404,6 +404,8 @@ class NovelImagePipeline(
             )
         } catch (e: TranslationCancelledException) {
             return null
+        } finally {
+            engine.release()
         }
     }
 

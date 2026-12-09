@@ -11,6 +11,7 @@ import com.moe.starflow.utils.LogCollector
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Anime4K 基础层引擎：逐 pass 跑 GLES3 离屏管线。
@@ -46,6 +47,10 @@ class Anime4kEngine(
     private var eglCore: EglCore? = null
     private var surface: OffscreenSurface? = null
     private var isInitialized = false
+    private val inFlight = AtomicInteger(0)
+
+    val isBusy: Boolean
+        get() = inFlight.get() > 0
 
     private val passes = mutableListOf<Anime4kPass>()
     private val programs = mutableListOf<Int>()
@@ -91,55 +96,64 @@ void main() {
 """
     }
 
-    /** 在 GL 线程上初始化（读资产 + 建上下文 + 编译所有 pass）。失败返回 false。 */
-    fun initialize(): Boolean = (runOnGl {
-        if (isInitialized) return@runOnGl true
-        try {
-            val sources = mode.shaders.map { name ->
-                context.assets.open("$SHADER_DIR/$name").bufferedReader().use { it.readText() }
-            }
-            passes.clear()
-            passes.addAll(Anime4kCompiler.parse(sources))
-            laterUses = computeLaterUses(passes)
-
-            eglCore = EglCore()
-            surface = OffscreenSurface(eglCore!!, 1, 1).apply { makeCurrent() }
-
-            for (pass in passes) {
-                val program = GlUtil.createProgram(VERTEX_SHADER, Anime4kCompiler.compileToFragmentShader(pass))
-                if (program == 0) {
-                    LogCollector.e(TAG, "pass 编译失败: ${pass.desc} (${mode.id})")
-                    // ⚠️ 这里**已经在 GL 线程上**（整个 initialize 体都在 runOnGl 里），
-                    // 必须直接 releaseOnGl() —— 调 release() 会再 submit 回同一个单线程
-                    // executor 并 .get() → 自己等自己，死锁（与下面 catch 分支同一条规矩）。
-                    releaseOnGl()
-                    return@runOnGl false
+    /** 在 GL 线程上初始化（读资产 + 建上下文 + 编译所有 pass）。失败返回 false，并关闭 GL 线程避免泄漏。 */
+    fun initialize(): Boolean {
+        val ok = (runOnGl {
+            if (isInitialized) return@runOnGl true
+            try {
+                val sources = mode.shaders.map { name ->
+                    context.assets.open("$SHADER_DIR/$name").bufferedReader().use { it.readText() }
                 }
-                programs.add(program)
+                passes.clear()
+                passes.addAll(Anime4kCompiler.parse(sources))
+                laterUses = computeLaterUses(passes)
+
+                eglCore = EglCore()
+                surface = OffscreenSurface(eglCore!!, 1, 1).apply { makeCurrent() }
+
+                for (pass in passes) {
+                    val program = GlUtil.createProgram(VERTEX_SHADER, Anime4kCompiler.compileToFragmentShader(pass))
+                    if (program == 0) {
+                        LogCollector.e(TAG, "pass 编译失败: ${pass.desc} (${mode.id})")
+                        // ⚠️ 这里**已经在 GL 线程上**（整个 initialize 体都在 runOnGl 里），
+                        // 必须直接 releaseOnGl() —— 调 release() 会再 submit 回同一个单线程
+                        // executor 并 .get() → 自己等自己，死锁（与下面 catch 分支同一条规矩）。
+                        releaseOnGl()
+                        return@runOnGl false
+                    }
+                    programs.add(program)
+                }
+
+                val buf = GlUtil.createFloatBuffer(vboData)
+                val bufs = IntArray(1)
+                GLES30.glGenBuffers(1, bufs, 0)
+                vbo = bufs[0]
+                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo)
+                GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, vboData.size * 4, buf, GLES30.GL_STATIC_DRAW)
+
+                isInitialized = true
+                LogCollector.d(TAG, "初始化完成: ${mode.id}, ${passes.size} 个 pass")
+                true
+            } catch (e: Throwable) {
+                LogCollector.e(TAG, "初始化失败: ${mode.id}", e)
+                // ⚠️ 必须调 releaseOnGl()（直接清理）而不是 release()：后者会再 submit 回
+                // 同一个单线程 executor 并 .get() → **自己等自己，死锁**
+                releaseOnGl()
+                false
+            } finally {
+                eglCore?.makeNothingCurrent()
             }
-
-            val buf = GlUtil.createFloatBuffer(vboData)
-            val bufs = IntArray(1)
-            GLES30.glGenBuffers(1, bufs, 0)
-            vbo = bufs[0]
-            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo)
-            GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, vboData.size * 4, buf, GLES30.GL_STATIC_DRAW)
-
-            isInitialized = true
-            LogCollector.d(TAG, "初始化完成: ${mode.id}, ${passes.size} 个 pass")
-            true
-        } catch (e: Throwable) {
-            LogCollector.e(TAG, "初始化失败: ${mode.id}", e)
-            // ⚠️ 必须调 releaseOnGl()（直接清理）而不是 release()：后者会再 submit 回
-            // 同一个单线程 executor 并 .get() → **自己等自己，死锁**
-            releaseOnGl()
-            false
-        } finally {
-            eglCore?.makeNothingCurrent()
+        }) ?: false
+        if (!ok) {
+            glThread.shutdown()
         }
-    }) ?: false
+        return ok
+    }
 
-    override fun upscale(src: Bitmap): Bitmap? = runOnGl {
+    override fun upscale(src: Bitmap): Bitmap? {
+        inFlight.incrementAndGet()
+        try {
+            return runOnGl {
         failDetail = null
         if (!isInitialized) {
             failDetail = "engine not initialized"
@@ -276,6 +290,10 @@ void main() {
                 }
             }
             eglCore?.makeNothingCurrent()
+        }
+    }
+        } finally {
+            inFlight.decrementAndGet()
         }
     }
 

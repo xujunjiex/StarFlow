@@ -72,6 +72,11 @@ fun interface NovelTextTranslator {
     fun abortInFlight() {
         cancel()
     }
+
+    /** 释放底层翻译器资源（引擎切换或宿主销毁时调用）。 */
+    fun release() {
+        abortInFlight()
+    }
 }
 
 /** 把既有 [TranslationTextAPI] 适配成 [NovelTextTranslator]。 */
@@ -105,6 +110,11 @@ class TranslationTextApiAdapter(private val api: TranslationTextAPI) : NovelText
     override fun abortInFlight() {
         cancel()
         if (!isLocal) api.cancelTranslation()
+    }
+
+    override fun release() {
+        abortInFlight()
+        api.release()
     }
 }
 
@@ -180,6 +190,9 @@ class NovelTranslationEngine(private val translator: NovelTextTranslator) {
 
     /** 中止该引擎实例上**所有在飞请求**（阅读器退出/强制退出用）。 */
     fun abortInFlight() = translator.abortInFlight()
+
+    /** 释放底层翻译器资源（引擎切换或宿主销毁时调用）。 */
+    fun release() = translator.release()
 
     /** 只保留可翻译的段（TEXT 且非空白），并绑死 `paraIndex`（见 [NovelUnit] 的说明）。 */
     private fun asUnits(paragraphs: List<NovelParagraph>): List<NovelUnit> = paragraphs

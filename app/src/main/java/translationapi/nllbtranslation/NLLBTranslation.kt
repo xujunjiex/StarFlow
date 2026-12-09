@@ -20,23 +20,83 @@ package translationapi.nllbtranslation
 import android.content.Context
 import com.moe.starflow.R
 import com.moe.starflow.translate.*
+import com.moe.starflow.utils.LocalTranslationCoordinator
+import com.moe.starflow.utils.LogCollector
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
-/** NLLB is a sentence translator; it intentionally has no conversational context. */
-class NLLBTranslation(context: Context) : TranslationTextAPI {
-    private val ctx = context.applicationContext
+internal interface NllbCoreHandle : AutoCloseable {
+    fun awaitReady(timeoutMs: Long): Boolean
+    val initError: Exception?
+    val isInitialized: Boolean
+    fun translateBlocking(
+        text: String,
+        source: CustomLocale,
+        target: CustomLocale,
+        progress: Runnable,
+    ): String
+}
+
+private class RealNllbCoreHandle(ctx: Context) : NllbCoreHandle {
     private val ready = CountDownLatch(1)
-    @Volatile private var initializationError: Exception? = null
-    private val requests = ConcurrentHashMap.newKeySet<LocalTranslationRequest>()
+    @Volatile override var initError: Exception? = null
+        private set
+    @Volatile override var isInitialized: Boolean = false
+        private set
+
     private val core = TranslationCore(ctx, object : InitializationListener {
-        override fun onInitializationComplete() { ready.countDown() }
+        override fun onInitializationComplete() {
+            isInitialized = true
+            ready.countDown()
+        }
+
         override fun onInitializationError(e: Exception) {
-            initializationError = e
+            initError = e
             ready.countDown()
         }
     })
+
+    override fun awaitReady(timeoutMs: Long): Boolean = ready.await(timeoutMs, TimeUnit.MILLISECONDS)
+
+    override fun translateBlocking(
+        text: String,
+        source: CustomLocale,
+        target: CustomLocale,
+        progress: Runnable,
+    ): String = core.translateBlocking(text, source, target, progress)
+
+    override fun close() {
+        core.close()
+    }
+}
+
+/** NLLB is a sentence translator; it intentionally has no conversational context. */
+class NLLBTranslation internal constructor(
+    private val notReadyMessage: () -> String,
+    private val core: NllbCoreHandle,
+) : TranslationTextAPI {
+
+    constructor(context: Context) : this(
+        notReadyMessage = { context.applicationContext.getString(R.string.initialization_not_complete) },
+        core = RealNllbCoreHandle(context.applicationContext),
+    )
+
+    private val requests = ConcurrentHashMap.newKeySet<LocalTranslationRequest>()
+    private val inFlight = AtomicInteger(0)
+    private val coreClosed = AtomicBoolean(false)
+
+    /** 进程级共享持有器接管释放时为 true：调用方 release() 只取消在途任务，不卸载模型。 */
+    @Volatile var keepAlive: Boolean = false
+
+    @Volatile var released: Boolean = false
+        private set
+
+    /** 正在初始化、排队或推理中时为 true，供进程级回收器避免误杀。 */
+    val isBusy: Boolean
+        get() = inFlight.get() > 0 || requests.isNotEmpty() || (!core.isInitialized && core.initError == null && !released)
 
     override fun getTranslation(
         text: String, sourceLanguage: String, targetLanguage: String,
@@ -51,20 +111,53 @@ class NLLBTranslation(context: Context) : TranslationTextAPI {
         val request = LocalTranslationRequest(callback)
         requests.add(request)
         request.start(onFinished = { requests.remove(request) }) { task ->
-            check(ready.await(120, TimeUnit.SECONDS)) { ctx.getString(R.string.initialization_not_complete) }
-            initializationError?.let { throw it }
-            task.ensureActive()
-            onPhase("generate")
-            val worker = Thread.currentThread()
-            val textOut = task.abortable(abort = { worker.interrupt() }) {
-                core.translateBlocking(text, CustomLocale(sourceLanguage), CustomLocale(targetLanguage)) { task.reportProgress() }
+            inFlight.incrementAndGet()
+            try {
+                check(!released) { "NLLB translation engine has been released" }
+                check(core.awaitReady(120_000L)) { notReadyMessage() }
+                core.initError?.let { throw it }
+                check(!released) { "NLLB translation engine has been released" }
+                task.ensureActive()
+                onPhase("generate")
+                val worker = Thread.currentThread()
+                val textOut = task.abortable(abort = { worker.interrupt() }) {
+                    core.translateBlocking(text, CustomLocale(sourceLanguage), CustomLocale(targetLanguage)) {
+                        task.reportProgress()
+                    }
+                }
+                task.ensureActive()
+                TranslationResult.Success(textOut)
+            } finally {
+                inFlight.decrementAndGet()
             }
-            task.ensureActive()
-            TranslationResult.Success(textOut)
         }
         return request
     }
 
     override fun cancelTranslation() { requests.toList().forEach { it.cancel() } }
-    override fun release() { cancelTranslation() }
+
+    override fun release() {
+        cancelTranslation()
+        if (keepAlive) return
+        released = true
+        if (!coreClosed.compareAndSet(false, true)) return
+        // 等待在途 native 推理退出，再经 nativeGate 串行关闭 4 个 ONNX Session 与 SentencePiece。
+        val deadline = System.currentTimeMillis() + 5_000L
+        while (inFlight.get() > 0 && System.currentTimeMillis() < deadline) {
+            try {
+                Thread.sleep(25)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                break
+            }
+        }
+        try {
+            LocalTranslationCoordinator.runNative {
+                core.close()
+            }
+        } catch (e: Throwable) {
+            LogCollector.w("NLLBTranslation", "释放 NLLB 原生资源失败: ${e.message}", e)
+            runCatching { core.close() }
+        }
+    }
 }

@@ -25,7 +25,9 @@
 
 package translationapi.nllbtranslation;
 
-public class SentencePieceProcessorJava {
+import java.util.concurrent.atomic.AtomicLong;
+
+public class SentencePieceProcessorJava implements AutoCloseable {
     //specialTokens is an array containing the symbols that sentencepiece does not translate correctly (their index is equal to their ID)
     private final String[] specialTokens = {"<s>", "<pad>", "</s>", "<unk>"};
 
@@ -34,17 +36,25 @@ public class SentencePieceProcessorJava {
         System.loadLibrary("sentencepiece");
     }
 
-    private final long spProcessorPointer;
+    private final AtomicLong spProcessorPointer = new AtomicLong();
 
     public SentencePieceProcessorJava(){
-        spProcessorPointer=SentencePieceProcessorNative();
+        spProcessorPointer.set(SentencePieceProcessorNative());
+    }
+
+    private long requirePointer() {
+        long ptr = spProcessorPointer.get();
+        if (ptr == 0L) {
+            throw new IllegalStateException("SentencePieceProcessor is already closed");
+        }
+        return ptr;
     }
 
     public void Load(String vocab_file){
-        LoadNative(spProcessorPointer,vocab_file);
+        LoadNative(requirePointer(),vocab_file);
     }
     public int[] encode(String text){
-        return encodeNative(spProcessorPointer,text);
+        return encodeNative(requirePointer(),text);
     }
     public int PieceToID(String token){
         for (int i=0; i < specialTokens.length; i++){
@@ -52,11 +62,19 @@ public class SentencePieceProcessorJava {
                 return i;
             }
         }
-        return PieceToIDNative(spProcessorPointer,token)+1;
+        return PieceToIDNative(requirePointer(),token)+1;
     }
 
     public String IDToPiece(int id){
-        return IDToPieceNative(spProcessorPointer,id);
+        return IDToPieceNative(requirePointer(),id);
+    }
+
+    @Override
+    public void close() {
+        long ptr = spProcessorPointer.getAndSet(0L);
+        if (ptr != 0L) {
+            DestroyNative(ptr);
+        }
     }
 
     //this method not work (we convert one token at a time using IdToPiece to do the decode)
@@ -69,6 +87,7 @@ public class SentencePieceProcessorJava {
     }*/
 
     private native long SentencePieceProcessorNative();
+    private native void DestroyNative(long processor);
     private native void LoadNative(long processor, String vocab_file);
     private native int[] encodeNative(long processor, String text);
     private native int PieceToIDNative(long processor, String token);

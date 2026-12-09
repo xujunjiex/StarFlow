@@ -227,9 +227,12 @@ class NovelChapterJobHost(
     @Volatile
     private var imagePipeline: NovelImagePipeline? = null
 
-    /** 模型 / 引擎配置变了 → 丢掉缓存的那份（下次用到时按新配置重建）。 */
+    /** 模型 / 引擎配置变了 → 释放并丢掉缓存的那份（下次用到时按新配置重建）。 */
+    @Synchronized
     fun invalidateTranslator() {
+        val old = translatorCache
         translatorCache = null
+        old?.release()
         imagePipeline?.release()
         imagePipeline = null
     }
@@ -339,7 +342,11 @@ class NovelChapterJobHost(
                 val done = if (retranslateAll) {
                     emptySet()
                 } else {
-                    runCatching { translator().loadTranslations(b, chapterIndex) }
+                    val store = NovelChapterTranslator.storageOnly(
+                        dao = com.moe.starflow.library.LibrarySessions.current(app).novelParagraphTranslationDao(),
+                        splitVersion = NovelParagraphSplitter.SPLIT_VERSION,
+                    )
+                    runCatching { store.loadTranslations(b, chapterIndex) }
                         .getOrDefault(emptyMap()).keys +
                         // ⚠️ **反向去重**（用户口径 2026-10-03）：原先只有"队列躲章任务"这一向，
                         // 章任务排批时看不见前台队列正在翻的段 → 同一段被两边各发一次请求（白烧额度）。
@@ -432,6 +439,7 @@ class NovelChapterJobHost(
         chapterStateScope.cancel()
         synchronized(unitLock) { preparationJobs.values.toList().forEach { it.cancel() } }
         runner.shutdown()
+        invalidateTranslator()
         synchronized(unitLock) {
             units.clear()
             chapterUnits.clear()

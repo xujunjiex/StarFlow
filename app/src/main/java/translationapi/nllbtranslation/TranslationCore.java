@@ -58,7 +58,7 @@ import ai.onnxruntime.OrtEnvironment;
 import ai.onnxruntime.OrtException;
 import ai.onnxruntime.OrtSession;
 
-public class TranslationCore {
+public class TranslationCore implements AutoCloseable {
     public static final int NLLB_CACHE = 6;
     public static final int BEAM_SIZE = 1;
     private final int mode = 6;
@@ -73,6 +73,8 @@ public class TranslationCore {
     private static final double EOS_PENALTY = 0.9;
     private long currentResultID = 0;
     private final Object lock = new Object();
+    private final Object lifecycleLock = new Object();
+    private volatile boolean closed = false;
     private final int EMPTY_BATCH_SIZE = 1;
     private boolean translatingMessages = false;
     private boolean translating = false;
@@ -92,34 +94,63 @@ public class TranslationCore {
 
         final Thread t = new Thread("textTranslation") {
             public void run() {
+                OrtSession createdDecoder = null;
+                OrtSession createdEncoder = null;
+                OrtSession createdCacheInit = null;
+                OrtSession createdEmbedAndLmHead = null;
+                Tokenizer createdTokenizer = null;
                 try (OrtSession.SessionOptions decoderOptions = new OrtSession.SessionOptions();
                      OrtSession.SessionOptions encoderOptions = new OrtSession.SessionOptions();
                      OrtSession.SessionOptions cacheInitOptions = new OrtSession.SessionOptions();
                      OrtSession.SessionOptions embedAndLmHeadOptions = new OrtSession.SessionOptions()) {
+                    if (closed) {
+                        mainHandler.post(() -> initListener.onInitializationError(new IllegalStateException("NLLB closed before initialization")));
+                        return;
+                    }
                     onnxEnv = OrtEnvironment.getEnvironment();
                     decoderOptions.setMemoryPatternOptimization(false);
                     decoderOptions.setCPUArenaAllocator(false);
                     decoderOptions.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT);
-                    decoderSession = onnxEnv.createSession(decoderPath, decoderOptions);
+                    createdDecoder = onnxEnv.createSession(decoderPath, decoderOptions);
+                    if (closed) throw new IllegalStateException("NLLB closed during initialization");
 
                     encoderOptions.setMemoryPatternOptimization(false);
                     encoderOptions.setCPUArenaAllocator(false);
                     encoderOptions.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT);
-                    encoderSession = onnxEnv.createSession(encoderPath, encoderOptions);
+                    createdEncoder = onnxEnv.createSession(encoderPath, encoderOptions);
+                    if (closed) throw new IllegalStateException("NLLB closed during initialization");
 
                     cacheInitOptions.setMemoryPatternOptimization(false);
                     cacheInitOptions.setCPUArenaAllocator(false);
                     cacheInitOptions.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT);
-                    cacheInitSession = onnxEnv.createSession(cacheInitializerPath, cacheInitOptions);
+                    createdCacheInit = onnxEnv.createSession(cacheInitializerPath, cacheInitOptions);
+                    if (closed) throw new IllegalStateException("NLLB closed during initialization");
 
                     embedAndLmHeadOptions.setMemoryPatternOptimization(false);
                     embedAndLmHeadOptions.setCPUArenaAllocator(false);
                     embedAndLmHeadOptions.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT);
 
-                    embedAndLmHeadSession = onnxEnv.createSession(embedAndLmHeadPath, embedAndLmHeadOptions);
+                    createdEmbedAndLmHead = onnxEnv.createSession(embedAndLmHeadPath, embedAndLmHeadOptions);
+                    if (closed) throw new IllegalStateException("NLLB closed during initialization");
 
+                    createdTokenizer = new Tokenizer(vocabPath, Tokenizer.NLLB);
 
-                    tokenizer = new Tokenizer(vocabPath, Tokenizer.NLLB);
+                    boolean installed = false;
+                    synchronized (lifecycleLock) {
+                        if (!closed) {
+                            decoderSession = createdDecoder;
+                            encoderSession = createdEncoder;
+                            cacheInitSession = createdCacheInit;
+                            embedAndLmHeadSession = createdEmbedAndLmHead;
+                            tokenizer = createdTokenizer;
+                            installed = true;
+                        }
+                    }
+                    if (!installed) {
+                        closeQuietly(createdDecoder, createdEncoder, createdCacheInit, createdEmbedAndLmHead, createdTokenizer);
+                        mainHandler.post(() -> initListener.onInitializationError(new IllegalStateException("NLLB closed during initialization")));
+                        return;
+                    }
 
                     // 告知初始化完成
                     mainHandler.post(() -> initListener.onInitializationComplete());
@@ -127,10 +158,7 @@ public class TranslationCore {
 
                 } catch (Exception | LinkageError | OutOfMemoryError error) {
                     // A partial load is never usable. Report tokenizer/library failures too.
-                    for (OrtSession session : new OrtSession[] {
-                            decoderSession, encoderSession, cacheInitSession, embedAndLmHeadSession }) {
-                        if (session != null) try { session.close(); } catch (Exception ignored) { }
-                    }
+                    closeQuietly(createdDecoder, createdEncoder, createdCacheInit, createdEmbedAndLmHead, createdTokenizer);
                     Exception failure = error instanceof Exception ? (Exception) error
                             : new IllegalStateException("NLLB initialization failed", error);
                     mainHandler.post(() -> initListener.onInitializationError(failure));
@@ -140,6 +168,53 @@ public class TranslationCore {
             }
         };
         t.start();
+    }
+
+    private static void closeQuietly(
+            @Nullable OrtSession decoder,
+            @Nullable OrtSession encoder,
+            @Nullable OrtSession cacheInit,
+            @Nullable OrtSession embedAndLmHead,
+            @Nullable Tokenizer tok
+    ) {
+        for (OrtSession session : new OrtSession[] { decoder, encoder, cacheInit, embedAndLmHead }) {
+            if (session != null) {
+                try { session.close(); } catch (Exception ignored) { }
+            }
+        }
+        if (tok != null) {
+            try { tok.close(); } catch (Exception ignored) { }
+        }
+    }
+
+    @Override
+    public void close() {
+        OrtSession dec;
+        OrtSession enc;
+        OrtSession cache;
+        OrtSession embed;
+        OrtSession emb;
+        Tokenizer tok;
+        synchronized (lifecycleLock) {
+            if (closed) return;
+            closed = true;
+            dec = decoderSession;
+            decoderSession = null;
+            enc = encoderSession;
+            encoderSession = null;
+            cache = cacheInitSession;
+            cacheInitSession = null;
+            embed = embedAndLmHeadSession;
+            embedAndLmHeadSession = null;
+            emb = embedSession;
+            embedSession = null;
+            tok = tokenizer;
+            tokenizer = null;
+        }
+        closeQuietly(dec, enc, cache, embed, tok);
+        if (emb != null) {
+            try { emb.close(); } catch (Exception ignored) { }
+        }
     }
 
     private interface TranslatorListener {
@@ -203,6 +278,10 @@ public class TranslationCore {
     }
 
     public String translateBlocking(String text, CustomLocale source, CustomLocale target, Runnable progress) {
+        if (closed || decoderSession == null || encoderSession == null || cacheInitSession == null ||
+                embedAndLmHeadSession == null || tokenizer == null) {
+            throw new IllegalStateException("NLLB TranslationCore is closed or not initialized");
+        }
         ArrayList<AutoCloseable> resources = new ArrayList<>();
         requestResources.set(resources);
         requestProgress.set(progress);

@@ -66,7 +66,7 @@ class NovelImageHost(
  */
 class NovelChapterTranslator(
     private val dao: NovelParagraphTranslationDao,
-    private val engine: NovelTranslationEngine,
+    private val engine: NovelTranslationEngine? = null,
     /** 必须与 `NovelParagraphSplitter.SPLIT_VERSION` 一致；不一致的旧译文读不出来。 */
     private val splitVersion: Int,
     /**
@@ -110,11 +110,21 @@ class NovelChapterTranslator(
     private val traceModeLabel: String = "NOVEL_BATCH",
 ) : NovelBatchTranslator {
 
-    private companion object {
-        const val TAG = "NovelChapterTranslator"
+    companion object {
+        private const val TAG = "NovelChapterTranslator"
 
         /** ⚠️ 与显示端共用同一个字面量（`NovelFailCode`）：两处各写一份，改一处就静默不一致 */
-        const val FAIL_CODE_EMPTY = com.moe.starflow.novel.reader.NovelFailCode.TRANSLATE_EMPTY
+        private const val FAIL_CODE_EMPTY = com.moe.starflow.novel.reader.NovelFailCode.TRANSLATE_EMPTY
+
+        /** 纯数据库读写实例（不创建任何翻译引擎，供加载译文/统计/清理/导出复用）。 */
+        fun storageOnly(
+            dao: NovelParagraphTranslationDao,
+            splitVersion: Int,
+        ): NovelChapterTranslator = NovelChapterTranslator(
+            dao = dao,
+            engine = null,
+            splitVersion = splitVersion,
+        )
     }
 
     /**
@@ -325,7 +335,18 @@ class NovelChapterTranslator(
 
     /** 见 [NovelBatchTranslator.abortAll]：整批任务/阅读器退出时把在途请求真的掐掉。 */
     override fun abortAll() {
-        engine.abortInFlight()
+        engine?.abortInFlight()
+    }
+
+    /** 释放持有的底层翻译引擎（宿主销毁或切换配置时调用）。 */
+    fun release() {
+        engine?.release()
+    }
+
+    /** 清理指定章的分母补齐缓存（与外部存储实例删章后保持同步）。 */
+    fun forgetChapter(book: ImportedNovel, chapterIndex: Int) {
+        ensuredChapters.remove(ensureKey(book, chapterIndex, includeImages = false))
+        ensuredChapters.remove(ensureKey(book, chapterIndex, includeImages = true))
     }
 
     /**
@@ -450,7 +471,9 @@ class NovelChapterTranslator(
                 )
                 batchTrace?.incrementApiCalls(1)
                 val result = try {
-                    engine.translateBatch(paragraphs, run.paraIndexes, sourceLang, targetLang)
+                    val activeEngine = engine
+                        ?: throw IllegalStateException("NovelChapterTranslator has no translation engine")
+                    activeEngine.translateBatch(paragraphs, run.paraIndexes, sourceLang, targetLang)
                 } finally {
                     apiSpan?.end()
                 }
@@ -739,7 +762,7 @@ class NovelChapterTranslator(
      */
     suspend fun clearChapter(book: ImportedNovel, chapterIndex: Int) {
         dao.deleteForChapter(book.id, book.translationKey, chapterIndex)
-        ensuredChapters.remove(ensureKey(book, chapterIndex))
+        forgetChapter(book, chapterIndex)
     }
 
     /** 本章已成功的译文：`paraIndex -> 译文`。 */
