@@ -202,6 +202,10 @@ class MangaFloatingService : LifecycleService() {
     /** 流式渲染协程的 Job 跟踪：processMangaScreenshot 收尾 join 后再 recycle 截图，避免读取已回收 bitmap 崩溃 */
     private val streamingRenderJobs = java.util.Collections.synchronizedList(mutableListOf<kotlinx.coroutines.Job>())
     private var isResultShowing = false
+    /** `resultOverlayView` 是否已注册到 WindowManager（与 `isAttachedToWindow` 不同：addView 后立即为 true，removeView 后归 false）。 */
+    private var isResultOverlayAdded = false
+    /** 渲染代次：防慢速流式局部渲染晚于批次/终稿/关闭结果回填覆盖。 */
+    private val overlayRenderEpoch = java.util.concurrent.atomic.AtomicLong(0L)
     private var isMenuShowing = false
 
     // 翻译状态提示条
@@ -3554,8 +3558,10 @@ class MangaFloatingService : LifecycleService() {
     private var currentEraseSnapshot: com.moe.starflow.manga.render.erase.PersistedEraseSnapshot? = null
 
     private suspend fun renderStreamingOverlay(original: Bitmap, newBubbles: List<TranslatedBubble>) {
-        if (newBubbles.isEmpty()) return
+        if (newBubbles.isEmpty() || translationCancelled) return
+        val renderEpoch = overlayRenderEpoch.incrementAndGet()
         val resultBitmap = withContext(Dispatchers.Default) {
+            if (translationCancelled || renderEpoch != overlayRenderEpoch.get()) return@withContext null
             OverlayRenderer.renderOverlay(
                 original = original,
                 regions = newBubbles,
@@ -3581,15 +3587,28 @@ class MangaFloatingService : LifecycleService() {
                 // 流式中间态不触发擦除/模型推理
                 eraser = null
             )
-        }
+        } ?: return
         withContext(Dispatchers.Main) {
+            if (translationCancelled || renderEpoch != overlayRenderEpoch.get()) {
+                resultBitmap.recycle()
+                return@withContext
+            }
+            partialRenderShown = true
             showResultOverlay(resultBitmap, showCopyButton = false)
         }
     }
 
     /** 流式局部渲染：跟踪 Job，processMangaScreenshot 收尾 join，避免读取已 recycle 的截图 bitmap */
     private fun launchPartialRender(block: suspend () -> Unit) {
-        val job = lifecycleScope.launch { block() }
+        val job = lifecycleScope.launch {
+            try {
+                block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                LogCollector.e(TAG, "流式局部渲染失败", e)
+            }
+        }
         streamingRenderJobs.add(job)
         job.invokeOnCompletion { streamingRenderJobs.remove(job) }
     }
@@ -3623,6 +3642,7 @@ class MangaFloatingService : LifecycleService() {
             showProgressOverlay(getString(R.string.manga_translating))
         }
 
+        val renderEpoch = overlayRenderEpoch.incrementAndGet()
         // 终稿（showCopyButton=true）正常计算并持久化擦除快照；
         // 半成品预览（showCopyButton=false）与阅读器统一口径：仅在 BubblePop 掩膜已命中缓存时做零推理内存预览，避免双 ONNX 抢核。
         val renderRequest=kotlinx.coroutines.currentCoroutineContext()
@@ -3709,10 +3729,14 @@ class MangaFloatingService : LifecycleService() {
         }
 
         // 显示
-        withContext(Dispatchers.Main) {
+        val displayed = withContext(Dispatchers.Main) {
+            if (translationCancelled || (!showCopyButton && renderEpoch != overlayRenderEpoch.get())) {
+                resultBitmap.recycle()
+                return@withContext false
+            }
             // 有任何气泡渲染上屏（首批/流式）即标记部分结果已显示 → 之后再单击悬浮球/浮层走确认弹窗
             partialRenderShown = true
-            if (!showResultOverlay(resultBitmap, showCopyButton = showCopyButton)) return@withContext
+            if (!showResultOverlay(resultBitmap, showCopyButton = showCopyButton)) return@withContext false
             // 必须在 showResultOverlay 之后赋值，因为 dismissResultOverlay 会清空 currentShowBubbles
             currentShowBubbles = newBubbles
             if (showCopyButton) {
@@ -3722,9 +3746,10 @@ class MangaFloatingService : LifecycleService() {
             currentOriginalBitmap = original.copy(Bitmap.Config.ARGB_8888, false)
             currentOverlayBitmapW = resultBitmap.width
             currentOverlayBitmapH = resultBitmap.height
+            true
         }
 
-        if (translationCancelled) return computedSnapshot
+        if (translationCancelled || !displayed) return computedSnapshot
         // 保存到缓存和历史（分批翻译时由 finalizeIncremental 统一保存，避免保存中间结果）
         if (saveCache && !translationCancelled) {
             try {
@@ -3879,7 +3904,7 @@ class MangaFloatingService : LifecycleService() {
         }
         bitmap.density = Bitmap.DENSITY_NONE
         if (fromCache) {
-            if (isResultShowing) dismissResultOverlay()
+            if (isResultShowing || isResultOverlayAdded || isViewInWindow(resultOverlayView)) dismissResultOverlay()
             showCacheOverlay(bitmap, mapping)
             return true
         }
@@ -3888,19 +3913,27 @@ class MangaFloatingService : LifecycleService() {
         // 此前无条件走它 → 旋转（或框选↔全屏切换）后窗口还 attach 着，于是只换图、
         // **从不重新定位窗口**：窗口仍是旧 crop 的尺寸/位置，新图却是全屏尺寸，
         // 被 FIT_XY 压进那个小窗口 → 译文位置完全错（用户报的「回退全屏后位置错误」）。
+        // ⚠️ 不能只判 resultOverlayView.isAttachedToWindow：windowManager.addView() 后视图已同步登记到
+        // WindowManagerGlobal.mViews，但 isAttachedToWindow 要等到下一次 Choreographer 遍历才变 true；
+        // 关闭原文擦除时渲染极快，第二次 showResultOverlay 会在首帧 attach 前到达，若误判为未添加再走
+        // dismiss(不 removeView)+addView 会直接抛 IllegalStateException(already been added)。
         val desired = mapping.rect()
-        if (isResultShowing && resultOverlayView.isAttachedToWindow && desired == overlayGeometry && shownMapping === mapping) {
+        val overlayInWindow = isResultOverlayAdded && isViewInWindow(resultOverlayView)
+        if (isResultShowing && overlayInWindow && desired == overlayGeometry && shownMapping === mapping) {
             // 几何一致：原地换图，避免 dismiss+重新 add 造成的闪烁
             val old = (resultOverlayImage.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap
             OverlayWindow.setBitmapInPixels(resultOverlayImage, bitmap)
             currentOverlayBitmapW = bitmap.width
             currentOverlayBitmapH = bitmap.height
             if (old != null && old !== bitmap) old.recycle()
+            if (showCopyButton) {
+                showCopyButtons()
+            }
             return true
         }
 
-        if (isResultShowing) {
-            dismissResultOverlay()
+        if (isResultShowing || isResultOverlayAdded || isViewInWindow(resultOverlayView)) {
+            dismissResultOverlay(invalidatePendingRenders = false)
         }
 
         currentOverlayBitmapW = bitmap.width
@@ -3937,6 +3970,7 @@ class MangaFloatingService : LifecycleService() {
             }
             resultOverlayImage.scaleType = ImageView.ScaleType.CENTER
             windowManager.addView(resultOverlayView, params)
+            isResultOverlayAdded = true
             overlayGeometry = desired
         } else {
             // 全屏模式：获取屏幕真实像素尺寸，overlay 精确覆盖全屏
@@ -3952,6 +3986,7 @@ class MangaFloatingService : LifecycleService() {
             val params = com.moe.starflow.translate.screenshot.OverlayWindow.fullDisplayParams()
             resultOverlayImage.scaleType = ImageView.ScaleType.CENTER
             windowManager.addView(resultOverlayView, params)
+            isResultOverlayAdded = true
             overlayGeometry = desired
         }
         shownMapping = mapping
@@ -3968,7 +4003,10 @@ class MangaFloatingService : LifecycleService() {
         return true
     }
 
-    private fun dismissResultOverlay() {
+    private fun dismissResultOverlay(invalidatePendingRenders: Boolean = true) {
+        if (invalidatePendingRenders) {
+            overlayRenderEpoch.incrementAndGet()
+        }
         dismissBoundaryDebug()
         dismissTextResult()
         shownMapping = null
@@ -3976,7 +4014,7 @@ class MangaFloatingService : LifecycleService() {
         overlayGeometry = null
         if (cacheOverlayContainer != null) {
             dismissCacheOverlay()
-            return
+            if (!isResultOverlayAdded && (!::resultOverlayView.isInitialized || !isViewInWindow(resultOverlayView))) return
         }
         if (isCopyMode) {
             isCopyMode = false
@@ -3985,12 +4023,18 @@ class MangaFloatingService : LifecycleService() {
         }
         removeCopyButtons()
         debugPanel.dismiss()
-        if (isResultShowing) {
+        val shouldRemoveView = ::resultOverlayView.isInitialized && (isResultOverlayAdded || isViewInWindow(resultOverlayView))
+        if (isResultShowing || shouldRemoveView) {
             try {
                 // 先 removeView 再清 drawable，避免 FrameLayout 半透明黑色背景在清 bitmap 后、removeView 前那一帧暴露给用户（曾短暂闪烁黑色图层）
-                if (resultOverlayView.isAttachedToWindow) {
-                    windowManager.removeView(resultOverlayView)
+                if (shouldRemoveView) {
+                    try {
+                        windowManager.removeView(resultOverlayView)
+                    } catch (_: IllegalArgumentException) {
+                        // 视图已被系统或先前操作移除
+                    }
                 }
+                isResultOverlayAdded = false
                 // 先清除引用再回收，避免 Choreographer 待处理帧使用已回收的 bitmap
                 val oldBitmap = (resultOverlayImage.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap
                 resultOverlayImage.setImageBitmap(null)
@@ -4000,6 +4044,7 @@ class MangaFloatingService : LifecycleService() {
             } catch (e: Exception) {
                 LogCollector.e(TAG, "Error dismissing overlay", e)
             }
+            isResultOverlayAdded = false
             isResultShowing = false
             currentShowBubbles = emptyList()
             currentOriginalBitmap?.recycle()
@@ -4458,7 +4503,7 @@ class MangaFloatingService : LifecycleService() {
         windowManager.addView(container, params)
 
         oldContainer?.let {
-            try { if (it.isAttachedToWindow) windowManager.removeView(it) } catch (_: Exception) {}
+            try { if (isViewInWindow(it)) windowManager.removeView(it) } catch (_: Exception) {}
         }
     }
 
@@ -4480,7 +4525,8 @@ class MangaFloatingService : LifecycleService() {
         toggleSegTranslation = null
         if (copyButtonsContainer != null) {
             try {
-                if (copyButtonsContainer!!.isAttachedToWindow) windowManager.removeView(copyButtonsContainer)
+                val v = copyButtonsContainer!!
+                if (isViewInWindow(v)) windowManager.removeView(v)
             } catch (_: Exception) {}
             copyButtonsContainer = null
         }
@@ -4586,7 +4632,7 @@ class MangaFloatingService : LifecycleService() {
     private fun removeCopyClickLayer() {
         for (v in copyBubbleViews) {
             try {
-                if (v.isAttachedToWindow) {
+                if (isViewInWindow(v)) {
                     windowManager.removeView(v)
                 }
             } catch (_: Exception) {}
@@ -4595,8 +4641,9 @@ class MangaFloatingService : LifecycleService() {
         // 兼容旧版单容器模式
         if (copyClickLayer != null) {
             try {
-                if (copyClickLayer!!.isAttachedToWindow) {
-                    windowManager.removeView(copyClickLayer)
+                val v = copyClickLayer!!
+                if (isViewInWindow(v)) {
+                    windowManager.removeView(v)
                 }
             } catch (_: Exception) {}
             copyClickLayer = null
@@ -4741,13 +4788,18 @@ class MangaFloatingService : LifecycleService() {
     // ---------- Helpers ----------
 
     private fun isViewAdded(view: View): Boolean {
+        val params = view.layoutParams as? WindowManager.LayoutParams ?: return false
         return try {
-            windowManager.updateViewLayout(view, view.layoutParams)
+            windowManager.updateViewLayout(view, params)
             true
         } catch (e: IllegalArgumentException) {
             false
         }
     }
+
+    /** 视图是否已登记在 WindowManager 中（含 addView 后、首帧 attach 前的窗口期）。 */
+    private fun isViewInWindow(view: View): Boolean =
+        view.isAttachedToWindow || isViewAdded(view)
 
     /** 将悬浮球重新添加到窗口栈顶，确保不被其他 overlay 遮挡 */
     private fun bringFloatingBallToFront() {
