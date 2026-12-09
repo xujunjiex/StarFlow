@@ -8,18 +8,7 @@
 
 星译（StarFlow）是 Android 10+ 的翻译应用，支持游戏／视频截图翻译、实时漫画翻译、漫画导入阅读和小说导入阅读。界面使用 Android Views、ViewBinding 与 AndroidX Navigation Component。
 
-Gradle 包含 `:app`、`:sr` 和 `:llamacpp`；业务按功能包组织。修改功能前阅读对应指南，跨包调用先核对已有入口。
-
-| 功能 | 指南 |
-|---|---|
-| 漫画检测、OCR、管线与渲染 | [漫画模块](app/src/main/java/com/moe/starflow/manga/CLAUDE.md) |
-| 漫画导入、阅读器与处理任务 | [漫画阅读器](app/src/main/java/com/moe/starflow/mangaimport/CLAUDE.md) |
-| 书库身份、File／SAF 存储与迁移 | [书库存储](app/src/main/java/com/moe/starflow/library/CLAUDE.md) |
-| 小说导入、分页、阅读与翻译 | [小说模块](app/src/main/java/com/moe/starflow/novel/CLAUDE.md) |
-| 翻译服务、截图、提示与共享章节任务 | [翻译模块](app/src/main/java/com/moe/starflow/translate/CLAUDE.md) |
-| 数据库、缓存与历史 | [数据模块](app/src/main/java/com/moe/starflow/data/CLAUDE.md) |
-| 模型清单、下载与管理 | [下载模块](app/src/main/java/com/moe/starflow/download/CLAUDE.md) |
-| 图片超分与原生引擎 | [超分模块](app/src/main/java/com/moe/starflow/sr/CLAUDE.md) |
+Gradle 包含 `:app`、`:sr` 和 `:llamacpp`；业务按功能包组织。修改功能前先阅读对应模块指南，跨包调用先核对已有入口（8 个模块的指南索引统一维护于 [模块指南](AGENTS.md#模块指南)）。
 
 用户可见说明维护在 [README.md](README.md)；本地设计记录保存在 Git 忽略的 `docs/`，不作为实现契约。
 
