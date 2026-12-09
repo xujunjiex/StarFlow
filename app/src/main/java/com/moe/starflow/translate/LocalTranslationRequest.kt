@@ -46,7 +46,7 @@ class LocalTranslationRequest(private val callback: (TranslationResult) -> Unit)
             try { callback(result) } catch (e: Exception) {
                 com.moe.starflow.utils.LogCollector.e("LocalTranslation", "Translation callback failed", e)
             }
-        }.apply { name = "Local-Translation"; priority = Thread.MAX_PRIORITY }
+        }.apply { name = "Local-Translation"; priority = Thread.NORM_PRIORITY }
         worker = thread
         if (isCancelled) thread.interrupt()
         thread.start()

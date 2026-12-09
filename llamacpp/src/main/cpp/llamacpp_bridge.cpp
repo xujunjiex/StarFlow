@@ -295,14 +295,37 @@ static long long now_ms() {
 // 默认线程池 cpumask 全 0 = worker 继承 leader 的核限制，厂商调度器可能把翻译线程钉到部分核
 // → worker 继承受限 mask 挤在少量核上超订。显式全核 cpumask 让 worker 能分散到所有核；
 // 保持默认线程放置策略（worker 不被钉死单核，调度器可自由迁移）。
+// 移动端低功耗约束：poll=0（关闭推理间隙与结束后的数百万次忙等自旋）、paused=true（默认休眠，
+// 仅在解码作用域内由 ThreadpoolActiveGuard 唤醒，离开后立即 pause 退回 cond_wait）。
 static ggml_threadpool_t create_pinned_pool(int n_threads) {
     if (n_threads < 1) n_threads = 1;
     struct ggml_threadpool_params tp = ggml_threadpool_params_default(n_threads);
+    tp.poll = 0;
+    tp.paused = true;
     const int online = static_cast<int>(sysconf(_SC_NPROCESSORS_ONLN));
     const int ncpu = (online > 0 && online <= GGML_MAX_N_THREADS) ? online : n_threads;
     for (int i = 0; i < ncpu; ++i) tp.cpumask[i] = true;
     return ggml_threadpool_new(&tp);
 }
+
+// RAII 作用域守卫：进入解码时唤醒线程池，无论正常返回、提前中止还是异常退出均立即 pause 休眠。
+struct ThreadpoolActiveGuard {
+    ggml_threadpool_t pool;
+    ggml_threadpool_t pool_batch;
+
+    ThreadpoolActiveGuard(ggml_threadpool_t p, ggml_threadpool_t pb) : pool(p), pool_batch(pb) {
+        if (pool != nullptr) ggml_threadpool_resume(pool);
+        if (pool_batch != nullptr) ggml_threadpool_resume(pool_batch);
+    }
+
+    ~ThreadpoolActiveGuard() {
+        if (pool != nullptr) ggml_threadpool_pause(pool);
+        if (pool_batch != nullptr) ggml_threadpool_pause(pool_batch);
+    }
+
+    ThreadpoolActiveGuard(const ThreadpoolActiveGuard&) = delete;
+    ThreadpoolActiveGuard& operator=(const ThreadpoolActiveGuard&) = delete;
+};
 
 
 // logcat 单条日志上限约 1023 字符；超长字符串分块输出，避免被截断（用于完整打印 prompt/结果/token 序列）
@@ -549,6 +572,7 @@ Java_translationapi_llamacpp_LlamaCppNative_nativeInit(
         llama_token warm_tokens[4];
         const int32_t n_warm = llama_tokenize(h->vocab, "a", 1, warm_tokens, 4, false, false);
         if (n_warm > 0) {
+            ThreadpoolActiveGuard tp_guard(h->pool, h->pool_batch);
             llama_batch wb = llama_batch_init(n_warm, 0, 1);
             wb.n_tokens = n_warm;
             for (int32_t i = 0; i < n_warm; ++i) {
@@ -599,6 +623,7 @@ static jstring translate_impl(JNIEnv* env, jlong jHandle, jstring jPrompt, jstri
 
         auto* h = reinterpret_cast<LlamaCppHandle*>(jHandle);
         if (h == nullptr || h->ctx == nullptr) return env->NewStringUTF("");
+        ThreadpoolActiveGuard tp_guard(h->pool, h->pool_batch);
         h->abort.store(false);  // 清除上次可能残留的中止标志
 
         llama_memory_t mem = llama_get_memory(h->ctx);
@@ -1105,6 +1130,7 @@ Java_translationapi_llamacpp_LlamaCppNative_nativeTranslateChat(
         std::lock_guard<std::mutex> lock(g_mutex);
         auto* h = reinterpret_cast<LlamaCppHandle*>(jHandle);
         if (h == nullptr || h->ctx == nullptr) return env->NewStringUTF("");
+        ThreadpoolActiveGuard tp_guard(h->pool, h->pool_batch);
         h->abort.store(false);
 
         const char* sys = env->GetStringUTFChars(jSystemPrompt, nullptr);

@@ -391,10 +391,8 @@ class LlamaCppTranslation(
                 LogCollector.e(TAG, "$modelName warmUp 失败: ${e.message}", e)
             }
         }.apply {
-            // ⚠️ 必须也是高优先级：llama.cpp 的 worker 线程在**创建时**继承 leader 的 nice，
-            //    如果首次加载（从而建线程池）发生在普通优先级的 warmUp 线程上，
-            //    整个池子全程普通优先级，之前调高解码线程优先级就白费了（2026-09 上游源码审计）。
-            priority = Thread.MAX_PRIORITY
+            // 保持普通优先级：避免 worker 继承 MAX_PRIORITY 长期抢占 UI 与系统调度并拉满大核频率发热。
+            priority = Thread.NORM_PRIORITY
             name = "LlamaCpp-WarmUp"
             start()
         }
