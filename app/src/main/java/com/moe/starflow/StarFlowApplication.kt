@@ -60,6 +60,7 @@ class StarFlowApplication : Application() {
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             try {
                 LogCollector.e("UncaughtException", "线程 ${thread.name} 未捕获异常", throwable)
+                LogCollector.flush(500L)
             } catch (_: Throwable) {
             }
             prevHandler?.uncaughtException(thread, throwable)

@@ -4,6 +4,7 @@ import com.moe.starflow.novel.data.ImportedNovel
 import com.moe.starflow.utils.LogCollector
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -12,6 +13,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** 队列阶段。 */
 enum class NovelQueuePhase {
@@ -145,6 +147,11 @@ class NovelTranslationQueue(
      * ② 在调度里**独占一个单位**（[NovelBatchPlanner.splitImageUnits]）—— OCR 一次只能跑一张。
      */
     private val isImagePara: (chapterIndex: Int, paraIndex: Int) -> Boolean = { _, _ -> false },
+    /**
+     * 事件驱动空闲挂起：为 true 时，队列在 `DRAINED` 或 `panelOpen` 状态下不再周期性轮询，
+     * 而是挂起等待宿主调用 [notifyStateChanged] / [setPanelOpen] 唤醒，实现空闲 0 唤醒。
+     */
+    private val eventDrivenIdle: Boolean = false,
 ) {
 
     private companion object {
@@ -167,7 +174,22 @@ class NovelTranslationQueue(
     val state: StateFlow<NovelQueueState> = _state.asStateFlow()
 
     private var job: Job? = null
+    @Volatile
     private var panelOpen = false
+    private val wakeSignal = Channel<Unit>(Channel.CONFLATED)
+
+    /** 通知队列视野/章节/配置/译文发生变化，立即唤醒空闲挂起的调度循环。 */
+    fun notifyStateChanged() {
+        wakeSignal.trySend(Unit)
+    }
+
+    private suspend fun awaitWake(fallbackPollMs: Long) {
+        if (fallbackPollMs < 0L) {
+            wakeSignal.receive()
+        } else {
+            withTimeoutOrNull(fallbackPollMs) { wakeSignal.receive() }
+        }
+    }
 
     /**
      * 保护**并发工人**会一起动的几个字段（[failedAnchors] / 在飞账本 / 批计数）。
@@ -279,13 +301,13 @@ class NovelTranslationQueue(
                 if (panelOpen) {
                     // 面板打开：状态置空 + 不动。用户在看面板时翻下去既浪费额度也可能翻错
                     _state.value = NovelQueueState()
-                    delay(LOCK_POLL_MS)
+                    awaitWake(if (eventDrivenIdle) -1L else LOCK_POLL_MS)
                     continue
                 }
                 val inflightNow = synchronized(lock) { inflight.size }
                 if (inflightNow >= slots) {
                     // 并发占满：等一个批结束（下一轮**立刻**补位，不再等错峰/防抖）
-                    delay(SLOT_POLL_MS)
+                    awaitWake(SLOT_POLL_MS)
                     continue
                 }
                 // 当前视野里**全部**段（含不可翻译的图片/短行）—— 两个用途：① 增量窗口定位起点；
@@ -389,12 +411,12 @@ class NovelTranslationQueue(
                 if (anchor == null || batch.isEmpty()) {
                     if (synchronized(lock) { inflight.isNotEmpty() }) {
                         // 还有在途批：先等它们收尾再判 DRAINED（否则状态里的批次信息会被清掉）
-                        delay(SLOT_POLL_MS)
+                        awaitWake(SLOT_POLL_MS)
                         continue
                     }
                     // 自动：当前页翻完（等翻页）；增量：窗口翻完或本章翻完（不越到下一章）
                     _state.value = drainState(chapter, synchronized(lock) { batchesDone }, mode, remaining)
-                    delay(DRAINED_POLL_MS)
+                    awaitWake(if (eventDrivenIdle) -1L else DRAINED_POLL_MS)
                     continue
                 }
 
@@ -407,7 +429,7 @@ class NovelTranslationQueue(
                     runCatching { isImagePara(chapter, it) }.getOrDefault(false)
                 }
                 if (batchHasImage && imageBusy.get()) {
-                    delay(SLOT_POLL_MS)
+                    awaitWake(SLOT_POLL_MS)
                     continue
                 }
 
@@ -463,6 +485,7 @@ class NovelTranslationQueue(
                         // 只要还有别的批在飞就不会被它拖住。
                         if (batchHasImage) imageBusy.set(false)
                         if (idle) settled.set(true)
+                        notifyStateChanged()
                     }
                 }
 
@@ -620,5 +643,6 @@ class NovelTranslationQueue(
      */
     fun setPanelOpen(open: Boolean) {
         panelOpen = open
+        if (!open) notifyStateChanged()
     }
 }

@@ -2112,6 +2112,7 @@ class NovelReaderActivity : AppCompatActivity() {
             pagedHeight = h
             chapterIndex = index
             content = loaded
+            paragraphsByIndex = loaded.paragraphs.associateBy { it.index }
             scrollTranslated = computeScrollTranslated(loaded)
             showStatus(if (loaded.isEmpty) getString(R.string.novel_empty_chapter) else null)
 
@@ -2178,6 +2179,7 @@ class NovelReaderActivity : AppCompatActivity() {
             updateChapterTocLabel()
             persistProgress()
             restartQueueIfNeeded()
+            queue?.notifyStateChanged()
         }
         chapterLoadJob?.invokeOnCompletion {
             if (!isDestroyed && ::binding.isInitialized) {
@@ -2360,6 +2362,7 @@ class NovelReaderActivity : AppCompatActivity() {
                     PreferenceManager.getDefaultSharedPreferences(this),
                 )
             },
+            eventDrivenIdle = true,
         ).also {
             queue = it
             observeQueue(it)
@@ -2380,11 +2383,14 @@ class NovelReaderActivity : AppCompatActivity() {
     private fun isImagePara(paraIndex: Int): Boolean =
         imagesEnabled() && content?.images?.containsKey(paraIndex) == true
 
+    private var paragraphsByIndex: Map<Int, com.moe.starflow.novel.translate.NovelParagraph> = emptyMap()
+
     /** 当前视野里要参与翻译的段（文本 + 开关开启时的插图）。 */
     private fun selectableOnScreen(): List<Int> {
         val c = content ?: return emptyList()
+        val byIndex = paragraphsByIndex
         return currentPageParaIndexes().filter { pi ->
-            val p = c.paragraphs.firstOrNull { it.index == pi } ?: return@filter false
+            val p = byIndex[pi] ?: return@filter false
             p.isTranslatable() || (imagesEnabled() && p.type == NovelParagraphType.IMAGE && c.images.containsKey(pi))
         }
     }
@@ -2421,6 +2427,7 @@ class NovelReaderActivity : AppCompatActivity() {
         // 早先这里只刷进度条，于是翻译/三态按钮停在上一次 `loadChapter` 时的状态（用户报的
         // 「三态这块问题相当多」有这一半）。
         refreshTranslationChrome()
+        queue?.notifyStateChanged()
     }
 
     /** 滚动模式下把当前可见段同步到「待续读段落」。 */
@@ -2446,6 +2453,7 @@ class NovelReaderActivity : AppCompatActivity() {
         if (visibleRange != lastScrollChromeRange) {
             lastScrollChromeRange = visibleRange
             refreshTranslationChrome()
+            queue?.notifyStateChanged()
         }
     }
 

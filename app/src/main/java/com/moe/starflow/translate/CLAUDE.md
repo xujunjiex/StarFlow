@@ -544,3 +544,12 @@ MediaProjectionIntentHolder — 存储授权 Intent。
 `TranslationTextAPI.startTranslation` 返回单次请求句柄；共享本地模型的调用方必须取消自己的句柄。`TranslationAwaiter` 统一处理成功、异常、取消与超时，并丢弃迟到回调。LlamaCpp/NLLB 工作线程持有原生互斥直到实际返回，协程停止等待不能提前放行下一次原生推理。
 
 截图请求按代次过滤阶段、流式和终端回调。本地批次锁使用幂等的请求租约，旧回调不能释放新请求的租约；正常结束、取消和异常均解除 screenshot busy 登记。游戏/视频 OCR 同样登记全局 OCR 锁，停止信号通过 `OcrExecution` 进入原生推理。
+
+## 进程级模型生命周期与统一回收（`model/ModelLifecycleManager`）
+
+- **NLLB 进程级共享与原生释放**：`NLLBSharedHolder` 复用进程级 `NLLBTranslation`（`keepAlive=true`），切引擎或删除模型时异步完整关闭 4 个 ONNX Session 与 C++ `SentencePieceProcessor`（`DestroyNative`）。
+- **LlamaCpp 线程池休眠**：`llamacpp_bridge.cpp` 以 `poll=0, paused=true` 创建线程池，经 RAII `ThreadpoolActiveGuard` 仅在解码作用域内 resume、离开后立即 pause；本地推理与预热线程使用 `Thread.NORM_PRIORITY`。
+- **统一进程级回收**：`StarFlowApplication` 注册全部 9 个本地模型槽位（`ModelSlotRegistry`）、`ActivityLifecycleCallbacks`、`onTrimMemory` 与 `TranslationJobRegistry.hasActiveJobs` 监听；双悬浮窗服务通过 `registerHost` / `unregisterHost` 登记宿主。
+  - 前台空闲 TTL：视觉/OCR/擦除/超分 3 分钟，本地翻译（LlamaCpp / NLLB）5 分钟；全部槽位卸载后自动取消 one-shot 定时器，空闲 0 唤醒。
+  - 无悬浮球且无后台整章任务时，退后台 30 秒宽限回收（30 秒内回前台自动取消）；系统内存压力（`TRIM_MEMORY_RUNNING_LOW` 及以上）立即在 `"Model-Reclaim"` 后台线程非阻塞回收空闲槽位，正忙槽位跳过并延迟重试。
+- **日志异步落盘**：`LogCollector` 通过单线程低优先级守护队列异步格式化并写盘，避免主线程与高频循环同步双文件 I/O；`E` 级日志及未捕获异常处理调用 `LogCollector.flush()` 保障崩溃日志落盘。

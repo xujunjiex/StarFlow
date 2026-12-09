@@ -584,4 +584,56 @@ class NovelTranslationQueueTest {
         assertNull("自动模式没有配额概念", q.state.value.remaining)
         q.stop()
     }
+
+    @Test
+    fun `事件驱动模式下 DRAINED 期间零轮询且翻页通知后立即恢复`() = runTest {
+        val t = FakeTranslator()
+        val translated = mutableSetOf<Int>()
+        var page = listOf(0, 1)
+        var chapterReads = 0
+        var translatedReads = 0
+        val q = NovelTranslationQueue(
+            scope = backgroundScope,
+            translator = t,
+            paragraphsOf = { _, _ -> (0 until 10).map { NovelParagraph(it, NovelParagraphType.TEXT, "p$it") } },
+            sourceLang = { "en" },
+            targetLang = { "zh" },
+            translatorName = { "fake" },
+            batchSize = { 2 },
+            debounceMs = { 0 },
+            currentPageParaIndexes = { page },
+            chapterParaIndexes = { _, _ ->
+                chapterReads++
+                (0 until 10).toList()
+            },
+            translatedIndexes = { _, _ ->
+                translatedReads++
+                translated.toSet()
+            },
+            eventDrivenIdle = true,
+        )
+
+        q.start(book(), NovelTranslateMode.AUTO, currentChapter = { 0 }) { _, r ->
+            translated += r.translations.keys
+        }
+        advanceTimeBy(1_000)
+        assertEquals(NovelQueuePhase.DRAINED, q.state.value.phase)
+        assertEquals(listOf(listOf(0, 1)), t.batches)
+
+        val chapterReadsAtDrain = chapterReads
+        val translatedReadsAtDrain = translatedReads
+
+        // 空闲挂起 60s：绝不能每 800ms 空转重扫整章或拷贝译文集合
+        advanceTimeBy(60_000)
+        assertEquals("DRAINED 空闲期间 chapterParaIndexes 不应再被轮询调用", chapterReadsAtDrain, chapterReads)
+        assertEquals("DRAINED 空闲期间 translatedIndexes 不应再被轮询调用", translatedReadsAtDrain, translatedReads)
+
+        // 翻页并通知队列 → 立即唤醒翻译新页
+        page = listOf(2, 3)
+        q.notifyStateChanged()
+        advanceTimeBy(1_000)
+        assertEquals(listOf(listOf(0, 1), listOf(2, 3)), t.batches)
+        assertEquals(NovelQueuePhase.DRAINED, q.state.value.phase)
+        q.stop()
+    }
 }

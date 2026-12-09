@@ -29,10 +29,12 @@ class LogCollectorTest {
         for (i in 1..450) {
             LogCollector.d("LogCollectorTest", "line-$i")
         }
-        val persisted = active.readLines()
+        assertTrue("异步落盘队列应在超时内完成刷盘", LogCollector.flush(3_000L))
+        val persisted = active.readLines().filter { it.contains("LogCollectorTest") }
         assertEquals("应保留超过旧 300 行窗口的全部 450 条日志", 450, persisted.size)
         assertTrue(persisted.first().contains("line-1"))
         assertTrue(persisted.last().contains("line-450"))
+        assertTrue("readLogFile 应能读到全部已落盘日志", LogCollector.readLogFile().contains("line-450"))
 
         LogCollector.clear()
         assertEquals("clear 后主日志文件应被清空", "", active.readText())

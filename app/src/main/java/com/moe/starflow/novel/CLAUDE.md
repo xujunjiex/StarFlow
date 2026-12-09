@@ -700,10 +700,8 @@ MOBI/AZW、FB2、PDF、RAR/7z 小说包当前没有对应解析器，不应在�
   进不去、用户拿不到导出的书（而且卸载即删）。重名交给 MediaStore 去重（会写成 `名字 (1).txt`），
   写完回读**实际**文件名再提示。拼字节那一层拆在 `NovelExport.writeBook`（可单测），
   MediaStore 那层只能真机验（Robolectric 没有 MediaProvider，`insert` 返回 null）
-- **模型切换要立刻生效**：队列把引擎**按值缓存**了，设置页只写 prefs —— 所以阅读器监听默认 prefs
-  （`NovelEngineConfig` 判定哪些键算引擎配置），变了就丢掉缓存的队列，下次用到时重建。
-  ⚠️ 别改成「每批现造引擎」：本地引擎（NLLB）每造一次都要重载模型。监听要注册在**阅读器**里而不是面板里
-  （改模型要先离开面板去设置页，面板回来时重新 onStart 才注册，那一刻已经错过变化）
+- **模型切换要立刻生效**：`NovelReaderActivity` 将纯数据库读写（`chapterStore()`，走 `NovelChapterTranslator.storageOnly`）与实际翻译引擎（`translatorOrNull()` 按 `TranslatorFactory.textConfigFingerprint` 缓存并在配置变更/`onDestroy` 显式 `release()`）分离；`NovelChapterJobHost.invalidateTranslator()` / `shutdownAll()` 及 `NovelImagePipeline` 同样释放底层引擎。设置页只写 prefs，阅读器监听 `NovelEngineConfig` 变化并丢弃/释放旧缓存。
+- **队列事件驱动空闲挂起**：`NovelReaderActivity` 构建 `NovelTranslationQueue` 时启用 `eventDrivenIdle = true`，`DRAINED` 与 `panelOpen` 态挂起在 `wakeSignal` 上实现空闲 0 轮询，在翻页、滚动范围变化、章节加载及面板关闭时调用 `notifyStateChanged()` 立即唤醒；`selectableOnScreen()` 使用章内 `paragraphsByIndex` 映射做 O(1) 查找。
 
 **没做**：真机上端到端跑一次翻译（我只跑到单测 + 装机，实际翻译效果要用户验）。
 

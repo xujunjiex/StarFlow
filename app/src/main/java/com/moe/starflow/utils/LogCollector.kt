@@ -7,6 +7,10 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 统一日志收集器（内存缓冲 + 文件持久化，固定 [MAX_ENTRIES] 条滚动）
@@ -98,6 +102,123 @@ object LogCollector {
     /** 外部镜像文件当前行数 */
     @Volatile
     private var externalFileLineCount = -1
+
+    private const val ASYNC_QUEUE_CAPACITY = 4096
+
+    private sealed class WriteCommand {
+        data class Append(val entry: LogEntry, val primary: File?, val mirror: File?) : WriteCommand()
+        data class Flush(val latch: CountDownLatch) : WriteCommand()
+        data class Clear(val primary: File?, val mirror: File?, val latch: CountDownLatch) : WriteCommand()
+    }
+
+    private val writeQueue = LinkedBlockingQueue<WriteCommand>(ASYNC_QUEUE_CAPACITY)
+    private val writerStarted = AtomicBoolean(false)
+
+    private fun ensureWriterStarted() {
+        if (!writerStarted.compareAndSet(false, true)) return
+        Thread({
+            val df = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+            val batch = ArrayList<WriteCommand>(64)
+            while (true) {
+                try {
+                    val first = writeQueue.take()
+                    batch.clear()
+                    batch.add(first)
+                    writeQueue.drainTo(batch, 63)
+
+                    var pendingPrimary: File? = null
+                    var pendingMirror: File? = null
+                    var pendingText: StringBuilder? = null
+
+                    fun flushPendingText() {
+                        val sb = pendingText ?: return
+                        if (sb.isNotEmpty()) {
+                            val chunk = sb.toString()
+                            appendToFile(pendingPrimary, chunk, isPrimary = true)
+                            appendToFile(pendingMirror, chunk, isPrimary = false)
+                        }
+                        pendingPrimary = null
+                        pendingMirror = null
+                        pendingText = null
+                    }
+
+                    for (cmd in batch) {
+                        when (cmd) {
+                            is WriteCommand.Append -> {
+                                if (pendingText != null &&
+                                    (pendingPrimary != cmd.primary || pendingMirror != cmd.mirror)
+                                ) {
+                                    flushPendingText()
+                                }
+                                if (pendingText == null) {
+                                    pendingPrimary = cmd.primary
+                                    pendingMirror = cmd.mirror
+                                    pendingText = StringBuilder(256)
+                                }
+                                pendingText!!.append(formatForFile(cmd.entry, df))
+                            }
+                            is WriteCommand.Flush -> {
+                                flushPendingText()
+                                cmd.latch.countDown()
+                            }
+                            is WriteCommand.Clear -> {
+                                flushPendingText()
+                                try {
+                                    cmd.primary?.let { synchronized(it) { it.writeText(""); fileLineCount = 0 } }
+                                } catch (_: Exception) {
+                                }
+                                try {
+                                    cmd.mirror?.let { synchronized(it) { it.writeText(""); externalFileLineCount = 0 } }
+                                } catch (_: Exception) {
+                                }
+                                cmd.latch.countDown()
+                            }
+                        }
+                    }
+                    flushPendingText()
+                } catch (_: InterruptedException) {
+                    // 后台日志落盘守护线程忽略外部中断，继续消费队列
+                } catch (_: Throwable) {
+                }
+            }
+        }, "LogCollector-Writer").apply {
+            isDaemon = true
+            priority = Thread.NORM_PRIORITY - 1
+            start()
+        }
+    }
+
+    private fun formatForFile(entry: LogEntry, df: SimpleDateFormat): String {
+        val time = df.format(java.util.Date(entry.timestamp))
+        val runSuffix = when {
+            entry.runTag.isNullOrBlank() -> ""
+            entry.stage.isNullOrBlank() -> " [#${entry.runTag}]"
+            else -> " [#${entry.runTag}·${entry.stage}]"
+        }
+        val sb = StringBuilder("[$time] ${entry.level}/${entry.tag}$runSuffix: ${entry.message}")
+        if (entry.throwable != null) {
+            sb.append("\n").append(sanitize(Log.getStackTraceString(entry.throwable)))
+        }
+        sb.append('\n')
+        return sb.toString()
+    }
+
+    /** 阻塞等待当前已入队的异步日志全部落盘（崩溃前与文件读取/单测使用）。 */
+    fun flush(timeoutMs: Long = 2_000L): Boolean {
+        if (!writerStarted.get()) return true
+        val latch = CountDownLatch(1)
+        val cmd = WriteCommand.Flush(latch)
+        if (!writeQueue.offer(cmd)) {
+            writeQueue.poll()
+            if (!writeQueue.offer(cmd)) return false
+        }
+        return try {
+            latch.await(timeoutMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+    }
 
     private fun ensureWritableFile(file: File): Boolean = try {
         val parent = file.parentFile
@@ -295,6 +416,7 @@ object LogCollector {
 
     /** 读取文件落盘的全部日志（native 崩溃 backtrace 也在这里） */
     fun readLogFile(): String {
+        flush(1_000L)
         val file = logFile ?: return ""
         return try {
             synchronized(file) {
@@ -394,10 +516,23 @@ object LogCollector {
                 buffer.removeFirst()
             }
         }
-        val formattedLine = sanitize(entry.format()) + "\n"
-        // 文件持久化（所有入队级别）：追加写入主文件，并在外部镜像可写时同步写入。
-        appendToFile(logFile, formattedLine, isPrimary = true)
-        appendToFile(externalLogFile, formattedLine, isPrimary = false)
+        val primary = logFile
+        val mirror = externalLogFile
+        if (primary != null || mirror != null) {
+            ensureWriterStarted()
+            val cmd = WriteCommand.Append(entry, primary, mirror)
+            if (level == "E" || level == "W") {
+                if (!writeQueue.offer(cmd)) {
+                    writeQueue.poll()
+                    writeQueue.offer(cmd)
+                }
+                if (level == "E") {
+                    flush(500L)
+                }
+            } else {
+                writeQueue.offer(cmd)
+            }
+        }
     }
 
     private fun appendToFile(file: File?, line: String, isPrimary: Boolean) {
@@ -578,12 +713,21 @@ object LogCollector {
             buffer.clear()
         }
         suppressedVerboseCounter.set(0L)
+        val primary = logFile
+        val mirror = externalLogFile
+        if (writerStarted.get()) {
+            val latch = CountDownLatch(1)
+            writeQueue.clear()
+            writeQueue.offer(WriteCommand.Clear(primary, mirror, latch))
+            runCatching { latch.await(1_000L, TimeUnit.MILLISECONDS) }
+            return
+        }
         try {
-            logFile?.let { synchronized(it) { it.writeText(""); fileLineCount = 0 } }
+            primary?.let { synchronized(it) { it.writeText(""); fileLineCount = 0 } }
         } catch (_: Exception) {
         }
         try {
-            externalLogFile?.let { synchronized(it) { it.writeText(""); externalFileLineCount = 0 } }
+            mirror?.let { synchronized(it) { it.writeText(""); externalFileLineCount = 0 } }
         } catch (_: Exception) {
         }
     }
