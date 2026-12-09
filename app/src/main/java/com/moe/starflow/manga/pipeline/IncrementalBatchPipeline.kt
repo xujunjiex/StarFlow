@@ -312,6 +312,18 @@ class IncrementalBatchPipeline(
         }
 
         val translatingMarked = AtomicBoolean(false)
+        /** 隔离批次中间渲染异常，防止 UI 渲染故障被外层 API catch 误判为翻译失败而丢弃已译结果。 */
+        suspend fun emitBatchResultSafely(bubbles: List<TranslatedBubble>) {
+            try {
+                host.onBatchResult(bubbles)
+            } catch (e: TranslationCancelledException) {
+                throw e
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                LogCollector.e(TAG, "批次中间渲染失败（保留已译结果）", e)
+            }
+        }
         suspend fun markTranslating() {
             if (translatingMarked.compareAndSet(false, true)) {
                 withContext(Dispatchers.Main) {
@@ -346,7 +358,7 @@ class IncrementalBatchPipeline(
                     }
                     val liveOk = result.filter { !it.failed }
                     if (liveOk.isNotEmpty()) {
-                        host.onBatchResult(liveOk)
+                        emitBatchResultSafely(liveOk)
                     }
                     result
                 } catch (e: TranslationCancelledException) {
@@ -462,7 +474,7 @@ class IncrementalBatchPipeline(
                         liveOk + (secondFinal ?: secondPartial)
                     }
                     if (batchSnapshot.isNotEmpty() && !host.isCancelled()) {
-                        host.onBatchResult(batchSnapshot)
+                        emitBatchResultSafely(batchSnapshot)
                     }
                     result
                 } catch (e: TranslationCancelledException) {
@@ -514,7 +526,7 @@ class IncrementalBatchPipeline(
                         (firstFinal ?: firstPartial) + liveOk
                     }
                     if (firstStillPending && batchSnapshot.isNotEmpty() && !host.isCancelled()) {
-                        host.onBatchResult(batchSnapshot)
+                        emitBatchResultSafely(batchSnapshot)
                     }
                     result
                 } catch (e: TranslationCancelledException) {

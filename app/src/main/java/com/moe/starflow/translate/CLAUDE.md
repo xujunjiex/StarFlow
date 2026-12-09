@@ -373,6 +373,8 @@ IDLE（跳过OCR）──像素变化──→ CHANGED ──稳定1帧──→
 
 `OverlayWindow.context` 复用独立显示屏窗口 Context，`DisplaySize` 从其最大边界查询整屏尺寸。框选和漫画结果共用 `fullDisplayParams`；结果图片清除密度、保持像素 1:1。绘制前的实际窗口校验及结果生命周期见[漫画模块指南](../manga/CLAUDE.md#截图几何与结果对齐)。
 
+- **悬浮窗 `WindowManager` 增删改约定（游戏/漫画共用）**：`addView` 后视图已同步登记到 `WindowManager`，但 `isAttachedToWindow` 在首帧布局遍历前仍为 `false`。`FloatingBallService` 与 `MangaFloatingService` 对 `cropView`、`resultOverlayView`、`translationResultView`、`floatingBallView`、复制按钮/点击层执行 `addView`、`removeView`、`updateViewLayout` 或置顶重加前，必须通过 `isViewInWindow(view)`（`view.isAttachedToWindow || isViewAdded(view)`，其中 `isViewAdded` 先判 `layoutParams as? WindowManager.LayoutParams`）与显式状态标志（移除后同步复位，如 `ballViewAdded = false`）校验；`onDestroy` / 停服清理 `lateinit` 窗口视图前先检查 `::xxx.isInitialized`。具体竞态案例与回归见[漫画模块指南](../manga/CLAUDE.md#异步取消与位图所有权)。
+
 ### 架构
 
 ```text

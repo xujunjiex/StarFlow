@@ -1234,7 +1234,9 @@ class MangaFloatingService : LifecycleService() {
                 params, FloatingBallStyle.sizePx(this, sp), screen.width, screen.height
             )
         ) {
-            params?.let { windowManager.updateViewLayout(floatingBallView, it) }
+            if (isViewInWindow(floatingBallView)) {
+                params?.let { windowManager.updateViewLayout(floatingBallView, it) }
+            }
         }
     }
 
@@ -1510,6 +1512,9 @@ class MangaFloatingService : LifecycleService() {
             height = WindowManager.LayoutParams.MATCH_PARENT
             x = 0
             y = 0
+        }
+        if (isViewInWindow(cropView)) {
+            try { windowManager.removeView(cropView) } catch (_: IllegalArgumentException) {}
         }
         windowManager.addView(cropView, cropViewParams)
         LogCollector.d(
@@ -4811,12 +4816,13 @@ class MangaFloatingService : LifecycleService() {
 
     private fun removeAllViews() {
         try {
-            if (isViewAdded(floatingBallView)) {
+            if (::floatingBallView.isInitialized && isViewInWindow(floatingBallView)) {
                 windowManager.removeView(floatingBallView)
             }
         } catch (e: Exception) {
             LogCollector.e(TAG, "Error removing floating ball", e)
         }
+        ballViewAdded = false
         // 清理复制模式状态
         isCopyMode = false
         removeCopyClickLayer()
@@ -4829,7 +4835,7 @@ class MangaFloatingService : LifecycleService() {
         handler.removeCallbacks(longPressRunnable)
         autoTranslateEngine.clearScheduled()
         // Remove crop view if active
-        if (isCropActive) {
+        if (::cropView.isInitialized && (isCropActive || isViewInWindow(cropView))) {
             try {
                 windowManager.removeView(cropView)
             } catch (e: Exception) { /* ignore */ }

@@ -1001,7 +1001,9 @@ class FloatingBallService : LifecycleService() {
                 params, FloatingBallStyle.sizePx(this, sp), screen.width, screen.height
             )
         ) {
-            params?.let { windowManager.updateViewLayout(floatingBallView, it) }
+            if (isViewInWindow(floatingBallView)) {
+                params?.let { windowManager.updateViewLayout(floatingBallView, it) }
+            }
         }
     }
 
@@ -1813,6 +1815,9 @@ class FloatingBallService : LifecycleService() {
             x = 0
             y = 0
         }
+        if (isViewInWindow(cropView)) {
+            try { windowManager.removeView(cropView) } catch (_: IllegalArgumentException) {}
+        }
         windowManager.addView(cropView, cropViewParams)
         LogCollector.d(
             TAG,
@@ -1823,8 +1828,7 @@ class FloatingBallService : LifecycleService() {
 
 
         // 保持悬浮球在最上层
-        windowManager.removeView(floatingBallView)
-        windowManager.addView(floatingBallView, floatingBallParams)
+        bringFloatingBallToFront()
         // 重新挂载后，强制刷一次状态显示
         ballStateManager?.setState(BallStateManager.State.Idle)
         currentBallStatus = BallStatus.Crop
@@ -1974,20 +1978,26 @@ class FloatingBallService : LifecycleService() {
             removeResultView()
             return
         }
-        if (!isViewAdded(translationResultView)) {
+        if (!isViewInWindow(translationResultView)) {
             windowManager.addView(translationResultView, resultViewParams)
             // 保持悬浮球在最上层
-            windowManager.removeView(floatingBallView)
-            windowManager.addView(floatingBallView, floatingBallParams)
+            bringFloatingBallToFront()
         }
         isResultViewShowing = true
     }
 
     private fun removeResultView() {
-        if (isViewAdded(translationResultView)) {
+        if (isViewInWindow(translationResultView)) {
             windowManager.removeView(translationResultView)
         }
         isResultViewShowing = false
+    }
+
+    private fun bringFloatingBallToFront() {
+        if (::floatingBallView.isInitialized && isViewInWindow(floatingBallView)) {
+            windowManager.removeView(floatingBallView)
+            windowManager.addView(floatingBallView, floatingBallParams)
+        }
     }
 
     /**
@@ -3231,15 +3241,19 @@ class FloatingBallService : LifecycleService() {
     }
 
     fun isViewAdded(v: View): Boolean {
+        val params = v.layoutParams as? WindowManager.LayoutParams ?: return false
         return try {
             // 尝试更新View的LayoutParams
             // 如果View没有被添加，会抛出IllegalArgumentException
-            windowManager.updateViewLayout(v, v.layoutParams)
+            windowManager.updateViewLayout(v, params)
             true
         } catch (e: IllegalArgumentException) {
             false
         }
     }
+
+    /** 视图是否已登记在 WindowManager 中（含 addView 后、首帧 attach 前的窗口期）。 */
+    private fun isViewInWindow(v: View): Boolean = v.isAttachedToWindow || isViewAdded(v)
 
     private fun stopServiceAndRemoveViews() {
         cancelInFlightTranslation(showMessage = false)
@@ -3254,13 +3268,14 @@ class FloatingBallService : LifecycleService() {
             }
 
             // 移除所有窗口
-            if (isViewAdded(floatingBallView)) {
+            if (::floatingBallView.isInitialized && isViewInWindow(floatingBallView)) {
                 windowManager.removeView(floatingBallView)
             }
-            if (isViewAdded(translationResultView)) {
+            ballViewAdded = false
+            if (::translationResultView.isInitialized && isViewInWindow(translationResultView)) {
                 windowManager.removeView(translationResultView)
             }
-            if (isViewAdded(cropView)) {
+            if (::cropView.isInitialized && isViewInWindow(cropView)) {
                 windowManager.removeView(cropView)
             }
 
@@ -3341,13 +3356,14 @@ class FloatingBallService : LifecycleService() {
         autoTranslateHandler.removeCallbacksAndMessages(null)
 
         // 移除所有窗口
-        if (isViewAdded(floatingBallView)) {
+        if (::floatingBallView.isInitialized && isViewInWindow(floatingBallView)) {
             windowManager.removeView(floatingBallView)
         }
-        if (isViewAdded(translationResultView)) {
+        ballViewAdded = false
+        if (::translationResultView.isInitialized && isViewInWindow(translationResultView)) {
             windowManager.removeView(translationResultView)
         }
-        if (isViewAdded(cropView)) {
+        if (::cropView.isInitialized && isViewInWindow(cropView)) {
             windowManager.removeView(cropView)
         }
 
