@@ -19,6 +19,7 @@ package translationapi.nllbtranslation
 
 import android.content.Context
 import com.moe.starflow.R
+import com.moe.starflow.model.ManagedLocalEngine
 import com.moe.starflow.translate.*
 import com.moe.starflow.utils.LocalTranslationCoordinator
 import com.moe.starflow.utils.LogCollector
@@ -77,7 +78,7 @@ private class RealNllbCoreHandle(ctx: Context) : NllbCoreHandle {
 class NLLBTranslation internal constructor(
     private val notReadyMessage: () -> String,
     private val core: NllbCoreHandle,
-) : TranslationTextAPI {
+) : TranslationTextAPI, ManagedLocalEngine {
 
     constructor(context: Context) : this(
         notReadyMessage = { context.applicationContext.getString(R.string.initialization_not_complete) },
@@ -89,7 +90,7 @@ class NLLBTranslation internal constructor(
     private val coreClosed = AtomicBoolean(false)
 
     /** 进程级共享持有器接管释放时为 true：调用方 release() 只取消在途任务，不卸载模型。 */
-    @Volatile var keepAlive: Boolean = false
+    @Volatile override var keepAlive: Boolean = false
 
     @Volatile var released: Boolean = false
         private set
@@ -97,8 +98,11 @@ class NLLBTranslation internal constructor(
     override val isReleased: Boolean
         get() = released
 
+    override val isLoaded: Boolean
+        get() = !released
+
     /** 正在初始化、排队或推理中时为 true，供进程级回收器避免误杀。 */
-    val isBusy: Boolean
+    override val isBusy: Boolean
         get() = inFlight.get() > 0 || requests.isNotEmpty() || (!core.isInitialized && core.initError == null && !released)
 
     override fun getTranslation(
@@ -148,7 +152,7 @@ class NLLBTranslation internal constructor(
     }
 
     /** 仅供共享持有器在拆离实例后调用：无条件取消在途任务并串行关闭原生核心。 */
-    internal fun destroyFromHolder() {
+    override fun destroyFromHolder() {
         keepAlive = false
         released = true
         cancelTranslation()

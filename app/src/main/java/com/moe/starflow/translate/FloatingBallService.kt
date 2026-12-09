@@ -21,16 +21,12 @@ import com.moe.starflow.translate.autotranslate.*
 import com.moe.starflow.translate.screenshot.*
 
 import android.annotation.SuppressLint
-import android.app.NotificationChannel
-import android.app.NotificationManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.SharedPreferences
-import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Point
-import android.os.Build
 import android.widget.Toast
 import java.util.LinkedList
 import android.graphics.BitmapFactory
@@ -38,7 +34,6 @@ import android.graphics.PixelFormat
 import android.graphics.RectF
 import android.os.Handler
 import android.os.Looper
-import androidx.core.app.NotificationCompat
 import com.moe.starflow.data.CacheEntry
 import com.moe.starflow.data.TranslationCacheManager
 import com.moe.starflow.utils.LogCollector
@@ -70,6 +65,7 @@ import com.moe.starflow.utils.Constants
 import com.moe.starflow.utils.ContextBudget
 import com.moe.starflow.utils.CustomPreference
 import com.moe.starflow.utils.FloatingBallStyle
+import com.moe.starflow.utils.FloatingWindowOps
 import com.moe.starflow.utils.KeystoreManager
 import com.moe.starflow.translate.TranslationStatusOverlay
 import com.moe.starflow.utils.UiUtils
@@ -353,46 +349,11 @@ class FloatingBallService : LifecycleService() {
     }
 
     // 启动前台服务（MediaProjection 模式需要）
-    private fun startForegroundForScreenshot() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                NOTIFICATION_CHANNEL_ID,
-                getString(R.string.foreground_service_notification_title),
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = getString(R.string.foreground_service_notification_text)
-            }
-            val manager = getSystemService(NotificationManager::class.java)
-            manager.createNotificationChannel(channel)
-        }
-
-        val notification = NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
-            .setContentTitle(getString(R.string.foreground_service_notification_title))
-            .setContentText(getString(R.string.foreground_service_notification_text))
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .build()
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                FOREGROUND_NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            )
-        } else {
-            startForeground(FOREGROUND_NOTIFICATION_ID, notification)
-        }
-    }
+    private fun startForegroundForScreenshot() =
+        ScreenshotForegroundNotification.start(this, NOTIFICATION_CHANNEL_ID, FOREGROUND_NOTIFICATION_ID)
 
     // 停止前台服务
-    private fun stopForegroundForScreenshot() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-        } else {
-            @Suppress("DEPRECATION")
-            stopForeground(true)
-        }
-    }
+    private fun stopForegroundForScreenshot() = ScreenshotForegroundNotification.stop(this)
 
     // 使用 ScreenshotProvider 截图
     // @return true 截图已启动，false 截图未启动（需要权限等）
@@ -993,19 +954,11 @@ class FloatingBallService : LifecycleService() {
     /** 把「悬浮球大小 / 透明度」设置应用到在屏的球（球还没加进窗口时跳过）。 */
     private fun applyBallStyle() {
         if (!ballViewAdded) return
-        val sp = prefs.getSharedPreferences()
-        FloatingBallStyle.apply(floatingBallView, sp)
-        // 尺寸变了球只向右下长 → 贴边会出屏，转屏后甚至整球不可达：按新尺寸把窗口夹回屏内
         val screen = getScreenSize()
-        val params = floatingBallParams
-        if (FloatingBallStyle.clampIntoDisplay(
-                params, FloatingBallStyle.sizePx(this, sp), screen.width, screen.height
-            )
-        ) {
-            if (isViewInWindow(floatingBallView)) {
-                params?.let { windowManager.updateViewLayout(floatingBallView, it) }
-            }
-        }
+        FloatingWindowOps.applyBallStyle(
+            this, prefs.getSharedPreferences(), floatingBallView,
+            floatingBallParams, screen.width, screen.height, windowManager
+        )
     }
 
     /**
@@ -1225,22 +1178,13 @@ class FloatingBallService : LifecycleService() {
         dialog.window?.setType(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY)
         dialog.show()
         dialog.window?.setBackgroundDrawableResource(dlgBg)
-        applyMenuWindowSize(dialog)
+        val menuScreenSize = getScreenSize()
+        FloatingWindowOps.applyMenuWindowSize(dialog, resources, menuScreenSize.width, menuScreenSize.height)
         menuDialog = dialog
         isMenuShowing = true
         dialog.setOnDismissListener {
             isMenuShowing = false
             menuDialog = null
-        }
-    }
-
-    /** 菜单窗口尺寸：竖屏限宽 80%、横屏限 40%×70%（重建菜单时同样要应用）。 */
-    private fun applyMenuWindowSize(dialog: android.app.AlertDialog) {
-        val screenSize = getScreenSize()
-        if (resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) {
-            dialog.window?.setLayout((screenSize.width * 0.4).toInt(), (screenSize.height * 0.7).toInt())
-        } else {
-            dialog.window?.setLayout((screenSize.width * 0.80f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
         }
     }
 
@@ -1898,7 +1842,7 @@ class FloatingBallService : LifecycleService() {
         if (currentBallStatus is BallStatus.Crop) {
             LogCollector.d(TAG, "框选界面开着时屏幕变化 → 退出框选并重置")
             try {
-                if (cropView.isAttachedToWindow || isViewAdded(cropView)) windowManager.removeView(cropView)
+                FloatingWindowOps.removeViewSafely(windowManager, cropView)
             } catch (e: Exception) {
                 LogCollector.e(TAG, "移除框选界面失败", e)
             }
@@ -1995,9 +1939,8 @@ class FloatingBallService : LifecycleService() {
     }
 
     private fun bringFloatingBallToFront() {
-        if (::floatingBallView.isInitialized && isViewInWindow(floatingBallView)) {
-            windowManager.removeView(floatingBallView)
-            windowManager.addView(floatingBallView, floatingBallParams)
+        if (::floatingBallView.isInitialized) {
+            FloatingWindowOps.bringToFront(windowManager, floatingBallView, floatingBallParams)
         }
     }
 
@@ -3241,20 +3184,10 @@ class FloatingBallService : LifecycleService() {
         }
     }
 
-    fun isViewAdded(v: View): Boolean {
-        val params = v.layoutParams as? WindowManager.LayoutParams ?: return false
-        return try {
-            // 尝试更新View的LayoutParams
-            // 如果View没有被添加，会抛出IllegalArgumentException
-            windowManager.updateViewLayout(v, params)
-            true
-        } catch (e: IllegalArgumentException) {
-            false
-        }
-    }
+    fun isViewAdded(v: View): Boolean = FloatingWindowOps.isViewAdded(windowManager, v)
 
     /** 视图是否已登记在 WindowManager 中（含 addView 后、首帧 attach 前的窗口期）。 */
-    private fun isViewInWindow(v: View): Boolean = v.isAttachedToWindow || isViewAdded(v)
+    private fun isViewInWindow(v: View): Boolean = FloatingWindowOps.isViewInWindow(windowManager, v)
 
     private fun stopServiceAndRemoveViews() {
         cancelInFlightTranslation(showMessage = false)
@@ -3269,15 +3202,15 @@ class FloatingBallService : LifecycleService() {
             }
 
             // 移除所有窗口
-            if (::floatingBallView.isInitialized && isViewInWindow(floatingBallView)) {
-                windowManager.removeView(floatingBallView)
+            if (::floatingBallView.isInitialized) {
+                FloatingWindowOps.removeViewSafely(windowManager, floatingBallView)
             }
             ballViewAdded = false
-            if (::translationResultView.isInitialized && isViewInWindow(translationResultView)) {
-                windowManager.removeView(translationResultView)
+            if (::translationResultView.isInitialized) {
+                FloatingWindowOps.removeViewSafely(windowManager, translationResultView)
             }
-            if (::cropView.isInitialized && isViewInWindow(cropView)) {
-                windowManager.removeView(cropView)
+            if (::cropView.isInitialized) {
+                FloatingWindowOps.removeViewSafely(windowManager, cropView)
             }
 
             // 清理资源
@@ -3358,15 +3291,15 @@ class FloatingBallService : LifecycleService() {
             autoTranslateHandler.removeCallbacksAndMessages(null)
 
             // 移除所有窗口
-            if (::floatingBallView.isInitialized && isViewInWindow(floatingBallView)) {
-                windowManager.removeView(floatingBallView)
+            if (::floatingBallView.isInitialized) {
+                FloatingWindowOps.removeViewSafely(windowManager, floatingBallView)
             }
             ballViewAdded = false
-            if (::translationResultView.isInitialized && isViewInWindow(translationResultView)) {
-                windowManager.removeView(translationResultView)
+            if (::translationResultView.isInitialized) {
+                FloatingWindowOps.removeViewSafely(windowManager, translationResultView)
             }
-            if (::cropView.isInitialized && isViewInWindow(cropView)) {
-                windowManager.removeView(cropView)
+            if (::cropView.isInitialized) {
+                FloatingWindowOps.removeViewSafely(windowManager, cropView)
             }
 
             // 清理资源

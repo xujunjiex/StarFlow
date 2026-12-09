@@ -51,7 +51,6 @@ import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
-import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.view.WindowManager
 import android.widget.ImageView
@@ -86,6 +85,7 @@ import com.moe.starflow.utils.Constants
 import com.moe.starflow.utils.ContextBudget
 import com.moe.starflow.utils.CustomPreference
 import com.moe.starflow.utils.FloatingBallStyle
+import com.moe.starflow.utils.FloatingWindowOps
 import com.moe.starflow.utils.KeystoreManager
 import com.moe.starflow.utils.TextSimilarity
 import com.moe.starflow.utils.TranslationExecutionMode
@@ -1160,21 +1160,12 @@ class MangaFloatingService : LifecycleService() {
         dialog.window?.setType(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY)
         dialog.show()
         dialog.window?.setBackgroundDrawableResource(dlgBg)
-        applyMenuWindowSize(dialog)
+        val menuScreenSize = getScreenSize()
+        FloatingWindowOps.applyMenuWindowSize(dialog, resources, menuScreenSize.width, menuScreenSize.height)
         menuDialog = dialog
         dialog.setOnDismissListener {
             isMenuShowing = false
             menuDialog = null
-        }
-    }
-
-    /** 菜单窗口尺寸：竖屏限宽 80%、横屏限 40%×70%（重建菜单时同样要应用）。 */
-    private fun applyMenuWindowSize(dialog: android.app.AlertDialog) {
-        val screenSize = getScreenSize()
-        if (resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) {
-            dialog.window?.setLayout((screenSize.width * 0.4).toInt(), (screenSize.height * 0.7).toInt())
-        } else {
-            dialog.window?.setLayout((screenSize.width * 0.80f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
         }
     }
 
@@ -1210,19 +1201,11 @@ class MangaFloatingService : LifecycleService() {
     /** 把「悬浮球大小 / 透明度」设置应用到在屏的球（球还没加进窗口时跳过）。 */
     private fun applyBallStyle() {
         if (!ballViewAdded) return
-        val sp = prefs.getSharedPreferences()
-        FloatingBallStyle.apply(floatingBallView, sp)
-        // 尺寸变了球只向右下长 → 贴边会出屏，转屏后甚至整球不可达：按新尺寸把窗口夹回屏内
         val screen = getScreenSize()
-        val params = floatingBallParams
-        if (FloatingBallStyle.clampIntoDisplay(
-                params, FloatingBallStyle.sizePx(this, sp), screen.width, screen.height
-            )
-        ) {
-            if (isViewInWindow(floatingBallView)) {
-                params?.let { windowManager.updateViewLayout(floatingBallView, it) }
-            }
-        }
+        FloatingWindowOps.applyBallStyle(
+            this, prefs.getSharedPreferences(), floatingBallView,
+            floatingBallParams, screen.width, screen.height, windowManager
+        )
     }
 
     private fun backToMainActivity() {
@@ -1498,9 +1481,7 @@ class MangaFloatingService : LifecycleService() {
             x = 0
             y = 0
         }
-        if (isViewInWindow(cropView)) {
-            try { windowManager.removeView(cropView) } catch (_: IllegalArgumentException) {}
-        }
+        FloatingWindowOps.removeViewSafely(windowManager, cropView)
         windowManager.addView(cropView, cropViewParams)
         LogCollector.d(
             TAG,
@@ -1550,7 +1531,7 @@ class MangaFloatingService : LifecycleService() {
         if (isCropActive) {
             LogCollector.d(TAG, "框选界面开着时屏幕变化 → 退出框选并重置")
             try {
-                if (cropView.isAttachedToWindow || isViewAdded(cropView)) windowManager.removeView(cropView)
+                FloatingWindowOps.removeViewSafely(windowManager, cropView)
             } catch (e: Exception) {
                 LogCollector.e(TAG, "移除框选界面失败", e)
             }
@@ -1633,7 +1614,7 @@ class MangaFloatingService : LifecycleService() {
         isCropActive = false
 
         try {
-            windowManager.removeView(cropView)
+            FloatingWindowOps.removeViewSafely(windowManager, cropView)
         } catch (e: Exception) {
             LogCollector.e(TAG, "Error removing crop view", e)
         }
@@ -2019,46 +2000,11 @@ class MangaFloatingService : LifecycleService() {
     }
 
     // 启动前台服务（MediaProjection 模式需要）
-    private fun startForegroundForScreenshot() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                SCREEN_CAPTURE_CHANNEL_ID,
-                getString(R.string.foreground_service_notification_title),
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = getString(R.string.foreground_service_notification_text)
-            }
-            val manager = getSystemService(NotificationManager::class.java)
-            manager.createNotificationChannel(channel)
-        }
-
-        val notification = NotificationCompat.Builder(this, SCREEN_CAPTURE_CHANNEL_ID)
-            .setContentTitle(getString(R.string.foreground_service_notification_title))
-            .setContentText(getString(R.string.foreground_service_notification_text))
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .build()
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                FOREGROUND_NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            )
-        } else {
-            startForeground(FOREGROUND_NOTIFICATION_ID, notification)
-        }
-    }
+    private fun startForegroundForScreenshot() =
+        ScreenshotForegroundNotification.start(this, SCREEN_CAPTURE_CHANNEL_ID, FOREGROUND_NOTIFICATION_ID)
 
     // 停止前台服务
-    private fun stopForegroundForScreenshot() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-        } else {
-            @Suppress("DEPRECATION")
-            stopForeground(true)
-        }
-    }
+    private fun stopForegroundForScreenshot() = ScreenshotForegroundNotification.stop(this)
 
     /**
      * 更新前台服务类型为 MEDIA_PROJECTION
@@ -4777,36 +4723,21 @@ class MangaFloatingService : LifecycleService() {
 
     // ---------- Helpers ----------
 
-    private fun isViewAdded(view: View): Boolean {
-        val params = view.layoutParams as? WindowManager.LayoutParams ?: return false
-        return try {
-            windowManager.updateViewLayout(view, params)
-            true
-        } catch (e: IllegalArgumentException) {
-            false
-        }
-    }
+    private fun isViewAdded(view: View): Boolean = FloatingWindowOps.isViewAdded(windowManager, view)
 
     /** 视图是否已登记在 WindowManager 中（含 addView 后、首帧 attach 前的窗口期）。 */
-    private fun isViewInWindow(view: View): Boolean =
-        view.isAttachedToWindow || isViewAdded(view)
+    private fun isViewInWindow(view: View): Boolean = FloatingWindowOps.isViewInWindow(windowManager, view)
 
     /** 将悬浮球重新添加到窗口栈顶，确保不被其他 overlay 遮挡 */
-    private fun bringFloatingBallToFront() {
-        if (isViewAdded(floatingBallView)) {
-            windowManager.removeView(floatingBallView)
-            windowManager.addView(floatingBallView, floatingBallParams)
-        }
-    }
+    private fun bringFloatingBallToFront() =
+        FloatingWindowOps.bringToFront(windowManager, floatingBallView, floatingBallParams)
 
     private fun removeAllViews() {
         try {
-            if (::floatingBallView.isInitialized && isViewInWindow(floatingBallView)) {
-                windowManager.removeView(floatingBallView)
+            if (::floatingBallView.isInitialized) {
+                FloatingWindowOps.removeViewSafely(windowManager, floatingBallView)
             }
-        } catch (e: Exception) {
-            LogCollector.e(TAG, "Error removing floating ball", e)
-        }
+        } catch (e: Exception) { LogCollector.e(TAG, "Error removing floating ball", e) }
         ballViewAdded = false
         // 清理复制模式状态
         isCopyMode = false
@@ -4821,9 +4752,7 @@ class MangaFloatingService : LifecycleService() {
         autoTranslateEngine.clearScheduled()
         // Remove crop view if active
         if (::cropView.isInitialized && (isCropActive || isViewInWindow(cropView))) {
-            try {
-                windowManager.removeView(cropView)
-            } catch (e: Exception) { /* ignore */ }
+            FloatingWindowOps.removeViewSafely(windowManager, cropView)
             isCropActive = false
         }
     }

@@ -2,6 +2,7 @@ package com.moe.starflow.llamacpp
 
 import android.content.Context
 import com.moe.starflow.R
+import com.moe.starflow.model.ManagedLocalEngine
 import com.moe.starflow.translate.ContextAwareTranslation
 import com.moe.starflow.translate.TranslationResult
 import com.moe.starflow.translate.TranslationStatusOverlay
@@ -36,7 +37,7 @@ import java.io.File
 class LlamaCppTranslation(
     context: Context,
     private val model: LlamaCppModel,
-) : TranslationTextAPI, ContextAwareTranslation {
+) : TranslationTextAPI, ContextAwareTranslation, ManagedLocalEngine {
 
     override val modelName: String get() = model.displayName
     override val supportsNumberedBatch: Boolean get() = true
@@ -58,15 +59,15 @@ class LlamaCppTranslation(
     @Volatile private var inFlight = 0
     @Volatile private var initializing = false
     @Volatile var released = false
-    @Volatile var keepAlive = false
+    @Volatile override var keepAlive = false
 
     override val isReleased: Boolean
         get() = released
 
-    val isLoaded: Boolean
+    override val isLoaded: Boolean
         get() = !released && handle != 0L
 
-    val isBusy: Boolean
+    override val isBusy: Boolean
         get() = initializing || inFlight > 0 || requests.isNotEmpty()
 
     /** 运行时判定：该模型是否含 hy 角色标记（以模型元数据为准，不信清单里的提示位） */
@@ -379,6 +380,11 @@ class LlamaCppTranslation(
                 if (oldHandle != 0L) HyMt2StyleRelease(oldHandle)
             }
         }
+    }
+
+    override fun destroyFromHolder() {
+        keepAlive = false
+        release()
     }
 
     /** 后台预加载模型（共享常驻场景），把加载挪到用户第一次翻译之前。 */
