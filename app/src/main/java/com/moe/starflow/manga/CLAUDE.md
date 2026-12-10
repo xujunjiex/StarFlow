@@ -10,7 +10,7 @@
 
 启用擦除时输出 `MangaErase`：跳过原因、几何数、计划通过数、实际提交数、事务拒绝原因；不记原文/译文/路径；关闭擦除不新增分析或统计。验证擦除须透明背景查原字像素，普通背景覆盖块不算成功
 
-**核心文件：** `MangaFloatingService`、`DetectionBridge`、`ComicBubbleDetector`、`PPOcrV5Engine`/`PPOcrV6Engine`（共用 `PPOcrPipelineCore`）、`MangaOcrRecognizer`、`TextRegionMerger`、`OverlayRenderer`。**`manga/debug/`：** `MangaDebugOverlays`、`MangaDebugPanelController`（窗口骨架+折叠）、`MangaDebugSliders`（PP 滑块面板，无服务引用）、`MangaFloatingDebugController`（service-scoped 调试委托：PP/ML Kit/RT-DETR 视图、边界 session 与滑块提示条，服务 `onDestroy` 调 `release()`）
+**核心文件：** `MangaFloatingService`、`MangaOverlayWindowController`（service-scoped 结果浮层/复制模式：窗口登记、原地换图、`AlignedResultGuard`、`overlayRenderEpoch`、原文/译文切换与源图，`release()` 统一回收）、`MangaCapturePipeline`（service-scoped 截图编排：图片直传分流、缓存语向快照/`findCacheExt`/落库、增量批次宿主与结果渲染）、`DetectionBridge`、`ComicBubbleDetector`、`PPOcrV5Engine`/`PPOcrV6Engine`（共用 `PPOcrPipelineCore`）、`MangaOcrRecognizer`、`TextRegionMerger`、`OverlayRenderer`。**`manga/debug/`：** `MangaDebugOverlays`、`MangaDebugPanelController`（窗口骨架+折叠）、`MangaDebugSliders`（PP 滑块面板，无服务引用）、`MangaFloatingDebugController`（service-scoped 调试委托：PP/ML Kit/RT-DETR 视图、边界 session 与滑块提示条，服务 `onDestroy` 调 `release()`）
 
 **滑块：** 控件构造只在 8 个私有 helper；入口只留「刻度+prefs key」，每参数一条 `SliderSpec`。v5 `merge_gap` 竖排、v6 横排内联，`large_box_ratio` 均横排。刻度统一 `LinearScale(lo, step, max)`（位置 k ↔ `lo+k*step`），保证默认落格点、映射单射；新参数登记 `SCALE_REGISTRY`。⚠️ `SeekBar.setProgress(k, true)` 第二参是 `animate` 不是 `fromUser`，UI 层勿模拟拖动。守卫 `MangaDebugSlidersTest`
 
