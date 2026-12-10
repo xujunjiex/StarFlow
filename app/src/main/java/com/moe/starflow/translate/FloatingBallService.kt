@@ -65,6 +65,7 @@ import com.moe.starflow.utils.Constants
 import com.moe.starflow.utils.ContextBudget
 import com.moe.starflow.utils.CustomPreference
 import com.moe.starflow.utils.FloatingBallStyle
+import com.moe.starflow.utils.FloatingBallTouchHelper
 import com.moe.starflow.utils.FloatingWindowOps
 import com.moe.starflow.utils.KeystoreManager
 import com.moe.starflow.translate.TranslationStatusOverlay
@@ -91,7 +92,6 @@ import translationapi.TranslatorFactory
 import translationapi.volctranslation.VolcTranslation
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.math.abs
 
 // 发送服务停止广播
 object BroadcastAction {
@@ -102,23 +102,13 @@ object BroadcastAction {
 // 悬浮球配置
 data class FloatingBallConfig(
     val floatingBallInitialX: Int = 80,
-    val floatingBallInitialY: Int = 200,
-    val CLICK_SLOP:Float = 5f,           // 点击判定的最大移动距离
-    val LONG_PRESS_SLOP:Float = 10f,     // 长按判定的最大移动距离
-    var LONG_PRESS_DELAY:Long = 300L   // 长按触发时间（毫秒）
+    val floatingBallInitialY: Int = 200
 )
 
 data class CropViewConfig(
     val cropViewInitialX: Int = 50,
     val cropViewInitialY: Int = 50
 )
-
-// 手势类型
-sealed class GestureType {
-    object Click : GestureType()
-    object LongPress : GestureType()
-    object Drag : GestureType()
-}
 
 // 状态
 sealed class BallStatus {
@@ -182,15 +172,8 @@ class FloatingBallService : LifecycleService() {
     private var doubleClickAction = Constants.BallAction.AUTO_TRANSLATE
     private var longPressAction = Constants.BallAction.MENU
 
-    // 双击检测
-    private var lastClickTime = 0L
-    private val singleClickRunnable = Runnable { executeAction(singleClickAction) }
-
-    // 悬浮球触摸相关变量
-    private var floatingBallInitialX: Int = 0
-    private var floatingBallInitialY: Int = 0
-    private var floatingBallInitialTouchX: Float = 0f
-    private var floatingBallInitialTouchY: Float = 0f
+    // 悬浮球触控助手（服务创建并持有；onDestroy 清理 Handler 回调）
+    private var floatingBallTouchHelper: FloatingBallTouchHelper? = null
 
     // 翻译结果视图状态
     private var isResultViewShowing = false
@@ -198,15 +181,8 @@ class FloatingBallService : LifecycleService() {
     /** 自动翻译下「OCR 连续为空」的计数：用于节流提示与自动关闭（见 Decision.Empty 分支） */
     private var autoEmptyStreak = 0
 
-    // 长按处理器
-    private val handler = Handler(Looper.getMainLooper())
-    private val longPressRunnable = Runnable { handleLongPress() }
-
     // 悬浮球状态机
     private var ballStateManager: BallStateManager? = null
-
-    // 当前手势类型
-    private var currentGesture: GestureType? = null
 
     // 当前悬浮球状态
     private var currentBallStatus: BallStatus = BallStatus.Normal
@@ -308,7 +284,6 @@ class FloatingBallService : LifecycleService() {
         private const val CAPTURE_TIMEOUT_MS = 2500L
         /** 录屏新帧唤醒节流间隔 */
         private const val FRAME_WAKE_THROTTLE_MS = 100L
-        private const val DOUBLE_CLICK_DELAY = 300L
         private const val LANGUAGE_CHANGE_COALESCE_MS = 50L
         private const val FOREGROUND_NOTIFICATION_ID = 34765
         private const val NOTIFICATION_CHANNEL_ID = "screen_capture"
@@ -340,14 +315,11 @@ class FloatingBallService : LifecycleService() {
         }
     }
 
-    // 初始化截图提供者
+    // 初始化截图提供者（实例归本服务，onDestroy 释放）
     private fun initScreenshotProvider() {
-        val method = prefs.getString("Screenshot_Method", "0").toIntOrNull() ?: 0
-        screenshotProvider = when (method) {
-            0 -> MediaProjectionProvider(this)
-            1 -> AccessibilityProvider(ScreenshotTarget.GAME)
-            else -> MediaProjectionProvider(this)
-        }
+        screenshotProvider = ScreenshotProviderFactory.create(
+            this, prefs.getSharedPreferences(), ScreenshotTarget.GAME
+        )
         LogCollector.d(TAG, "Screenshot provider initialized: ${screenshotProvider?.javaClass?.simpleName}")
     }
 
@@ -913,8 +885,6 @@ class FloatingBallService : LifecycleService() {
             floatingBallParams, FloatingBallStyle.sizePx(this, ballPrefs),
             ballScreen.width, ballScreen.height
         )
-        // 设置长按判定时间
-        floatingBallConfig.LONG_PRESS_DELAY = prefs.getLong("Custom_Long_Press_Delay", 300L)
 
         // 添加到窗口
         windowManager.addView(floatingBallView, floatingBallParams)
@@ -997,110 +967,21 @@ class FloatingBallService : LifecycleService() {
 
     @SuppressLint("ClickableViewAccessibility")
     private fun setupTouchListener() {
-        floatingBallView.setOnTouchListener { _, event ->
-            when (event.action) {
-                MotionEvent.ACTION_DOWN -> {
-                    floatingBallInitialX = floatingBallParams?.x ?: 0
-                    floatingBallInitialY = floatingBallParams?.y ?: 0
-                    floatingBallInitialTouchX = event.rawX
-                    floatingBallInitialTouchY = event.rawY
-
-                    // 开始长按检测
-                    handler.postDelayed(longPressRunnable, floatingBallConfig.LONG_PRESS_DELAY)
-                    currentGesture = null
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    // 总移动距离
-                    val totalMoveX = abs(event.rawX - floatingBallInitialTouchX)
-                    val totalMoveY = abs(event.rawY - floatingBallInitialTouchY)
-
-                    // 判断总移动距离是否超出长按移动阈值
-                    if (totalMoveX > floatingBallConfig.LONG_PRESS_SLOP || totalMoveY > floatingBallConfig.LONG_PRESS_SLOP) {
-                        handler.removeCallbacks(longPressRunnable)
-                    }
-
-                    // 如果移动距离足够大，判定为拖动
-                    if (totalMoveX > floatingBallConfig.CLICK_SLOP || totalMoveY > floatingBallConfig.CLICK_SLOP) {
-                        currentGesture = GestureType.Drag
-                        // 更新悬浮球位置
-                        floatingBallParams?.apply {
-                            x = (floatingBallInitialX + (event.rawX - floatingBallInitialTouchX)).toInt()
-                            y = (floatingBallInitialY + (event.rawY - floatingBallInitialTouchY)).toInt()
-                            windowManager.updateViewLayout(floatingBallView, this)
-                        }
-                    }
-                    true
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    // 移除长按检测
-                    handler.removeCallbacks(longPressRunnable)
-
-                    // 处理点击事件
-                    if (currentGesture == null) {
-                        val totalMoveX = abs(event.rawX - floatingBallInitialTouchX)
-                        val totalMoveY = abs(event.rawY - floatingBallInitialTouchY)
-                        if (totalMoveX <= floatingBallConfig.CLICK_SLOP && totalMoveY <= floatingBallConfig.CLICK_SLOP) {
-                            // 双击检测
-                            val now = System.currentTimeMillis()
-                            if (now - lastClickTime < DOUBLE_CLICK_DELAY) {
-                                // 双击：取消单击计时器，执行双击动作
-                                handler.removeCallbacks(singleClickRunnable)
-                                lastClickTime = 0L
-                                // 双击反馈动画（快速双脉冲）
-                                floatingBallView.animate()
-                                    .scaleX(0.85f).scaleY(0.85f)
-                                    .setDuration(60)
-                                    .withEndAction {
-                                        floatingBallView.animate()
-                                            .scaleX(1.1f).scaleY(1.1f)
-                                            .setDuration(60)
-                                            .withEndAction {
-                                                floatingBallView.animate()
-                                                    .scaleX(1f).scaleY(1f)
-                                                    .setDuration(60)
-                                                    .start()
-                                            }
-                                            .start()
-                                    }
-                                    .start()
-                                executeAction(doubleClickAction)
-                            } else {
-                                // 可能是单击，延迟等待第二次点击
-                                lastClickTime = now
-                                handler.removeCallbacks(singleClickRunnable)
-                                handler.postDelayed(singleClickRunnable, DOUBLE_CLICK_DELAY)
-                            }
-                        }
-                    }
-
-                    currentGesture = null
-                    true
-                }
-                else -> false
-            }
-        }
-
-    }
-
-    private fun handleLongPress() {
-        currentGesture = GestureType.LongPress
-        // 长按震动反馈动画（缩放+透明度）；透明度以用户设置值为基准，收尾必须回到设置值，
-        // 否则一次长按就把用户设的透明度抹成不透明
-        val ballAlpha = FloatingBallStyle.alpha(prefs.getSharedPreferences())
-        floatingBallView.animate()
-            .scaleX(1.2f).scaleY(1.2f)
-            .alpha(ballAlpha * 0.7f)
-            .setDuration(100)
-            .withEndAction {
-                floatingBallView.animate()
-                    .scaleX(1f).scaleY(1f)
-                    .alpha(ballAlpha)
-                    .setDuration(100)
-                    .start()
-            }
-            .start()
-        executeAction(longPressAction)
+        val params = floatingBallParams ?: return
+        floatingBallTouchHelper = FloatingBallTouchHelper(
+            ballView = floatingBallView,
+            params = params,
+            windowManager = windowManager,
+            screenSize = { getScreenSize() },
+            ballSizePx = { FloatingBallStyle.sizePx(this, prefs.getSharedPreferences()) },
+            ballAlpha = { FloatingBallStyle.alpha(prefs.getSharedPreferences()) },
+            onSingleTap = { executeAction(singleClickAction) },
+            onDoubleTap = { executeAction(doubleClickAction) },
+            onLongPress = { executeAction(longPressAction) },
+            config = FloatingBallTouchHelper.Config(
+                longPressDelayMs = prefs.getLong("Custom_Long_Press_Delay", 300L)
+            ),
+        ).also { it.attach() }
     }
 
     private fun showLongPressMenu() {
@@ -3212,7 +3093,7 @@ class FloatingBallService : LifecycleService() {
             imageBusyToken = null
             translatorText?.release()
             translatorPic?.release()
-            handler.removeCallbacks(longPressRunnable)
+            floatingBallTouchHelper?.cancelPending()
             lifecycleScope.cancel()
 
             // 发送服务停止的广播
@@ -3300,7 +3181,8 @@ class FloatingBallService : LifecycleService() {
             OCRTextRecognizer.cleanup()
             translatorText?.release()
             translatorPic?.release()
-            handler.removeCallbacks(longPressRunnable)
+            floatingBallTouchHelper?.cancelPending()
+            floatingBallTouchHelper = null
             lifecycleScope.cancel()
             LogCollector.d(TAG, "FloatingBallService destroyed")
         } finally {

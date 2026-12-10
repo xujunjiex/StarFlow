@@ -13,12 +13,7 @@ import com.moe.starflow.manga.pipeline.BatchOutcome
 import com.moe.starflow.manga.pipeline.BatchPipelineConfig
 import com.moe.starflow.manga.pipeline.BatchPipelineHost
 import com.moe.starflow.manga.pipeline.IncrementalBatchPipeline
-import com.moe.starflow.manga.debug.MangaDebugOverlays
-import com.moe.starflow.manga.debug.MangaDebugPanelController
-import com.moe.starflow.manga.debug.MangaDebugSliders
-import com.moe.starflow.manga.debug.BoundaryDebugFrame
-import com.moe.starflow.manga.debug.BoundaryDebugLayers
-import com.moe.starflow.manga.debug.BoundaryDebugSession
+import com.moe.starflow.manga.debug.MangaFloatingDebugController
 import com.moe.starflow.manga.debug.BubbleBoundaryDebugOverlay
 import com.moe.starflow.manga.debug.MangaPageDebugRunner
 import com.moe.starflow.manga.render.erase.BubbleBoundaryAnalyzer
@@ -62,7 +57,6 @@ import com.moe.starflow.R
 import com.moe.starflow.me.apiconfig.BuiltinProviders
 import com.moe.starflow.me.apiconfig.ConfigurationStorage
 import com.moe.starflow.me.apiconfig.OpenAIProviderConfig
-import com.moe.starflow.translate.screenshot.AccessibilityProvider
 import com.moe.starflow.translate.screenshot.AccessibilityEventHandler
 import com.moe.starflow.translate.screenshot.AccessibilityServiceManager
 import com.moe.starflow.translate.widget.BallStateManager
@@ -73,6 +67,8 @@ import com.moe.starflow.translate.screenshot.ScreenshotData
 import com.moe.starflow.translate.screenshot.ScreenshotManager
 import com.moe.starflow.translate.screenshot.MediaProjectionIntentHolder
 import com.moe.starflow.translate.screenshot.ScreenshotProvider
+import com.moe.starflow.translate.screenshot.ScreenshotProviderFactory
+import com.moe.starflow.translate.screenshot.ScreenshotTarget
 import com.moe.starflow.translate.screenshot.ScreenCapturePermissionActivity
 import com.moe.starflow.translate.FloatingLanguageCatalog
 import com.moe.starflow.translate.ImageTranslationLog
@@ -86,6 +82,7 @@ import com.moe.starflow.utils.Constants
 import com.moe.starflow.utils.ContextBudget
 import com.moe.starflow.utils.CustomPreference
 import com.moe.starflow.utils.FloatingBallStyle
+import com.moe.starflow.utils.FloatingBallTouchHelper
 import com.moe.starflow.utils.FloatingWindowOps
 import com.moe.starflow.utils.KeystoreManager
 import com.moe.starflow.utils.TextSimilarity
@@ -152,11 +149,7 @@ class MangaFloatingService : LifecycleService() {
         private const val FOREGROUND_NOTIFICATION_ID = 34766
         private const val SCREEN_CAPTURE_CHANNEL_ID = "screen_capture"
 
-        private const val CLICK_SLOP = 5f
-        private const val LONG_PRESS_SLOP = 10f
-        private const val DOUBLE_CLICK_DELAY = 300L
         private const val LANGUAGE_CHANGE_COALESCE_MS = 50L
-
         fun start(context: Context) {
             androidx.core.content.ContextCompat.startForegroundService(
                 context, Intent(context, MangaFloatingService::class.java)
@@ -168,16 +161,10 @@ class MangaFloatingService : LifecycleService() {
         }
     }
 
-    private var longPressDelay = 500L
-
     // 手势动作配置
     private var singleClickAction = Constants.BallAction.TRANSLATE
     private var doubleClickAction = Constants.BallAction.AUTO_TRANSLATE
     private var longPressAction = Constants.BallAction.MENU
-
-    // 双击检测
-    private var lastClickTime = 0L
-    private val singleClickRunnable = Runnable { executeAction(singleClickAction) }
 
     private lateinit var windowManager: WindowManager
     private lateinit var floatingBallView: View
@@ -193,10 +180,8 @@ class MangaFloatingService : LifecycleService() {
     private var floatingBallParams: WindowManager.LayoutParams? = null
     private var resultOverlayParams: WindowManager.LayoutParams? = null
 
-    private var ballInitialX = 0
-    private var ballInitialY = 0
-    private var ballInitialTouchX = 0f
-    private var ballInitialTouchY = 0f
+    /** 悬浮球触控助手（服务创建并持有；onDestroy 清理 Handler 回调）。 */
+    private var floatingBallTouchHelper: FloatingBallTouchHelper? = null
 
     private var isProcessing = false
     private val translationGeneration = java.util.concurrent.atomic.AtomicLong()
@@ -228,8 +213,6 @@ class MangaFloatingService : LifecycleService() {
 
     // Long press detection
     private val handler = Handler(Looper.getMainLooper())
-    private val longPressRunnable = Runnable { handleLongPress() }
-    private var currentGesture: GestureType? = null
 
     // AI 上下文（批次间增量渲染用；见 TranslateUtils.translateBubbles 的 forceContext）
     //
@@ -393,15 +376,8 @@ class MangaFloatingService : LifecycleService() {
     // 不会被裁剪。如果以后有截图提供者在 emit 前裁剪 fullBitmap，此处需同步更新。
     private var pendingFullBitmap: Bitmap? = null
 
-    private lateinit var debugPanel: MangaDebugPanelController
-    private var boundaryDebugSession: BoundaryDebugSession<BoundaryDebugFrame, Bitmap>? = null
-    private val boundaryDebugGeneration = java.util.concurrent.atomic.AtomicLong()
-
-    private sealed class GestureType {
-        object Click : GestureType()
-        object LongPress : GestureType()
-        object Drag : GestureType()
-    }
+    /** service-scoped 调试委托：调试窗口、边界 session 与滑块提示条都归它。 */
+    private var debugController: MangaFloatingDebugController? = null
 
     // ---------- Lifecycle ----------
 
@@ -497,8 +473,7 @@ class MangaFloatingService : LifecycleService() {
         prefChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
             when {
                 key == BubbleBoundaryDebugOverlay.KEY_ENABLED || key in debugViewKeys -> {
-                    dismissBoundaryDebug()
-                    if (::debugPanel.isInitialized) debugPanel.dismiss()
+                    debugController?.dismissAll()
                     // 自动翻译在调试模式下只会反复弹调试视图；开调试即停自动并提示，不能让它静默空转
                     if (autoTranslateEngine.isAutoTranslating && isEngineDebugMode()) {
                         stopAutoTranslate()
@@ -518,7 +493,7 @@ class MangaFloatingService : LifecycleService() {
                 key in FloatingBallStyle.KEYS -> applyBallStyle()
                 key == "Source_Language" || key == "Target_Language" -> handleLanguagePairChanged()
                 key in watchedKeys -> {
-                    dismissBoundaryDebug()
+                    debugController?.dismissBoundaryDebug()
                     config = loadConfig()
                     checkLanguageHints()
                     if (autoTranslateEngine.isAutoTranslating && isEngineDebugMode()) {
@@ -615,7 +590,7 @@ class MangaFloatingService : LifecycleService() {
         try {
             languageMenuController?.dismissSubDialog()
             languageMenuController = null
-            dismissBoundaryDebug()
+            debugController?.release()
             displayMonitor?.close()
             displayMonitor = null
             super.onDestroy()
@@ -677,14 +652,11 @@ class MangaFloatingService : LifecycleService() {
         ContextBudget.clear(translatorText)
     }
 
-    // 初始化截图提供者
+    // 初始化截图提供者（实例归本服务，onDestroy 释放）
     private fun initScreenshotProvider() {
-        val method = prefs.getString("Screenshot_Method", "0").toIntOrNull() ?: 0
-        screenshotProvider = when (method) {
-            0 -> MediaProjectionProvider(this)
-            1 -> AccessibilityProvider()
-            else -> MediaProjectionProvider(this)
-        }
+        screenshotProvider = ScreenshotProviderFactory.create(
+            this, prefs.getSharedPreferences(), ScreenshotTarget.MANGA
+        )
         LogCollector.d(TAG, "Screenshot provider initialized: ${screenshotProvider?.javaClass?.simpleName}")
     }
 
@@ -839,11 +811,19 @@ class MangaFloatingService : LifecycleService() {
         windowManager = com.moe.starflow.translate.screenshot.OverlayWindow.context(this)
             .getSystemService(WINDOW_SERVICE) as WindowManager
         initTextResultView()
-        debugPanel = MangaDebugPanelController(
-            this,
-            windowManager,
-            onDismissAll = { dismissResultOverlay() },
-            onBringFront = { bringFloatingBallToFront() }
+        debugController = MangaFloatingDebugController(
+            context = this,
+            windowManager = windowManager,
+            scope = lifecycleScope,
+            prefs = prefs,
+            config = { config },
+            cropRect = { cropRect?.let { RectF(it) } },
+            screenSize = { getScreenSize() },
+            dpToPx = ::dpToPx,
+            translationGeneration = { translationGeneration.get() },
+            translationCancelled = { translationCancelled },
+            onDismissResultOverlay = { dismissResultOverlay() },
+            onBringFloatingBallToFront = { bringFloatingBallToFront() },
         )
 
         // Create floating ball using original layout (65dp icon)
@@ -900,9 +880,6 @@ class MangaFloatingService : LifecycleService() {
         // 悬浮球大小 / 透明度（个性化设置；游戏与漫画共用同一份，改完由 prefChangeListener 实时应用）
         // 走 applyBallStyle() 而不是裸 apply：它同时按新尺寸把窗口夹回屏内（球变大只向右下长）
         applyBallStyle()
-
-        // 加载长按判定时间
-        longPressDelay = prefs.getLong("Custom_Long_Press_Delay", 300L)
 
         setupTouchListener()
 
@@ -967,113 +944,28 @@ class MangaFloatingService : LifecycleService() {
         return (dp * resources.displayMetrics.density).toInt()
     }
 
-    // ---------- Touch handling (matches original FloatingBallService pattern) ----------
+    // ---------- Touch handling ----------
 
     @SuppressLint("ClickableViewAccessibility")
     private fun setupTouchListener() {
-        floatingBallView.setOnTouchListener { _, event ->
-            when (event.action) {
-                MotionEvent.ACTION_DOWN -> {
-                    ballInitialX = floatingBallParams?.x ?: 0
-                    ballInitialY = floatingBallParams?.y ?: 0
-                    ballInitialTouchX = event.rawX
-                    ballInitialTouchY = event.rawY
-
-                    // Start long press detection
-                    handler.postDelayed(longPressRunnable, longPressDelay)
-                    currentGesture = null
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val totalMoveX = abs(event.rawX - ballInitialTouchX)
-                    val totalMoveY = abs(event.rawY - ballInitialTouchY)
-
-                    // Cancel long press if moved too much
-                    if (totalMoveX > LONG_PRESS_SLOP || totalMoveY > LONG_PRESS_SLOP) {
-                        handler.removeCallbacks(longPressRunnable)
-                    }
-
-                    // Drag if moved enough
-                    if (totalMoveX > CLICK_SLOP || totalMoveY > CLICK_SLOP) {
-                        currentGesture = GestureType.Drag
-                        floatingBallParams?.apply {
-                            x = (ballInitialX + (event.rawX - ballInitialTouchX)).toInt()
-                            y = (ballInitialY + (event.rawY - ballInitialTouchY)).toInt()
-                            windowManager.updateViewLayout(floatingBallView, this)
-                        }
-                    }
-                    true
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    handler.removeCallbacks(longPressRunnable)
-
-                    // Click if no gesture detected and within slop
-                    if (currentGesture == null) {
-                        val totalMoveX = abs(event.rawX - ballInitialTouchX)
-                        val totalMoveY = abs(event.rawY - ballInitialTouchY)
-                        if (totalMoveX <= CLICK_SLOP && totalMoveY <= CLICK_SLOP) {
-                            // 双击检测
-                            val now = System.currentTimeMillis()
-                            if (now - lastClickTime < DOUBLE_CLICK_DELAY) {
-                                // 双击：取消单击计时器，执行双击动作
-                                handler.removeCallbacks(singleClickRunnable)
-                                lastClickTime = 0L
-                                // 双击反馈动画（快速双脉冲）
-                                floatingBallView.animate()
-                                    .scaleX(0.85f).scaleY(0.85f)
-                                    .setDuration(60)
-                                    .withEndAction {
-                                        floatingBallView.animate()
-                                            .scaleX(1.1f).scaleY(1.1f)
-                                            .setDuration(60)
-                                            .withEndAction {
-                                                floatingBallView.animate()
-                                                    .scaleX(1f).scaleY(1f)
-                                                    .setDuration(60)
-                                                    .start()
-                                            }
-                                            .start()
-                                    }
-                                    .start()
-                                executeAction(doubleClickAction)
-                            } else {
-                                // 可能是单击，延迟等待第二次点击
-                                lastClickTime = now
-                                handler.removeCallbacks(singleClickRunnable)
-                                handler.postDelayed(singleClickRunnable, DOUBLE_CLICK_DELAY)
-                            }
-                        }
-                    }
-
-                    currentGesture = null
-                    true
-                }
-                else -> false
-            }
-        }
+        val params = floatingBallParams ?: return
+        floatingBallTouchHelper = FloatingBallTouchHelper(
+            ballView = floatingBallView,
+            params = params,
+            windowManager = windowManager,
+            screenSize = { getScreenSize() },
+            ballSizePx = { FloatingBallStyle.sizePx(this, prefs.getSharedPreferences()) },
+            ballAlpha = { FloatingBallStyle.alpha(prefs.getSharedPreferences()) },
+            onSingleTap = { executeAction(singleClickAction) },
+            onDoubleTap = { executeAction(doubleClickAction) },
+            onLongPress = { executeAction(longPressAction) },
+            config = FloatingBallTouchHelper.Config(
+                longPressDelayMs = prefs.getLong("Custom_Long_Press_Delay", 300L)
+            ),
+        ).also { it.attach() }
     }
 
     // ---------- Long press menu ----------
-
-    private fun handleLongPress() {
-        currentGesture = GestureType.LongPress
-        // 长按震动反馈动画（缩放+透明度）；透明度以用户设置值为基准，收尾必须回到设置值，
-        // 否则一次长按就把用户设的透明度抹成不透明
-        val ballAlpha = FloatingBallStyle.alpha(prefs.getSharedPreferences())
-        floatingBallView.animate()
-            .scaleX(1.2f).scaleY(1.2f)
-            .alpha(ballAlpha * 0.7f)
-            .setDuration(100)
-            .withEndAction {
-                floatingBallView.animate()
-                    .scaleX(1f).scaleY(1f)
-                    .alpha(ballAlpha)
-                    .setDuration(100)
-                    .start()
-            }
-            .start()
-        executeAction(longPressAction)
-    }
 
     private fun showMenu() {
         val cropLabel = if (cropRect != null) {
@@ -2768,10 +2660,7 @@ class MangaFloatingService : LifecycleService() {
     }
 
     private suspend fun processMangaScreenshot(bitmap: Bitmap, precomputedPHash: Long? = null, precomputedExtHashes: LongArray? = null) {
-        if (boundaryDebugSession != null) {
-            dismissBoundaryDebug()
-            debugPanel.dismiss()
-        } else dismissBoundaryDebug()
+        debugController?.dismissForNewFrame()
         val generation = translationGeneration.get()
         processingFrameActive = true
         try {
@@ -2876,6 +2765,7 @@ class MangaFloatingService : LifecycleService() {
             val isDebugMode = isEngineDebugMode()
 
             if (isDebugMode) {
+                val debug = debugController ?: return
                 LogCollector.d(TAG, "processMangaScreenshot: Debug mode enabled, skip cache")
                 when (config.detEngine) {
                     DetEngine.RT_DETR_V2 -> {
@@ -2885,15 +2775,15 @@ class MangaFloatingService : LifecycleService() {
                             DetectionBridge.detectWithRTDetrV2Debug(bitmap, config.keepTextFree)
                         }
                         LogCollector.d(TAG, "RT-DETR-V2 Debug Mode: total=${debugResult.allBubbles.size}, text_bubble=${debugResult.textBubbles.size}, text_free=${debugResult.textFree.size}, bubble=${debugResult.emptyBubbles.size}")
-                        showRTDetrV2DebugView(bitmap, debugResult)
+                        debug.showRTDetrV2DebugView(bitmap, debugResult)
                     }
                     DetEngine.MLKIT -> {
                         LogCollector.d(TAG, "ML Kit Debug Mode: 开始识别")
                         val mlKitResult = withContext(Dispatchers.IO) {
-                            detectWithMLKitDebug(bitmap, config.sourceLang)
+                            debug.detectWithMLKitDebug(bitmap, config.sourceLang)
                         }
                         LogCollector.d(TAG, "ML Kit Debug Mode: blocks=${mlKitResult.textBlocks.size}, totalLines=${mlKitResult.totalLines}, totalElements=${mlKitResult.totalElements}")
-                        showMLKitDebugView(bitmap, mlKitResult)
+                        debug.showMLKitDebugView(bitmap, mlKitResult)
                     }
                     DetEngine.PP_OCR_V6 -> {
                         val sizeFilter = PpRegionSizeFilter.read(prefs.getSharedPreferences())
@@ -2921,7 +2811,7 @@ class MangaFloatingService : LifecycleService() {
                                     TextRegionMerger.enableDebugLogging(false)
                                 }
                             }
-                            showBubbleBoundaryDebug(bitmap, mergedRegions, DetEngine.PP_OCR_V6, ocrResult.originalGeometries.firstNotNullOfOrNull { it?.source })
+                            debug.showBubbleBoundaryDebug(bitmap, mergedRegions, DetEngine.PP_OCR_V6, ocrResult.originalGeometries.firstNotNullOfOrNull { it?.source })
                         } else {
                             LogCollector.d(TAG, "PP-OCRv6 Debug Mode: 开始检测+识别")
                             lateinit var debugDet: PPOcrDebugDetResult
@@ -2943,7 +2833,7 @@ class MangaFloatingService : LifecycleService() {
                             }
                             val (mergedRegions, contentDiscarded) = PPOcrPostProcessing.filterMergedRegions(allMerged)
                             LogCollector.d(TAG, "PP-OCRv6 Debug: merged=${allMerged.size}, 内容丢弃=${contentDiscarded.size}, 输出=${mergedRegions.size}")
-                            showPPOcrV6DebugView(bitmap, ocrResult, mergedRegions, debugDet)
+                            debug.showPPOcrV6DebugView(bitmap, ocrResult, mergedRegions, debugDet)
                         }
                     }
                     DetEngine.PP_OCR_V5 -> {
@@ -2972,7 +2862,7 @@ class MangaFloatingService : LifecycleService() {
                                     TextRegionMerger.enableDebugLogging(false)
                                 }
                             }
-                            showBubbleBoundaryDebug(bitmap, mergedRegions, DetEngine.PP_OCR_V5, ocrResult.originalGeometries.firstNotNullOfOrNull { it?.source })
+                            debug.showBubbleBoundaryDebug(bitmap, mergedRegions, DetEngine.PP_OCR_V5, ocrResult.originalGeometries.firstNotNullOfOrNull { it?.source })
                         } else {
                             LogCollector.d(TAG, "PP-OCRv5 Debug Mode: 开始检测+识别")
                             val (recLang, hint) = PPOcrV5Engine.resolveRecLang(this@MangaFloatingService, config.sourceLang)
@@ -3063,7 +2953,7 @@ class MangaFloatingService : LifecycleService() {
                                     val r = region.rect
                                     LogCollector.d(TAG, "PP-OCRv5 CONTENT_DISCARD: $reason [${r.left},${r.top},${r.right},${r.bottom}] \"${text.take(20)}\"")
                                 }
-                                showPPOcrV5DebugView(bitmap, ocrResult, mergedRegions, debugDet)
+                                debug.showPPOcrV5DebugView(bitmap, ocrResult, mergedRegions, debugDet)
                             } else {
                                 LogCollector.w(TAG, "PP-OCRv5 Debug Mode: 不支持的语言 ${config.sourceLang}")
                                 showToast(getString(R.string.toast_lang_unsupported_v5, config.sourceLang), true)
@@ -3965,7 +3855,7 @@ class MangaFloatingService : LifecycleService() {
         if (invalidatePendingRenders) {
             overlayRenderEpoch.incrementAndGet()
         }
-        dismissBoundaryDebug()
+        debugController?.dismissBoundaryDebug()
         dismissTextResult()
         shownMapping = null
         renderToggleJob?.cancel()
@@ -3980,7 +3870,7 @@ class MangaFloatingService : LifecycleService() {
             removeCopyClickLayer()
         }
         removeCopyButtons()
-        debugPanel.dismiss()
+        debugController?.dismissPanel()
         val shouldRemoveView = ::resultOverlayView.isInitialized && (isResultOverlayAdded || isViewInWindow(resultOverlayView))
         if (isResultShowing || shouldRemoveView) {
             try {
@@ -4647,33 +4537,6 @@ class MangaFloatingService : LifecycleService() {
         LogCollector.d(TAG, "copyToClipboard: ${text.take(50)}...")
     }
 
-    /**
-     * RT-DETR-V2 调试模式：渲染检测结果到图片上并显示
-     */
-
-    private fun showRTDetrV2DebugView(bitmap: Bitmap, debugResult: RTDetrV2DebugResult) {
-        val debugBitmap = MangaDebugOverlays.renderRTDetrV2DebugOverlay(bitmap, debugResult)
-        debugPanel.showDebugOverlay(
-            debugBitmap, cropRect, getScreenSize(), initialCollapsed = false, errorTag = "RT-DETR-V2 Debug"
-        ) { container ->
-            val infoLines = listOf(BubbleBoundaryDebugOverlay.describeEraseConfig(prefs.getSharedPreferences())) +
-                MangaDebugOverlays.buildRTDetrInfoLines(debugResult, config.keepTextFree)
-            val infoPanel = MangaDebugOverlays.createInfoPanelView(this, infoLines)
-            container.addView(infoPanel, android.widget.FrameLayout.LayoutParams(
-                android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
-                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT
-            ).apply { gravity = android.view.Gravity.BOTTOM })
-            val toggle = MangaDebugOverlays.createToggleButton(this, onToggle = { debugPanel.toggleCollapse() })
-            container.addView(toggle, android.widget.FrameLayout.LayoutParams(dpToPx(48), dpToPx(48)).apply {
-                gravity = android.view.Gravity.BOTTOM or android.view.Gravity.END
-                marginEnd = dpToPx(16)
-                bottomMargin = dpToPx(16)
-            })
-            debugPanel.setToggleButton(toggle)
-            infoPanel
-        }
-    }
-
     private fun showProgressOverlay(text: String = getString(R.string.manga_translating)) {
         LogCollector.d(TAG, "showProgressOverlay called: $text")
         statusOverlay.showImmediate(text, autoDismiss = false)
@@ -4705,7 +4568,7 @@ class MangaFloatingService : LifecycleService() {
      * showMessage=false 用于强制关闭自动翻译时（由「自动翻译已停止」提示代替）。
      */
     private fun cancelInFlightTranslation(showMessage: Boolean = true) {
-        dismissBoundaryDebug()
+        debugController?.dismissBoundaryDebug()
         activeCaptureRequest = -1L
         pendingCleanScreenshot = false
         pendingDetectionPHash = 0L
@@ -4725,7 +4588,7 @@ class MangaFloatingService : LifecycleService() {
 
     /** 旧几何只允许结束，不能在新屏幕上继续回填或沿用旧框选。 */
     private fun invalidateDisplayGeometry() {
-        dismissBoundaryDebug()
+        debugController?.dismissBoundaryDebug()
         LogCollector.w(TAG, "显示几何变化或坐标校验失败，丢弃旧帧结果")
         val notify = isProcessing || isResultShowing || isCropActive
         val hadCropOrAuto = cropRect != null || autoTranslateEngine.isAutoTranslating
@@ -4766,11 +4629,12 @@ class MangaFloatingService : LifecycleService() {
         removeCopyClickLayer()
         removeCopyButtons()
         dismissCacheOverlay()
-        debugPanel.dismiss()
+        debugController?.dismissPanel()
         dismissResultOverlay()
         dismissProgressOverlay()
         dismissToastOverlay()
-        handler.removeCallbacks(longPressRunnable)
+        floatingBallTouchHelper?.cancelPending()
+        floatingBallTouchHelper = null
         autoTranslateEngine.clearScheduled()
         // Remove crop view if active
         if (::cropView.isInitialized && (isCropActive || isViewInWindow(cropView))) {
@@ -4830,340 +4694,7 @@ class MangaFloatingService : LifecycleService() {
             .build()
     }
 
-    // ========== ML Kit 调试模式 ==========
-
-    private suspend fun detectWithMLKitDebug(bitmap: Bitmap, language: String): MLKitDebugResult {
-        return DetectionBridge.detectWithMLKitDebug(bitmap, language)
-    }
-
-    /**
-     * ML Kit 调试模式：渲染所有识别数据到图片上
-     */
-    private fun showMLKitDebugView(bitmap: Bitmap, result: MLKitDebugResult) {
-        val debugBitmap = MangaDebugOverlays.renderMLKitDebugOverlay(bitmap, result)
-        debugPanel.showDebugOverlay(
-            debugBitmap, cropRect, getScreenSize(), initialCollapsed = false, errorTag = "ML Kit Debug"
-        ) { container ->
-            val infoLines = listOf(BubbleBoundaryDebugOverlay.describeEraseConfig(prefs.getSharedPreferences())) +
-                MangaDebugOverlays.buildMLKitInfoLines(result)
-            val infoPanel = MangaDebugOverlays.createInfoPanelView(
-                this, infoLines,
-                scrollable = true, maxHeight = getScreenSize().height / 2
-            )
-            container.addView(infoPanel, android.widget.FrameLayout.LayoutParams(
-                android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
-                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT
-            ).apply { gravity = android.view.Gravity.BOTTOM })
-            val toggle = MangaDebugOverlays.createToggleButton(this, onToggle = { debugPanel.toggleCollapse() })
-            container.addView(toggle, android.widget.FrameLayout.LayoutParams(dpToPx(48), dpToPx(48)).apply {
-                gravity = android.view.Gravity.BOTTOM or android.view.Gravity.END
-                marginEnd = dpToPx(16)
-                bottomMargin = dpToPx(16)
-            })
-            debugPanel.setToggleButton(toggle)
-            infoPanel
-        }
-    }
-
-    /**
-     * 从 OcrResult 构建 TextRegionMerger 输入并执行合并
-     */
-    /**
-     * PP-OCRv5 调试模式：渲染检测+识别+合并结果并显示
-     */
-    private fun dismissBoundaryDebug() {
-        MangaDebugSliders.dismissActiveTooltip()
-        boundaryDebugGeneration.incrementAndGet()
-        boundaryDebugSession?.close()
-        boundaryDebugSession = null
-    }
-
-    private suspend fun showBubbleBoundaryDebug(bitmap: Bitmap, mergedRegions: List<TextRegionGroup>, engine: DetEngine, geometry: OcrSourceGeometry?) {
-        // Clear existing windows before creating this session. Its first publication must not invalidate itself.
-        dismissResultOverlay()
-        val frame = boundaryDebugGeneration.get()
-        val generation = translationGeneration.get()
-        val screen = getScreenSize()
-        val crop = cropRect?.let { RectF(it) }
-        val groups = BubbleBoundaryDebugOverlay.groups(mergedRegions)
-        val requestJob = currentCoroutineContext()[Job]
-        val debugKey = if (engine == DetEngine.PP_OCR_V6) "PPOcrV6_Debug_View" else "PPOcrV5_Debug_View"
-        fun current() = boundaryDebugGeneration.get() == frame && translationGeneration.get() == generation &&
-            !translationCancelled && config.detEngine == engine && prefs.getBoolean(debugKey, false) &&
-            prefs.getBoolean(BubbleBoundaryDebugOverlay.KEY_ENABLED, false)
-        val options = java.util.concurrent.atomic.AtomicReference(com.moe.starflow.manga.debug.BoundaryDebugOptions())
-        var shown = false
-        var page: com.moe.starflow.manga.render.erase.BoundaryPage? = null
-        var methodLabel: String = BubbleBoundaryDebugOverlay.METHOD_ALGO
-        boundaryDebugSession = BoundaryDebugSession.start(
-            lifecycleScope, current(), ::current,
-            prepare = {
-                fun check() {
-                    requestJob?.ensureActive()
-                    OcrExecution.checkCancellation()
-                    if (!current()) throw CancellationException("Boundary debug frame expired")
-                }
-                check()
-                val source = bitmap.copy(Bitmap.Config.ARGB_8888, false)
-                try {
-                    val debugRegions=mergedRegions.map { group ->
-                        TranslatedBubble(group.rect,group.texts.joinToString(""),"debug",Color.WHITE,group.fontSize,group.direction,
-                            originalGeometry=geometry?.let { group.originalGeometryFrom(it) })
-                    }
-                    val analysis = BubbleBoundaryDebugOverlay.analyzePageForDebug(
-                        context = this@MangaFloatingService,
-                        source = source,
-                        groups = groups,
-                        regions = debugRegions,
-                        prefs = prefs.getSharedPreferences(),
-                        check = ::check
-                    )
-                    methodLabel = analysis.methodLabel
-                    val result = analysis.page
-                        ?: throw IllegalStateException("${analysis.methodLabel}: ${analysis.statusLabel}")
-                    page = result
-                    BoundaryDebugFrame(source, result, analysis.erasePlan)
-                } catch (e: Throwable) { source.recycle(); throw e }
-            },
-            render = { data, layer ->
-                val job = currentCoroutineContext()[Job]
-                val check = {
-                    job?.ensureActive()
-                    if (!current()) throw CancellationException("Boundary debug frame expired")
-                }
-                val started = System.nanoTime()
-                val livePrefs = prefs.getSharedPreferences()
-                val overlay = BubbleBoundaryDebugOverlay.render(
-                    data.source,
-                    data.page,
-                    layer,
-                    options.get(),
-                    data.erasePlan,
-                    com.moe.starflow.manga.render.erase.EraserFactory.fillModeFromPrefs(livePrefs),
-                    com.moe.starflow.manga.render.erase.EraserFactory.edgeConfigFromPrefs(livePrefs),
-                    check
-                )
-                var display: Bitmap? = null
-                var completed = false
-                try {
-                    check()
-                    display = MangaDebugOverlays.applyCropDimming(overlay, crop, screen)
-                    check()
-                    LogCollector.d(TAG, "BoundaryDebug compose layer=$layer ms=${(System.nanoTime() - started) / 1_000_000.0}")
-                    completed = true
-                    display
-                } catch (e: Throwable) {
-                    if (display !== overlay) display?.recycle()
-                    throw e
-                } finally { if (display !== overlay || !completed) overlay.recycle() }
-            },
-            publish = { display ->
-                if (shown) debugPanel.replacePreparedBitmap(display) else {
-                    debugPanel.showDebugOverlay(display, null, screen, false, "Bubble boundary", preparedDisplay = true,
-                        dismissExisting = false, onDismiss = ::dismissBoundaryDebug) { container ->
-                        var currentLayers = BoundaryDebugLayers.load(prefs.getSharedPreferences())
-                        val eraseSliders = MangaDebugSliders.createEraseParamSlidersView(
-                            prefs = prefs,
-                            context = this,
-                            readerDark = null,
-                            onEraseEdgeChanged = { boundaryDebugSession?.select(currentLayers) }
-                        ).apply { visibility = android.view.View.GONE }
-                        container.addView(eraseSliders, FrameLayout.LayoutParams(
-                            FrameLayout.LayoutParams.MATCH_PARENT,
-                            FrameLayout.LayoutParams.WRAP_CONTENT
-                        ).apply {
-                            gravity = Gravity.BOTTOM
-                            bottomMargin = dpToPx(56)
-                        })
-                        val slidersToggle = android.widget.TextView(this).apply {
-                            text = "⚙"
-                            textSize = 15f
-                            gravity = Gravity.CENTER
-                            setTextColor(android.graphics.Color.WHITE)
-                            setBackgroundColor(0xFF2B2B32.toInt())
-                            isClickable = true; isFocusable = true
-                            setOnClickListener {
-                                MangaDebugSliders.dismissActiveTooltip()
-                                eraseSliders.visibility = if (eraseSliders.visibility == android.view.View.GONE) {
-                                    android.view.View.VISIBLE
-                                } else {
-                                    android.view.View.GONE
-                                }
-                            }
-                        }
-                        container.addView(slidersToggle, FrameLayout.LayoutParams(dpToPx(38), dpToPx(38)).apply {
-                            gravity = Gravity.BOTTOM or Gravity.END
-                            marginEnd = dpToPx(12)
-                            bottomMargin = dpToPx(60)
-                        })
-                        val controls = com.moe.starflow.manga.debug.BubbleBoundaryDebugControls(this, page!!,
-                            onSelection = { layers, selected ->
-                                currentLayers = layers
-                                BoundaryDebugLayers.save(prefs.getSharedPreferences(), layers)
-                                options.set(selected)
-                                boundaryDebugSession?.select(layers)
-                            }, onClose = { dismissResultOverlay() }, initialLayers = currentLayers)
-                        container.addView(controls, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT).apply { gravity = Gravity.BOTTOM })
-                        controls
-                    }
-                    shown = true
-                    if (current()) {
-                        LogCollector.d(TAG, BubbleBoundaryDebugOverlay.summary(page!!, methodLabel))
-                        BubbleBoundaryDebugOverlay.details(page!!, methodLabel).drop(1).forEach { LogCollector.d(TAG, "BoundaryDebug $it") }
-                    }
-                }
-            },
-            discard = { it.recycle() }, dispose = { it.source.recycle() },
-            onFailure = { failure ->
-                LogCollector.e(TAG, "Boundary debug composition failed", failure)
-                if (failure !is CancellationException && !failure.message.isNullOrBlank()) {
-                    UiUtils.showToast(this@MangaFloatingService, failure.message!!)
-                }
-                debugPanel.dismiss()
-            },
-            initialLayers = BoundaryDebugLayers.load(prefs.getSharedPreferences())
-        )
-    }
-
-    private fun showPPOcrV5DebugView(bitmap: Bitmap, ocrResult: OcrResult, mergedRegions: List<TextRegionGroup>, debugDet: PPOcrDebugDetResult? = null) {
-        val debugBitmap = MangaDebugOverlays.renderPPOcrV5DebugWithMerge(bitmap, ocrResult, mergedRegions, debugDet, prefs.getFloat("ppocr_text_score_thresh", 0.5f))
-        debugPanel.showDebugOverlay(
-            debugBitmap, cropRect, getScreenSize(), initialCollapsed = true, errorTag = "PP-OCRv5 Debug"
-        ) { container ->
-            val disc = debugDet
-            val recDebug = ocrResult.recDebug
-            val discCount = disc?.discardedBoxes?.size ?: 0
-            val scoreDisc = recDebug?.discardedReasons?.count { it == "score" } ?: 0
-            val contentDisc = recDebug?.discardedReasons?.count { it != "score" } ?: 0
-            val infoLines = MangaDebugOverlays.buildPPOcrInfoLines(
-                headerLines = listOf(
-                    "PP-OCRv5 调试模式 | 检测: ${ocrResult.boxes.size}  检测丢弃: $discCount  识别丢弃: $scoreDisc  内容丢弃: $contentDisc  输出: ${ocrResult.texts.size}  合并: ${mergedRegions.size}区域",
-                    BubbleBoundaryDebugOverlay.describeEraseConfig(prefs.getSharedPreferences())
-                ),
-                ocrResult = ocrResult,
-                mergedRegions = mergedRegions,
-                detDiscardBoxes = disc?.discardedBoxes ?: emptyList(),
-                detDiscardScores = disc?.discardedScores ?: emptyList(),
-                detDiscardReasons = disc?.discardedReasons ?: emptyList(),
-                prefs = prefs,
-                detBoxKey = "ppocr_det_box_thresh", detBoxDefault = 0.3f,
-                unclipKey = "ppocr_det_unclip_ratio",
-                textKey = "ppocr_text_score_thresh", textDefault = 0.5f
-            )
-            val infoPanel = MangaDebugOverlays.createInfoPanelView(this, infoLines, scrollable = true, maxHeight = getScreenSize().height / 2)
-            val slidersView = MangaDebugSliders.createPPOcrParamSlidersView(prefs, this)
-            val foldableContent = android.widget.LinearLayout(this).apply {
-                orientation = android.widget.LinearLayout.VERTICAL
-            }
-            foldableContent.addView(slidersView, android.widget.LinearLayout.LayoutParams(
-                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
-                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
-            ))
-            foldableContent.addView(infoPanel, android.widget.LinearLayout.LayoutParams(
-                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
-                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
-            ))
-            foldableContent.visibility = android.view.View.GONE  // 默认折叠
-            container.addView(foldableContent, android.widget.FrameLayout.LayoutParams(
-                android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
-                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT
-            ).apply { gravity = android.view.Gravity.BOTTOM })
-            val toggle = MangaDebugOverlays.createToggleButton(this, onToggle = { debugPanel.toggleCollapse() })
-            toggle.text = "▲"  // 初始折叠
-            container.addView(toggle, android.widget.FrameLayout.LayoutParams(dpToPx(48), dpToPx(48)).apply {
-                gravity = android.view.Gravity.BOTTOM or android.view.Gravity.END
-                marginEnd = dpToPx(16)
-                bottomMargin = dpToPx(16)
-            })
-            debugPanel.setToggleButton(toggle)
-            foldableContent
-        }
-    }
-
-    private fun showPPOcrV6DebugView(bitmap: Bitmap, ocrResult: OcrResult, mergedRegions: List<TextRegionGroup>, debugDet: PPOcrDebugDetResult? = null) {
-        val debugBitmap = MangaDebugOverlays.renderPPOcrV6DebugWithMerge(
-            bitmap, ocrResult, mergedRegions, debugDet,
-            prefs.getFloat("ppocrv6_text_score", com.moe.starflow.manga.config.PPOcrDefault.TEXT_SCORE_THRESH),
-        )
-        debugPanel.showDebugOverlay(
-            debugBitmap, cropRect, getScreenSize(), initialCollapsed = true, errorTag = "PP-OCRv6 Debug"
-        ) { container ->
-            val disc = debugDet
-            val recDebug = ocrResult.recDebug
-            val discCount = disc?.discardedBoxes?.size ?: 0
-            val scoreDisc = recDebug?.discardedReasons?.count { it == "score" } ?: 0
-            val contentDisc = recDebug?.discardedReasons?.count { it != "score" } ?: 0
-            val infoLines = MangaDebugOverlays.buildPPOcrInfoLines(
-                headerLines = listOf(
-                    "PP-OCRv6 调试模式 | det尺寸: ${PPOcrV6Engine.lastDetSize}",
-                    "检测: ${ocrResult.boxes.size}  丢弃: $discCount  识别丢: $scoreDisc  内容丢: $contentDisc  输出: ${ocrResult.texts.size}  合并: ${mergedRegions.size}",
-                    BubbleBoundaryDebugOverlay.describeEraseConfig(prefs.getSharedPreferences())
-                ),
-                ocrResult = ocrResult,
-                mergedRegions = mergedRegions,
-                detDiscardBoxes = disc?.discardedBoxes ?: emptyList(),
-                detDiscardScores = disc?.discardedScores ?: emptyList(),
-                detDiscardReasons = disc?.discardedReasons ?: emptyList(),
-                prefs = prefs,
-                detBoxKey = "ppocrv6_det_box_thresh", detBoxDefault = com.moe.starflow.manga.config.PPOcrDefault.DET_BOX_THRESH_V6,
-                unclipKey = "ppocrv6_det_unclip_ratio",
-                textKey = "ppocrv6_text_score", textDefault = com.moe.starflow.manga.config.PPOcrDefault.TEXT_SCORE_THRESH
-            )
-            val infoPanel = MangaDebugOverlays.createInfoPanelView(this, infoLines, scrollable = true, maxHeight = getScreenSize().height / 2)
-            val slidersView = MangaDebugSliders.createPPOcrV6ParamSlidersView(prefs, this)
-            slidersView.visibility = android.view.View.GONE  // 参数面板默认隐藏
-            container.addView(slidersView, android.widget.FrameLayout.LayoutParams(
-                android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
-                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                gravity = android.view.Gravity.BOTTOM
-                bottomMargin = dpToPx(80)  // 给 info 面板留空间
-            })
-            container.addView(infoPanel, android.widget.FrameLayout.LayoutParams(
-                android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
-                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT
-            ).apply { gravity = android.view.Gravity.BOTTOM })
-            // 两个折叠按钮：📊信息 / ⚙参数（右下角，左右排列，无背景）
-            val btnSize = dpToPx(36)
-            val margin = dpToPx(12)
-            val toggleButton = android.widget.TextView(this).apply {
-                text = "📊"
-                textSize = 15f
-                gravity = android.view.Gravity.CENTER
-                setTextColor(android.graphics.Color.argb(220, 255, 255, 255))
-                isClickable = true; isFocusable = true
-                setOnClickListener {
-                    infoPanel.visibility = if (infoPanel.visibility == android.view.View.GONE) android.view.View.VISIBLE else android.view.View.GONE
-                    text = "📊"
-                }
-            }
-            container.addView(toggleButton, android.widget.FrameLayout.LayoutParams(btnSize, btnSize).apply {
-                gravity = android.view.Gravity.BOTTOM or android.view.Gravity.END
-                marginEnd = margin
-                bottomMargin = margin
-            })
-            val paramsToggle = android.widget.TextView(this).apply {
-                text = "⚙"
-                textSize = 15f
-                gravity = android.view.Gravity.CENTER
-                setTextColor(android.graphics.Color.argb(220, 255, 255, 255))
-                isClickable = true; isFocusable = true
-                setOnClickListener {
-                    slidersView.visibility = if (slidersView.visibility == android.view.View.GONE) android.view.View.VISIBLE else android.view.View.GONE
-                }
-            }
-            container.addView(paramsToggle, android.widget.FrameLayout.LayoutParams(btnSize, btnSize).apply {
-                gravity = android.view.Gravity.BOTTOM or android.view.Gravity.END
-                marginEnd = margin + btnSize + 2
-                bottomMargin = margin
-            })
-            toggleButton.text = "▼"  // 初始显示（原实现 addView 后设置）
-            debugPanel.setToggleButton(toggleButton)
-            infoPanel
-        }
-    }
-
-    /** 限制最大高度的 ScrollView，用于调试面板半屏约束 */
+    /** 按当前 det 引擎对整图执行一次 OCR（非调试路径的辅助入口）。 */
     private suspend fun runOcrOnBitmap(bitmap: android.graphics.Bitmap): List<TextBlockInfo> {
         return withContext(Dispatchers.IO) {
             when (config.detEngine) {

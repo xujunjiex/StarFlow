@@ -184,6 +184,7 @@
 `OverlayWindow.context` 复用独立显示屏窗口 Context，`DisplaySize` 取最大边界整屏尺寸。框选与漫画结果共用 `fullDisplayParams`；结果图清密度、1:1 像素。绘制前窗口校验与结果生命周期见[漫画模块指南](../manga/CLAUDE.md#截图几何与结果对齐)。
 
 - **`WindowManager` 增删改约定（游戏/漫画共用）**：`addView` 后 `isAttachedToWindow` 在首帧布局前仍为 `false`。`FloatingBallService`/`MangaFloatingService` 对 `cropView`、`resultOverlayView`、`translationResultView`、`floatingBallView`、复制按钮/点击层做增删改/置顶前，必须用 `isViewInWindow(view)`（`isAttachedToWindow || isViewAdded(view)`，后者先判 `layoutParams as? WindowManager.LayoutParams`）与显式状态标志（如 `ballViewAdded=false`）校验；`onDestroy`/停服清理 `lateinit` 前查 `::xxx.isInitialized`。竞态见[漫画模块指南](../manga/CLAUDE.md#异步取消与位图所有权)。
+- **触控与截图构造共用**：悬浮球单击/双击/长按与拖拽由 `utils/FloatingBallTouchHelper` 统一判定（服务创建并 attach，`onDestroy` 调 `cancelPending()` 清理 Handler 回调；拖拽按球尺寸夹进显示区域）；截图 provider 由 `translate/screenshot/ScreenshotProviderFactory` 按 `Screenshot_Method` 分派，实例所有权与 `release()` 仍归各 Service。
 
 ### 前台服务
 

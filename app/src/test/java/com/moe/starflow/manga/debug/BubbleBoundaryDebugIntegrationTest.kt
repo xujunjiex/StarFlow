@@ -411,16 +411,31 @@ class BubbleBoundaryDebugIntegrationTest {
             withContext(NonCancellable) { preparing.complete(Unit); finish.await() }; 1
         }, {}, dispose = { released.complete(Unit) })!!
         preparing.await()
-        val type = service.javaClass
-        type.getDeclaredField("boundaryDebugSession").apply { isAccessible = true }.set(service, session)
-        val generation = type.getDeclaredField("boundaryDebugGeneration").apply { isAccessible = true }.get(service) as java.util.concurrent.atomic.AtomicLong
         val context = org.robolectric.RuntimeEnvironment.getApplication()
-        type.getDeclaredField("debugPanel").apply { isAccessible = true }.set(service,
-            MangaDebugPanelController(context, context.getSystemService(android.content.Context.WINDOW_SERVICE) as android.view.WindowManager, {}, {}))
+        val debug = MangaFloatingDebugController(
+            context = context,
+            windowManager = context.getSystemService(android.content.Context.WINDOW_SERVICE) as android.view.WindowManager,
+            scope = this,
+            prefs = com.moe.starflow.utils.CustomPreference.getInstance(context),
+            config = { com.moe.starflow.manga.config.MangaModeConfig() },
+            cropRect = { null },
+            screenSize = { android.util.Size(1080, 2400) },
+            dpToPx = { it },
+            translationGeneration = { 0L },
+            translationCancelled = { false },
+            onDismissResultOverlay = {},
+            onBringFloatingBallToFront = {},
+        )
+        @Suppress("UNCHECKED_CAST")
+        debug.boundaryDebugSession = session as BoundaryDebugSession<BoundaryDebugFrame, Bitmap>
+        val generation = debug.boundaryDebugGeneration
+        service.javaClass.getDeclaredField("debugController").apply { isAccessible = true }.set(service, debug)
         try {
-            type.getDeclaredMethod("dismissResultOverlay").apply { isAccessible = true }.invoke(service)
+            service.javaClass.getDeclaredMethod(
+                "dismissResultOverlay", Boolean::class.javaPrimitiveType
+            ).apply { isAccessible = true }.invoke(service, true)
             assertTrue(generation.get() > 0)
-            assertNull(type.getDeclaredField("boundaryDebugSession").apply { isAccessible = true }.get(service))
+            assertNull(debug.boundaryDebugSession)
         } finally { session.close(); finish.complete(Unit); session.awaitClosed() }
         assertTrue(released.isCompleted)
     }

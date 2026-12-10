@@ -13,7 +13,6 @@ import android.view.WindowManager
 import android.view.WindowMetrics
 import android.widget.FrameLayout
 import android.widget.ImageView
-import com.moe.starflow.manga.debug.MangaDebugPanelController
 import com.moe.starflow.manga.state.MangaAutoTranslateEngine
 import com.moe.starflow.translate.screenshot.OverlayWindow
 import com.moe.starflow.translate.screenshot.ScreenshotMapping
@@ -91,11 +90,6 @@ class MangaFloatingOverlayLifecycleTest {
         ReflectionHelpers.setField(service, "resultOverlayView", resultOverlayView)
         ReflectionHelpers.setField(service, "resultOverlayImage", resultOverlayImage)
         ReflectionHelpers.setField(service, "floatingBallView", floatingBallView)
-        ReflectionHelpers.setField(
-            service,
-            "debugPanel",
-            MangaDebugPanelController(app, wm, onDismissAll = {}, onBringFront = {}),
-        )
         ReflectionHelpers.setField(
             service,
             "autoTranslateEngine",
