@@ -23,7 +23,7 @@ class PpWholePageDetectionTest {
         val pred = FloatArray(64 * 64)
         for (y in 12..40) for (x in 10..38) pred[y * 64 + x] = .2f
         val normal = method("postprocessDet").invoke(PPOcrV6Engine, pred, 64, 64, 640, 640) as PPOcrDetGeometry.BoxScoreResult
-        val debug = method("postprocessDetDebug").invoke(PPOcrV6Engine, pred, 64, 64, 640, 640) as PPOcrV6Engine.DebugDetResult
+        val debug = method("postprocessDetDebug").invoke(PPOcrV6Engine, pred, 64, 64, 640, 640) as PPOcrDebugDetResult
         assertTrue(normal.boxes.isNotEmpty())
         assertEquals(normal.boxes.size, debug.keptBoxes.size)
         for (box in normal.boxes) assertTrue(debug.keptBoxes.any { it.contentEquals(box) })
@@ -43,8 +43,7 @@ class PpWholePageDetectionTest {
             val engine:Any=if(v6) PPOcrV6Engine else PPOcrV5Engine
             val debug=method("postprocessDetDebug",engine).invoke(engine,pred,180,180,180,180)
             val (kept,discarded,roster)=when(debug) {
-                is PPOcrV6Engine.DebugDetResult -> Triple(debug.keptBoxes,debug.discardedBoxes,debug.sourceMembers)
-                is PPOcrV5Engine.DebugDetResult -> Triple(debug.keptBoxes,debug.discardedBoxes,debug.sourceMembers)
+                is PPOcrDebugDetResult -> Triple(debug.keptBoxes,debug.discardedBoxes,debug.sourceMembers)
                 else -> error("Unexpected DET result")
             }
             assertEquals(1,kept.size)
@@ -84,7 +83,7 @@ class PpWholePageDetectionTest {
             val started = System.nanoTime()
             val normal = method("postprocessDet").invoke(PPOcrV6Engine, *args) as PPOcrDetGeometry.BoxScoreResult
             row.put("postMs", (System.nanoTime() - started) / 1e6)
-            val debug = method("postprocessDetDebug").invoke(PPOcrV6Engine, *args) as PPOcrV6Engine.DebugDetResult
+            val debug = method("postprocessDetDebug").invoke(PPOcrV6Engine, *args) as PPOcrDebugDetResult
             assertEquals(file.name, normal.boxes.size, debug.keptBoxes.size)
             normal.boxes.forEach { box -> assertTrue(file.name, debug.keptBoxes.any { it.contentEquals(box) }) }
             val output=java.io.File(root, file.nameWithoutExtension + "-boxes.json")

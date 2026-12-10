@@ -6,11 +6,11 @@
 
 ### 原始 OCR 几何（运行期）
 
-`types/OriginalTextGeometry.kt` 存源页四边形、全页成员 ID、每次 OCR 的帧身份。PP 完整/分批 REC 均从 DET 捕获：`DebugDetResult.sourceMembers` 只含通过概率与 unclip 的检测成员；尺寸过滤、空识别、内容过滤成员仍保留；未过门槛的调试候选仅供展示。分批合并沿用原几何，增强擦除单读真实四边形。`TextBlockInfo → BubbleRegion → TranslatedBubble` 透传运行期引用，不写 Room/JSON。缺失/退化几何不授权增强擦除
+`types/OriginalTextGeometry.kt` 存源页四边形、全页成员 ID、每次 OCR 的帧身份。PP 完整/分批 REC 均从 DET 捕获：`PPOcrDebugDetResult.sourceMembers` 只含通过概率与 unclip 的检测成员；尺寸过滤、空识别、内容过滤成员仍保留；未过门槛的调试候选仅供展示。分批合并沿用原几何，增强擦除单读真实四边形。`TextBlockInfo → BubbleRegion → TranslatedBubble` 透传运行期引用，不写 Room/JSON。缺失/退化几何不授权增强擦除
 
 启用擦除时输出 `MangaErase`：跳过原因、几何数、计划通过数、实际提交数、事务拒绝原因；不记原文/译文/路径；关闭擦除不新增分析或统计。验证擦除须透明背景查原字像素，普通背景覆盖块不算成功
 
-**核心文件：** `MangaFloatingService`、`DetectionBridge`、`ComicBubbleDetector`、`PPOcrV5Engine`/`PPOcrV6Engine`、`MangaOcrRecognizer`、`TextRegionMerger`、`OverlayRenderer`。**`manga/debug/`：** `MangaDebugOverlays`、`MangaDebugPanelController`（窗口骨架+折叠）、`MangaDebugSliders`（PP 滑块面板，无服务引用）
+**核心文件：** `MangaFloatingService`、`DetectionBridge`、`ComicBubbleDetector`、`PPOcrV5Engine`/`PPOcrV6Engine`（共用 `PPOcrPipelineCore`）、`MangaOcrRecognizer`、`TextRegionMerger`、`OverlayRenderer`。**`manga/debug/`：** `MangaDebugOverlays`、`MangaDebugPanelController`（窗口骨架+折叠）、`MangaDebugSliders`（PP 滑块面板，无服务引用）
 
 **滑块：** 控件构造只在 8 个私有 helper；入口只留「刻度+prefs key」，每参数一条 `SliderSpec`。v5 `merge_gap` 竖排、v6 横排内联，`large_box_ratio` 均横排。刻度统一 `LinearScale(lo, step, max)`（位置 k ↔ `lo+k*step`），保证默认落格点、映射单射；新参数登记 `SCALE_REGISTRY`。⚠️ `SeekBar.setProgress(k, true)` 第二参是 `animate` 不是 `fromUser`，UI 层勿模拟拖动。守卫 `MangaDebugSlidersTest`
 

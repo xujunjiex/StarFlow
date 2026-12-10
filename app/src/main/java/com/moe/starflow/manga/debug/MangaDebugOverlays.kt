@@ -180,7 +180,7 @@ object MangaDebugOverlays {
         bitmap: Bitmap,
         ocrResult: OcrResult,
         mergedRegions: List<TextRegionGroup>,
-        debugDet: PPOcrV5Engine.DebugDetResult? = null,
+        debugDet: PPOcrDebugDetResult? = null,
         textScoreThresh: Float
     ): Bitmap {
         val output = bitmap.copy(Bitmap.Config.ARGB_8888, true)
@@ -343,7 +343,7 @@ object MangaDebugOverlays {
         bitmap: Bitmap,
         ocrResult: OcrResult,
         mergedRegions: List<TextRegionGroup>,
-        debugDet: PPOcrV6Engine.DebugDetResult? = null,
+        debugDet: PPOcrDebugDetResult? = null,
         textScoreThresh: Float
     ): Bitmap {
         val output = bitmap.copy(Bitmap.Config.ARGB_8888, true)
@@ -577,7 +577,7 @@ object MangaDebugOverlays {
 
     /**
      * 构建 PP-OCRv5/v6 调试信息行（V5/V6 共用，参数化 prefs key 与 header 差异）。
-     * detDiscard* 从各自引擎的 DebugDetResult 提取（字段相同但类型不同，故传列表）。
+     * detDiscard* 从共享 PPOcrDebugDetResult 提取（V5/V6 字段相同）。
      * 原实现：MangaFloatingService.showPPOcrV5DebugResultOverlay / showPPOcrV6DebugResultOverlay。
      */
     fun buildPPOcrInfoLines(

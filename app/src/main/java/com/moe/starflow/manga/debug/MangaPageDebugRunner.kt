@@ -60,8 +60,8 @@ internal object MangaPageDebugRunner {
         val v6 = engine == DetEngine.PP_OCR_V6
         val bubbleDebug = prefs.getBoolean(BubbleBoundaryDebugOverlay.KEY_ENABLED, false)
         val filter = PpRegionSizeFilter.read(prefs)
-        lateinit var v6Det: PPOcrV6Engine.DebugDetResult
-        lateinit var v5Det: PPOcrV5Engine.DebugDetResult
+        lateinit var v6Det: PPOcrDebugDetResult
+        lateinit var v5Det: PPOcrDebugDetResult
         val detStartNs = System.nanoTime()
         val ocr = if (bubbleDebug) {
             if (v6) {

@@ -2904,7 +2904,7 @@ class MangaFloatingService : LifecycleService() {
                             showBubbleBoundaryDebug(bitmap, mergedRegions, DetEngine.PP_OCR_V6, ocrResult.originalGeometries.firstNotNullOfOrNull { it?.source })
                         } else {
                             LogCollector.d(TAG, "PP-OCRv6 Debug Mode: 开始检测+识别")
-                            lateinit var debugDet: PPOcrV6Engine.DebugDetResult
+                            lateinit var debugDet: PPOcrDebugDetResult
                             val ocrResult = withContext(Dispatchers.IO) {
                                 PPOcrV6Engine.runOCR(this@MangaFloatingService, bitmap, useDet = true,
                                     mangaSizeFilter = sizeFilter, onDetection = { debugDet = it })
@@ -2964,7 +2964,7 @@ class MangaFloatingService : LifecycleService() {
                                 showToast(getString(R.string.toast_using_dedicated_model, recLang.code), false)
                             }
                             if (recLang != null) {
-                                lateinit var debugDet: PPOcrV5Engine.DebugDetResult
+                                lateinit var debugDet: PPOcrDebugDetResult
                                 val ocrResult = withContext(Dispatchers.IO) {
                                     PPOcrV5Engine.runOCR(this@MangaFloatingService, bitmap, recLang, useDet = true,
                                         mangaSizeFilter = sizeFilter, onDetection = { debugDet = it })
@@ -5003,7 +5003,7 @@ class MangaFloatingService : LifecycleService() {
         )
     }
 
-    private fun showPPOcrV5DebugView(bitmap: Bitmap, ocrResult: OcrResult, mergedRegions: List<TextRegionGroup>, debugDet: PPOcrV5Engine.DebugDetResult? = null) {
+    private fun showPPOcrV5DebugView(bitmap: Bitmap, ocrResult: OcrResult, mergedRegions: List<TextRegionGroup>, debugDet: PPOcrDebugDetResult? = null) {
         val debugBitmap = MangaDebugOverlays.renderPPOcrV5DebugWithMerge(bitmap, ocrResult, mergedRegions, debugDet, prefs.getFloat("ppocr_text_score_thresh", 0.5f))
         debugPanel.showDebugOverlay(
             debugBitmap, cropRect, getScreenSize(), initialCollapsed = true, errorTag = "PP-OCRv5 Debug"
@@ -5058,7 +5058,7 @@ class MangaFloatingService : LifecycleService() {
         }
     }
 
-    private fun showPPOcrV6DebugView(bitmap: Bitmap, ocrResult: OcrResult, mergedRegions: List<TextRegionGroup>, debugDet: PPOcrV6Engine.DebugDetResult? = null) {
+    private fun showPPOcrV6DebugView(bitmap: Bitmap, ocrResult: OcrResult, mergedRegions: List<TextRegionGroup>, debugDet: PPOcrDebugDetResult? = null) {
         val debugBitmap = MangaDebugOverlays.renderPPOcrV6DebugWithMerge(
             bitmap, ocrResult, mergedRegions, debugDet,
             prefs.getFloat("ppocrv6_text_score", com.moe.starflow.manga.config.PPOcrDefault.TEXT_SCORE_THRESH),
