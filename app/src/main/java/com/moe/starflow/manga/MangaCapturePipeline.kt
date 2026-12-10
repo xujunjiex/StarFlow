@@ -1031,7 +1031,13 @@ class MangaCapturePipeline(
                     traceStatus = com.moe.starflow.telemetry.TraceStatus.CACHE_HIT
                     return
                 }
-                // 压缩后的历史图或相同 pHash 都不足以证明位置一致；重新检测，仍可命中文本译文缓存。
+                // 坐标复用校验未通过时，降级到第二层（重新检测/OCR + 复用文本译文缓存）。
+                if (cached != null) {
+                    LogCollector.d(
+                        TAG,
+                        "processMangaScreenshot: pHash 命中 historyId=${cached.historyId} 但坐标复用校验未通过(hasBitmap=${cached.resultBitmap != null}, sameSource=$sameSource)，转入 OCR+文本缓存",
+                    )
+                }
                 cached?.resultBitmap?.takeUnless { it.isRecycled }?.recycle()
             } else {
                 LogCollector.d(TAG, "processMangaScreenshot: 强制刷新，跳过缓存")

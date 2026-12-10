@@ -122,7 +122,7 @@
 
 每帧携带不可变 `ScreenshotMapping` 和请求编号；旧请求、旧几何、越界裁剪直接作废。普通结果、缓存回显、原文/译文切换、复制气泡均以此定位，勿读翻译结束时的 `cropRect`。裁剪图与结果窗口用相同整数边界，复制只平移该帧坐标。
 
-截图结果按物理像素 1:1 显示。`AlignedResultGuard` 绘制前核对完整显示几何、实际窗口尺寸和原点，不匹配则取消任务并撤下浮层。缓存旧 OCR 位置还要求源像素与裁剪边界完全一致，否则重检；文本译文缓存仍可命中。结果切换的后台渲染持独立原图副本，关闭/转屏后勿回填。测试：`ScreenshotGeometryTest`、`AlignedResultGuardTest`、`ShooterGeometryTest`。
+截图结果按物理像素 1:1 显示。`AlignedResultGuard` 绘制前核对完整显示几何、实际窗口尺寸和原点，不匹配则取消任务并撤下浮层。Layer 1 坐标缓存复用除要求裁剪边界一致外，经 `canReuseCoordinates` 对内容区做抗 JPEG(90) 误差的网格+4×4 局部块校验（全屏跳过状态栏/手势条），防位移/单泡内容变化错位；未通过时降级 Layer 2 重检并仍可命中文本译文缓存。结果切换的后台渲染持独立原图副本，关闭/转屏后勿回填。测试：`ScreenshotGeometryTest`、`AlignedResultGuardTest`、`ShooterGeometryTest`。
 
 ### 图片直传模式（悬浮窗）
 
