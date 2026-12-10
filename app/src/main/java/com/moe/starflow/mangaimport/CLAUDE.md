@@ -83,10 +83,10 @@ Activity重建经`ReaderTranslationHub`保留控制器;退出或超时只清几�
 - 按钮:运行中/前台任务单击只提示,300ms内双击取消并回退手动;手动空闲双击开自动,空闲首次单击延迟300ms再翻;失败/已成功页仍单击重试/重翻.长按弹手动/自动/增量菜单,初始手动,选中切换后关闭;切换先取消旧页面任务,`OcrLock`由旧任务收尾释放.提示按`queuePage >= 0`分两种;判据是有没有正在翻的页,不是模式.
 - 面板开合:打开→`setPanelOpen(true)`强制退出在途翻译(取消协程,产物不入库,不等待)+回退手动+提示;关闭恢复队列;`onDestroy`同样停止并回退.队列耗尽发`ReaderTranslatePhase.QUEUE_DRAINED`,顶栏提示后消失,翻页经`onCurrentPageChanged`重启.
 - 状态浮层带批次与页码:分批用管线文案"识别中(1/2)…""翻译中(2/2)…"+`· P%2$d`;`onBatchResult`置`batchIndex=2`(回调只给resId);队列页检测/翻译照常上报,仅成功/失败静音.管线:分批`manga/pipeline/IncrementalBatchPipeline`;非分批`TranslationEngineInit.ensureReady`→`DetectionBridge.runOCR`→`ocrToBubbleRegions`→`TranslateUtils.translateBubbles`.
-- `ReaderTranslationController`:模式,每页记录,译图缓存(~100MB);key含页号,显示模式,底图签名,文字/区域载荷.渲染参数变化用`refreshIfRenderParamsChanged()`(`OverlayConfig`稳定指纹:字号/自动/颜色/方向/字距/行距/对齐/合并/结果字体)→`invalidateRenders()`清`renderLru`/`webtoonLru`并取消在途渲染,`onStart`与`refreshIfRulesChanged()`任一为true重渲染当前页(Webtoon prewarm);替换表仍由`refreshIfRulesChanged()`负责,指纹不重复含它.
-- `RenderKey`同时绑定页码,模式/目标宽度,底图签名及原文/译文/区域载荷精确值;`RenderPayload`不含状态/时间戳,重翻在途或取消仍显示同载荷旧图,新载荷不命中旧原文.`visualBitmap`/Webtoon提交前再校验载荷,迟到结果释放;`renderInto`按传入气泡建新载荷身份,不覆盖已改变页.控制器拥有缓存,淘汰只移除引用;不改DB schema.`ReaderRenderPayloadTest`验证状态回退,分组更新,迟到结果.
+- `ReaderTranslationController`:模式,每页记录;译图缓存(~100MB)、RenderKey/载荷与三态由`ReaderRenderPipeline`持有,key含页号,显示模式,底图签名,文字/区域载荷.渲染参数变化用`refreshIfRenderParamsChanged()`(`OverlayConfig`稳定指纹:字号/自动/颜色/方向/字距/行距/对齐/合并/结果字体)→`invalidateRenders()`清`renderLru`/`webtoonLru`并取消在途渲染,`onStart`与`refreshIfRulesChanged()`任一为true重渲染当前页(Webtoon prewarm);替换表仍由`refreshIfRulesChanged()`负责,指纹不重复含它.
+- `RenderKey`同时绑定页码,模式/目标宽度,底图签名及原文/译文/区域载荷精确值;`RenderPayload`不含状态/时间戳,重翻在途或取消仍显示同载荷旧图,新载荷不命中旧原文.`visualBitmap`/Webtoon提交前再校验载荷,迟到结果释放;`renderInto`按传入气泡建新载荷身份,不覆盖已改变页.`ReaderRenderPipeline`拥有缓存,淘汰只移除引用;不改DB schema.`ReaderRenderPayloadTest`验证状态回退,分组更新,迟到结果.
 - 半成品用独立PARTIAL key:首批/流式上屏时状态仍`TRANSLATING`,`cachedDisplayBitmap`先PARTIAL再上一版完整载荷;最终`renderInto`时`remove(partialKey)`.
-- `TRANSLATING`永久卡死治理:①进阅读器`dao.resetTranslating()`;②取消时`withContext(NonCancellable)`退回`IDLE`(普通catch写库会被取消打断);③`runTranslate`开翻先`renderLru.remove(partialKey)`.`rows`用`update{}`原子更新,`fail()`upsert局部变量(读-改-写会丢更新,`getValue`并发替换抛`NoSuchElementException`).
+- `TRANSLATING`永久卡死治理:①进阅读器`dao.resetTranslating()`;②取消时`withContext(NonCancellable)`退回`IDLE`(普通catch写库会被取消打断);③`runTranslate`开翻先`renderPipeline.dropPartial(page)`.`rows`用`update{}`原子更新,`fail()`upsert局部变量(读-改-写会丢更新,`getValue`并发替换抛`NoSuchElementException`).
 - 进度条四色三层:绿2dp已译压在5dp粗带中间(白已读/灰未读,交界=阅读位置);紫3dp已超分画在粗带下方.两细线必须分居上下(翻译/超分独立维度).紫色数据源`srPages()`只算已成功产物.
 - 失败页三态按钮位置显`ic_reader_warn`,点击浮层小气泡显示原因(不弹窗).
 - Webtoon翻译:支持手动/自动/增量/仅OCR/图片全流程.焦点页与可见页由`WebtoonViewportPolicy.resolveViewport`按视口中心线(及最大可见高度)推导;`goToPage`后临时锚定`pinnedWebtoonPage`防短页回调漂移,拖动/点击释放.滚动或`isScaling`暂缓取页,`SCROLL_STATE_IDLE`后按`debounceMs`启动;自动优先焦点页并覆盖全部可见页,增量合并可见页与`[焦点, 焦点+N)`.仅可见页开分批/流式(独立单槽`webtoonPartial`,不挤占64MB `webtoonLru`,可复用缓存BubblePop掩膜首批擦除预览);落库后清半成品,`renderWebtoonInto`写`webtoonLru`,`onPageVisual(page)`单页重绑,低清放大在6M像素预算内超采样.横屏同样支持翻译.
@@ -170,7 +170,7 @@ Activity重建经`ReaderTranslationHub`保留控制器;退出或超时只清几�
 | `TranslationJobs.kt` | `translate/batch/` | `ChapterJobState`/`ChapterJob`(`label`,`startPage`)/`ActiveChapterJob`/`ChapterJobSource`/`TranslationJobRegistry`(通知与前台服务唯一数据源) |
 | `TranslationJobService` | `translate/batch/` | 前台服务(`dataSync`):单章一条,多章最多两条通知;当前章可暂停/继续/取消,点击返回阅读器;状态只在registry,空则`stopSelf` |
 | `ReaderTranslationHub` | `mangaimport/translate/` | 漫画应用级宿主:按`manga.translationKey`(位置+类型+UUID)缓存控制器(应用级scope),实现`ChapterJobSource`,UI解绑且章节翻译/超分/收尾均结束时`releaseIfIdle` |
-| `ReaderTranslationController` | 同上 | 两阶段单页翻译+章任务API(`startChapterJob/pause/resume/cancel`)+`chapterJobs`/`waitingPages`flow |
+| `ReaderTranslationController` | 同上 | 两阶段单页翻译+章任务API(`startChapterJob/pause/resume/cancel`)+`chapterJobs`/`waitingPages`flow;渲染/Webtoon、两阶段批量与文本缓存分别委托`ReaderRenderPipeline`/`ReaderBatchPhases`/`ReaderTextCacheSupport`. |
 
 - 两阶段:`ocrPhase(page)`检测+识别,持`OcrLock`(全局串行),产`PreparedPage(bitmap,bubbles,det,ocr,langs)`;`translatePhase(page,prep)`查文本缓存→调API(并发,不持`OcrLock`)→当前页才渲染→写库→回收bitmap.手动/自动在OCR完成后释放锁,队列仍等当前页;分批在两批OCR都结束后释放;第1页请求与第2页OCR可并行.
 - 章节任务页内分批`Incremental_Render`关闭(`incrementalEnabled=false`),手动/自动/增量三条前台路径不变.
@@ -269,7 +269,7 @@ Activity重建经`ReaderTranslationHub`保留控制器;退出或超时只清几�
 
 - 分层存储是既有约定(见[数据与缓存](../data/CLAUDE.md)):底图与区域载荷分离;新记录`bubbleRects`含完整原文/译文/几何,是区域映射事实来源,`sourceText/translatedText`编号仅供展示.`imagePath`已停止写入(仅旧行回退),改设置/替换规则只需重渲染.
 - `TranslationTextRules`(`manga/config/`)两件事:①`normalizeEllipsis`硬保证无开关,删"两侧都是点"的换行(模型把编号译文写多行,`NUMBERED_TRANSLATION_REGEX`的`[\s\S]*?`跨行捕获);调用点`parseNumberedTranslations`/`…Partial`+`TranslateUtils.translateBubbles`出口+`OverlayRenderer`(覆盖旧数据),幂等可重复.②用户译文替换表在渲染时套用(`OverlayRenderer.renderOverlay(..., replacementRules)`的`process()`),不是翻译时;挪回`translateBubbles`会逼重翻且非幂等规则套两次.规则只作用译文,切原文态不套.
-- 规则变更必须作废已渲染译图:`refreshIfRulesChanged()`(比对原始JSON串不解析)→`renderGeneration++`+取消在途`prewarmWebtoon`/`showPartial`+清`renderLru`/`webtoonLru`;`onStart`为true时,分页重渲染,Webtoon先prewarm(不要先rebind,会闪回原图).在途写缓存前比对代次.
+- 规则变更必须作废已渲染译图:`refreshIfRulesChanged()`(比对原始JSON串不解析)→`renderPipeline.invalidateRenders()`(`renderGeneration++`+取消在途`prewarmWebtoon`/`showPartial`+清`renderLru`/`webtoonLru`);`onStart`为true时,分页重渲染,Webtoon先prewarm(不要先rebind,会闪回原图).在途写缓存前比对代次.
 - `OverlayConfig`只能整份从`getOverlayConfig(prefs)`取:手写位置参数漏字段会让`replacementRules`/合并/对齐/字距行距落默认,悬浮窗缓存命中页看不到规则.加字段检查所有构造点.
 - `BitmapLruCache`(截图查看器)key带规则指纹(`MangaViewerActivity.overlayCacheKey`,必须以`${entryId}_`开头供`retainEntries`认id),重翻失效同函数.
 - 排版`LayoutEngine`:竖排去掉`\r`/`\n`(连续竖流),横排断行/竖排分列切点不落点串中间(`pullBackToDotRunStart`,点串比整行长才硬切).守卫`LayoutEngineTest`,`TranslateUtilsNumberedParseTest`,`TranslationTextRulesTest`.
