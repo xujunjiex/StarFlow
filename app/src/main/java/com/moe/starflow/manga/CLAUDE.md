@@ -156,7 +156,7 @@ IDLE（等变化）──sim<0.95──→ MOTION（等稳定）──连续2次
 
 - ⚠️ 勿只按显示宽度：页图比屏幕宽时显示倍率夹 1，`outW = 坐标空间宽 × renderScale` 小于超分底图宽，`OverlayRenderer` 走「重采样铺满」压回源尺寸；勿写死 2f（×2 即 4 倍像素）。抬到 `baseScale` 后 `outW == 底图宽`，命中 `fillBase=false` 的 1:1 零重采样
 - ⚠️ 调用点分类：阅读器上屏（`ReaderTranslationController`）传实际显示比例；导出 `renderForExport`/`MangaViewerActivity`/`HistoryFragment` 一律 1f（`BitmapLruCache` 按 `entryId` 缓存，放大白占内存）
-- 回归 `OverlayRendererTest`、`LayoutEngineTest`（排版不变）、`OverlayRendererBaseScaleTest`（`srBase_mustRaiseTheRenderScale_otherwiseTheBaseIsResampledAway`）、`SrReaderWiringTest.onScreenRenderScaleAccountsForTheUpscaledBase`
+- 回归 `OverlayRendererTest`、`LayoutEngineTest`（排版不变）、`OverlayRendererBaseScaleTest`（`srBase_mustRaiseTheRenderScale_otherwiseTheBaseIsResampledAway`）
 - ⚠️ Robolectric Canvas 不兑现 `canvas.scale()` 与 `drawBitmap` 目标矩形，“文字变清晰”只能真机验证；“排版不变”由构造保证
 
 ## 原生 OCR 取消与占用

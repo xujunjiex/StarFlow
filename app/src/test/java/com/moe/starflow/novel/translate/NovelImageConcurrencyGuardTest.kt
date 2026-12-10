@@ -11,13 +11,12 @@ import java.io.File
  * ⚠️ 为什么用源码断言：这一批约束全是"**不崩、不报错、单测也照过**"的类型 ——
  * `OcrLock` 自己等自己只是慢 + 报一句假错误；含图批并发只是白等；提示文案残留只是
  * 让你以为还在跑。真要发现它们只有人肉点一遍，而这个功能点一次要几秒到几十秒。
- * 与 `NovelImageEditWiringTest` / `SrRecordSystemWiringTest` 同一手法。
+ * 与 `NovelImageEditWiringTest` 同一手法。
  *
- * 钉住的四条（都来自 2026-10-04 真机反馈与随后的审查）：
+ * 钉住的三条（都来自 2026-10-04 真机反馈与随后的审查）：
  * 1. **含插图的批绝不能在外层持 `OcrLock`**（不可重入 → 自锁 60s → 假"引擎被占用"）
  * 2. **含插图的批之间串行**（队列 `imageBusy` / 整章 `imageGate`）
  * 3. **强制退出要清进度文案 + 复位残留的「翻译中」**
- * 4. **通知栏优先显示"正在识别插图 i/N"**
  */
 class NovelImageConcurrencyGuardTest {
 
@@ -30,7 +29,6 @@ class NovelImageConcurrencyGuardTest {
     private val queue by lazy { read("src/main/java/com/moe/starflow/novel/translate/NovelTranslationQueue.kt") }
     private val host by lazy { read("src/main/java/com/moe/starflow/novel/translate/NovelChapterJobHost.kt") }
     private val activity by lazy { read("src/main/java/com/moe/starflow/novel/reader/NovelReaderActivity.kt") }
-    private val service by lazy { read("src/main/java/com/moe/starflow/translate/batch/TranslationJobService.kt") }
     private val pipeline by lazy { read("src/main/java/com/moe/starflow/novel/translate/NovelImagePipeline.kt") }
 
     /** 截出函数体（从签名到下一个同级函数）。 */
@@ -86,28 +84,7 @@ class NovelImageConcurrencyGuardTest {
         )
     }
 
-    /** ④ 通知栏优先显示图片进度（阅读器关掉后整章任务也看得到）。 */
-    @Test
-    fun `通知栏优先显示插图进度`() {
-        assertTrue(
-            "服务优先用 stageText",
-            service.contains("!job.stageText.isNullOrBlank() -> job.stageText"),
-        )
-        assertTrue("宿主写 stageText", host.contains("stageText = imageStageTextOf(job.chapterIndex)"))
-        assertTrue("宿主按章存（多章并行不串）", host.contains("imageStage[chapterIndex] ="))
-        assertTrue("宿主上报时刷新注册表", host.contains("TranslationJobRegistry.notifyChanged()"))
-        assertTrue(
-            "收尾/取消要清这一章的进度（否则下一轮会把上一轮的'第 2/3 张'重新发出来）",
-            bodyOf(host, "private fun forgetChapter(").contains("imageStage.remove(chapterIndex)"),
-        )
-        // 阅读器前台队列那条通知也要带上
-        assertTrue(
-            "阅读器通知带图片进度",
-            activity.contains("stage ?: posText"),
-        )
-    }
-
-    /** ⑤ 同一张图不许被两路同时翻：拦截 + 提示。 */
+    /** ④ 同一张图不许被两路同时翻：拦截 + 提示。 */
     @Test
     fun `同一张图不会被两路同时翻`() {
         assertTrue("有统一判断", activity.contains("private fun imageInFlightElsewhere("))

@@ -14,8 +14,7 @@ import org.robolectric.RobolectricTestRunner
  * 大图超分前的**输入像素阈值压缩计划**：输入不超过有效上限时直送模型，超过时等比例缩小。
  *
  * ⚠️ 注意这条只约束**喂进引擎的那张压缩图**。产物原样落盘、不做任何额外缩放，
- * 与原图尺寸无关 —— 见 `SrDownscale` 类注释与
- * `SrReaderWiringTest.theUpscaledProductIsStoredAsIs`。
+ * 与原图尺寸无关 —— 见 `SrDownscale` 类注释。
  *
  * ⚠️ Robolectric 的 Canvas **不真正栅格化**（见 `manga/CLAUDE.md`），所以这里只断言
  * **尺寸与所有权**，不断言像素内容 —— 尺寸恰恰是这块功能唯一需要正确的东西。

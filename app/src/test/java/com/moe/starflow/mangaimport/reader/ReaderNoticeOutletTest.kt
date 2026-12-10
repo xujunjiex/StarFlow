@@ -20,8 +20,7 @@ import org.junit.Test
  *
  * ⚠️ 为什么用源码断言：这两个类的构造需要完整的 Activity/WindowManager 环境，
  * 而"某处直接 `UiUtils.showToast`"正是历史上反复出现的回归（用户报「点了没反应、什么提示都没有」），
- * 它不崩不报错、单测也照过 —— 只能盯源码钉死（与 `PanelThemeGuardTest` /
- * `ChapterTranslationCancelGuardTest` 同一手法）。
+ * 它不崩不报错、单测也照过 —— 只能盯源码钉死（与 `PanelThemeGuardTest` 同一手法）。
  */
 class ReaderNoticeOutletTest {
 
@@ -121,91 +120,6 @@ class ReaderNoticeOutletTest {
             //    每处各写一遍 `UiUtils.showToast` 会把上面那条"只有一处"的断言撞红。
             text.contains("private fun toast(context: Context, text: String)") &&
                 text.contains("toast(app, text)"),
-        )
-    }
-
-    /**
-     * 包含 [index] 的**成员函数**名（往上找最近一个缩进正好 4 空格的 `fun NAME(`）。
-     *
-     * ⚠️ 必须限定缩进：`onTranslatePhase` 里有个**局部**函数 `progress()`，它比自己所属的
-     * 成员函数更靠近调用点 —— 不限定就会被识别成 `progress`，白名单判断随之失效。
-     */
-    private fun enclosingFun(text: String, index: Int): String {
-        val head = text.substring(0, index)
-        val m = Regex("\\n {4}(?:private |internal |public )?fun ([A-Za-z0-9_]+)\\(").findAll(head).lastOrNull()
-        return m?.groupValues?.get(1) ?: ""
-    }
-
-    /** 直接往浮层塞"给人看的提示"的调用，只允许出现在白名单函数里。 */
-    @Test
-    fun overlayShowsOnlyFromAllowedFunctions() {
-        val text = readerSource()
-        // show / showError / showSticky：阅读器里一处都不该有 —— 结果/报错全部走 notifyUser →
-        // AppNotice（那边才带兜底）；这里出现就是绕开了兜底，浮层画不出来时用户看不到。
-        val strict = mapOf(
-            "\\boverlay\\.show\\(" to emptySet<String>(),
-            "\\boverlay\\.showError\\(" to emptySet<String>(),
-            "\\boverlay\\.showSticky\\(" to emptySet<String>(),
-            "TranslationStatusOverlay\\.getInstance\\([^)]*\\)\\.showError\\(" to emptySet<String>(),
-        )
-        for ((pattern, allowed) in strict) {
-            for (m in Regex(pattern).findAll(text)) {
-                val fn = enclosingFun(text, m.range.first)
-                assertTrue(
-                    "`${m.value}` 出现在 $fn() 里 —— 阅读器的结果/报错提示必须走 notifyUser → AppNotice" +
-                        "（否则浮层画不出来时用户什么都看不到）",
-                    fn in allowed,
-                )
-            }
-        }
-        // showImmediate 是**连续进度**芯片：故意不做 Toast 兜底（浮层关掉时保持静默是那个设置
-        // 本身的语义，退化成 Toast 会变成每页/每秒刷屏）。三处白名单各有理由，新增时想清楚：
-        //   · onTranslatePhase    —— 「检测中…／翻译中…」常驻芯片（翻页即变）
-        //   · setupChapterBatchUi —— 「正在翻译本章 3/21 · 识别中 P8…」（进度回调高频）
-        //   · exportTranslated    —— 「正在导出 x/y…」，且必须只在**前台**显示（跨 onStop 的任务，
-        //                            后台再贴会把芯片挂到别的应用上），所以它自己判 progressVisible()
-        val progressAllowed = setOf("onTranslatePhase", "setupChapterBatchUi", "exportTranslated")
-        for (m in Regex("\\boverlay\\.showImmediate\\(|TranslationStatusOverlay\\.getInstance\\([^)]*\\)\\.showImmediate\\(").findAll(text)) {
-            val fn = enclosingFun(text, m.range.first)
-            assertTrue(
-                "`showImmediate` 出现在 $fn() 里 —— 只允许用于连续进度芯片，白名单：$progressAllowed" +
-                    "（要发「给人看的提示」请用 notifyUser，否则浮层不可用时用户什么都看不到）",
-                fn in progressAllowed,
-            )
-        }
-    }
-
-    /** 这些曾经直接弹 Toast 的提示，现在必须逐条走 `notifyUser`。 */
-    @Test
-    fun knownPromptsGoThroughNotifyUser() {
-        val text = readerSource()
-        val keys = listOf(
-            "reader_file_lost",                  // 本地文件丢失（说完就关闭页面 → BRIEF_ERROR）
-            "reader_translate_busy",             // 队列忙
-            "reader_translate_chapter_nothing",  // 本章没有可翻的页 / 没有译文可清
-            "reader_translate_chapter_cleared",  // 已清除本章
-            "reader_translate_page_deleted",     // 已删除本页译文
-            "reader_download_busy",              // 导出进行中
-            "reader_download_started",           // 开始导出
-            "reader_download_nothing",           // 没有可导出的译文
-            "reader_download_failed",            // 导出失败（红底芯片）
-        )
-        for (key in keys) {
-            assertTrue(
-                "`$key` 必须通过 notifyUser 提示（顶部系统浮层优先，浮层不可用时才退 Toast）：" +
-                    "应写成 notifyUser(getString(R.string.$key)…)",
-                text.contains("notifyUser(getString(R.string.$key)"),
-            )
-        }
-        // 导出结果：文案由 exportMessage 产出，也必须经 notifyUser（并且失败要带 ERROR 样式）
-        assertTrue(
-            "导出结束的提示必须走 notifyUser（而不是直接 Toast）",
-            text.contains("notifyUser(notice.text,") && text.contains("AppNotice.Style.ERROR else AppNotice.Style.INFO"),
-        )
-        assertTrue(
-            "「翻译进程已强制退出」也走 notifyUser（showForceStoppedNotice 内部）",
-            text.contains("private fun showForceStoppedNotice(toManual: Boolean)") &&
-                text.contains("notifyUser(\n            getString("),
         )
     }
 

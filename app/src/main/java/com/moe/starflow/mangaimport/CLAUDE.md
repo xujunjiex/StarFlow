@@ -87,7 +87,7 @@ Activity重建经`ReaderTranslationHub`保留控制器;退出或超时只清几�
 - `RenderKey`同时绑定页码,模式/目标宽度,底图签名及原文/译文/区域载荷精确值;`RenderPayload`不含状态/时间戳,重翻在途或取消仍显示同载荷旧图,新载荷不命中旧原文.`visualBitmap`/Webtoon提交前再校验载荷,迟到结果释放;`renderInto`按传入气泡建新载荷身份,不覆盖已改变页.控制器拥有缓存,淘汰只移除引用;不改DB schema.`ReaderRenderPayloadTest`验证状态回退,分组更新,迟到结果.
 - 半成品用独立PARTIAL key:首批/流式上屏时状态仍`TRANSLATING`,`cachedDisplayBitmap`先PARTIAL再上一版完整载荷;最终`renderInto`时`remove(partialKey)`.
 - `TRANSLATING`永久卡死治理:①进阅读器`dao.resetTranslating()`;②取消时`withContext(NonCancellable)`退回`IDLE`(普通catch写库会被取消打断);③`runTranslate`开翻先`renderLru.remove(partialKey)`.`rows`用`update{}`原子更新,`fail()`upsert局部变量(读-改-写会丢更新,`getValue`并发替换抛`NoSuchElementException`).
-- 进度条四色三层:绿2dp已译压在5dp粗带中间(白已读/灰未读,交界=阅读位置);紫3dp已超分画在粗带下方.两细线必须分居上下(翻译/超分独立维度).紫色数据源`srPages()`只算`STATE_SUCCESS`.守卫`SrRecordSystemWiringTest.theProgressBarMarksUpscaledPagesSeparatelyFromTranslatedOnes`.
+- 进度条四色三层:绿2dp已译压在5dp粗带中间(白已读/灰未读,交界=阅读位置);紫3dp已超分画在粗带下方.两细线必须分居上下(翻译/超分独立维度).紫色数据源`srPages()`只算已成功产物.
 - 失败页三态按钮位置显`ic_reader_warn`,点击浮层小气泡显示原因(不弹窗).
 - Webtoon翻译:支持手动/自动/增量/仅OCR/图片全流程.焦点页与可见页由`WebtoonViewportPolicy.resolveViewport`按视口中心线(及最大可见高度)推导;`goToPage`后临时锚定`pinnedWebtoonPage`防短页回调漂移,拖动/点击释放.滚动或`isScaling`暂缓取页,`SCROLL_STATE_IDLE`后按`debounceMs`启动;自动优先焦点页并覆盖全部可见页,增量合并可见页与`[焦点, 焦点+N)`.仅可见页开分批/流式(独立单槽`webtoonPartial`,不挤占64MB `webtoonLru`,可复用缓存BubblePop掩膜首批擦除预览);落库后清半成品,`renderWebtoonInto`写`webtoonLru`,`onPageVisual(page)`单页重绑,低清放大在6M像素预算内超采样.横屏同样支持翻译.
 - Webtoon浮层与单页三态同分页:已移除菜单"连续滑动"图标的历史"译/无译"角标;右下`translateGroup`统一(翻译/重翻,三态,图片无坐标纯文本弹窗,清除本页,失败感叹号,均操作焦点页);左下`srGroup`隐藏(按列表宽采样,不用2x超分底图).`webtoonKey`含`OverlayMode`与上屏宽度;`cycleVisual`切未缓存`ORIGINAL`/`TRANSLATED`触发`prewarmWebtoon`,切`PLAIN`不驱逐.
@@ -174,7 +174,7 @@ Activity重建经`ReaderTranslationHub`保留控制器;退出或超时只清几�
 
 - 两阶段:`ocrPhase(page)`检测+识别,持`OcrLock`(全局串行),产`PreparedPage(bitmap,bubbles,det,ocr,langs)`;`translatePhase(page,prep)`查文本缓存→调API(并发,不持`OcrLock`)→当前页才渲染→写库→回收bitmap.手动/自动在OCR完成后释放锁,队列仍等当前页;分批在两批OCR都结束后释放;第1页请求与第2页OCR可并行.
 - 章节任务页内分批`Incremental_Render`关闭(`incrementalEnabled=false`),手动/自动/增量三条前台路径不变.
-- 章节取消判据必须与手动/队列`cancelFlag`解耦(`ReaderBatchHost(isCancelled=…)`):`startChapterJob()`先`cancelEverything()`(置true),章节路径若读它会把每页判成已取消,静默导致整章翻不出,进度照涨.手动/队列传`{cancelFlag.get()}`,章节传`{false}`(靠`ChapterJobRunner`协程取消),且`startChapterJob`里`cancelFlag.set(false)`,`translatePhase`进出各记日志.守卫`ChapterTranslationCancelGuardTest`.
+- 章节取消判据必须与手动/队列的取消标志解耦(`ReaderBatchHost(isCancelled=…)`):`startChapterJob()`先`cancelEverything()`(置true),章节路径若读它会把每页判成已取消,静默导致整章翻不出,进度照涨.手动/队列传按页登记的`{cancel.get()}`,章节用默认`{false}`(靠`ChapterJobRunner`协程取消),`startChapterJob`不读写任何队列取消标志,`translatePhase`进出各记日志.
 - 进行中只有两态:识别中(`OCR`)/翻译中(`TRANSLATE`);`ChapterTaskStage`+`inFlightTasks`→`ocrPages()/translatingPages()/panelWaitingPages()`→行徽章(识别中蓝,翻译中琥珀,等待灰)+浮层文案.`QUEUED`=已进流水线未轮到识别→等待;`OCR`恒 ≤1;`TRANSLATE`识别一结束就切,≤N+至多1页待交班.面板"等待"=`panelWaitingPages()`(队列+`QUEUED`在途),`childRowsOf`从在途减掉,避免误标.
 - 并发`utils/TranslationConcurrency.mangaConcurrency()`(`manga_concurrent_requests`,2–5,默认3,面板滑块):本地引擎强制1;文本侧独立设置(`NOVEL_DEFAULT=3`,1–10).生效范围=整章任务+增量模式:整章`ChapterJobRunner`;增量`runWindow`(OCR逐页串行+翻译并发N),先占槽位再OCR(`Semaphore(N)`)把深度压在"1页识别+N页翻译";增量不走单页`runTranslate`(自动模式保留分批+流式).手动/自动并发无意义.
 - 暂停:只停取下一页,队列保留(面板"等待"),在途页跑完.取消:丢未开始页,保留已翻好译文,强制结束在途页(`ChapterJobRunner.cancel`标记并`cancel()`各自`Deferred`,只掐本章,产物丢弃,`translatePhase`取消分支退回未翻译,立刻`dispatchFinished`+`Runtime.finishedDispatched`至多一次).阻塞native OCR/已发HTTP无法中途打断,只是不再等,不采用结果.守卫`ChapterJobRunnerTest.cancel_forceAbortsInFlight_immediatelyAndFinishesOnce`.
@@ -188,7 +188,7 @@ Activity重建经`ReaderTranslationHub`保留控制器;退出或超时只清几�
 - 控制器由`ReaderTranslationHub.controllerFor(applicationContext, manga)`提供(应用级scope);阅读器`onCreate`取,`onDestroy`只`onReaderClosed()`(停前台队列+回退手动+`unbindUi()`),不销毁控制器→章节任务继续.`unbindUi()`必须把`loadFull`换回自持`ownSource`(`ReaderPageSource(manga)`)并清回调,否则后台调已销毁Activity的加载器(泄漏+往桌面贴芯片).`uiAttached=false`时不渲染上屏(`renderInto`仅`uiAttached && page==currentPage`),`onPartialRender`直接return.重进是同一控制器,任务/记录/缓存都在.
 - 面板:字号滑块(`sb_font_size`=`MangaFontSize.PRESET_SIZES`下标)+自动胶囊紧跟标题(守卫`ReaderPanelLayoutTest`);改字号必须`controller.invalidateRenders()`;并发仅整章+增量,不含本地引擎.
 - 章卡片`CardBackdrop`:浅色白底+1dp描边,深色深灰+亮描边;圆角10dp、间距4dp、自补`RippleDrawable`;展开行`applyNested`方角+左3dp竖线+缩进14dp,不做成独立圆角块.
-- 回归守卫:`ChapterJobRunnerTest`(OCR串行/翻译并发/重叠/等待页/按章暂停/取消丢等待留已完成/可再次提交/每页结算/阶段查询/取消=强制结束且只收尾一次/通道重建不失控),`ChapterTranslationCancelGuardTest`,`ReaderIncrementalConcurrencyGuardTest`(增量走并发信号量),`ReaderPanelLayoutTest`,`ReaderMenuSheetTranslateTest`,`MangaChapterSplitterTest`.
+- 回归守卫:`ChapterJobRunnerTest`(OCR串行/翻译并发/重叠/等待页/按章暂停/取消丢等待留已完成/可再次提交/每页结算/阶段查询/取消=强制结束且只收尾一次/通道重建不失控),`ReaderPanelLayoutTest`,`ReaderMenuSheetTranslateTest`,`MangaChapterSplitterTest`.
 
 ### 阅读器提示
 
@@ -197,14 +197,14 @@ Activity重建经`ReaderTranslationHub`保留控制器;退出或超时只清几�
 - 进行中走`AppNotice.showRunning`/`clearRunning`(不替换任何东西):`val id=showRunning(...)`与结束(含失败/取消)`clearRunning(this,id)`必须成对;超分侧`onSrProgress`(`withSrRunningNotice`,`NonCancellable`收尾)+宿主`srRunningChipByPage`(按页记账)承接.超分结果只收自己那类芯片(`clearAllSrRunningChips()`),不许`overlay.dismiss()`清空全部堆叠.
 - 兜底:`status_overlay_enabled`关闭或无"显示在其他应用上层"权限→系统Toast;`notifyUser`是阅读器里唯一允许`UiUtils.showToast`的地方.翻译进行中常驻芯片(`onTranslatePhase`的DETECTING/TRANSLATING)直接`showImmediate`,故意不做Toast兜底;结果类仍走`notifyUser`.
 - 位置/时长读`Status_Position`/`Status_Duration`.暂停提示`showForceStoppedNotice(toManual)`委托`notifyUser`;退出提示在`onStop`判`isFinishing`发(`onDestroy`只兜底,`pausedToManualNotified`防重复).
-- 守卫`ReaderNoticeOutletTest`(Toast只在`notifyUser`兜底、`show`/`showError`只从`notifyUser`、`showImmediate`只在`notifyUser`/`onTranslatePhase`、既有提示逐条经`notifyUser`)、`SrReaderWiringTest.everySrNoticeClearsOnlyItsOwnRunningChip`、`TranslationStatusOverlayTest`.
+- 守卫`ReaderNoticeOutletTest`(Toast只在`notifyUser`兜底、既有提示经`notifyUser`、超分结果/进行中分流)、`TranslationStatusOverlayTest`.
 
 ### 超分记录与章节任务
 
 - 记录列表挂在超分面板(调色面板`sr_panel_group`,紧挨超分开关/模型行):`sr_filter_row`筛选chips+`rv_sr_records`章卡片列表,两段式+行内详情,复用`item_translate_chapter_row.xml`/`item_translate_page_state.xml`与`CardBackdrop`.不得做成翻译面板里的来源页签(`tab_records_translate`/`tab_records_sr`/`recordsSource`/`refreshRecordsTabs`已整体删除).
 - 记录列表定高=半屏(`ReaderMenuSheet.onCreateView`的`sheetRecordsHeightPx`设给`rv_sr_records`/`rv_translate_pages`,XML 200dp仅初始);`wrap_content`会量完全部条目卡死;面板用`NestedScrollView`接续滚动;`android:maxHeight`是死属性.
 - 筛选键独立`srFilterKey`(超分选失败不影响翻译列表).宿主推送唯一出口`pushToAdapter()`必须同时喂两个适配器,`ChapterPanelState`新增`srRecords`/`srJobs`必须加进`refreshChapterState`字段清单(漏一处UI停打开那一刻).
-- 超分记录真值与写入在`ReaderTranslationController`(表`imported_page_sr`,DB v19),详见`sr/CLAUDE.md`.底部两组各自贴边不共用容器:`sr_group`左下(`bottom|start`+`marginStart`),`translate_group`右下(`bottom|end`+`marginEnd`);组内按钮逐位对称(三态/切换在前,主按钮居中,删除最右).守卫`SrReaderWiringTest.srGroupMirrorsTheTranslateGroupIncludingTheDeleteButtonPosition`.
+- 超分记录真值与写入在`ReaderTranslationController`(表`imported_page_sr`,DB v19),详见`sr/CLAUDE.md`.底部两组各自贴边不共用容器:`sr_group`左下(`bottom|start`+`marginStart`),`translate_group`右下(`bottom|end`+`marginEnd`);组内按钮逐位对称(三态/切换在前,主按钮居中,删除最右).
 - `MangaReaderActivity.prefs`是`getSharedPreferences("manga_reader")`(模式/动画/背景),与默认prefs是两个文件;超分/Anime4K键在默认prefs,传错会"永远读不到模型"(手动超分走控制器默认prefs,正常).给SR/Anime4K传prefs前先确认是哪一份.
 - "超分本章":`startSrChapterJob(chapterIndex, pages, request)`提交`SrChapterQueue`,同书按提交顺序排队,`ReaderSuperResolution`章内逐页`runSr`并回收原图.排队只存页号与冻结的`SrRequest`,不解码/加载模型;轮到后先模型预检,失败跳过本章.
 - `srChapterJobs`(StateFlow)含当前及等待章,宿主经`ChapterPanelState.srJobs`推送;`srChapterJob`保留当前章用于忙碌/停止.等待章显示"等待",主按钮取消该章;正在停止时禁用主按钮直到原生退出.`cancelSrChapterJob(chapterIndex)`只取消指定章,无参取消当前章并清空等待;取消后等实际协程与原生收尾完成才交接,已完成产物保留.
@@ -222,13 +222,13 @@ Activity重建经`ReaderTranslationHub`保留控制器;退出或超时只清几�
 | "翻译本章"主按钮 | 超分本章 | 一次性拒绝+`reader_translate_blocked_by_sr` |
 | "超分本章"主按钮 | 翻译本章或页面模式 | 一次性拒绝+`reader_sr_blocked_by_translate` |
 
-- `cancelBusy`只关挡路的那一个,绝不顺手全清.被挡时`btn_sr_page`保持可点(置灰就没有第一次提示);守卫`ReaderBusyExclusionGuardTest`用下标锁"`isEnabled=false`在busy分支之后".互斥判据不许引用`SrSettings`/`sr_reader_auto`(不管自动超分开没开都不能点)."超分本章"把页面模式算被挡(自动/增量持续抢锁).守卫`SrRecordSystemWiringTest`(记录落库/迁移/同模型判据/互斥两道+提示/面板复用/离阅读器停任务/逐页回收)+`ReaderBusyExclusionGuardTest`(优先级/只关一个/入口接线/与自动超分开关无关).
+- `cancelBusy`只关挡路的那一个,绝不顺手全清.被挡时`btn_sr_page`保持可点(置灰就没有第一次提示).互斥判据不许引用`SrSettings`/`sr_reader_auto`(不管自动超分开没开都不能点)."超分本章"把页面模式算被挡(自动/增量持续抢锁).
 
 ### 翻译时自动超分
 
 - `sr_reader_auto`(`SrSettings.isAutoEnabledForReader`)只决定页面模式下翻译时是否顺带超分.
-- "翻译本章"不自动超分:`translatePhase`被章节批量与增量共用,靠`allowAutoSr`区分,只有增量传true(`translatePhase(page, prep, label="增量", allowAutoSr=true)`),章节默认false;无条件调`maybeStartAutoSr`会让开关开着时整章被偷偷超分.要超分再开一轮"超分本章"(互斥已串起).
-- "超分本章"和单页超分按钮不受此开关影响(`srActionOf`只看`sr_reader_enabled`).守卫`ReaderBusyExclusionGuardTest.onlyTranslateAheadAutoUpscales`+`ReaderIncrementalConcurrencyGuardTest`(后者源码匹配只取到`label = "增量"`,别写全参数).
+- "翻译本章"不自动超分:`translatePhase`被章节批量与增量共用,靠`allowAutoSr`区分,只有增量路径显式传true,章节默认false;无条件调`maybeStartAutoSr`会让开关开着时整章被偷偷超分.要超分再开一轮"超分本章"(互斥已串起).
+- "超分本章"和单页超分按钮不受此开关影响(`srActionOf`只看`sr_reader_enabled`).
 
 ### 弹窗与面板主题
 

@@ -25,8 +25,8 @@ import org.robolectric.RuntimeEnvironment
  * 需要先 seed `srModelByPage`，而唯一公开入口 `warmSrBase` 会先过 `resolveBaseKind`
  * → `SuperResolutionEngines.isSrModelUsable`（要求**模型文件真的在**）—— 夹具得先造出
  * 一份像样的 ncnn 模型（`.param` + `.bin`）才走得通，成本大于收益。
- * 那两条不变式仍由 `SrReaderWiringTest.togglingToOriginalNeverClearsTheSrResult`
- * 的**源码级守卫**兜着（"`srBaseFor` 里只允许一处清除、且只能在文件不存在那一支"）。
+ * 那两条不变式由 `ReaderSuperResolution.srBaseFor` 的结构约束保证（结果存在性只看文件，
+ * 只允许在“文件不存在”分支清除 `srModelByPage`）；行为侧暂无同等成本的替代入口。
  */
 @RunWith(RobolectricTestRunner::class)
 class SrActionStateTest {

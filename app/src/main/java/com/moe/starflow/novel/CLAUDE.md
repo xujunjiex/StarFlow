@@ -137,7 +137,7 @@ MOBI/AZW、FB2、PDF、RAR/7z 无解析器，界面不得宣称为可读格式�
 - `pauseToManual` 清两样：插图进度文案 + `NovelChapterTranslator.resetTranslating`。在途批 cancel 时写 SUCCESS/FAILED 的代码不执行，不复位会永远「翻译中」。
 - 浮层已翻判据 `isUnitTranslated` 含插图载荷：图片行虽有 `translatedText`，载荷才是真翻过的凭据。
 - 图片载荷走 `setImageState(visuals, focused, translations)` 单独灌，不读适配器 `ChapterContent`（`submit` 会掀阅读位置）。
-- 守卫：`NovelImageConcurrencyGuardTest`（不持外锁 / 两条串行路 / 强退清进度与复位 / 通知栏优先插图进度 / 同图不两路）、`NovelTranslationQueueTest`（图文同批 / 三张连续图同批 / 含图批串行）。
+- 守卫：`NovelImageConcurrencyGuardTest`（不持外锁 / 两条串行路 / 强退清进度与复位 / 同图不两路）、`NovelTranslationQueueTest`（图文同批 / 三张连续图同批 / 含图批串行）。
 
 **交互与绘制**：
 

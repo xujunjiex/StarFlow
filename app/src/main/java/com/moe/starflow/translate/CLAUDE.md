@@ -219,7 +219,7 @@ MediaProjection 需前台服务与投影授权；`MangaFloatingService` 录屏�
 - `discard` 归还 `product`（漫画全尺寸图）；在途清理只此一处。
 - `inFlightPages()` 清残留时排除；`runningOwnedPages()` 含 RUNNING/QUEUED 队列+在途，不含暂停待翻。
 - 阶段 `QUEUED`/`OCR`(≤1)/`TRANSLATE`(≤并发)，`ChapterTaskStage` 挂 `Task`，`publish()` 同发；泵取页不得标「识别中」。
-- 取消标志不共用：`ReaderBatchHost.isCancelled` 由调用方注入（手动/自动/增量 `{ cancelFlag.get() }`，章节 `{ false }`）；曾共用致零产出且静默；守卫 `ChapterTranslationCancelGuardTest`，catch 记 W。
+- 取消标志不共用：`ReaderBatchHost.isCancelled` 由调用方注入（手动/自动/增量按页登记的 `{ cancel.get() }`，章节默认 `{ false }`）；曾共用致零产出且静默；catch 记 W。
 - `publish()` 在 `synchronized(lock)` 内；两条通道 `send` catch 非取消异常。
 - 关一次性通道置 `channelsClosed=true`；容量只从 `newOcrChannel()`/`newPreparedChannel()` 取，关闭后重建；`finishIfIdle()` cancel `workerJobs`。
 - 宿主：应用级 scope、按书缓存、`ChapterJobSource` register；无 UI 无任务回收；任务开始 `TranslationJobService.start`。
