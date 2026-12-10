@@ -112,7 +112,7 @@
 
 - **语言**：悬浮菜单内嵌「源语言 ⇄ 目标语言」条（`FloatingLanguageMenuController` + `FloatingLanguageCatalog`），与主页共用 `Source_Language`/`Target_Language`；自动翻译中禁切；互换一次原子写回两键，并清空 LRU/最近结果、刷新历史语向快照。语言变化时游戏侧清 `AutoTranslateEngine` LRU 并重置 `lastTranslatedSource`，漫画侧重载 `config` 与区域缓存。
 - **状态机**：`IDLE`（跳过 OCR）→像素变化→`CHANGED`→稳定 1 帧→`STABLE_1`→稳定 2 帧→`STABLE_2`（OCR）→`IDLE`；`pixel_stability_check` 默认关（关=变化即触发）。
-- **像素/缓存**：`PixelCompare` YIQ 差异、≤64k 采样、`diffThreshold` 1%；LRU `LruCache(20)` 精确匹配。
+- **像素/缓存**：`PixelCompare` YIQ 差异、≤64k 采样、`diffThreshold` 1%；自动模式「像素静止跳过 OCR → 内存 `LruCache(20)` → Room `findGameCache`（跳过空译文 `OCR_ONLY` 行、按 `historyId` 刷自身 `page_cache.lastAccessedAt`）」，手动模式同享 `GameManualFrameCache`（同画面像素快检免 OCR）+ 内存 LRU + Room DB；切语言/API/OCR/框选/文本脚本统一失效缓存并重置 `IDLE` 像素基线。守卫 `GameCachePipelineTest`。
 - **调度**：录屏 150ms、IDLE 3s 后 500ms；无障碍 400ms、失败退避 500→800→1200ms；`Game_Pixel_Similar_Threshold` 1%。
 - **OCR**：ML Kit/PP-OCRv5/v6；RT-MANGA 在游戏/视频固定纯 ML Kit；切换 v5→v6→ML Kit，旧编号 `2` 迁移。
 - **竖排**：`Game_Text_Direction` 每次现读，仅 PP-v5/v6 生效。⚠️ 游戏方向进不到 `verticalScanFlowIsLr`（只有漫画 `refreshParams` 写），最终由 `toReadOrderText` 覆盖 —— 最终序正确，但两设置相反时内部打架；修法为显式传 `runOCR`，未做。

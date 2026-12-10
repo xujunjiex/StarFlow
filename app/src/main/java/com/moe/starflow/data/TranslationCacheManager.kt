@@ -654,9 +654,15 @@ class TranslationCacheManager(private val context: Context) {
         if (getMaxCacheCount() <= 0) return@withContext null
         if (sourceText.isBlank()) return@withContext null
 
-        val history = dao.findHistoryBySourceText(sourceText.trim(), sourceLang, targetLang)
+        val history = dao.findTranslatedGameHistoryBySourceText(sourceText.trim(), sourceLang, targetLang)
         if (history != null) {
-            dao.updateLastAccessed(history.id, System.currentTimeMillis())
+            val now = System.currentTimeMillis()
+            // ⚠️ page_cache.id != history.id：必须按 historyId 查对应 page_cache 再更新 lastAccessedAt，
+            // 否则热命中的游戏记录不会被刷新且会误改其他无关缓存行。
+            dao.findCacheByHistoryId(history.id)?.let { dao.updateLastAccessed(it.id, now) }
+            if (history.updatedAt == 0L || history.updatedAt < now - 60_000) {
+                dao.updateHistoryTimestamp(history.id, now)
+            }
             LogCollector.d(TAG, "findGameCache: 命中, historyId=${history.id}")
             return@withContext buildCacheResult(history)
         }

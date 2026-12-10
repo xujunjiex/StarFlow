@@ -464,6 +464,8 @@ class FloatingBallService : LifecycleService() {
 
     // 缓存管理
     private lateinit var cacheManager: TranslationCacheManager
+    // 手动模式第一层（同画面像素快检）缓存
+    private val manualFrameCache = GameManualFrameCache()
 
     // 自动翻译引擎
     @Volatile private var autoTranslateEngine: AutoTranslateEngine? = null
@@ -683,17 +685,29 @@ class FloatingBallService : LifecycleService() {
                 key == GameRecentResults.KEY_HIDE -> applyResultOverlayVisibility()
                 // 翻译模型 / 聚合 AI 厂商 / 自定义 API / GGUF 模型 / 简繁策略任一变更：先释放旧实例再重建
                 translationapi.TranslatorFactory.isTextTranslatorPrefKey(key) -> {
+                    autoTranslateEngine?.onApiConfigChanged()
+                    manualFrameCache.clear()
+                    lastAutoFrameSeq = -1L
                     if (!TranslationExecutionMode.isImage(this)) {
                         translatorText?.release()
                         translatorText = TranslatorFactory.create(this, prefs, TranslatorFactory.Mode.GAME)
                         if (translatorText == null) LogCollector.e(TAG, "翻译引擎重建失败")
                     }
+                    if (isAutoTranslating) scheduleNextDetection(0L)
                 }
                 // 执行模式/图片接口切换：图片接口与文本接口不是同一套实例，必须重建
                 key == TranslationExecutionMode.KEY ||
                     key == "Pic_API" || key == "Custom_Pic_API" -> rebuildTranslatorForMode()
                 key == "Source_Language" || key == "Target_Language" -> handleLanguagePairChanged()
-                key in watchedKeys -> checkLanguageHints()
+                key in watchedKeys -> {
+                    if (key == "Game_OCR_Engine" || key == OcrEngineManager.PREF_KEY || key == "Game_Text_Direction") {
+                        autoTranslateEngine?.onOcrEngineChanged()
+                        manualFrameCache.clear()
+                        lastAutoFrameSeq = -1L
+                        if (isAutoTranslating) scheduleNextDetection(0L)
+                    }
+                    checkLanguageHints()
+                }
                 // 悬浮球大小 / 透明度：设置页拖完立刻应用到在屏的球
                 key in FloatingBallStyle.KEYS -> applyBallStyle()
                 // 主题切换：Service 不随 AppCompat 重建，在屏的悬浮球/弹窗要手动重建才跟上
@@ -1126,6 +1140,9 @@ class FloatingBallService : LifecycleService() {
         LogCollector.d(TAG, "OCR 引擎切换: $fromLabel($current) → $label($next)")
         showToast(getString(R.string.game_ocr_engine_label) + "\n" + label, true)
 
+        autoTranslateEngine?.onOcrEngineChanged()
+        manualFrameCache.clear()
+        lastAutoFrameSeq = -1L
         releaseEngine(current)
         initEngineAsync(next)
     }
@@ -1194,13 +1211,17 @@ class FloatingBallService : LifecycleService() {
      */
     private fun handleLanguagePairChanged() {
         // 1) 状态失效：无条件执行，绝不能被去重跳过。
-        // 自动翻译 LRU 只按原文做键，不区分语向；切语言必须整体清掉。
+        // 自动翻译 LRU 只按原文做键，不区分语向；切语言必须整体清掉并重置像素基线。
         autoTranslateEngine?.onLanguageChanged()
+        manualFrameCache.clear()
+        lastAutoFrameSeq = -1L
+        idleSinceElapsedMs = 0L
         recentResults.clear()
         lastTranslatedSource = null
         // 旧语言译文不能留在屏幕上（否则「重新翻译」会报无可翻译内容）。
         if (::translationResultView.isInitialized) removeResultView()
         languageMenuController?.refresh()
+        if (isAutoTranslating) scheduleNextDetection(0L)
 
         // 2) 提示/翻译器重建按语向对合并；语向对变了就一定会用最新 (src, tgt) 执行。
         val pair = prefs.getString("Source_Language", "ja") to
@@ -1681,6 +1702,8 @@ class FloatingBallService : LifecycleService() {
             return
         }
         mRectF = RectF(cropView.mRect)
+        autoTranslateEngine?.onCropRegionChanged()
+        manualFrameCache.clear()
         lastAutoFrameSeq = -1L
         idleSinceElapsedMs = 0L
         cropDisplayGeometry = com.moe.starflow.utils.DisplaySize.geometry(this)
@@ -1751,6 +1774,8 @@ class FloatingBallService : LifecycleService() {
             mRectFrameSize = null
             cropClearedByScreenChange = true
         }
+        autoTranslateEngine?.onCropRegionChanged()
+        manualFrameCache.clear()
         // ⚠️ 无论有没有框选，屏幕方向变化都要**停止自动翻译** ——
         // 自动翻译是围绕框选区域做定时的像素/OCR 循环，几何一变它的坐标系就不可信了。
         val wasAuto = isAutoTranslating
@@ -2274,6 +2299,8 @@ class FloatingBallService : LifecycleService() {
                                         ocrSpan.end()
                                     }
                                 }
+                                val autoSourceLang = prefs.getString("Source_Language", "ja")
+                                val autoTargetLang = prefs.getString("Target_Language", "zh")
                                 var matchedDbHistoryId = 0L
                                 when (
                                     val action = resolveAutoOcrAction(
@@ -2289,8 +2316,8 @@ class FloatingBallService : LifecycleService() {
                                             try {
                                                 val found = cacheManager.findGameCache(
                                                     ocrText,
-                                                    prefs.getString("Source_Language", "ja"),
-                                                    prefs.getString("Target_Language", "zh")
+                                                    autoSourceLang,
+                                                    autoTargetLang
                                                 )
                                                 if (found != null) matchedDbHistoryId = found.historyId
                                                 found?.translatedText
@@ -2379,7 +2406,7 @@ class FloatingBallService : LifecycleService() {
                                         updateDebugStatus("【翻译中】", diffRatio = pixelDecision.diffRatio)
                                         statusOverlay.showImmediate(getString(R.string.text_translate_translating))
                                         ballStateManager?.setState(BallStateManager.State.Translating)
-                                        translateByText(action.ocrText)
+                                        translateByText(action.ocrText, autoSourceLang, autoTargetLang)
                                     }
                                     AutoOcrAction.Ignore -> {
                                         activeGameTraceRef.compareAndSet(trace, null)
@@ -2396,11 +2423,51 @@ class FloatingBallService : LifecycleService() {
                         }
                     }
                 } else {
-                    // 手动翻译模式
+                    // 手动翻译模式：两层缓存（Layer 1 同画面像素快检免 OCR → Layer 2 OCR + 内存 LRU / Room DB → Layer 3 API）
+                    translateStartTime = System.currentTimeMillis()
+                    val ocrOnly = TranslationExecutionMode.isOcrOnly(this)
+                    val reqSourceLang = prefs.getString("Source_Language", "ja")
+                    val reqTargetLang = prefs.getString("Target_Language", "zh")
+                    val reqOcrEngine = currentGameOcrEngineValue()
+                    val reqCropRect = mRectF?.let { RectF(it) }
+                    val diffThreshold = prefs.getInt("Game_Pixel_Similar_Threshold", 1) / 100f
+                    val sampledFrame = if (!ocrOnly) {
+                        withContext(Dispatchers.Default) {
+                            com.moe.starflow.utils.PixelCompare.sampleBitmapPixels(bitmap)
+                        }
+                    } else null
+
+                    // Layer 1：同画面像素快检命中 → 跳过 OCR 与翻译 API
+                    val frameHit = sampledFrame?.let { sampled ->
+                        withContext(Dispatchers.Default) {
+                            manualFrameCache.match(
+                                sampled = sampled,
+                                cropRect = reqCropRect,
+                                sourceLang = reqSourceLang,
+                                targetLang = reqTargetLang,
+                                ocrEngine = reqOcrEngine,
+                                diffThreshold = diffThreshold,
+                            )
+                        }
+                    }
+                    if (frameHit != null) {
+                        val elapsed = System.currentTimeMillis() - translateStartTime
+                        updateDebugStatus("【画面缓存命中】", elapsedMs = elapsed)
+                        statusOverlay.showImmediate(getString(R.string.cache_hit))
+                        ballStateManager?.setState(BallStateManager.State.Completed)
+                        showGameResult(
+                            source = frameHit.sourceText,
+                            translated = frameHit.translatedText,
+                            fromMemoryCache = true,
+                            cacheHit = true,
+                        )
+                        isTranslating.set(false)
+                        return
+                    }
+
                     statusOverlay.showImmediate(getString(R.string.detecting))
                     ballStateManager?.setState(BallStateManager.State.Processing)
                     updateDebugStatus("【检测中】手动翻译")
-                    translateStartTime = System.currentTimeMillis()
                     val dir = readVerticalDirection()
                     if (isGameDebugEnabled()) {
                         LogCollector.d(
@@ -2424,9 +2491,9 @@ class FloatingBallService : LifecycleService() {
                         isTranslating.set(false)
                         return
                     }
-                    // 检查数据库缓存（使用 normalize 后的文本，不区分大小写）
+                    // 检查内存 LRU 与数据库缓存（使用 normalize 后的文本，不区分大小写）
                     val normalizedTxt = TextSimilarity.normalize(txt)
-                    if (TranslationExecutionMode.isOcrOnly(this)) {
+                    if (ocrOnly) {
                         statusOverlay.showImmediate(getString(R.string.execution_ocr_only_done))
                         ballStateManager?.setState(BallStateManager.State.Completed)
                         translationResultView.setText(normalizedTxt)
@@ -2435,16 +2502,45 @@ class FloatingBallService : LifecycleService() {
                         isTranslating.set(false)
                         return
                     }
+                    // Layer 2a：内存 LRU 缓存
+                    val lruCached = autoTranslateEngine?.getCachedTranslation(normalizedTxt)
+                    if (lruCached != null) {
+                        val elapsed = System.currentTimeMillis() - translateStartTime
+                        updateDebugStatus("【LRU缓存命中】", elapsedMs = elapsed)
+                        statusOverlay.showImmediate(getString(R.string.cache_hit))
+                        ballStateManager?.setState(BallStateManager.State.Completed)
+                        sampledFrame?.let {
+                            manualFrameCache.record(
+                                it, reqCropRect, reqSourceLang, reqTargetLang, reqOcrEngine, normalizedTxt, lruCached
+                            )
+                        }
+                        showGameResult(
+                            source = normalizedTxt,
+                            translated = lruCached,
+                            fromMemoryCache = true,
+                            cacheHit = true,
+                        )
+                        isTranslating.set(false)
+                        return
+                    }
+                    // Layer 2b：Room 数据库缓存
                     val dbCache = cacheManager.findGameCache(
                         normalizedTxt,
-                        prefs.getString("Source_Language", "ja"),
-                        prefs.getString("Target_Language", "zh")
+                        reqSourceLang,
+                        reqTargetLang,
                     )
                     if (dbCache?.translatedText != null) {
                         val elapsed = System.currentTimeMillis() - translateStartTime
                         updateDebugStatus("【缓存】database", elapsedMs = elapsed)
-                        statusOverlay.show(getString(R.string.cache_hit))
+                        statusOverlay.showImmediate(getString(R.string.cache_hit))
                         ballStateManager?.setState(BallStateManager.State.Completed)
+                        autoTranslateEngine?.onTranslationSuccess(normalizedTxt, dbCache.translatedText)
+                        sampledFrame?.let {
+                            manualFrameCache.record(
+                                it, reqCropRect, reqSourceLang, reqTargetLang, reqOcrEngine,
+                                normalizedTxt, dbCache.translatedText,
+                            )
+                        }
                         // 数据库命中：按旧行为不加 ⚡
                         showGameResult(
                             source = normalizedTxt,
@@ -2454,9 +2550,21 @@ class FloatingBallService : LifecycleService() {
                         isTranslating.set(false)
                     } else {
                         updateDebugStatus("【翻译中】手动")
-                        statusOverlay.show(getString(R.string.text_translate_translating))
+                        statusOverlay.showImmediate(getString(R.string.text_translate_translating))
                         ballStateManager?.setState(BallStateManager.State.Translating)
-                        translateByText(normalizedTxt)
+                        translateByText(
+                            str = normalizedTxt,
+                            sourceLangOverride = reqSourceLang,
+                            targetLangOverride = reqTargetLang,
+                            onTranslated = { finalText ->
+                                sampledFrame?.let {
+                                    manualFrameCache.record(
+                                        it, reqCropRect, reqSourceLang, reqTargetLang, reqOcrEngine,
+                                        normalizedTxt, finalText,
+                                    )
+                                }
+                            },
+                        )
                     }
                 }
             } else {
@@ -2507,6 +2615,8 @@ class FloatingBallService : LifecycleService() {
         try {
             if (isTranslating.get()) cancelInFlightTranslation(showMessage = false)
             if (isAutoTranslating) stopAutoTranslate()
+            autoTranslateEngine?.onApiConfigChanged()
+            manualFrameCache.clear()
             translatorText?.release()
             translatorText = null
             translatorPic?.release()
@@ -2561,6 +2671,8 @@ class FloatingBallService : LifecycleService() {
         textTransformEnabled = TextTransformScripts.isEnabled(prefs)
         textTransformPreScript = TextTransformScripts.preScript(prefs)
         textTransformPostScript = TextTransformScripts.postScript(prefs)
+        autoTranslateEngine?.onApiConfigChanged()
+        manualFrameCache.clear()
     }
 
     /**
@@ -2675,7 +2787,12 @@ class FloatingBallService : LifecycleService() {
     }
 
     // 文本翻译
-    private suspend fun translateByText(str: String) {
+    private suspend fun translateByText(
+        str: String,
+        sourceLangOverride: String? = null,
+        targetLangOverride: String? = null,
+        onTranslated: ((String) -> Unit)? = null,
+    ) {
         val localTranslation = translatorText?.isLocalHeavyEngine() == true
         val lease = if (localTranslation) LocalTranslationCoordinator.tryAcquire() else null
         if (localTranslation && lease == null) {
@@ -2688,8 +2805,8 @@ class FloatingBallService : LifecycleService() {
         val generation = translationGeneration.incrementAndGet()
         val request = TranslationRequestSlot()
         textRequest = request
-        val sourceLang = prefs.getString("Source_Language", "ja")
-        val targetLang = prefs.getString("Target_Language", "zh")
+        val sourceLang = sourceLangOverride ?: prefs.getString("Source_Language", "ja")
+        val targetLang = targetLangOverride ?: prefs.getString("Target_Language", "zh")
         // 用户自定义「翻译前处理」：只改**送进引擎的文本**，缓存/历史/上下文仍用原始 OCR 原文作键，
         // 否则同一个画面每次都会因为处理后的文本对不上而反复重翻。
         // ⚠️ 脚本必须离开主线程：本方法由主线程的截图 collector / 点击回调进来。
@@ -2787,6 +2904,7 @@ class FloatingBallService : LifecycleService() {
 
                         // 更新缓存并进入 IDLE
                         autoTranslateEngine?.onTranslationSuccess(str, finalText)
+                        onTranslated?.invoke(finalText)
                         autoTranslateEngine?.markIdle()
                         ballStateManager?.setState(BallStateManager.State.Idle)
                         statusOverlay.showImmediate(getString(R.string.translating_done))
@@ -3058,6 +3176,7 @@ class FloatingBallService : LifecycleService() {
             return
         }
         isTranslating.set(true)
+        manualFrameCache.clear()
         translationCancelled = false  // 重新翻译：重置取消标志
         partialResultShown = false    // 重新翻译：重置部分结果标志
         translateStartTime = System.currentTimeMillis()

@@ -316,29 +316,33 @@ class AutoTranslateEngine(
         return Rect.intersects(floatViewRect, cropRect)
     }
 
-    fun onLanguageChanged() {
-        translationCache.evictAll()
-        LogCollector.d(TAG, "语言变化，清空 LRU 缓存")
+    fun getCachedTranslation(normalizedText: String): String? {
+        if (normalizedText.isBlank()) return null
+        return translationCache.get(normalizedText)
     }
 
-    fun onOcrEngineChanged() {
-        translationCache.evictAll()
-        LogCollector.d(TAG, "OCR 引擎变化，清空 LRU 缓存")
-    }
+    fun onLanguageChanged() = invalidateCacheAndBaseline("语言变化")
 
-    fun onCropRegionChanged() {
+    fun onOcrEngineChanged() = invalidateCacheAndBaseline("OCR 引擎变化")
+
+    fun onCropRegionChanged() = invalidateCacheAndBaseline("裁剪区域变化")
+
+    fun onApiConfigChanged() = invalidateCacheAndBaseline("API 配置变化")
+
+    /**
+     * 清空内存 LRU 并重置像素静止基线：避免自动翻译停留在 IDLE 而跳过用新语言/引擎重翻当前画面。
+     */
+    private fun invalidateCacheAndBaseline(reason: String) {
         synchronized(stateLock) {
             translationCache.evictAll()
             lastPixels = null
             lastWidth = 0
             lastHeight = 0
+            pixelState = PixelState.CHANGED
+            stableCount = 0
+            cycleChangeStartElapsedMs = 0L
             baselineGeneration++
         }
-        LogCollector.d(TAG, "裁剪区域变化，清空 LRU 缓存")
-    }
-
-    fun onApiConfigChanged() {
-        translationCache.evictAll()
-        LogCollector.d(TAG, "API 配置变化，清空 LRU 缓存")
+        LogCollector.d(TAG, "$reason，清空 LRU 缓存并重置像素基线")
     }
 }

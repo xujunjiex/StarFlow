@@ -66,10 +66,31 @@ interface TranslationHistoryDao {
     suspend fun findAllCacheByHash(pHash: Long, mode: Int): List<PageCacheEntity>
 
     /**
-     * 按原文+语言对查找游戏翻译历史（精确匹配 sourceText）
+     * 按原文+语言对查找游戏翻译历史（精确匹配 sourceText，含仅 OCR 记录，供 refreshGameCache 升级/替换）。
      */
-    @Query("SELECT * FROM translation_history WHERE sourceText = :sourceText COLLATE NOCASE AND type = 0 AND sourceLang = :sourceLang AND targetLang = :targetLang LIMIT 1")
+    @Query(
+        "SELECT * FROM translation_history " +
+            "WHERE sourceText = :sourceText COLLATE NOCASE AND type = 0 " +
+            "AND sourceLang = :sourceLang COLLATE NOCASE AND targetLang = :targetLang COLLATE NOCASE " +
+            "ORDER BY updated_at DESC LIMIT 1"
+    )
     suspend fun findHistoryBySourceText(sourceText: String, sourceLang: String, targetLang: String): HistoryEntity?
+
+    /**
+     * 按原文+语言对查找**已有非空译文**的游戏翻译历史（供 findGameCache 命中，跳过 OCR_ONLY 空译文记录）。
+     */
+    @Query(
+        "SELECT * FROM translation_history " +
+            "WHERE sourceText = :sourceText COLLATE NOCASE AND type = 0 " +
+            "AND sourceLang = :sourceLang COLLATE NOCASE AND targetLang = :targetLang COLLATE NOCASE " +
+            "AND translatedText IS NOT NULL AND translatedText != '' " +
+            "ORDER BY updated_at DESC LIMIT 1"
+    )
+    suspend fun findTranslatedGameHistoryBySourceText(
+        sourceText: String,
+        sourceLang: String,
+        targetLang: String,
+    ): HistoryEntity?
 
     @Query("SELECT * FROM page_cache WHERE mode = :mode")
     suspend fun getAllCacheByMode(mode: Int): List<PageCacheEntity>
