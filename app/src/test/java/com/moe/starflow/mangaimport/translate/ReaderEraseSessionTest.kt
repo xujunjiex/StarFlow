@@ -461,49 +461,110 @@ class ReaderEraseSessionTest {
         source.recycle()
     }
 
-    @Test fun bindFinalBubbles_reordersDroppedFailedBubbleAndRefusesBlankTranslation() {
+    private fun framedStripSource(count: Int) = Bitmap.createBitmap(180 * count, 180, Bitmap.Config.ARGB_8888).apply {
+        eraseColor(Color.GRAY)
+        for (i in 0 until count) {
+            val offset = i * 180
+            for (y in 20..159) for (x in 20..159) {
+                setPixel(offset + x, y, if (x < 23 || x > 156 || y < 23 || y > 156) Color.BLACK else Color.WHITE)
+            }
+            for (y in 70..105) for (x in 75..83) setPixel(offset + x, y, Color.BLACK)
+        }
+    }
+
+    private fun framedStripGeometry(count: Int) = OcrSourceGeometry.fromBoxes(
+        180 * count, 180,
+        (0 until count).map { i ->
+            val left = 67f + i * 180f
+            floatArrayOf(left, 63f, left + 43f, 63f, left + 43f, 115f, left, 115f)
+        },
+    )
+
+    private fun framedBubbleAt(
+        geometry: OcrSourceGeometry,
+        index: Int,
+        translatedText: String = "译文$index",
+        failed: Boolean = false,
+    ) = TranslatedBubble(
+        Rect(67 + index * 180, 63, 110 + index * 180, 115), "原文$index", translatedText, Color.WHITE, 20f,
+        originalGeometry = geometry.group(index, listOf(index)),
+        failed = failed,
+    )
+
+    private fun ocrBubbleAt(geometry: OcrSourceGeometry, index: Int) = BubbleRegion(
+        rect = Rect(67 + index * 180, 63, 110 + index * 180, 115),
+        texts = listOf("原文$index"),
+        fontSize = 20f,
+        originalGeometry = geometry.group(index, listOf(index)),
+    )
+
+    @Test fun bindFinalBubbles_returnsNullWhenAnyFinalBubbleIsFailedOrUntranslated() {
         val ctx = org.robolectric.RuntimeEnvironment.getApplication()
-        val source = Bitmap.createBitmap(180, 180, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
-        val geom = OcrSourceGeometry.fromBoxes(
-            180, 180,
-            listOf(
-                floatArrayOf(10f, 10f, 50f, 10f, 50f, 40f, 10f, 40f),
-                floatArrayOf(60f, 10f, 100f, 10f, 100f, 40f, 60f, 40f),
-                floatArrayOf(110f, 10f, 150f, 10f, 150f, 40f, 110f, 40f),
-            ),
-        )
-        val g0 = geom.group(0, listOf(0))
-        val g1 = geom.group(1, listOf(1))
-        val g2 = geom.group(2, listOf(2))
-        val ocrBubbles = listOf(
-            BubbleRegion(Rect(10, 10, 50, 40), listOf("A"), 18f, originalGeometry = g0),
-            BubbleRegion(Rect(60, 10, 100, 40), listOf("B"), 18f, originalGeometry = g1),
-            BubbleRegion(Rect(110, 10, 150, 40), listOf("C"), 18f, originalGeometry = g2),
-        )
+        val source = framedStripSource(2)
+        val geometry = framedStripGeometry(2)
         val plan = com.moe.starflow.manga.render.erase.EraseSnapshotPlanner.precomputeFromOcr(
             context = ctx,
             sourceBitmap = source,
-            ocrBubbles = ocrBubbles,
+            ocrBubbles = listOf(ocrBubbleAt(geometry, 0), ocrBubbleAt(geometry, 1)),
             eraseMode = EraserFactory.MODE_SOLID,
             bubbleModel = false,
-            pageKey = "test-reorder",
+            pageKey = "test-bind-null",
         )!!
 
-        // 模拟 B 被审核过滤丢弃、C 译文为空、A 排到最后一位
-        val finalBubbles = listOf(
-            TranslatedBubble(Rect(110, 10, 150, 40), "C", "", Color.WHITE, originalGeometry = g2),
-            TranslatedBubble(Rect(10, 10, 50, 40), "A", "甲", Color.WHITE, originalGeometry = g0),
+        assertNull(
+            "A blank final translation must return null so the caller recomputes with untranslatedOwn",
+            com.moe.starflow.manga.render.erase.EraseSnapshotPlanner.bindFinalBubbles(
+                precomputed = plan,
+                regions = listOf(
+                    framedBubbleAt(geometry, 0),
+                    framedBubbleAt(geometry, 1, translatedText = ""),
+                ),
+                payloadHash = "p",
+                pixelHash = "x",
+            ),
         )
+        assertNull(
+            "A failed final bubble must also return null even when its translated text looks non-blank",
+            com.moe.starflow.manga.render.erase.EraseSnapshotPlanner.bindFinalBubbles(
+                precomputed = plan,
+                regions = listOf(
+                    framedBubbleAt(geometry, 0),
+                    framedBubbleAt(geometry, 1, failed = true),
+                ),
+                payloadHash = "p",
+                pixelHash = "x",
+            ),
+        )
+        source.recycle()
+    }
+
+    @Test fun bindFinalBubbles_reordersRemainingTranslatedBubblesByOriginalGeometry() {
+        val ctx = org.robolectric.RuntimeEnvironment.getApplication()
+        val source = framedStripSource(3)
+        val geometry = framedStripGeometry(3)
+        val plan = com.moe.starflow.manga.render.erase.EraseSnapshotPlanner.precomputeFromOcr(
+            context = ctx,
+            sourceBitmap = source,
+            ocrBubbles = listOf(ocrBubbleAt(geometry, 0), ocrBubbleAt(geometry, 1), ocrBubbleAt(geometry, 2)),
+            eraseMode = EraserFactory.MODE_SOLID,
+            bubbleModel = false,
+            pageKey = "test-bind-reorder",
+        )!!
+        assertNotNull("Framed bubbles must produce a real ROI to reorder", plan.entries[0].roi)
+        assertNotNull("Framed bubbles must produce a real ROI to reorder", plan.entries[2].roi)
+
+        // B was dropped after a partial failure; the remaining translation order is C, A.
         val bound = com.moe.starflow.manga.render.erase.EraseSnapshotPlanner.bindFinalBubbles(
             precomputed = plan,
-            regions = finalBubbles,
+            regions = listOf(framedBubbleAt(geometry, 2), framedBubbleAt(geometry, 0)),
             payloadHash = "p",
             pixelHash = "x",
         )
         assertNotNull(bound)
         assertEquals(2, bound!!.entries.size)
         assertEquals(0, bound.entries[0].regionIndex)
-        assertEquals(com.moe.starflow.manga.render.erase.EraseRefusal.UNTRANSLATED, bound.entries[0].reason)
+        assertEquals(plan.entries[2].reason, bound.entries[0].reason)
+        assertEquals(plan.entries[2].roi, bound.entries[0].roi)
         assertEquals(1, bound.entries[1].regionIndex)
         assertEquals(plan.entries[0].reason, bound.entries[1].reason)
         assertEquals(plan.entries[0].roi, bound.entries[1].roi)
@@ -519,6 +580,57 @@ class ReaderEraseSessionTest {
             pixelHash = "x",
         )
         assertNull("Unmatched bubble geometry must return null to fall back to live compute", mismatched)
+        source.recycle()
+    }
+
+    @Test fun commitTranslation_fallsBackToLiveComputeWhenPrecomputedFinalHasUntranslatedBubbles() {
+        val ctx = org.robolectric.RuntimeEnvironment.getApplication()
+        val directory = temporary.newFolder()
+        val source = framedStripSource(3)
+        val geometry = framedStripGeometry(3)
+        val plan = com.moe.starflow.manga.render.erase.EraseSnapshotPlanner.precomputeFromOcr(
+            context = ctx,
+            sourceBitmap = source,
+            ocrBubbles = listOf(ocrBubbleAt(geometry, 0), ocrBubbleAt(geometry, 1), ocrBubbleAt(geometry, 2)),
+            eraseMode = EraserFactory.MODE_SOLID,
+            bubbleModel = false,
+            pageKey = "test-precompute-fallback",
+        )!!
+
+        val finalBubbles = listOf(
+            framedBubbleAt(geometry, 0, translatedText = "甲"),
+            framedBubbleAt(geometry, 1, translatedText = ""),
+            framedBubbleAt(geometry, 2, translatedText = "乙", failed = true),
+        )
+        val payload = PageTranslationCodec.bubbleRects(finalBubbles)
+        val session = ReaderEraseSession(directory)
+        val committed = session.commitTranslation(
+            context = ctx,
+            page = 1,
+            payload = payload,
+            bubbles = finalBubbles,
+            source = source,
+            eraseMode = EraserFactory.MODE_SOLID,
+            bubbleModel = false,
+            epoch = session.begin(1),
+            precomputed = plan,
+        )
+
+        assertNotNull("A failed/blank final bubble must not abort persistence; live compute must run", committed)
+        assertEquals(listOf(0, 1, 2), committed!!.entries.map { it.regionIndex })
+        assertEquals(
+            "The translated bubble must still be processed normally",
+            com.moe.starflow.manga.render.erase.EraseRefusal.ACCEPTED,
+            committed.entries[0].reason,
+        )
+        assertEquals(
+            com.moe.starflow.manga.render.erase.EraseRefusal.UNTRANSLATED,
+            committed.entries[1].reason,
+        )
+        assertEquals(
+            com.moe.starflow.manga.render.erase.EraseRefusal.UNTRANSLATED,
+            committed.entries[2].reason,
+        )
         source.recycle()
     }
 

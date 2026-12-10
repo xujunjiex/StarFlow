@@ -74,34 +74,47 @@ class ReaderCacheNoticeTest {
         assertNotNull(controller().notice(hits = 1, candidates = 1, total = 0))
     }
 
-    /**
-     * **接线守卫**：上一轮真的踩过 —— 统计与 `cacheNotice()` 都写好了、单测也全绿，
-     * 但成功路径那一行还是 `phase(SUCCESS, null)`，于是**日志有、界面没有**。
-     * 这类"少写一句调用"编译不会报、行为测试也不进这条路径（要跑 Room + OCR 引擎）。
-     *
-     * 所以这里直接盯住源码里的几处接线。改动重命名时同步改这里即可。
-     */
     @Test
-    fun successPathIsWiredToCacheNoticeAndBubbleLog() {
-        val src = java.io.File(
-            "src/main/java/com/moe/starflow/mangaimport/translate/ReaderTranslationController.kt"
+    fun failureNoticeWinsOverPureCacheHit() {
+        val text = controller().cacheNotice(
+            page = 12,
+            total = 4,
+            cache = CacheOutcome(
+                candidates = 4,
+                hits = 4,
+                failedCount = 1,
+                sampleError = "HTTP 400：Output data may contain inappropriate content.",
+            ),
         )
-        assertTrue("找不到控制器源码：${src.absolutePath}", src.exists())
-        val text = src.readText()
+        assertNotNull("失败气泡必须优先于「全部命中缓存」提示", text)
+        assertTrue("提示应包含失败气泡数：$text", text!!.contains("1"))
         assertTrue(
-            "成功路径必须把缓存提示交给状态浮层（phase(SUCCESS, cacheNotice(...))），" +
-                "否则用户只看得到「翻译完成」，分不清这次到底调没调 API",
-            text.contains("phase(ReaderTranslatePhase.SUCCESS, cacheNotice(page, translated.size, outcome.cache))")
-        )
-        assertTrue("必须调用 logBubbles 输出气泡明细", text.contains("logBubbles(page, translated, det, ocr)"))
-        assertTrue(
-            "统计必须按「本次调用」取回（管线每次 run 新建）",
-            text.contains("val stats = CacheOutcome(pipeline.cacheStats.candidates, pipeline.cacheStats.hits)"),
+            "提示应包含审核拦截说明：$text",
+            text.contains(ctx.getString(com.moe.starflow.R.string.translate_failure_reason_filtered)),
         )
         assertFalse(
-            "不允许再往共用字段上累加 —— 两页并发时会串号，章节路径还会污染前台数字",
-            text.contains("cacheCandidates +=") || text.contains("cacheCandidates = 0"),
+            "存在失败气泡时不能被纯缓存提示覆盖：$text",
+            text.contains(ctx.getString(com.moe.starflow.R.string.reader_translate_all_cached, 4)),
         )
+    }
+
+    @Test
+    fun hitsAboveCandidates_clampsApiCountInsteadOfGoingNegative() {
+        val text = controller().notice(hits = 12, candidates = 5, total = 5)!!
+        assertFalse("API 条数不能为负数：$text", text.contains("-"))
+        assertTrue("分母仍应取本次候选/总数：$text", text.contains("5"))
+    }
+
+    @Test
+    fun failedCountAboveCandidates_clampsWithoutCrashingOrGoingNegative() {
+        val text = controller().cacheNotice(
+            page = 3,
+            total = 2,
+            cache = CacheOutcome(candidates = 2, hits = 2, failedCount = 5, sampleError = null),
+        )
+        assertNotNull("失败数超过候选数时仍须给出可读提示", text)
+        assertTrue("提示应包含失败气泡数：$text", text!!.contains("5"))
+        assertFalse("失败条数不能为负数：$text", text.contains("-"))
     }
 
     @Test

@@ -197,8 +197,11 @@ internal object EraseSnapshotPlanner {
 
     /**
      * 将预计算擦除规划绑定到最终译文气泡列表：
-     * - 严格按最终气泡索引重排 `regionIndex`，兼容部分失败丢泡与纯符号直通重排；
-     * - 最终译文为空的气泡强制标为 [EraseRefusal.UNTRANSLATED]，绝不误擦未译气泡；
+     * - 终稿中任一气泡 failed 或译文空白时返回 null，交由调用方回落实时计算；
+     *   预计算把全部 OCR 气泡视为“将译文占位”，共享同一物理内区的兄弟段落可能已覆盖未译原文，
+     *   回算才能让 untranslatedOwn 保护同泡未译原文；
+     * - 终稿仅含已译气泡时，按 [TranslatedBubble.originalGeometry] 精确重排 `regionIndex`，
+     *   保留预计算 ROI/reason，兼容部分失败丢泡与读序重排；
      * - 若出现未能匹配的带几何气泡则返回 null，交由调用方回落实时计算（仍复用 BubblePop 内存掩膜）。
      */
     fun bindFinalBubbles(
@@ -228,10 +231,6 @@ internal object EraseSnapshotPlanner {
         val used = BooleanArray(totalPre)
         val mapped = ArrayList<PersistedEraseEntry>(regions.size)
         for ((finalIdx, region) in regions.withIndex()) {
-            if (region.failed || region.translatedText.isBlank()) {
-                mapped += PersistedEraseEntry(regionIndex = finalIdx, reason = EraseRefusal.UNTRANSLATED)
-                continue
-            }
             val geom = region.originalGeometry
             if (geom == null) {
                 mapped += PersistedEraseEntry(regionIndex = finalIdx, reason = EraseRefusal.MISSING_GEOMETRY)
