@@ -26,6 +26,8 @@
             android:textSize="22sp"/>
     </LinearLayout>
 
+    <include layout="@layout/view_floating_menu_lang_bar" />
+
     <ListView
         android:id="@+id/menu_list"
         android:layout_width="match_parent"

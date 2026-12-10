@@ -46,27 +46,6 @@ object OcrEngineManager {
     fun gameVideoGroup(group: OcrEngineGroup): OcrEngineGroup =
         if (group == OcrEngineGroup.RT_MANGA) OcrEngineGroup.MLKIT else group
 
-    /**
-     * 悬浮窗循环切换源语言（游戏/漫画共用实现）。
-     * 只在「常用语言 ∩ 当前模式实际 OCR 组支持语言」内循环，并写回共享 Source_Language。
-     * @return 切换后的语言代码；当前模式没有可切换的常用语言时返回 null
-     */
-    fun cycleFloatingSourceLang(prefs: SharedPreferences, gameVideo: Boolean = false): String? {
-        val selectedGroup = getOcrEngineGroup(prefs)
-        val group = if (gameVideo) gameVideoGroup(selectedGroup) else selectedGroup
-        val cycle = OcrEngineGroup.FLOATING_COMMON_LANGS.filter { it in group.sourceLangs }
-        if (cycle.isEmpty()) return null
-        val current = prefs.getString("Source_Language", "ja")
-        val idx = cycle.indexOf(current).coerceAtLeast(0)
-        for (i in 1..cycle.size) {
-            val next = cycle[(idx + i) % cycle.size]
-            if (next == current) return null          // 单语言组（manga-ocr）→ 无可切换
-            prefs.edit().putString("Source_Language", next).apply()
-            return next
-        }
-        return null
-    }
-
     /** 游戏/视频快捷切换值 → 组。旧值 MANGA=2 不再支持，按 ML Kit 处理。 */
     fun groupForGameVideoEngine(value: Int): OcrEngineGroup = when (value) {
         0 -> OcrEngineGroup.MLKIT

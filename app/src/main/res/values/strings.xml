@@ -922,6 +922,16 @@
     <string name="game_cannot_close_ball">Cannot close floating ball during auto-translate</string>
     <string name="game_back_main">Return to StarFlow Main Page</string>
     <string name="game_switch_language">Switch Language</string>
+    <string name="floating_lang_source">Source</string>
+    <string name="floating_lang_target">Target</string>
+    <string name="floating_lang_swap">Swap source and target languages</string>
+    <string name="floating_lang_swapped">%1$s → %2$s</string>
+    <string name="floating_lang_swap_blocked_ocr">OCR-only mode does not need to swap languages</string>
+    <string name="floating_lang_ocr_only_target">OCR-only mode does not need a target language</string>
+    <string name="floating_lang_custom_api_blocked">The custom API determines the language pair</string>
+    <string name="floating_lang_image_pair_unsupported">The current image API does not support this language pair</string>
+    <string name="floating_lang_text_pair_unsupported">The current OCR/translation model does not support this language pair</string>
+    <string name="floating_lang_target_unsupported">The current translation model does not support %1$s</string>
     <string name="auto_translate_no_switch">Cannot switch language during auto-translate</string>
     <string name="no_available_ocr_model">No available OCR model for this language</string>
     <string name="language_switched_to">Source language: %s</string>

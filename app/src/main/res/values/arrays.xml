@@ -55,34 +55,11 @@
         <item>20</item>
     </string-array>
 
-    <string-array name="manga_menu_items">
-        <item>Translation Area</item>
-        <item>Font Size</item>
-        <item>Detection Model</item>
-        <item>OCR Engine</item>
-        <item>Switch Language</item>
-        <item>Auto Translate</item>
-        <item>Close Ball</item>
-        <item>Main Page</item>
-    </string-array>
-
-    <string-array name="manga_menu_items_auto_on">
-        <item>Translation Area</item>
-        <item>Font Size</item>
-        <item>Detection Model</item>
-        <item>OCR Engine</item>
-        <item>Switch Language</item>
-        <item>Stop Auto</item>
-        <item>Close Ball</item>
-        <item>Main Page</item>
-    </string-array>
-
     <!-- Simple mode menu (fixed combos) -->
     <string-array name="manga_menu_items_simple">
         <item>Translation Area</item>
         <item>Font Size</item>
         <item>Model</item>
-        <item>Switch Language</item>
         <item>Auto Translate</item>
         <item>Close Ball</item>
         <item>Main Page</item>
@@ -92,7 +69,6 @@
         <item>Translation Area</item>
         <item>Font Size</item>
         <item>Model</item>
-        <item>Switch Language</item>
         <item>Stop Auto</item>
         <item>Close Ball</item>
         <item>Main Page</item>

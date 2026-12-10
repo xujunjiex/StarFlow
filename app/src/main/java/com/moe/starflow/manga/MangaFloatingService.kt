@@ -74,6 +74,7 @@ import com.moe.starflow.translate.screenshot.ScreenshotManager
 import com.moe.starflow.translate.screenshot.MediaProjectionIntentHolder
 import com.moe.starflow.translate.screenshot.ScreenshotProvider
 import com.moe.starflow.translate.screenshot.ScreenCapturePermissionActivity
+import com.moe.starflow.translate.FloatingLanguageCatalog
 import com.moe.starflow.translate.ImageTranslationLog
 import com.moe.starflow.translate.ImageTranslatorFactory
 import com.moe.starflow.translate.ImageTextBlock
@@ -154,6 +155,7 @@ class MangaFloatingService : LifecycleService() {
         private const val CLICK_SLOP = 5f
         private const val LONG_PRESS_SLOP = 10f
         private const val DOUBLE_CLICK_DELAY = 300L
+        private const val LANGUAGE_CHANGE_COALESCE_MS = 50L
 
         fun start(context: Context) {
             androidx.core.content.ContextCompat.startForegroundService(
@@ -181,6 +183,8 @@ class MangaFloatingService : LifecycleService() {
     private lateinit var floatingBallView: View
     /** 在屏的悬浮菜单：AlertDialog 的 window 背景/主题上下文都是建时定死的，主题切换要重建它。 */
     private var menuDialog: android.app.AlertDialog? = null
+    private var languageMenuController: FloatingLanguageMenuController? = null
+    private var lastLanguageChangeHandledAt = 0L
     /** 悬浮球视图是否已添加到窗口（主题重建的守卫，lateinit 用 `?.` 不防未初始化）。 */
     private var ballViewAdded = false
     private lateinit var resultOverlayView: FrameLayout
@@ -352,6 +356,9 @@ class MangaFloatingService : LifecycleService() {
     private var isForceRefreshActive = false  // 保存 forceRefresh 状态，用于保存缓存时判断
     private var lastCachedHistoryId: Long = 0  // 缓存命中的 historyId，用于强制刷新时删除旧记录
     private var lastCachedPHash: Long = 0      // 缓存命中的 pHash，用于验证 historyId 有效性
+    // 本次截图请求起翻时的语向快照：在途切语言时缓存/历史仍按请求语向落库。
+    @Volatile private var requestSourceLang: String = "ja"
+    @Volatile private var requestTargetLang: String = "zh"
 
     // 复制模式
     private var isCopyMode = false
@@ -509,12 +516,10 @@ class MangaFloatingService : LifecycleService() {
                 key == ThemeManager.KEY -> rebuildThemedWindows()
                 // 悬浮球大小 / 透明度：设置页拖完立刻应用到在屏的球
                 key in FloatingBallStyle.KEYS -> applyBallStyle()
+                key == "Source_Language" || key == "Target_Language" -> handleLanguagePairChanged()
                 key in watchedKeys -> {
                     dismissBoundaryDebug()
                     config = loadConfig()
-                    if (key == "Source_Language" || key == "Target_Language") {
-                        regionCache.clear()
-                    }
                     checkLanguageHints()
                     if (autoTranslateEngine.isAutoTranslating && isEngineDebugMode()) {
                         stopAutoTranslate()
@@ -608,6 +613,8 @@ class MangaFloatingService : LifecycleService() {
 
     override fun onDestroy() {
         try {
+            languageMenuController?.dismissSubDialog()
+            languageMenuController = null
             dismissBoundaryDebug()
             displayMonitor?.close()
             displayMonitor = null
@@ -1090,67 +1097,74 @@ class MangaFloatingService : LifecycleService() {
         // ⚠️ 必须用 ThemeManager.dialogContext：Service 自己拿的是系统默认浅色主题，
         // 标题/正文恒为深色字，压在 dialog_background 翻出来的深色背景上会看不清
         val dlgCtx = ThemeManager.dialogContext(this)
-        val langName = getCurrentSourceLangName(dlgCtx)
-        val (dialog, listView, _, dlgBg) = Dialogs.mangaMenuDialogSimple(
-            dlgCtx, autoTranslateEngine.isAutoTranslating, cropLabel, modelLabel, langName
+        val result = Dialogs.mangaMenuDialogSimple(
+            dlgCtx, autoTranslateEngine.isAutoTranslating, cropLabel, modelLabel
+        )
+        val dialog = result.dialog
+        val listView = result.listView
+        val dlgBg = result.backgroundRes
+
+        languageMenuController?.dismissSubDialog()
+        languageMenuController = FloatingLanguageMenuController(
+            service = this,
+            mode = FloatingLanguageCatalog.FloatingMode.MANGA,
+            rootView = result.rootView,
+            prefs = prefs,
+            isAutoTranslating = { autoTranslateEngine.isAutoTranslating },
+            onToast = { showToast(it, true) },
+            onLanguageChanged = { handleLanguagePairChanged() },
         )
 
         listView.onItemClickListener = android.widget.AdapterView.OnItemClickListener { _, _, which, _ ->
-            when (which) {
-                0 -> {
+            when (result.actions.getOrNull(which)) {
+                null -> Unit
+                MangaMenuAction.CROP_POSITION -> {
                     // 切换全屏/框选
                     if (cropRect != null) {
                         cropRect = null
                         showToast(getString(R.string.manga_mode_fullscreen), true)
                         val adapter = listView.adapter as com.moe.starflow.translate.widget.MenuDialogAdapter
-                        adapter.updateLabel(0, "${getString(R.string.manga_crop_toggle)}：${getString(R.string.manga_mode_fullscreen)}")
+                        adapter.updateLabel(
+                            result.actions.indexOf(MangaMenuAction.CROP_POSITION),
+                            "${getString(R.string.manga_crop_toggle)}：${getString(R.string.manga_mode_fullscreen)}",
+                        )
                     } else {
                         dialog.dismiss()
                         handler.postDelayed({ startCropSelection() }, 200)
                     }
                 }
-                1 -> {
+                MangaMenuAction.FONT_SIZE -> {
                     if (autoTranslateEngine.isAutoTranslating) {
                         showToast(getString(R.string.auto_translate_disabled_hint), true)
                     } else {
                         showFontSizeDialog()
                     }
                 }
-                2 -> {
+                MangaMenuAction.MODEL -> {
                     if (autoTranslateEngine.isAutoTranslating) {
                         showToast(getString(R.string.auto_translate_disabled_hint), true)
                     } else {
                         // 切换模型（固定搭配）
-                        toggleModelSimple(dialog, listView)
+                        toggleModelSimple(dialog, listView, result.actions)
                     }
                 }
-                3 -> {
-                    if (autoTranslateEngine.isAutoTranslating) {
-                        showToast(getString(R.string.auto_translate_no_switch), true)
-                    } else {
-                        // 循环切换源语言，不关闭菜单
-                        cycleSourceLang()
-                        val adapter = listView.adapter as com.moe.starflow.translate.widget.MenuDialogAdapter
-                        adapter.updateLabel(3, "${dlgCtx.getString(R.string.game_switch_language)}：${getCurrentSourceLangName(dlgCtx)}")
-                    }
-                }
-                4 -> {
-                    // 自动翻译
+                MangaMenuAction.AUTO_TRANSLATE -> {
                     toggleAutoTranslate()
                     val adapter = listView.adapter as com.moe.starflow.translate.widget.MenuDialogAdapter
+                    val autoIdx = result.actions.indexOf(MangaMenuAction.AUTO_TRANSLATE)
                     if (autoTranslateEngine.isAutoTranslating) {
-                        adapter.updateLabel(4, getString(R.string.manga_menu_stop_auto))
-                        adapter.updateIcon(4, R.drawable.stop_auto)
+                        adapter.updateLabel(autoIdx, getString(R.string.manga_menu_stop_auto))
+                        adapter.updateIcon(autoIdx, R.drawable.stop_auto)
                     } else {
-                        adapter.updateLabel(4, getString(R.string.manga_menu_auto_translate))
-                        adapter.updateIcon(4, R.drawable.start_auto)
+                        adapter.updateLabel(autoIdx, getString(R.string.manga_menu_auto_translate))
+                        adapter.updateIcon(autoIdx, R.drawable.start_auto)
                     }
                 }
-                5 -> {
+                MangaMenuAction.CLOSE_BALL -> {
                     dialog.dismiss()
                     stopSelf()
                 }
-                6 -> {
+                MangaMenuAction.BACK_MAIN -> {
                     dialog.dismiss()
                     backToMainActivity()
                 }
@@ -1166,6 +1180,8 @@ class MangaFloatingService : LifecycleService() {
         dialog.setOnDismissListener {
             isMenuShowing = false
             menuDialog = null
+            languageMenuController?.dismissSubDialog()
+            languageMenuController = null
         }
     }
 
@@ -1192,6 +1208,8 @@ class MangaFloatingService : LifecycleService() {
         val menu = menuDialog
         if (menu != null && menu.isShowing) {
             isMenuShowing = false
+            languageMenuController?.dismissSubDialog()
+            languageMenuController = null
             menu.setOnDismissListener(null)   // 别让 dismiss 把重建出来的菜单标记抹掉
             menu.dismiss()
             showMenuSimple(currentCropLabelForMenu())
@@ -1223,6 +1241,29 @@ class MangaFloatingService : LifecycleService() {
     }
 
     // ---------- Menu actions ----------
+
+    /**
+     * 源/目标语言变化后的统一失效路径：配置快照、区域缓存、缓存命中记录、
+     * 缺失的文本翻译器与打开中的语言条全部刷新。50ms 合并偏好监听与控制器回调。
+     */
+    private fun handleLanguagePairChanged() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastLanguageChangeHandledAt < LANGUAGE_CHANGE_COALESCE_MS) {
+            languageMenuController?.refresh()
+            return
+        }
+        lastLanguageChangeHandledAt = now
+
+        config = loadConfig()
+        regionCache.clear()
+        lastCachedPHash = 0L
+        lastCachedHistoryId = 0L
+        if (!TranslationExecutionMode.isImage(this) && translatorText == null) {
+            initTranslator()
+        }
+        languageMenuController?.refresh()
+        checkLanguageHints()
+    }
 
     /**
      * 语言/模型可用性提示（系统 Toast）
@@ -1273,54 +1314,13 @@ class MangaFloatingService : LifecycleService() {
     }
 
     /**
-     * 循环切换源语言：仅中(繁)/日/英/韩等常用语言（与主页共用 Source_Language pref）。
-     * 只循环当前 OCR 组支持的语言，跳过不支持的。逻辑统一收敛到 OcrEngineManager.cycleFloatingSourceLang。
-     */
-    private fun cycleSourceLang() {
-        val next = if (TranslationExecutionMode.isImage(this)) {
-            cycleImageSourceLang()
-        } else {
-            com.moe.starflow.utils.OcrEngineManager.cycleFloatingSourceLang(
-                prefs.getSharedPreferences(), gameVideo = false
-            )
-        } ?: run { showToast(getString(R.string.no_available_ocr_model), true); return }
-        config = loadConfig()  // 写 pref 之后再读，刷新内存 config.sourceLang
-        val langName = com.moe.starflow.translate.CustomLocale.getInstance(next).getDisplayName()
-        showToast(getString(R.string.language_switched_to, langName), true)
-        checkLanguageHints()
-    }
-
-    /** 图片模式的悬浮窗语言循环：只看图片接口语言表，不看 OCR 组。 */
-    private fun cycleImageSourceLang(): String? {
-        val allowed = ImageTranslatorFactory.supportedSourceLangs(this)
-        val cycle = OcrEngineGroup.FLOATING_COMMON_LANGS.filter { it in allowed }
-        if (cycle.isEmpty()) return null
-        val current = prefs.getString("Source_Language", "ja")
-        val idx = cycle.indexOf(current).coerceAtLeast(0)
-        for (i in 1..cycle.size) {
-            val next = cycle[(idx + i) % cycle.size]
-            if (next == current) return null
-            prefs.setString("Source_Language", next)
-            return next
-        }
-        return null
-    }
-
-    /**
-     * 获取当前源语言的显示名称
-     */
-    private fun getCurrentSourceLangName(): String = getCurrentSourceLangName(this)
-
-    /** 语言显示名的本地化跟随**弹窗上下文**：Service 自己的 Resources 不随 App_Language 变。 */
-    private fun getCurrentSourceLangName(ctx: android.content.Context): String {
-        val lang = prefs.getString("Source_Language", "ja")
-        return com.moe.starflow.translate.CustomLocale.getInstance(lang).getDisplayName(ctx)
-    }
-
-    /**
      * 切换模型组合（循环遍历 engineCombos，跳过不可用的）
      */
-    private fun toggleModelSimple(@Suppress("UNUSED_PARAMETER") dialog: AlertDialog, listView: android.widget.ListView) {
+    private fun toggleModelSimple(
+        @Suppress("UNUSED_PARAMETER") dialog: AlertDialog,
+        listView: android.widget.ListView,
+        actions: List<MangaMenuAction>,
+    ) {
         if (TranslationExecutionMode.isImage(this)) {
             showToast(getString(R.string.image_mode_ocr_engine_disabled), true)
             return
@@ -1346,7 +1346,10 @@ class MangaFloatingService : LifecycleService() {
 
         // 更新菜单标签
         val adapter = listView.adapter as com.moe.starflow.translate.widget.MenuDialogAdapter
-        adapter.updateLabel(2, "${getString(R.string.manga_model_toggle)}：${comboLabel(next)}")
+        adapter.updateLabel(
+            actions.indexOf(MangaMenuAction.MODEL),
+            "${getString(R.string.manga_model_toggle)}：${comboLabel(next)}",
+        )
     }
 
     /**
@@ -2342,7 +2345,14 @@ class MangaFloatingService : LifecycleService() {
      * 有文字块坐标 → 复用 [renderAndShowMergedOverlay] 画回原图并保存缓存；
      * 只有文本（腾讯无坐标 / 自定义接口）→ 文本结果窗口。
      */
-    private suspend fun processMangaImageScreenshot(bitmap: Bitmap) {
+    private suspend fun processMangaImageScreenshot(
+        bitmap: Bitmap,
+        sourceLang: String? = null,
+        targetLang: String? = null,
+    ) {
+        // 图片路径也从同一请求快照读语向；从截图主链进来时沿用外层已拍好的快照。
+        requestSourceLang = sourceLang ?: config.sourceLang
+        requestTargetLang = targetLang ?: config.targetLang
         val api = translatorPic
         if (api == null) {
             ImageTranslationLog.configMissing(
@@ -2368,7 +2378,7 @@ class MangaFloatingService : LifecycleService() {
         ballStateManager?.setState(BallStateManager.State.Processing)
         val result = try {
             suspendCancellableCoroutine<TranslationResult> { cont ->
-                api.getTranslation(bitmap, config.sourceLang, config.targetLang, IMAGE_CTX) { outcome ->
+                api.getTranslation(bitmap, requestSourceLang, requestTargetLang, IMAGE_CTX) { outcome ->
                     if (cont.isActive) cont.resume(outcome)
                 }
                 cont.invokeOnCancellation { api.cancelTranslation() }
@@ -2443,7 +2453,9 @@ class MangaFloatingService : LifecycleService() {
      */
     private suspend fun saveCacheEntry(
         allBubbles: List<TranslatedBubble>,
-        eraseSnapshot: com.moe.starflow.manga.render.erase.PersistedEraseSnapshot? = null
+        eraseSnapshot: com.moe.starflow.manga.render.erase.PersistedEraseSnapshot? = null,
+        sourceLang: String = requestSourceLang,
+        targetLang: String = requestTargetLang,
     ) {
         try {
             val translatorName = translatorDisplayName()
@@ -2457,8 +2469,8 @@ class MangaFloatingService : LifecycleService() {
                 sourceText = ocrTexts.ifEmpty { null },
                 translatedText = transTexts?.ifEmpty { null },
                 resultBitmap = null,
-                sourceLang = config.sourceLang,
-                targetLang = config.targetLang,
+                sourceLang = sourceLang,
+                targetLang = targetLang,
                 translatorName = translatorName,
                 pHash = (currentExtHashes?.getOrElse(0) { currentPHash }) ?: currentPHash,
                 pHash2 = currentExtHashes?.getOrElse(1) { 0L } ?: 0L,
@@ -2734,7 +2746,12 @@ class MangaFloatingService : LifecycleService() {
             // 统一保存完整缓存
             if (translationCancelled) return
             LogCollector.d(TAG, "finalizeIncremental: 保存完整缓存，共 ${allTranslated.size} 个气泡")
-            saveCacheEntry(allTranslated, eraseSnapshot = snapshot)
+            saveCacheEntry(
+                allTranslated,
+                eraseSnapshot = snapshot,
+                sourceLang = requestSourceLang,
+                targetLang = requestTargetLang,
+            )
             ballStateManager?.setState(BallStateManager.State.Completed)
         }
         if (partialFailures.failedCount > 0) {
@@ -2768,6 +2785,9 @@ class MangaFloatingService : LifecycleService() {
 
 
     private suspend fun processMangaScreenshotCancellable(bitmap: Bitmap, precomputedPHash: Long?, precomputedExtHashes: LongArray?) {
+        // 起翻快照：后续缓存命中/落库都沿用这次请求的语向，避免在途切语言错标。
+        requestSourceLang = config.sourceLang
+        requestTargetLang = config.targetLang
         val pageModeName = when {
             TranslationExecutionMode.isImage(this) -> "IMAGE"
             TranslationExecutionMode.isOcrOnly(this) -> "OCR_ONLY"
@@ -2848,7 +2868,7 @@ class MangaFloatingService : LifecycleService() {
 
             // 图片翻译：不进入本地检测/OCR；有坐标画回原图，无坐标显示文本结果。
             if (TranslationExecutionMode.isImage(this)) {
-                processMangaImageScreenshot(bitmap)
+                processMangaImageScreenshot(bitmap, requestSourceLang, requestTargetLang)
                 return
             }
 
@@ -3067,7 +3087,9 @@ class MangaFloatingService : LifecycleService() {
                     TranslationCacheManager.MODE_MANGA,
                     bitmap.width, bitmap.height,
                     curLeft, curTop,
-                    sessionId
+                    sessionId,
+                    sourceLang = requestSourceLang,
+                    targetLang = requestTargetLang,
                 )
                 val sameSource = cached?.resultBitmap?.let { cachedOriginal ->
                     withContext(Dispatchers.Default) {
@@ -3717,8 +3739,8 @@ class MangaFloatingService : LifecycleService() {
                     sourceText = ocrTexts.ifEmpty { null },
                     translatedText = transTexts?.ifEmpty { null },
                     resultBitmap = resultBitmap.copy(resultBitmap.config ?: Bitmap.Config.ARGB_8888, false),
-                    sourceLang = config.sourceLang,
-                    targetLang = config.targetLang,
+                    sourceLang = requestSourceLang,
+                    targetLang = requestTargetLang,
                     translatorName = translatorName,
                     pHash = (currentExtHashes?.getOrElse(0) { currentPHash }) ?: currentPHash,
                     pHash2 = currentExtHashes?.getOrElse(1) { 0L } ?: 0L,

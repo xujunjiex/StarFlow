@@ -137,6 +137,8 @@ class FloatingBallService : LifecycleService() {
     private lateinit var translationResultView: TranslationResultView
     /** 在屏的悬浮菜单：AlertDialog 的 window 背景/主题上下文都是建时定死的，主题切换要重建它。 */
     private var menuDialog: android.app.AlertDialog? = null
+    private var languageMenuController: FloatingLanguageMenuController? = null
+    private var lastLanguageChangeHandledAt = 0L
     /** 悬浮球视图是否已添加到窗口（主题重建的守卫，lateinit 用 `?.` 不防未初始化）。 */
     private var ballViewAdded = false
     private lateinit var cropView: CropView
@@ -307,6 +309,7 @@ class FloatingBallService : LifecycleService() {
         /** 录屏新帧唤醒节流间隔 */
         private const val FRAME_WAKE_THROTTLE_MS = 100L
         private const val DOUBLE_CLICK_DELAY = 300L
+        private const val LANGUAGE_CHANGE_COALESCE_MS = 50L
         private const val FOREGROUND_NOTIFICATION_ID = 34765
         private const val NOTIFICATION_CHANNEL_ID = "screen_capture"
 
@@ -670,6 +673,7 @@ class FloatingBallService : LifecycleService() {
         // 监听源语言、引擎、AI 上下文变化，实时检查语言/模型提示并刷新上下文设置
         val watchedKeys = setOf(
             "Source_Language",
+            "Target_Language",
             "Game_OCR_Engine",
             OcrEngineManager.PREF_KEY,
             "game_context_enabled",
@@ -712,6 +716,7 @@ class FloatingBallService : LifecycleService() {
                 // 执行模式/图片接口切换：图片接口与文本接口不是同一套实例，必须重建
                 key == TranslationExecutionMode.KEY ||
                     key == "Pic_API" || key == "Custom_Pic_API" -> rebuildTranslatorForMode()
+                key == "Source_Language" || key == "Target_Language" -> handleLanguagePairChanged()
                 key in watchedKeys -> checkLanguageHints()
                 // 悬浮球大小 / 透明度：设置页拖完立刻应用到在屏的球
                 key in FloatingBallStyle.KEYS -> applyBallStyle()
@@ -982,6 +987,8 @@ class FloatingBallService : LifecycleService() {
         val menu = menuDialog
         if (menu != null && menu.isShowing) {
             isMenuShowing = false
+            languageMenuController?.dismissSubDialog()
+            languageMenuController = null
             menu.setOnDismissListener(null)   // 别让 dismiss 把重建出来的菜单标记抹掉
             menu.dismiss()
             showLongPressMenu()
@@ -1098,33 +1105,36 @@ class FloatingBallService : LifecycleService() {
 
     private fun showLongPressMenu() {
         val ocrLabel = getOcrEngineLabel()
-        val langName = getCurrentSourceLangName()
         // ⚠️ 必须传 ThemeManager.dialogContext：Service 自己拿的是系统默认浅色主题，
         // 标题/正文恒为深色字，压在随主题翻深的背景上会看不清
-        val (dialog, listView, dlgCtx, dlgBg) = Dialogs.menuDialog(
-            ThemeManager.dialogContext(this), isAutoTranslating, ocrLabel, langName
-        )
+        val dlgCtx = ThemeManager.dialogContext(this)
+        val result = Dialogs.menuDialog(dlgCtx, isAutoTranslating, ocrLabel)
+        val dialog = result.dialog
+        val listView = result.listView
+        val dlgBg = result.backgroundRes
 
-        // 动态计算菜单索引
-        var idx = 2  // 前 2 项固定：框选、字体
-        val ocrIdx = idx++                  // OCR 模型
-        val langIdx = idx++                 // 切换语言
-        val historyIdx = idx++              // 历史
-        val autoIdx = idx++                 // 自动翻译
-        val closeIdx = idx++                // 关闭
-        val backIdx = idx.also { idx++ }             // 返回
+        languageMenuController?.dismissSubDialog()
+        languageMenuController = FloatingLanguageMenuController(
+            service = this,
+            mode = FloatingLanguageCatalog.FloatingMode.GAME,
+            rootView = result.rootView,
+            prefs = prefs,
+            isAutoTranslating = { isAutoTranslating },
+            onToast = { showToast(it, true) },
+            onLanguageChanged = { handleLanguagePairChanged() },
+        )
 
         listView.onItemClickListener = object : AdapterView.OnItemClickListener {
             override fun onItemClick(p0: AdapterView<*>?, p1: View?, p2: Int, p3: Long) {
-                when (p2) {
-                    0 -> {
+                when (result.actions.getOrNull(p2) ?: return) {
+                    GameMenuAction.CROP_POSITION -> {
                         when (currentBallStatus) {
                             is BallStatus.Crop -> showToast(getString(R.string.repeat_crop), true)
                             is BallStatus.Normal -> setCropView()
                         }
                         dialog.dismiss()
                     }
-                    1 -> {
+                    GameMenuAction.FONT_SIZE -> {
                         if (isAutoTranslating) {
                             showToast(getString(R.string.auto_translate_disabled_hint), true)
                         } else {
@@ -1132,35 +1142,29 @@ class FloatingBallService : LifecycleService() {
                             dialog.dismiss()
                         }
                     }
-                    ocrIdx -> {
+                    GameMenuAction.OCR_ENGINE -> {
                         if (isAutoTranslating) {
                             showToast(getString(R.string.auto_translate_disabled_hint), true)
                         } else {
                             // 循环切换，不关闭菜单
+                            val ocrIdx = result.actions.indexOf(GameMenuAction.OCR_ENGINE)
                             cycleOcrEngine()
                             val adapter = listView.adapter as MenuDialogAdapter
-                            adapter.updateLabel(ocrIdx, dlgCtx.getString(R.string.game_ocr_engine_label) + "\n" + getOcrEngineLabel(dlgCtx))
+                            adapter.updateLabel(
+                                ocrIdx,
+                                dlgCtx.getString(R.string.game_ocr_engine_label) + "\n" + getOcrEngineLabel(dlgCtx),
+                            )
                         }
                     }
-                    langIdx -> {
-                        if (isAutoTranslating) {
-                            showToast(getString(R.string.auto_translate_no_switch), true)
-                        } else {
-                            // 循环切换源语言，不关闭菜单
-                            cycleSourceLang()
-                            val adapter = listView.adapter as MenuDialogAdapter
-                            adapter.updateLabel(langIdx, dlgCtx.getString(R.string.game_switch_language) + "\n" + getCurrentSourceLangName(dlgCtx))
-                        }
-                    }
-                    historyIdx -> {
+                    GameMenuAction.HISTORY -> {
                         showTranslationHistoryDialog()
                         dialog.dismiss()
                     }
-                    autoIdx -> {
+                    GameMenuAction.AUTO_TRANSLATE -> {
                         toggleAutoTranslate()
                         dialog.dismiss()
                     }
-                    closeIdx -> {
+                    GameMenuAction.CLOSE_BALL -> {
                         if (isAutoTranslating) {
                             showToast(getString(R.string.game_cannot_close_ball), true)
                         } else {
@@ -1168,7 +1172,7 @@ class FloatingBallService : LifecycleService() {
                             dialog.dismiss()
                         }
                     }
-                    backIdx -> {
+                    GameMenuAction.BACK_MAIN -> {
                         backToMainActivity()
                         dialog.dismiss()
                     }
@@ -1185,6 +1189,8 @@ class FloatingBallService : LifecycleService() {
         dialog.setOnDismissListener {
             isMenuShowing = false
             menuDialog = null
+            languageMenuController?.dismissSubDialog()
+            languageMenuController = null
         }
     }
 
@@ -1203,51 +1209,6 @@ class FloatingBallService : LifecycleService() {
         LogCollector.d(TAG, "getOcrEngineLabel: raw=$engineVal → label=$label")
         return label
     }
-
-    /**
-     * 循环切换源语言：仅中(繁)/日/英/韩等常用语言（与主页共用 Source_Language pref）。
-     * 只循环当前游戏/视频实际 OCR 引擎支持的语言，跳过不支持的。
-     */
-    private fun cycleSourceLang() {
-        val next = if (TranslationExecutionMode.isImage(this)) {
-            cycleImageSourceLang()
-        } else {
-            com.moe.starflow.utils.OcrEngineManager.cycleFloatingSourceLang(
-                prefs.getSharedPreferences(), gameVideo = true
-            )
-        } ?: run { showToast(getString(R.string.no_available_ocr_model), true); return }
-        val langName = com.moe.starflow.translate.CustomLocale.getInstance(next).getDisplayName()
-        showToast(getString(R.string.language_switched_to, langName), true)
-        checkLanguageHints()
-    }
-
-    /** 图片模式的悬浮窗语言循环：只看图片接口语言表，不看 OCR 组。 */
-    private fun cycleImageSourceLang(): String? {
-        val allowed = ImageTranslatorFactory.supportedSourceLangs(this)
-        val cycle = com.moe.starflow.manga.config.OcrEngineGroup.FLOATING_COMMON_LANGS.filter { it in allowed }
-        if (cycle.isEmpty()) return null
-        val current = prefs.getString("Source_Language", "ja")
-        val idx = cycle.indexOf(current).coerceAtLeast(0)
-        for (i in 1..cycle.size) {
-            val next = cycle[(idx + i) % cycle.size]
-            if (next == current) return null
-            prefs.setString("Source_Language", next)
-            return next
-        }
-        return null
-    }
-
-    /**
-     * 获取当前源语言的显示名称
-     */
-    private fun getCurrentSourceLangName(): String = getCurrentSourceLangName(this)
-
-    /** 语言显示名的本地化跟随**弹窗上下文**：Service 自己的 Resources 不随 App_Language 变。 */
-    private fun getCurrentSourceLangName(ctx: android.content.Context): String {
-        val lang = prefs.getString("Source_Language", "ja")
-        return com.moe.starflow.translate.CustomLocale.getInstance(lang).getDisplayName(ctx)
-    }
-
 
     /** 循环切换 OCR 引擎：v5 → v6 → ML Kit → v5 */
     private fun cycleOcrEngine() {
@@ -1339,6 +1300,32 @@ class FloatingBallService : LifecycleService() {
             }
         }
     }
+    /**
+     * 源/目标语言变化后的统一失效路径。
+     *
+     * 偏好写回（单键或互换的原子双键）会同步触发偏好监听；控制器也显式调本方法，
+     * 用 50ms 合并避免同一次切换重复重建引擎/重复弹提示。
+     */
+    private fun handleLanguagePairChanged() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastLanguageChangeHandledAt < LANGUAGE_CHANGE_COALESCE_MS) {
+            languageMenuController?.refresh()
+            return
+        }
+        lastLanguageChangeHandledAt = now
+
+        // 自动翻译 LRU 只按原文做键，不区分语向；切语言必须整体清掉。
+        autoTranslateEngine?.onLanguageChanged()
+        recentResults.clear()
+        lastTranslatedSource = null
+        if (!TranslationExecutionMode.isImage(this) && translatorText == null) {
+            translatorText = TranslatorFactory.create(this, prefs, TranslatorFactory.Mode.GAME)
+            if (translatorText == null) LogCollector.e(TAG, "语言切换后翻译引擎重建失败")
+        }
+        languageMenuController?.refresh()
+        checkLanguageHints()
+    }
+
     /**
      * 语言/模型可用性提示（系统 Toast）
      * 场景：
@@ -2907,6 +2894,9 @@ class FloatingBallService : LifecycleService() {
                             sourceText = str,
                             translatedText = finalText,
                             translatorName = translatorText?.effectiveEngineName ?: "Unknown",
+                            // 起翻时快照，避免在途切语言把历史/缓存标成新语向。
+                            sourceLang = sourceLang,
+                            targetLang = targetLang,
                             traceRecorder = trace,
                         )
 
@@ -3111,6 +3101,8 @@ class FloatingBallService : LifecycleService() {
         sourceText: String,
         translatedText: String,
         translatorName: String,
+        sourceLang: String,
+        targetLang: String,
         traceRecorder: com.moe.starflow.telemetry.PipelineTraceRecorder? = null,
     ) {
         lifecycleScope.launch {
@@ -3120,8 +3112,8 @@ class FloatingBallService : LifecycleService() {
                     sourceText = sourceText,
                     translatedText = translatedText,
                     resultBitmap = null,
-                    sourceLang = prefs.getString("Source_Language", "ja"),
-                    targetLang = prefs.getString("Target_Language", "zh"),
+                    sourceLang = sourceLang,
+                    targetLang = targetLang,
                     translatorName = translatorName,
                     pHash = 0L,
                     sessionId = sessionId,
@@ -3243,6 +3235,8 @@ class FloatingBallService : LifecycleService() {
 
     override fun onDestroy() {
         try {
+            languageMenuController?.dismissSubDialog()
+            languageMenuController = null
             displayMonitor?.close()
             displayMonitor = null
             cancelInFlightTranslation(showMessage = false)

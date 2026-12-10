@@ -110,7 +110,7 @@
 
 核心：`AutoTranslateEngine.kt`、`FloatingBallService`、`GameOcrEngine.kt`、`PixelCompare.kt`、`GameDebugOverlay.kt`。
 
-- **语言**：仅循环 `zh-TW→ja→en→ko`（与主页共用 `Source_Language`）；`cycleFloatingSourceLang` 按模式筛选；自动翻译中禁用。
+- **语言**：悬浮菜单内嵌「源语言 ⇄ 目标语言」条（`FloatingLanguageMenuController` + `FloatingLanguageCatalog`），与主页共用 `Source_Language`/`Target_Language`；自动翻译中禁切；互换一次原子写回两键，并清空 LRU/最近结果、刷新历史语向快照。语言变化时游戏侧清 `AutoTranslateEngine` LRU 并重置 `lastTranslatedSource`，漫画侧重载 `config` 与区域缓存。
 - **状态机**：`IDLE`（跳过 OCR）→像素变化→`CHANGED`→稳定 1 帧→`STABLE_1`→稳定 2 帧→`STABLE_2`（OCR）→`IDLE`；`pixel_stability_check` 默认关（关=变化即触发）。
 - **像素/缓存**：`PixelCompare` YIQ 差异、≤64k 采样、`diffThreshold` 1%；LRU `LruCache(20)` 精确匹配。
 - **调度**：录屏 150ms、IDLE 3s 后 500ms；无障碍 400ms、失败退避 500→800→1200ms；`Game_Pixel_Similar_Threshold` 1%。

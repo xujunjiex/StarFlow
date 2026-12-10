@@ -15,6 +15,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowDialog
+import android.view.WindowManager
 
 /**
  * LanguageSelectionDialog 置灰语言交互契约：
@@ -30,17 +31,16 @@ class LanguageSelectionDialogTest {
         locales: List<CustomLocale> = listOf(CustomLocale.getInstance("ja"), CustomLocale.getInstance("ru")),
         enabled: List<Boolean>? = listOf(true, false),
         onDisabledClick: (CustomLocale) -> Unit,
-        onLanguageSelected: (CustomLocale) -> Unit
-    ): android.app.AlertDialog {
-        LanguageSelectionDialog(
-            this, 1,
-            locales,
-            enabled = enabled,
-            onDisabledClick = onDisabledClick,
-            onLanguageSelected = onLanguageSelected
-        ).show()
-        return ShadowDialog.getLatestDialog() as android.app.AlertDialog
-    }
+        onLanguageSelected: (CustomLocale) -> Unit,
+        overlayWindow: Boolean = false,
+    ): android.app.AlertDialog = LanguageSelectionDialog(
+        this, 1,
+        locales,
+        enabled = enabled,
+        onDisabledClick = onDisabledClick,
+        overlayWindow = overlayWindow,
+        onLanguageSelected = onLanguageSelected
+    ).show()
 
     private fun clickOn(adapterView: ListView, position: Int) {
         adapterView.performItemClick(
@@ -129,6 +129,21 @@ class LanguageSelectionDialogTest {
             ),
             visibleNames(dialog)
         )
+    }
+
+    @Test
+    fun overlayWindow_setsApplicationOverlayType_andReturnsShowingDialog() {
+        val context = RuntimeEnvironment.getApplication()
+        val dialog = context.showDialog(
+            onDisabledClick = {},
+            onLanguageSelected = {},
+            overlayWindow = true,
+        )
+        assertEquals(
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            dialog.window?.attributes?.type,
+        )
+        assertTrue("show() 应返回已显示的 AlertDialog", dialog.isShowing)
     }
 
     @Test

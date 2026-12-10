@@ -867,6 +867,16 @@
     <string name="game_cannot_close_ball">自动翻译中无法关闭悬浮球</string>
     <string name="game_back_main">回到星译主界面</string>
     <string name="game_switch_language">切换语言</string>
+    <string name="floating_lang_source">源语言</string>
+    <string name="floating_lang_target">目标语言</string>
+    <string name="floating_lang_swap">互换源语言与目标语言</string>
+    <string name="floating_lang_swapped">%1$s → %2$s</string>
+    <string name="floating_lang_swap_blocked_ocr">仅 OCR 模式无需互换语言</string>
+    <string name="floating_lang_ocr_only_target">仅 OCR 模式无需目标语言</string>
+    <string name="floating_lang_custom_api_blocked">自定义接口由配置决定语言</string>
+    <string name="floating_lang_image_pair_unsupported">当前图片接口不支持该语言组合</string>
+    <string name="floating_lang_text_pair_unsupported">当前 OCR/翻译模型不支持该语言组合</string>
+    <string name="floating_lang_target_unsupported">当前翻译模型不支持 %1$s</string>
     <string name="auto_translate_no_switch">自动翻译中无法切换语言</string>
     <string name="no_available_ocr_model">没有可用的 OCR 模型</string>
     <string name="language_switched_to">源语言：%s</string>

@@ -427,7 +427,10 @@ class TranslationCacheManager(private val context: Context) {
         currentCropHeight: Int = 0,
         currentCropLeft: Int = -1,
         currentCropTop: Int = -1,
-        lastSessionId: String? = null
+        lastSessionId: String? = null,
+        /** 非空时只命中该源语言的缓存；与 targetLang 一起用于同页多语向隔离。 */
+        sourceLang: String? = null,
+        targetLang: String? = null,
     ): CacheResult? = withContext(Dispatchers.IO) {
         if (getMaxCacheCount() <= 0) return@withContext null
         if (extHashes.size < 4) return@withContext findCache(extHashes[0], mode, currentCropWidth, currentCropHeight, lastSessionId)
@@ -438,22 +441,18 @@ class TranslationCacheManager(private val context: Context) {
         val pHash4 = extHashes[3]
 
         // 1. 精确匹配（4 段全部一致）— 快速路径（索引查询，O(1)）
-        // 同一截图方式、同一页时 4 段 hash 完全一致，直接命中
-        val exactMatch = dao.findCacheByExactHashExtended(pHash1, pHash2, pHash3, pHash4, mode)
-        if (exactMatch != null) {
+        // 同一截图方式、同一页时 4 段 hash 完全一致；同页可能有多个语向，
+        // 因此按源/目标语言过滤候选，避免旧语向记录遮蔽新语向记录。
+        val exactCandidates = dao.findCacheByExactHashExtendedScoped(
+            pHash1, pHash2, pHash3, pHash4, mode, sourceLang, targetLang,
+        )
+        if (exactCandidates.isNotEmpty()) {
             // 面积比 + 位置校验（防止同图不同区域被误命中）
-            val isCompat = if (currentCropWidth > 0 && currentCropHeight > 0) {
-                val ew = exactMatch.effectiveCropWidth()
-                val eh = exactMatch.effectiveCropHeight()
-                if (ew > 0 && eh > 0) {
-                    val ratio = (currentCropWidth.toLong() * currentCropHeight).toFloat() / (ew.toLong() * eh)
-                    ratio in AREA_RATIO_MIN..AREA_RATIO_MAX
-                } else true
-            } else true
-            val isPositionCompat = isCropPositionCompatible(
-                exactMatch, currentCropLeft, currentCropTop, currentCropWidth, currentCropHeight
-            )
-            if (isCompat && isPositionCompat) {
+            val positionCompatible = exactCandidates.filter {
+                isCropPositionCompatible(it, currentCropLeft, currentCropTop, currentCropWidth, currentCropHeight)
+            }
+            val exactMatch = findBestAreaMatch(positionCompatible, currentCropWidth, currentCropHeight)
+            if (exactMatch != null) {
                 val now = System.currentTimeMillis()
                 dao.updateLastAccessed(exactMatch.id, now)
                 val history = dao.getHistoryById(exactMatch.historyId)
@@ -488,6 +487,9 @@ class TranslationCacheManager(private val context: Context) {
             for (entry in allCache) {
                 // 守卫候选 entry 也必须满足稀疏阈值，否则两张稀疏 hash 容易被错误匹配
                 if (TranslationCacheUtils.isSparseHash(entry.pHash, entry.pHash2, entry.pHash3, entry.pHash4)) continue
+                if ((sourceLang != null || targetLang != null) &&
+                    !historyMatchesLanguages(entry.historyId, sourceLang, targetLang)
+                ) continue
                 val entryHashes = longArrayOf(entry.pHash, entry.pHash2, entry.pHash3, entry.pHash4)
                 val sim = PerceptualHash.similarity(extHashes, entryHashes)
                 if (sim >= SIMILARITY_THRESHOLD_MANGA && sim > bestSimilarity) {
@@ -521,6 +523,18 @@ class TranslationCacheManager(private val context: Context) {
 
         LogCollector.d(TAG, "findCacheExt: 未命中, mode=$mode")
         null
+    }
+
+    /** 相似度兜底候选的语向过滤（精确查询已由 SQL JOIN 完成）。 */
+    private suspend fun historyMatchesLanguages(
+        historyId: Long,
+        sourceLang: String?,
+        targetLang: String?,
+    ): Boolean {
+        if (sourceLang == null && targetLang == null) return true
+        val history = dao.getHistoryById(historyId) ?: return false
+        return (sourceLang == null || history.sourceLang == sourceLang) &&
+            (targetLang == null || history.targetLang == targetLang)
     }
 
     /**
@@ -673,9 +687,22 @@ class TranslationCacheManager(private val context: Context) {
             val dedupWidth = entry.cropRight - entry.cropLeft
             val dedupHeight = entry.cropBottom - entry.cropTop
             if (dedupWidth > 0 && dedupHeight > 0) {
-                // 优先使用新 crop rect 查询（精确匹配裁剪区域），无结果时 fallback 到旧的 cropWidth/cropHeight 查询
-                oldCacheToDelete = dao.findCacheByHashAndCropRect(entry.pHash, MODE_MANGA, entry.cropLeft, entry.cropTop, entry.cropRight, entry.cropBottom)
-                    ?: dao.findCacheByHashAndSize(entry.pHash, MODE_MANGA, dedupWidth, dedupHeight)
+                // 同页可能缓存了多个语向：只替换当前 (sourceLang,targetLang) 的旧记录，
+                // 否则切语言翻译一次就会把另一语向的记录删掉，切回去无法命中。
+                oldCacheToDelete = if (entry.sourceLang.isNotBlank() && entry.targetLang.isNotBlank()) {
+                    // 优先使用新 crop rect 查询（精确匹配裁剪区域），无结果时 fallback 到 cropWidth/cropHeight
+                    dao.findCacheByHashAndCropRectAndLangs(
+                        entry.pHash, MODE_MANGA,
+                        entry.cropLeft, entry.cropTop, entry.cropRight, entry.cropBottom,
+                        entry.sourceLang, entry.targetLang,
+                    ) ?: dao.findCacheByHashAndSizeAndLangs(
+                        entry.pHash, MODE_MANGA, dedupWidth, dedupHeight,
+                        entry.sourceLang, entry.targetLang,
+                    )
+                } else {
+                    dao.findCacheByHashAndCropRect(entry.pHash, MODE_MANGA, entry.cropLeft, entry.cropTop, entry.cropRight, entry.cropBottom)
+                        ?: dao.findCacheByHashAndSize(entry.pHash, MODE_MANGA, dedupWidth, dedupHeight)
+                }
                 if (oldCacheToDelete != null) {
                     oldHistoryToDelete = dao.getHistoryById(oldCacheToDelete.historyId)
                 }

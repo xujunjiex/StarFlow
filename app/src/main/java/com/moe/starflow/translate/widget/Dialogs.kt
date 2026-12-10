@@ -49,7 +49,29 @@ import kotlinx.coroutines.launch
 import java.lang.Exception
 import java.util.regex.Pattern
 
-data class DialogResult(
+/** 菜单项的稳定身份，替代按 ListView 下标分发动作。 */
+sealed interface MenuAction
+
+enum class GameMenuAction : MenuAction {
+    CROP_POSITION,
+    FONT_SIZE,
+    OCR_ENGINE,
+    HISTORY,
+    AUTO_TRANSLATE,
+    CLOSE_BALL,
+    BACK_MAIN,
+}
+
+enum class MangaMenuAction : MenuAction {
+    CROP_POSITION,
+    FONT_SIZE,
+    MODEL,
+    AUTO_TRANSLATE,
+    CLOSE_BALL,
+    BACK_MAIN,
+}
+
+data class DialogResult<A : MenuAction>(
     val dialog: AlertDialog,
     val listView: ListView,
     /**
@@ -61,7 +83,11 @@ data class DialogResult(
      */
     val context: Context,
     /** 弹窗窗口背景：按应用主题取的深浅圆角 drawable（`ThemeManager.dialogBackgroundRes`）。 */
-    @DrawableRes val backgroundRes: Int
+    @DrawableRes val backgroundRes: Int,
+    /** 弹窗 inflate 根 View（语言条控制器需要 findViewById）。 */
+    val rootView: View,
+    /** 与 ListView 项一一对应的类型安全动作。 */
+    val actions: List<A>,
 )
 
 object Dialogs {
@@ -83,42 +109,35 @@ object Dialogs {
     }
 
     @SuppressLint("MissingInflatedId")
-    fun menuDialog(ctx: Context, isAutoTranslating: Boolean, ocrEngineLabel: String = "", currentLangName: String = ""): DialogResult {
-        // 动态构建菜单项
+    fun menuDialog(ctx: Context, isAutoTranslating: Boolean, ocrEngineLabel: String = ""): DialogResult<GameMenuAction> {
+        // 动态构建菜单项：动作列表与 ListView 项同步追加，调用方不再靠魔法下标。
         val strItems = mutableListOf<String>()
         val imgItems = mutableListOf<Int>()
+        val actions = mutableListOf<GameMenuAction>()
 
-        // 0: 框选位置
-        strItems.add(ctx.getString(R.string.game_crop_position))
-        imgItems.add(R.drawable.crop_screen)
-        // 1: 字体大小
-        strItems.add(ctx.getString(R.string.game_font_size))
-        imgItems.add(R.drawable.result_size)
-        // 2: OCR 模型（动态标签）
+        fun add(action: GameMenuAction, label: String, icon: Int) {
+            actions.add(action)
+            strItems.add(label)
+            imgItems.add(icon)
+        }
+
+        add(GameMenuAction.CROP_POSITION, ctx.getString(R.string.game_crop_position), R.drawable.crop_screen)
+        add(GameMenuAction.FONT_SIZE, ctx.getString(R.string.game_font_size), R.drawable.result_size)
         if (ocrEngineLabel.isNotEmpty()) {
-            strItems.add(ctx.getString(R.string.game_ocr_engine_label) + "\n" + ocrEngineLabel)
-            imgItems.add(R.drawable.ocr_engine)
+            add(
+                GameMenuAction.OCR_ENGINE,
+                ctx.getString(R.string.game_ocr_engine_label) + "\n" + ocrEngineLabel,
+                R.drawable.ocr_engine,
+            )
         }
-        // 3: 切换语言（动态标签）
-        strItems.add(ctx.getString(R.string.game_switch_language) + "\n" + currentLangName)
-        imgItems.add(R.drawable.language_switch)
-        // 4: 翻译历史
-        strItems.add(ctx.getString(R.string.game_translation_history))
-        imgItems.add(R.drawable.ic_history)
-        // 自动翻译
+        add(GameMenuAction.HISTORY, ctx.getString(R.string.game_translation_history), R.drawable.ic_history)
         if (isAutoTranslating) {
-            strItems.add(ctx.getString(R.string.game_stop_auto))
-            imgItems.add(R.drawable.stop_auto)
+            add(GameMenuAction.AUTO_TRANSLATE, ctx.getString(R.string.game_stop_auto), R.drawable.stop_auto)
         } else {
-            strItems.add(ctx.getString(R.string.game_start_auto))
-            imgItems.add(R.drawable.start_auto)
+            add(GameMenuAction.AUTO_TRANSLATE, ctx.getString(R.string.game_start_auto), R.drawable.start_auto)
         }
-        // 关闭悬浮球
-        strItems.add(ctx.getString(R.string.game_close_ball))
-        imgItems.add(R.drawable.close_service)
-        // 返回主界面
-        strItems.add(ctx.getString(R.string.game_back_main))
-        imgItems.add(R.drawable.back_home)
+        add(GameMenuAction.CLOSE_BALL, ctx.getString(R.string.game_close_ball), R.drawable.close_service)
+        add(GameMenuAction.BACK_MAIN, ctx.getString(R.string.game_back_main), R.drawable.back_home)
 
         val menuScale = calculateMenuScale(ctx)
 
@@ -149,7 +168,7 @@ object Dialogs {
             }
             welcome.textSize = 18f * menuScale
         }
-        return DialogResult(dialog, lv, ctx, ThemeManager.dialogBackgroundRes(ctx))
+        return DialogResult(dialog, lv, ctx, ThemeManager.dialogBackgroundRes(ctx), view, actions)
     }
 
     data class HistoryItem(val time: String, val source: String, val translated: String)
@@ -214,73 +233,6 @@ object Dialogs {
         }
     }
 
-    fun mangaMenuDialog(
-        ctx: Context,
-        isAutoTranslating: Boolean,
-        cropLabel: String,
-        detModelLabel: String = ctx.getString(R.string.manga_det_mlkit),
-        ocrEngineLabel: String = ctx.getString(R.string.manga_ocr_mlkit),
-        currentLangName: String = ""
-    ): DialogResult {
-        val baseItems = if (isAutoTranslating) {
-            ctx.resources.getStringArray(R.array.manga_menu_items_auto_on)
-        } else {
-            ctx.resources.getStringArray(R.array.manga_menu_items)
-        }
-        // 动态拼接当前模式
-        val strlist = Array(baseItems.size) { i ->
-            when (i) {
-                0 -> "${baseItems[0]}\n$cropLabel"
-                2 -> "${baseItems[2]}\n$detModelLabel"
-                3 -> "${baseItems[3]}\n$ocrEngineLabel"
-                4 -> "${baseItems[4]}\n$currentLangName"
-                else -> baseItems[i]
-            }
-        }
-        val imglist = if (isAutoTranslating) {
-            arrayOf(
-                R.drawable.crop_screen,
-                R.drawable.result_size,
-                R.drawable.model_manage,
-                R.drawable.ocr_engine,
-                R.drawable.language_switch,
-                R.drawable.stop_auto,
-                R.drawable.close_service,
-                R.drawable.back_home
-            )
-        } else {
-            arrayOf(
-                R.drawable.crop_screen,
-                R.drawable.result_size,
-                R.drawable.model_manage,
-                R.drawable.ocr_engine,
-                R.drawable.language_switch,
-                R.drawable.start_auto,
-                R.drawable.close_service,
-                R.drawable.back_home
-            )
-        }
-        val view = LayoutInflater.from(ctx).inflate(R.layout.dialog_manga_menu, null, false)
-        applyCustomFontToTree(ctx, view)
-        val img = view.findViewById<ImageView>(R.id.TitleIcon)
-        val welcome = view.findViewById<TextView>(R.id.welcome)
-        val lv = view.findViewById<ListView>(R.id.menu_list)
-        lv.adapter = MenuDialogAdapter(ctx, strlist, imglist)
-        if (isAutoTranslating) {
-            welcome.text = ctx.getString(R.string.floating_ball_menu_1)
-            img.setImageResource(R.drawable.star_cast)
-        } else {
-            welcome.text = ctx.getString(R.string.floating_ball_menu_2)
-            img.setImageResource(R.drawable.manga_star)
-        }
-        val dialog = AlertDialog.Builder(ctx)
-            .setView(view)
-            .setCancelable(false)
-            .setNegativeButton(R.string.user_cancel, null)
-            .create()
-        return DialogResult(dialog, lv, ctx, ThemeManager.dialogBackgroundRes(ctx))
-    }
-
     /**
      * 普通模式菜单（固定搭配，无独立检测器/OCR选择）
      */
@@ -289,8 +241,7 @@ object Dialogs {
         isAutoTranslating: Boolean,
         cropLabel: String,
         modelLabel: String,
-        currentLangName: String = ""
-    ): DialogResult {
+    ): DialogResult<MangaMenuAction> {
         val baseItems = if (isAutoTranslating) {
             ctx.resources.getStringArray(R.array.manga_menu_items_simple_auto_on)
         } else {
@@ -300,7 +251,6 @@ object Dialogs {
             when (i) {
                 0 -> "${baseItems[0]}\n$cropLabel"
                 2 -> "${baseItems[2]}\n$modelLabel"
-                3 -> "${baseItems[3]}\n$currentLangName"
                 else -> baseItems[i]
             }
         }
@@ -309,7 +259,6 @@ object Dialogs {
                 R.drawable.crop_screen,
                 R.drawable.result_size,
                 R.drawable.model_manage,
-                R.drawable.language_switch,
                 R.drawable.stop_auto,
                 R.drawable.close_service,
                 R.drawable.back_home
@@ -319,12 +268,19 @@ object Dialogs {
                 R.drawable.crop_screen,
                 R.drawable.result_size,
                 R.drawable.model_manage,
-                R.drawable.language_switch,
                 R.drawable.start_auto,
                 R.drawable.close_service,
                 R.drawable.back_home
             )
         }
+        val actions = listOf(
+            MangaMenuAction.CROP_POSITION,
+            MangaMenuAction.FONT_SIZE,
+            MangaMenuAction.MODEL,
+            MangaMenuAction.AUTO_TRANSLATE,
+            MangaMenuAction.CLOSE_BALL,
+            MangaMenuAction.BACK_MAIN,
+        )
         val menuScale = calculateMenuScale(ctx)
 
         val view = LayoutInflater.from(ctx).inflate(R.layout.dialog_manga_menu, null, false)
@@ -354,7 +310,7 @@ object Dialogs {
             }
             welcome.textSize = 18f * menuScale
         }
-        return DialogResult(dialog, lv, ctx, ThemeManager.dialogBackgroundRes(ctx))
+        return DialogResult(dialog, lv, ctx, ThemeManager.dialogBackgroundRes(ctx), view, actions)
     }
 
     fun fontSizeDialog(ctx: Context, view: TextView?, onSizeSet: ((Float) -> Unit)?): AlertDialog {

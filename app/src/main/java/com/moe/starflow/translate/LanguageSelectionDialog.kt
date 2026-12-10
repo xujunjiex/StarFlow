@@ -20,16 +20,19 @@ package com.moe.starflow.translate
 import android.app.AlertDialog
 import android.content.Context
 import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.ArrayAdapter
 import android.widget.EditText
 import android.widget.ListView
 import android.widget.TextView
 import com.moe.starflow.R
+import com.moe.starflow.utils.FontSync
 import java.text.Collator
 import java.text.Normalizer
 import java.util.Locale
@@ -43,11 +46,13 @@ class LanguageSelectionDialog(
     private val dark: Boolean = false,
     private val lightBg: Int = R.drawable.dialog_background,
     private val fixedLightText: Boolean = false,
+    /** Service 悬浮窗内使用：系统 overlay 窗口 + 字体同步 + 软键盘焦点处理。 */
+    private val overlayWindow: Boolean = false,
     private val onLanguageSelected: (CustomLocale) -> Unit
 ) {
     private data class LanguageEntry(val locale: CustomLocale, val enabled: Boolean)
 
-    fun show() {
+    fun show(): AlertDialog {
         val builder = AlertDialog.Builder(context)
         val inflater = LayoutInflater.from(context)
         val dialogView = inflater.inflate(R.layout.dialog_languages, null)
@@ -55,6 +60,7 @@ class LanguageSelectionDialog(
         val listView = dialogView.findViewById<ListView>(R.id.languages_list)
         val emptyHint = dialogView.findViewById<TextView>(R.id.languages_empty)
         val density = context.resources.displayMetrics.density
+        if (overlayWindow) FontSync.applyToTree(dialogView)
 
         val entries = orderedEntries()
         val adapter = object : ArrayAdapter<LanguageEntry>(
@@ -67,6 +73,7 @@ class LanguageSelectionDialog(
                 val textView = view.findViewById<TextView>(android.R.id.text1)
                 val entry = getItem(position) ?: return view
                 textView.text = entry.locale.getDisplayName(context)
+                if (overlayWindow) FontSync.apply(textView)
                 if (dark) textView.setTextColor(0xFFE2E2E4.toInt())
                 else if (fixedLightText) textView.setTextColor(0xFF333333.toInt())
                 textView.isEnabled = entry.enabled
@@ -88,8 +95,14 @@ class LanguageSelectionDialog(
             emptyHint.visibility = if (filtered.isEmpty()) View.VISIBLE else View.GONE
 
             val rowHeightPx = (48 * density).toInt()
+            // 横屏可见高度有限：10 行会撑出屏幕，压到 5 行（列表本身仍可滚动）。
+            val maxRows = if (context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
+                MAX_VISIBLE_ROWS_LANDSCAPE
+            } else {
+                MAX_VISIBLE_ROWS_PORTRAIT
+            }
             listView.layoutParams = listView.layoutParams.apply {
-                height = filtered.size.coerceAtMost(MAX_VISIBLE_ROWS) * rowHeightPx
+                height = filtered.size.coerceAtMost(maxRows) * rowHeightPx
             }
         }
         applyFilter("")
@@ -131,8 +144,23 @@ class LanguageSelectionDialog(
         }
 
         applySearchTheme(searchInput, emptyHint)
+        if (overlayWindow) {
+            // 必须先于 show()：AlertDialog 的窗口类型只能在添加窗口前改。
+            dialog.window?.setType(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY)
+        }
         dialog.show()
         dialog.window?.setBackgroundDrawableResource(if (dark) R.drawable.bg_dialog_dark else lightBg)
+        if (overlayWindow) {
+            dialog.window?.let { window ->
+                // 服务窗口默认可能带不可聚焦/禁用输入法标志；清掉并允许软键盘顶起列表。
+                window.clearFlags(
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
+                )
+                window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            }
+        }
+        return dialog
     }
 
     private fun orderedEntries(): List<LanguageEntry> {
@@ -198,7 +226,8 @@ class LanguageSelectionDialog(
     }
 
     private companion object {
-        const val MAX_VISIBLE_ROWS = 10
+        const val MAX_VISIBLE_ROWS_PORTRAIT = 10
+        const val MAX_VISIBLE_ROWS_LANDSCAPE = 5
 
         val DIACRITICS_REGEX = "\\p{M}+".toRegex()
 

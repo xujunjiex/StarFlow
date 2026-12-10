@@ -128,4 +128,62 @@ interface TranslationHistoryDao {
     @Query("SELECT * FROM page_cache WHERE pHash = :pHash AND pHash2 = :pHash2 AND pHash3 = :pHash3 AND pHash4 = :pHash4 AND mode = :mode LIMIT 1")
     suspend fun findCacheByExactHashExtended(pHash: Long, pHash2: Long, pHash3: Long, pHash4: Long, mode: Int): PageCacheEntity?
 
+    /**
+     * 同页多语向缓存：4 段 hash 全同的候选再按 history 的 sourceLang/targetLang 过滤。
+     * 传 null 表示该维度不限制；两者都为 null 时等价于不过滤（保持旧行为）。
+     */
+    @Query(
+        "SELECT pc.* FROM page_cache pc " +
+            "INNER JOIN translation_history th ON th.id = pc.historyId " +
+            "WHERE pc.pHash = :pHash AND pc.pHash2 = :pHash2 AND pc.pHash3 = :pHash3 AND pc.pHash4 = :pHash4 " +
+            "AND pc.mode = :mode " +
+            "AND (:sourceLang IS NULL OR th.sourceLang = :sourceLang) " +
+            "AND (:targetLang IS NULL OR th.targetLang = :targetLang)"
+    )
+    suspend fun findCacheByExactHashExtendedScoped(
+        pHash: Long,
+        pHash2: Long,
+        pHash3: Long,
+        pHash4: Long,
+        mode: Int,
+        sourceLang: String?,
+        targetLang: String?,
+    ): List<PageCacheEntity>
+
+    /** 语言感知的去重查询：只替换同语向的旧记录，保留同页其他语向缓存。 */
+    @Query(
+        "SELECT pc.* FROM page_cache pc " +
+            "INNER JOIN translation_history th ON th.id = pc.historyId " +
+            "WHERE pc.pHash = :pHash AND pc.mode = :mode " +
+            "AND pc.crop_left = :cropLeft AND pc.crop_top = :cropTop " +
+            "AND pc.crop_right = :cropRight AND pc.crop_bottom = :cropBottom " +
+            "AND th.sourceLang = :sourceLang AND th.targetLang = :targetLang LIMIT 1"
+    )
+    suspend fun findCacheByHashAndCropRectAndLangs(
+        pHash: Long,
+        mode: Int,
+        cropLeft: Int,
+        cropTop: Int,
+        cropRight: Int,
+        cropBottom: Int,
+        sourceLang: String,
+        targetLang: String,
+    ): PageCacheEntity?
+
+    @Query(
+        "SELECT pc.* FROM page_cache pc " +
+            "INNER JOIN translation_history th ON th.id = pc.historyId " +
+            "WHERE pc.pHash = :pHash AND pc.mode = :mode " +
+            "AND pc.cropWidth = :cropWidth AND pc.cropHeight = :cropHeight " +
+            "AND th.sourceLang = :sourceLang AND th.targetLang = :targetLang LIMIT 1"
+    )
+    suspend fun findCacheByHashAndSizeAndLangs(
+        pHash: Long,
+        mode: Int,
+        cropWidth: Int,
+        cropHeight: Int,
+        sourceLang: String,
+        targetLang: String,
+    ): PageCacheEntity?
+
 }

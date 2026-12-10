@@ -122,7 +122,7 @@ object ImageTranslatorFactory {
 
     /**
      * 图片接口支持的源语言代码；自定义接口没有语言表时返回全量语言池。
-     * 悬浮窗的常用语言循环用它与 `OcrEngineGroup.FLOATING_COMMON_LANGS` 取交集。
+     * 供服务侧 `checkLanguageHints()` 校验当前源语言是否仍被接口支持。
      */
     fun supportedSourceLangs(context: Context): Set<String> =
         TranslateTools.getLanguagesList(context, 1, forImage = true)
