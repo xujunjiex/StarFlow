@@ -151,7 +151,6 @@ class MangaOverlayWindowController(
     internal var isCopyMode = false
         private set
     private var copyOriginalMode = false // false=译文, true=原文
-    private var copyClickLayer: FrameLayout? = null
     private val copyBubbleViews = mutableListOf<View>()
     internal var copyButtonsContainer: LinearLayout? = null
         private set
@@ -238,6 +237,8 @@ class MangaOverlayWindowController(
             return false
         }
         bitmap.density = Bitmap.DENSITY_NONE
+        // 几何校验通过后先收起「纯文本结果」窗口，避免图片文本窗与结果 Overlay 双窗残留。
+        dismissTextResult()
         if (fromCache) {
             if (isResultShowing || isResultOverlayAdded || isViewInWindow(resultOverlayView)) {
                 dismissResultOverlay()
@@ -992,15 +993,6 @@ class MangaOverlayWindowController(
             }
         }
         copyBubbleViews.clear()
-        // 兼容旧版单容器模式
-        if (copyClickLayer != null) {
-            try {
-                val v = copyClickLayer!!
-                if (isViewInWindow(v)) windowManager.removeView(v)
-            } catch (_: Exception) {
-            }
-            copyClickLayer = null
-        }
     }
 
     private fun copyBubbleText(idx: Int) {

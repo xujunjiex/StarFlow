@@ -69,6 +69,9 @@ import com.moe.starflow.utils.FloatingBallTouchHelper
 import com.moe.starflow.utils.FloatingWindowOps
 import com.moe.starflow.utils.KeystoreManager
 import com.moe.starflow.translate.TranslationStatusOverlay
+import com.moe.starflow.translate.cc.CcPack
+import com.moe.starflow.translate.cc.ChineseConversionTranslation
+import com.moe.starflow.translate.cc.ScriptVariant
 import com.moe.starflow.utils.UiUtils
 import com.moe.starflow.utils.UtilTools
 import kotlinx.coroutines.Dispatchers
@@ -128,7 +131,8 @@ class FloatingBallService : LifecycleService() {
     /** 在屏的悬浮菜单：AlertDialog 的 window 背景/主题上下文都是建时定死的，主题切换要重建它。 */
     private var menuDialog: android.app.AlertDialog? = null
     private var languageMenuController: FloatingLanguageMenuController? = null
-    private var lastLanguageChangeHandledAt = 0L
+    /** 只合并「提示 / 翻译器重建」；状态失效必须每次回调无条件执行。 */
+    private val languageChangeGate = LanguagePairChangeGate(LANGUAGE_CHANGE_COALESCE_MS)
     /** 悬浮球视图是否已添加到窗口（主题重建的守卫，lateinit 用 `?.` 不防未初始化）。 */
     private var ballViewAdded = false
     private lateinit var cropView: CropView
@@ -1184,27 +1188,47 @@ class FloatingBallService : LifecycleService() {
     /**
      * 源/目标语言变化后的统一失效路径。
      *
-     * 偏好写回（单键或互换的原子双键）会同步触发偏好监听；控制器也显式调本方法，
-     * 用 50ms 合并避免同一次切换重复重建引擎/重复弹提示。
+     * ⚠️ 状态失效（自动翻译 LRU、最近结果、旧结果浮窗、语言条）**每次回调都立即执行**；
+     * 只有提示与翻译器重建按「语向对」合并。`APIConfig` / 语言菜单会先写 Source 再写 Target，
+     * 第二次回调虽然距第一次不足 50ms，但语向对已经变了，必须用最新语向执行。
      */
     private fun handleLanguagePairChanged() {
-        val now = android.os.SystemClock.elapsedRealtime()
-        if (now - lastLanguageChangeHandledAt < LANGUAGE_CHANGE_COALESCE_MS) {
-            languageMenuController?.refresh()
-            return
-        }
-        lastLanguageChangeHandledAt = now
-
+        // 1) 状态失效：无条件执行，绝不能被去重跳过。
         // 自动翻译 LRU 只按原文做键，不区分语向；切语言必须整体清掉。
         autoTranslateEngine?.onLanguageChanged()
         recentResults.clear()
         lastTranslatedSource = null
-        if (!TranslationExecutionMode.isImage(this) && translatorText == null) {
+        // 旧语言译文不能留在屏幕上（否则「重新翻译」会报无可翻译内容）。
+        if (::translationResultView.isInitialized) removeResultView()
+        languageMenuController?.refresh()
+
+        // 2) 提示/翻译器重建按语向对合并；语向对变了就一定会用最新 (src, tgt) 执行。
+        val pair = prefs.getString("Source_Language", "ja") to
+            prefs.getString("Target_Language", "zh")
+        if (!languageChangeGate.shouldHandle(pair, android.os.SystemClock.elapsedRealtime())) return
+        if (!TranslationExecutionMode.isImage(this) && shouldRebuildTranslatorForLanguagePair()) {
+            translatorText?.release()
             translatorText = TranslatorFactory.create(this, prefs, TranslatorFactory.Mode.GAME)
             if (translatorText == null) LogCollector.e(TAG, "语言切换后翻译引擎重建失败")
         }
-        languageMenuController?.refresh()
         checkLanguageHints()
+    }
+
+    /**
+     * 语言变更后是否需要重建文本翻译器：
+     * - 当前没有翻译器；
+     * - 新语向命中简繁替换表，而手里还是可能预建了 NLLB/LlamaCpp 委托的
+     *   [ChineseConversionTranslation] —— 重建时由 `TranslatorFactory` 统一释放驻留的本地大模型。
+     */
+    private fun shouldRebuildTranslatorForLanguagePair(): Boolean {
+        if (translatorText == null) return true
+        if (translatorText !is ChineseConversionTranslation) return false
+        return ScriptVariant.directionOf(
+            prefs.getString("Source_Language", "ja"),
+            prefs.getString("Target_Language", "zh"),
+        ) != null &&
+            CcPack.enabled(prefs.getSharedPreferences()) &&
+            CcPack.isAvailable(this)
     }
 
     /**

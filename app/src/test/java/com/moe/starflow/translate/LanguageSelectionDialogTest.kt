@@ -33,12 +33,14 @@ class LanguageSelectionDialogTest {
         onDisabledClick: (CustomLocale) -> Unit,
         onLanguageSelected: (CustomLocale) -> Unit,
         overlayWindow: Boolean = false,
+        maxVisibleRows: Int? = null,
     ): android.app.AlertDialog = LanguageSelectionDialog(
         this, 1,
         locales,
         enabled = enabled,
         onDisabledClick = onDisabledClick,
         overlayWindow = overlayWindow,
+        maxVisibleRows = maxVisibleRows,
         onLanguageSelected = onLanguageSelected
     ).show()
 
@@ -144,6 +146,29 @@ class LanguageSelectionDialogTest {
             dialog.window?.attributes?.type,
         )
         assertTrue("show() 应返回已显示的 AlertDialog", dialog.isShowing)
+    }
+
+    @Test
+    fun explicitMaxVisibleRows_limitsListHeight() {
+        val context = RuntimeEnvironment.getApplication()
+        val dialog = context.showDialog(
+            locales = listOf("ja", "en", "zh", "ko", "fr", "de", "es", "ru")
+                .map { CustomLocale.getInstance(it) },
+            enabled = null,
+            onDisabledClick = {},
+            onLanguageSelected = {},
+            maxVisibleRows = 5,
+        )
+        val listView = dialog.findViewById<ListView>(R.id.languages_list)
+        val density = context.resources.displayMetrics.density
+        val rowHeightPx = (48 * density).toInt()
+
+        assertEquals(8, listView.adapter.count)
+        assertEquals(
+            "显式 maxVisibleRows=5 时限高 5 行（列表仍可滚动）",
+            5 * rowHeightPx,
+            listView.layoutParams.height,
+        )
     }
 
     @Test

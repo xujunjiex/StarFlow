@@ -48,6 +48,11 @@ class LanguageSelectionDialog(
     private val fixedLightText: Boolean = false,
     /** Service 悬浮窗内使用：系统 overlay 窗口 + 字体同步 + 软键盘焦点处理。 */
     private val overlayWindow: Boolean = false,
+    /**
+     * 列表最多可见行数。Service 的 `configuration.orientation` 可能被冻结在进程初始方向，
+     * 悬浮窗入口应传 [com.moe.starflow.utils.DisplaySize] 实测几何推导出的行数；null 时回退配置方向。
+     */
+    private val maxVisibleRows: Int? = null,
     private val onLanguageSelected: (CustomLocale) -> Unit
 ) {
     private data class LanguageEntry(val locale: CustomLocale, val enabled: Boolean)
@@ -96,11 +101,13 @@ class LanguageSelectionDialog(
 
             val rowHeightPx = (48 * density).toInt()
             // 横屏可见高度有限：10 行会撑出屏幕，压到 5 行（列表本身仍可滚动）。
-            val maxRows = if (context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
-                MAX_VISIBLE_ROWS_LANDSCAPE
-            } else {
-                MAX_VISIBLE_ROWS_PORTRAIT
-            }
+            // 悬浮窗由调用方传实测几何推导的行数，避免 Service configuration 方向冻结。
+            val maxRows = maxVisibleRows
+                ?: if (context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
+                    MAX_VISIBLE_ROWS_LANDSCAPE
+                } else {
+                    MAX_VISIBLE_ROWS_PORTRAIT
+                }
             listView.layoutParams = listView.layoutParams.apply {
                 height = filtered.size.coerceAtMost(maxRows) * rowHeightPx
             }

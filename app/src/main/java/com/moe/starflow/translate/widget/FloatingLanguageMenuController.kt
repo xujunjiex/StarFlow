@@ -30,6 +30,7 @@ import com.moe.starflow.translate.FloatingLanguageCatalog.PickerSpec
 import com.moe.starflow.translate.FloatingLanguageCatalog.SwapOutcome
 import com.moe.starflow.translate.LanguageSelectionDialog
 import com.moe.starflow.utils.CustomPreference
+import com.moe.starflow.utils.DisplaySize
 import com.moe.starflow.utils.FontSync
 import com.moe.starflow.utils.ThemeManager
 import com.moe.starflow.utils.TranslationExecutionMode
@@ -149,6 +150,8 @@ class FloatingLanguageMenuController(
         when (val spec = FloatingLanguageCatalog.resolvePicker(dlgCtx, prefs, mode, type)) {
             is PickerSpec.Available -> {
                 dismissSubDialog()
+                // 不用 Service 的 configuration.orientation（可能冻结在进程初始方向），按实测显示几何判断。
+                val landscape = DisplaySize.geometry(service).let { it.width > it.height }
                 val dialog = LanguageSelectionDialog(
                     context = dlgCtx,
                     type = type,
@@ -156,6 +159,11 @@ class FloatingLanguageMenuController(
                     enabled = spec.enabled,
                     onDisabledClick = { locale -> showDisabledHint(type, locale) },
                     overlayWindow = true,
+                    maxVisibleRows = if (landscape) {
+                        MAX_VISIBLE_ROWS_LANDSCAPE
+                    } else {
+                        MAX_VISIBLE_ROWS_PORTRAIT
+                    },
                     onLanguageSelected = { locale -> applySelection(type, locale.getOriCode()) },
                 ).show()
                 dialog.window?.setBackgroundDrawableResource(ThemeManager.dialogBackgroundRes(dlgCtx))
@@ -247,5 +255,7 @@ class FloatingLanguageMenuController(
 
     private companion object {
         const val DIM_ALPHA = 0.45f
+        const val MAX_VISIBLE_ROWS_PORTRAIT = 10
+        const val MAX_VISIBLE_ROWS_LANDSCAPE = 5
     }
 }

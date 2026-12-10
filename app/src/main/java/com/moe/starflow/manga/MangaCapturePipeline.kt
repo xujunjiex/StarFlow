@@ -64,6 +64,36 @@ import kotlin.coroutines.resume
 import kotlin.math.abs
 
 /**
+ * 用请求级冻结快照构造分批管线配置：语向与引擎只认 [requestConfig]，
+ * 不读服务实时 config，避免在途请求中途切语言后两批使用不同语向。
+ *
+ * 包内可见，供请求冻结回归单测直接验证。
+ */
+internal fun batchPipelineConfigForRequest(
+    requestConfig: MangaModeConfig,
+    prefs: CustomPreference,
+    incrementalEnabled: Boolean,
+    isAutoTranslating: Boolean,
+    skipTextCache: Boolean,
+    pageRequestMode: MangaPageRequestMode,
+    splitTwoContextEnabled: Boolean,
+): BatchPipelineConfig = BatchPipelineConfig(
+    detEngine = requestConfig.detEngine,
+    ocrEngine = requestConfig.ocrEngine,
+    sourceLang = requestConfig.sourceLang,
+    targetLang = requestConfig.targetLang,
+    textDirection = requestConfig.textDirection,
+    keepTextFree = requestConfig.keepTextFree,
+    prefs = prefs,
+    incrementalEnabled = incrementalEnabled,
+    isAutoTranslating = isAutoTranslating,
+    rtTextDirection = requestConfig.rtTextDirection,
+    pageRequestMode = pageRequestMode,
+    splitTwoContextEnabled = splitTwoContextEnabled,
+    skipTextCache = skipTextCache,
+)
+
+/**
  * service-scoped 截图翻译编排管线。
  *
  * 所有权：`MangaFloatingService` 创建并持有；本类只借用宿主显式回调读写 config / 覆盖层 /
@@ -196,12 +226,9 @@ class MangaCapturePipeline(
      */
     private suspend fun processMangaImageScreenshot(
         bitmap: Bitmap,
-        sourceLang: String? = null,
-        targetLang: String? = null,
+        requestConfig: MangaModeConfig,
     ) {
-        // 图片路径也从同一请求快照读语向；从截图主链进来时沿用外层已拍好的快照。
-        requestSourceLang = sourceLang ?: config.sourceLang
-        requestTargetLang = targetLang ?: config.targetLang
+        // 图片路径沿用本请求已冻结的语向，不再重读实时 config。
         val api = translatorPic
         if (api == null) {
             ImageTranslationLog.configMissing(
@@ -215,19 +242,23 @@ class MangaCapturePipeline(
         val busyToken = TranslationBusyRegistry.begin()
         host.acquireImageBusy(busyToken)
         try {
-            processMangaImageScreenshotWithApi(bitmap, api)
+            processMangaImageScreenshotWithApi(bitmap, api, requestConfig)
         } finally {
             busyToken.release()
             host.releaseImageBusy(busyToken)
         }
     }
 
-    private suspend fun processMangaImageScreenshotWithApi(bitmap: Bitmap, api: TranslationPicAPI) {
+    private suspend fun processMangaImageScreenshotWithApi(
+        bitmap: Bitmap,
+        api: TranslationPicAPI,
+        requestConfig: MangaModeConfig,
+    ) {
         host.progress(context.getString(R.string.image_translating))
         host.setBallState(BallStateManager.State.Processing)
         val result = try {
             suspendCancellableCoroutine<TranslationResult> { cont ->
-                api.getTranslation(bitmap, requestSourceLang, requestTargetLang, IMAGE_CTX) { outcome ->
+                api.getTranslation(bitmap, requestConfig.sourceLang, requestConfig.targetLang, IMAGE_CTX) { outcome ->
                     if (cont.isActive) cont.resume(outcome)
                 }
                 cont.invokeOnCancellation { api.cancelTranslation() }
@@ -257,6 +288,7 @@ class MangaCapturePipeline(
                         newBubbles = bubbles,
                         saveCache = true,
                         showCopyButton = false,
+                        requestConfig = requestConfig,
                     )
                 } else {
                     withContext(Dispatchers.Main) {
@@ -302,9 +334,9 @@ class MangaCapturePipeline(
      */
     private suspend fun saveCacheEntry(
         allBubbles: List<TranslatedBubble>,
+        sourceLang: String,
+        targetLang: String,
         eraseSnapshot: com.moe.starflow.manga.render.erase.PersistedEraseSnapshot? = null,
-        sourceLang: String = requestSourceLang,
-        targetLang: String = requestTargetLang,
     ) {
         try {
             val translatorName = host.translatorName()
@@ -420,6 +452,7 @@ class MangaCapturePipeline(
      */
     private suspend fun incrementalTranslateFlow(
         bitmap: Bitmap,
+        requestConfig: MangaModeConfig,
         onAllOcrFinished: () -> Unit = {},
         onPreEraseJob: (kotlinx.coroutines.Deferred<com.moe.starflow.manga.render.erase.PrecomputedErasePlan?>) -> Unit = {},
         traceRecorder: com.moe.starflow.telemetry.PipelineTraceRecorder? = null,
@@ -428,6 +461,7 @@ class MangaCapturePipeline(
         val preEraseStarted = java.util.concurrent.atomic.AtomicBoolean(false)
         val pipeline = batchPipeline(
             bitmap = bitmap,
+            requestConfig = requestConfig,
             onAllOcrFinished = onAllOcrFinished,
             onAllOcrBubblesReady = { ocrBubbles ->
                 if (!translationCancelled && preEraseStarted.compareAndSet(false, true)) {
@@ -460,7 +494,7 @@ class MangaCapturePipeline(
                 // 抛异常 → 被 catch 吞掉 → return false → 回退走普通流程。此处复刻该语义。
                 try {
                     val precomputed = localPreErase.get()?.await()
-                    finalizeIncremental(bitmap, outcome.translated, pipeline.partialFailureStats, precomputed)
+                    finalizeIncremental(bitmap, outcome.translated, requestConfig, pipeline.partialFailureStats, precomputed)
                     IncrementalFlowOutcome.Handled(hasPartialFailure = pipeline.partialFailureStats.failedCount > 0)
                 } catch (e: TranslationCancelledException) {
                     throw e
@@ -477,34 +511,29 @@ class MangaCapturePipeline(
     /** 构造分批管线（宿主钩子接回本 Service 的悬浮球 / 状态条 / 结果浮层 / 缓存）。 */
     private fun batchPipeline(
         bitmap: Bitmap,
+        requestConfig: MangaModeConfig,
         onAllOcrFinished: () -> Unit = {},
         onAllOcrBubblesReady: (List<BubbleRegion>) -> Unit = {},
         traceRecorder: com.moe.starflow.telemetry.PipelineTraceRecorder? = null,
     ): IncrementalBatchPipeline =
         IncrementalBatchPipeline(
-            PipelineBatchHost(bitmap, onAllOcrFinished, onAllOcrBubblesReady, traceRecorder),
+            PipelineBatchHost(bitmap, requestConfig, onAllOcrFinished, onAllOcrBubblesReady, traceRecorder),
             lifecycleScope,
-            currentBatchConfig(),
+            currentBatchConfig(requestConfig),
         )
 
-    /** 本次翻译的不变入参。 */
-    private fun currentBatchConfig(): BatchPipelineConfig {
+    /** 本次翻译的不变入参：语向与引擎全部取自请求快照。 */
+    private fun currentBatchConfig(requestConfig: MangaModeConfig): BatchPipelineConfig {
         val pageRequestMode = MangaRequestPolicy.pageRequestMode(prefs)
-        return BatchPipelineConfig(
-            detEngine = config.detEngine,
-            ocrEngine = config.ocrEngine,
-            sourceLang = config.sourceLang,
-            targetLang = config.targetLang,
-            textDirection = config.textDirection,
-            keepTextFree = config.keepTextFree,
+        return batchPipelineConfigForRequest(
+            requestConfig = requestConfig,
             prefs = prefs,
             incrementalEnabled = !TranslationExecutionMode.isOcrOnly(context) &&
                 (pageRequestMode == MangaPageRequestMode.SPLIT_TWO || pageRequestMode == MangaPageRequestMode.PER_BUBBLE),
             isAutoTranslating = autoTranslateEngine.isAutoTranslating,
-            rtTextDirection = config.rtTextDirection,
+            skipTextCache = isForceRefreshActive || forceRefresh,
             pageRequestMode = pageRequestMode,
             splitTwoContextEnabled = prefs.getBoolean("game_context_enabled", false),
-            skipTextCache = isForceRefreshActive || forceRefresh,
         )
     }
 
@@ -514,6 +543,7 @@ class MangaCapturePipeline(
      */
     private inner class PipelineBatchHost(
         private val currentBitmap: Bitmap,
+        private val requestConfig: MangaModeConfig,
         private val onAllOcrFinishedCb: () -> Unit = {},
         private val onAllOcrBubblesReadyCb: (List<BubbleRegion>) -> Unit = {},
         override val traceRecorder: com.moe.starflow.telemetry.PipelineTraceRecorder? = null,
@@ -560,7 +590,13 @@ class MangaCapturePipeline(
         }
 
         override suspend fun onBatchResult(bubbles: List<TranslatedBubble>) {
-            renderAndShowMergedOverlay(currentBitmap, bubbles, saveCache = false, showCopyButton = false)
+            renderAndShowMergedOverlay(
+                currentBitmap,
+                bubbles,
+                saveCache = false,
+                showCopyButton = false,
+                requestConfig = requestConfig,
+            )
         }
 
         override fun isCancelled() = translationCancelled
@@ -575,6 +611,7 @@ class MangaCapturePipeline(
     private suspend fun finalizeIncremental(
         bitmap: Bitmap,
         allTranslated: List<TranslatedBubble>,
+        requestConfig: MangaModeConfig,
         partialFailures: IncrementalBatchPipeline.PartialFailureStats = IncrementalBatchPipeline.PartialFailureStats(),
         precomputedErase: com.moe.starflow.manga.render.erase.PrecomputedErasePlan? = null,
     ) {
@@ -588,6 +625,7 @@ class MangaCapturePipeline(
                 allTranslated,
                 saveCache = false,
                 precomputedErase = precomputedErase,
+                requestConfig = requestConfig,
             )
             LogCollector.d(TAG, "finalizeIncremental: 最终渲染完成，共 ${allTranslated.size} 个气泡")
             // Translating 状态已在分批翻译入口处设置（第一批翻译开始时），
@@ -597,9 +635,9 @@ class MangaCapturePipeline(
             LogCollector.d(TAG, "finalizeIncremental: 保存完整缓存，共 ${allTranslated.size} 个气泡")
             saveCacheEntry(
                 allTranslated,
+                sourceLang = requestConfig.sourceLang,
+                targetLang = requestConfig.targetLang,
                 eraseSnapshot = snapshot,
-                sourceLang = requestSourceLang,
-                targetLang = requestTargetLang,
             )
             host.setBallState(BallStateManager.State.Completed)
         }
@@ -649,6 +687,12 @@ class MangaCapturePipeline(
         precomputedExtHashes: LongArray?,
         trace: com.moe.starflow.telemetry.PipelineTraceRecorder,
     ) {
+        // 请求级不可变快照：本请求的全部 OCR/翻译/落库都只认这份语向与引擎。
+        // 在途改 Source_Language/Target_Language 只能影响下一次截图请求。
+        val reqConfig = config.copy(
+            sourceLang = requestSourceLang,
+            targetLang = requestTargetLang,
+        )
         TranslationBusyRegistry.enter()
         lastSavedTraceHistoryId = 0L
         var activePreEraseJob: kotlinx.coroutines.Deferred<com.moe.starflow.manga.render.erase.PrecomputedErasePlan?>? = null
@@ -700,7 +744,7 @@ class MangaCapturePipeline(
 
             // 图片翻译：不进入本地检测/OCR；有坐标画回原图，无坐标显示文本结果。
             if (TranslationExecutionMode.isImage(context)) {
-                processMangaImageScreenshot(bitmap, requestSourceLang, requestTargetLang)
+                processMangaImageScreenshot(bitmap, reqConfig)
                 return
             }
 
@@ -710,12 +754,12 @@ class MangaCapturePipeline(
             if (isDebugMode) {
                 val debug = debugController ?: return
                 LogCollector.d(TAG, "processMangaScreenshot: Debug mode enabled, skip cache")
-                when (config.detEngine) {
+                when (reqConfig.detEngine) {
                     DetEngine.RT_DETR_V2 -> {
                         LogCollector.d(TAG, "RT-DETR-V2 Debug Mode: 开始检测")
                         engineManager.initRTDetrV2IfNeeded()
                         val debugResult = withContext(Dispatchers.IO) {
-                            DetectionBridge.detectWithRTDetrV2Debug(bitmap, config.keepTextFree)
+                            DetectionBridge.detectWithRTDetrV2Debug(bitmap, reqConfig.keepTextFree)
                         }
                         LogCollector.d(TAG, "RT-DETR-V2 Debug Mode: total=${debugResult.allBubbles.size}, text_bubble=${debugResult.textBubbles.size}, text_free=${debugResult.textFree.size}, bubble=${debugResult.emptyBubbles.size}")
                         debug.showRTDetrV2DebugView(bitmap, debugResult)
@@ -723,7 +767,7 @@ class MangaCapturePipeline(
                     DetEngine.MLKIT -> {
                         LogCollector.d(TAG, "ML Kit Debug Mode: 开始识别")
                         val mlKitResult = withContext(Dispatchers.IO) {
-                            debug.detectWithMLKitDebug(bitmap, config.sourceLang)
+                            debug.detectWithMLKitDebug(bitmap, reqConfig.sourceLang)
                         }
                         LogCollector.d(TAG, "ML Kit Debug Mode: blocks=${mlKitResult.textBlocks.size}, totalLines=${mlKitResult.totalLines}, totalElements=${mlKitResult.totalElements}")
                         debug.showMLKitDebugView(bitmap, mlKitResult)
@@ -748,7 +792,7 @@ class MangaCapturePipeline(
                                     TextRegionMerger.enableDebugLogging(true)
                                     PPOcrPostProcessing.runTextLineMerge(
                                         context, ocrResult, bitmap.width, bitmap.height,
-                                        isV6 = true, textDirection = config.textDirection, source = bitmap
+                                        isV6 = true, textDirection = reqConfig.textDirection, source = bitmap
                                     )
                                 } finally {
                                     TextRegionMerger.enableDebugLogging(false)
@@ -769,7 +813,7 @@ class MangaCapturePipeline(
                             val allMerged = withContext(Dispatchers.Default) {
                                 try {
                                     TextRegionMerger.enableDebugLogging(true)  // 合并判定详细日志（debug 模式）
-                                    PPOcrPostProcessing.runTextLineMerge(context, ocrResult, bitmap.width, bitmap.height, isV6 = true, textDirection = config.textDirection, source = bitmap)
+                                    PPOcrPostProcessing.runTextLineMerge(context, ocrResult, bitmap.width, bitmap.height, isV6 = true, textDirection = reqConfig.textDirection, source = bitmap)
                                 } finally {
                                     TextRegionMerger.enableDebugLogging(false)
                                 }
@@ -799,7 +843,7 @@ class MangaCapturePipeline(
                                     TextRegionMerger.enableDebugLogging(true)
                                     PPOcrPostProcessing.runTextLineMerge(
                                         context, ocrResult, bitmap.width, bitmap.height,
-                                        textDirection = config.textDirection, source = bitmap
+                                        textDirection = reqConfig.textDirection, source = bitmap
                                     )
                                 } finally {
                                     TextRegionMerger.enableDebugLogging(false)
@@ -808,7 +852,7 @@ class MangaCapturePipeline(
                             debug.showBubbleBoundaryDebug(bitmap, mergedRegions, DetEngine.PP_OCR_V5, ocrResult.originalGeometries.firstNotNullOfOrNull { it?.source })
                         } else {
                             LogCollector.d(TAG, "PP-OCRv5 Debug Mode: 开始检测+识别")
-                            val (recLang, hint) = PPOcrV5Engine.resolveRecLang(context, config.sourceLang)
+                            val (recLang, hint) = PPOcrV5Engine.resolveRecLang(context, reqConfig.sourceLang)
                             if (hint != null) {
                                 host.toast(hint, true)
                             }
@@ -874,7 +918,7 @@ class MangaCapturePipeline(
                                 val allMerged = withContext(Dispatchers.Default) {
                                     try {
                                         TextRegionMerger.enableDebugLogging(true)
-                                        PPOcrPostProcessing.runTextLineMerge(context, ocrResult, bitmap.width, bitmap.height, textDirection = config.textDirection, source = bitmap)
+                                        PPOcrPostProcessing.runTextLineMerge(context, ocrResult, bitmap.width, bitmap.height, textDirection = reqConfig.textDirection, source = bitmap)
                                     } finally {
                                         TextRegionMerger.enableDebugLogging(false)
                                     }
@@ -898,8 +942,8 @@ class MangaCapturePipeline(
                                 }
                                 debug.showPPOcrV5DebugView(bitmap, ocrResult, mergedRegions, debugDet)
                             } else {
-                                LogCollector.w(TAG, "PP-OCRv5 Debug Mode: 不支持的语言 ${config.sourceLang}")
-                                host.toast(context.getString(R.string.toast_lang_unsupported_v5, config.sourceLang), true)
+                                LogCollector.w(TAG, "PP-OCRv5 Debug Mode: 不支持的语言 ${reqConfig.sourceLang}")
+                                host.toast(context.getString(R.string.toast_lang_unsupported_v5, reqConfig.sourceLang), true)
                             }
                         }
                     }
@@ -921,8 +965,8 @@ class MangaCapturePipeline(
                     bitmap.width, bitmap.height,
                     curLeft, curTop,
                     sessionId,
-                    sourceLang = requestSourceLang,
-                    targetLang = requestTargetLang,
+                    sourceLang = reqConfig.sourceLang,
+                    targetLang = reqConfig.targetLang,
                 )
                 val sameSource = cached?.resultBitmap?.let { cachedOriginal ->
                     withContext(Dispatchers.Default) {
@@ -1026,6 +1070,7 @@ class MangaCapturePipeline(
                 if (!TranslationExecutionMode.isOcrOnly(context)) {
                     when (val flowOutcome = incrementalTranslateFlow(
                         bitmap = bitmap,
+                        requestConfig = reqConfig,
                         onAllOcrFinished = ::releaseOcrLockOnce,
                         onPreEraseJob = { job -> activePreEraseJob = job },
                         traceRecorder = trace,
@@ -1048,13 +1093,13 @@ class MangaCapturePipeline(
                 }
                 LogCollector.d(TAG, "processMangaScreenshot: 分批渲染未触发，走原有流程")
                 // 确保选中的模型已初始化
-                when (config.detEngine) {
+                when (reqConfig.detEngine) {
                     DetEngine.MLKIT -> {}
                     DetEngine.RT_DETR_V2 -> engineManager.initRTDetrV2IfNeeded()
                     DetEngine.PP_OCR_V5 -> engineManager.initPPOcrV5IfNeeded()
                     DetEngine.PP_OCR_V6 -> engineManager.initPPOcrV6IfNeeded()
                 }
-                when (config.ocrEngine) {
+                when (reqConfig.ocrEngine) {
                     OcrEngine.MLKit -> {}
                     OcrEngine.MangaOcr -> engineManager.ensureMangaOcrInitialized()
                     OcrEngine.PPOcrV5 -> engineManager.initPPOcrV5IfNeeded()
@@ -1063,8 +1108,8 @@ class MangaCapturePipeline(
 
                 // Step 1: 文字检测 + 识别
                 host.progress(context.getString(R.string.text_recognizing))
-                val (ppRecLang, ppHint) = if (config.ocrEngine == OcrEngine.PPOcrV5 || config.detEngine == DetEngine.PP_OCR_V5) {
-                    PPOcrV5Engine.resolveRecLang(context, config.sourceLang)
+                val (ppRecLang, ppHint) = if (reqConfig.ocrEngine == OcrEngine.PPOcrV5 || reqConfig.detEngine == DetEngine.PP_OCR_V5) {
+                    PPOcrV5Engine.resolveRecLang(context, reqConfig.sourceLang)
                 } else {
                     // 非 PP-OCRv5 引擎：没有「专用 rec 模型」，不计算也不提示。
                     // ⚠️ 之前用 Pair(getRecLang(sourceLang), null) 导致 ML Kit/V6 也在源语言为 en/ko/ru 时
@@ -1078,12 +1123,12 @@ class MangaCapturePipeline(
                 if (ppRecLang != null && ppRecLang != PPOcrV5Engine.RecLang.ZH && ppRecLang != PPOcrV5Engine.RecLang.JA) {
                     host.toast(context.getString(R.string.toast_using_dedicated_model, ppRecLang.code), false)
                 }
-                LogCollector.d(TAG, "Step 1 配置: detEngine=${config.detEngine}, ocrEngine=${config.ocrEngine}, sourceLang=${config.sourceLang}" +
-                    if (config.ocrEngine == OcrEngine.PPOcrV5 || config.detEngine == DetEngine.PP_OCR_V5) ", PP-recModel=${ppRecLang?.code ?: "不支持"}" else "")
+                LogCollector.d(TAG, "Step 1 配置: detEngine=${reqConfig.detEngine}, ocrEngine=${reqConfig.ocrEngine}, sourceLang=${reqConfig.sourceLang}" +
+                    if (reqConfig.ocrEngine == OcrEngine.PPOcrV5 || reqConfig.detEngine == DetEngine.PP_OCR_V5) ", PP-recModel=${ppRecLang?.code ?: "不支持"}" else "")
                 val ocrSpan = trace.beginSpan(
                     com.moe.starflow.telemetry.TraceLane.OCR,
                     com.moe.starflow.telemetry.TraceSpanKind.OCR,
-                    if (preDetectedRtBubbles != null) "复用 RT 裁剪 REC" else "整屏 OCR (${config.detEngine.name})",
+                    if (preDetectedRtBubbles != null) "复用 RT 裁剪 REC" else "整屏 OCR (${reqConfig.detEngine.name})",
                     lockState = "OcrLock",
                     fn = if (preDetectedRtBubbles != null) "DetectionBridge.recognizeCroppedBubbles()" else "DetectionBridge.detectWith*()",
                 )
@@ -1093,27 +1138,27 @@ class MangaCapturePipeline(
                         if (reused != null) {
                             preDetectedRtBubbles = null
                             try {
-                                DetectionBridge.recognizeCroppedBubbles(reused, config.sourceLang, config.rtTextDirection)
+                                DetectionBridge.recognizeCroppedBubbles(reused, reqConfig.sourceLang, reqConfig.rtTextDirection)
                             } catch (e: Throwable) {
                                 reused.forEach { if (!it.croppedBitmap.isRecycled) it.croppedBitmap.recycle() }
                                 throw e
                             }
-                        } else when (config.detEngine) {
+                        } else when (reqConfig.detEngine) {
                             DetEngine.MLKIT -> {
-                                LogCollector.d(TAG, "使用 ML Kit(检测+识别), lang=${config.sourceLang}")
-                                OCRBridge.recognizeWithLocation(config.sourceLang, bitmap)
+                                LogCollector.d(TAG, "使用 ML Kit(检测+识别), lang=${reqConfig.sourceLang}")
+                                OCRBridge.recognizeWithLocation(reqConfig.sourceLang, bitmap)
                             }
                             DetEngine.RT_DETR_V2 -> {
-                                LogCollector.d(TAG, "使用 RT-DETR-V2(检测) + MangaOcr(识别), lang=${config.sourceLang}, rtDirection=${config.rtTextDirection}")
-                                DetectionBridge.detectWithRTDetrV2(bitmap, config.sourceLang, context, config.keepTextFree, config.rtTextDirection)
+                                LogCollector.d(TAG, "使用 RT-DETR-V2(检测) + MangaOcr(识别), lang=${reqConfig.sourceLang}, rtDirection=${reqConfig.rtTextDirection}")
+                                DetectionBridge.detectWithRTDetrV2(bitmap, reqConfig.sourceLang, context, reqConfig.keepTextFree, reqConfig.rtTextDirection)
                             }
                             DetEngine.PP_OCR_V5 -> {
-                                LogCollector.d(TAG, "使用 PP-OCRv5(独立det+cls+rec), lang=${config.sourceLang}, rec=${ppRecLang?.code}")
-                                DetectionBridge.detectWithPPOcrV5(bitmap, config.sourceLang, context)
+                                LogCollector.d(TAG, "使用 PP-OCRv5(独立det+cls+rec), lang=${reqConfig.sourceLang}, rec=${ppRecLang?.code}")
+                                DetectionBridge.detectWithPPOcrV5(bitmap, reqConfig.sourceLang, context)
                             }
                             DetEngine.PP_OCR_V6 -> {
-                                LogCollector.d(TAG, "使用 PP-OCRv6(独立det+cls+rec), lang=${config.sourceLang}")
-                                DetectionBridge.detectWithPPOcrV6(bitmap, config.sourceLang, context)
+                                LogCollector.d(TAG, "使用 PP-OCRv6(独立det+cls+rec), lang=${reqConfig.sourceLang}")
+                                DetectionBridge.detectWithPPOcrV6(bitmap, reqConfig.sourceLang, context)
                             }
                         }
                     }
@@ -1161,10 +1206,10 @@ class MangaCapturePipeline(
             // RT-DETR-V2 检测器直接输出气泡级结果，跳过后合并
             // PP-OCRv5 已在 detectWithPPOcrV5 内部用 TextLineMerger 合并，跳过后合并
             // MLKit 需要 BubbleDetector 把行级结果合并成气泡
-            val needsPostMerge = config.detEngine == DetEngine.MLKIT
+            val needsPostMerge = reqConfig.detEngine == DetEngine.MLKIT
             val allBubbles = if (needsPostMerge) {
                 LogCollector.d(TAG, "processMangaScreenshot: Step 2 - BubbleDetector 后合并")
-                BubbleDetector.detectBubbles(ocrTextBlocks, config)
+                BubbleDetector.detectBubbles(ocrTextBlocks, reqConfig)
             } else {
                 LogCollector.d(TAG, "processMangaScreenshot: Step 2 - 已前合并，跳过后合并")
                 ocrTextBlocks.forEach { block ->
@@ -1174,7 +1219,7 @@ class MangaCapturePipeline(
                 }
                 DetectionBridge.ocrToBubbleRegions(
                     ocrTextBlocks,
-                    config.renderTextDirection
+                    reqConfig.renderTextDirection
                 )
             }
             LogCollector.d(TAG, "processMangaScreenshot: Step 2 - Detected ${allBubbles.size} bubbles")
@@ -1198,7 +1243,7 @@ class MangaCapturePipeline(
                         originalGeometry = b.originalGeometry,
                     )
                 }
-                renderAndShowMergedOverlay(bitmap, ocrBubbles, allowErase = false)
+                renderAndShowMergedOverlay(bitmap, ocrBubbles, allowErase = false, requestConfig = reqConfig)
                 statusOverlay.showImmediate(context.getString(R.string.execution_ocr_only_done))
                 host.setBallState(BallStateManager.State.Completed)
                 autoTranslateEngine.lastTranslatedHash = currentPHash
@@ -1220,13 +1265,21 @@ class MangaCapturePipeline(
                 pageRequestMode == MangaPageRequestMode.SPLIT_TWO ||
                 (pageRequestMode == MangaPageRequestMode.WHOLE_PAGE && MangaRequestPolicy.isStreamOutputEnabled(prefs.getSharedPreferences())) ||
                 translatorText?.prefersSingleBatchStreaming == true
-            val fallbackPipeline = batchPipeline(bitmap, traceRecorder = trace)
+            val fallbackPipeline = batchPipeline(bitmap, reqConfig, traceRecorder = trace)
             // 云端等网期间同步预跑擦除规划（本地重计算引擎自动跳过，避免抢占解码 CPU）
             activePreEraseJob = launchFloatingPreEraseAsync(bitmap, allBubbles, trace)
             val newTranslatedBubbles = fallbackPipeline.translateWithCache(allBubbles) { partialBubbles ->
                 if (streamingOn && partialBubbles.isNotEmpty()) {
                     trace.markTtfp()
-                    launchPartialRender { renderAndShowMergedOverlay(bitmap, partialBubbles, saveCache = false, showCopyButton = false) }
+                    launchPartialRender {
+                        renderAndShowMergedOverlay(
+                            bitmap,
+                            partialBubbles,
+                            saveCache = false,
+                            showCopyButton = false,
+                            requestConfig = reqConfig,
+                        )
+                    }
                 }
             }
             LogCollector.d(TAG, "processMangaScreenshot: Step 3 - done, got ${newTranslatedBubbles.size} results")
@@ -1241,7 +1294,12 @@ class MangaCapturePipeline(
                 fn = "renderAndShowMergedOverlay()",
             )
             try {
-                renderAndShowMergedOverlay(bitmap, newTranslatedBubbles, precomputedErase = precomputedErase)
+                renderAndShowMergedOverlay(
+                    bitmap,
+                    newTranslatedBubbles,
+                    precomputedErase = precomputedErase,
+                    requestConfig = reqConfig,
+                )
             } finally {
                 renderSpan.end()
             }
@@ -1418,6 +1476,7 @@ class MangaCapturePipeline(
         showCopyButton: Boolean = true, // 分批中间结果不显示复制按钮
         allowErase: Boolean = true,     // 仅 OCR 模式严禁触发擦除与 BubblePop
         precomputedErase: com.moe.starflow.manga.render.erase.PrecomputedErasePlan? = null,
+        requestConfig: MangaModeConfig,
     ): com.moe.starflow.manga.render.erase.PersistedEraseSnapshot? {
         if (translationCancelled) {
             LogCollector.d(TAG, "renderAndShowMergedOverlay: 翻译已取消，跳过渲染")
@@ -1572,8 +1631,8 @@ class MangaCapturePipeline(
                     sourceText = ocrTexts.ifEmpty { null },
                     translatedText = transTexts?.ifEmpty { null },
                     resultBitmap = resultBitmap.copy(resultBitmap.config ?: Bitmap.Config.ARGB_8888, false),
-                    sourceLang = requestSourceLang,
-                    targetLang = requestTargetLang,
+                    sourceLang = requestConfig.sourceLang,
+                    targetLang = requestConfig.targetLang,
                     translatorName = translatorName,
                     pHash = (currentExtHashes?.getOrElse(0) { currentPHash }) ?: currentPHash,
                     pHash2 = currentExtHashes?.getOrElse(1) { 0L } ?: 0L,

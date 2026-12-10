@@ -533,8 +533,8 @@ class TranslationCacheManager(private val context: Context) {
     ): Boolean {
         if (sourceLang == null && targetLang == null) return true
         val history = dao.getHistoryById(historyId) ?: return false
-        return (sourceLang == null || history.sourceLang == sourceLang) &&
-            (targetLang == null || history.targetLang == targetLang)
+        return (sourceLang == null || history.sourceLang.equals(sourceLang, ignoreCase = true)) &&
+            (targetLang == null || history.targetLang.equals(targetLang, ignoreCase = true))
     }
 
     /**

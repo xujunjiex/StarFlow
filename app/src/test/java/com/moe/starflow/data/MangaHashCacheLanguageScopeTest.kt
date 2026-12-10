@@ -105,6 +105,21 @@ class MangaHashCacheLanguageScopeTest {
     }
 
     @Test
+    fun languageScope_isCaseInsensitive() = runBlocking {
+        manager.saveToCache(entry("zh-tw", "zh-TW", "tw"))
+
+        // DAO 联表查询与内存过滤都必须大小写无关，不能把 zh-tw / zh-TW 当成两种语向。
+        val hit = find("zh-TW", "zh-tw")
+        assertNotNull("大小写不同的同一语向对必须命中", hit)
+        assertEquals("tgt-tw", hit!!.translatedText)
+        assertEquals("zh-tw", hit.sourceLang)
+        assertEquals("zh-TW", hit.targetLang)
+
+        // 大小写无关不等于忽略语向本身。
+        assertNull(find("zh-TW", "zh"))
+    }
+
+    @Test
     fun nullLanguagesKeepOriginalUnscopedBehavior() = runBlocking {
         manager.saveToCache(entry("ja", "zh", "ja-zh"))
         val any = find(null, null)

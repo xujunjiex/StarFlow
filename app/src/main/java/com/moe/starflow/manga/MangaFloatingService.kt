@@ -72,6 +72,10 @@ import com.moe.starflow.translate.screenshot.ScreenshotTarget
 import com.moe.starflow.translate.screenshot.ScreenCapturePermissionActivity
 import com.moe.starflow.translate.FloatingLanguageCatalog
 import com.moe.starflow.translate.ImageTranslationLog
+import com.moe.starflow.translate.LanguagePairChangeGate
+import com.moe.starflow.translate.cc.CcPack
+import com.moe.starflow.translate.cc.ChineseConversionTranslation
+import com.moe.starflow.translate.cc.ScriptVariant
 import com.moe.starflow.translate.ImageTranslatorFactory
 import com.moe.starflow.translate.ImageTextBlock
 import com.moe.starflow.translate.TranslationPicAPI
@@ -173,7 +177,8 @@ class MangaFloatingService : LifecycleService(),
     /** 在屏的悬浮菜单：AlertDialog 的 window 背景/主题上下文都是建时定死的，主题切换要重建它。 */
     private var menuDialog: android.app.AlertDialog? = null
     private var languageMenuController: FloatingLanguageMenuController? = null
-    private var lastLanguageChangeHandledAt = 0L
+    /** 只合并「提示 / 翻译器重建」；状态失效必须每次回调无条件执行。 */
+    private val languageChangeGate = LanguagePairChangeGate(LANGUAGE_CHANGE_COALESCE_MS)
     /** 悬浮球视图是否已添加到窗口（主题重建的守卫，lateinit 用 `?.` 不防未初始化）。 */
     private var ballViewAdded = false
 
@@ -247,7 +252,6 @@ class MangaFloatingService : LifecycleService(),
     private var activeCaptureRequest = -1L
     private var processingMapping: ScreenshotMapping? = null
     private var processingFrameActive = false
-    private var shownMapping: ScreenshotMapping? = null
 
     private lateinit var prefs: CustomPreference
     private lateinit var config: MangaModeConfig
@@ -980,6 +984,8 @@ class MangaFloatingService : LifecycleService(),
                 }
                 MangaMenuAction.AUTO_TRANSLATE -> {
                     toggleAutoTranslate()
+                    // 自动翻译中语言条置灰；切换后立即刷新，避免菜单仍显示旧的可点击状态。
+                    languageMenuController?.refresh()
                     val adapter = listView.adapter as com.moe.starflow.translate.widget.MenuDialogAdapter
                     val autoIdx = result.actions.indexOf(MangaMenuAction.AUTO_TRANSLATE)
                     if (autoTranslateEngine.isAutoTranslating) {
@@ -1073,25 +1079,48 @@ class MangaFloatingService : LifecycleService(),
     // ---------- Menu actions ----------
 
     /**
-     * 源/目标语言变化后的统一失效路径：配置快照、区域缓存、缓存命中记录、
-     * 缺失的文本翻译器与打开中的语言条全部刷新。50ms 合并偏好监听与控制器回调。
+     * 源/目标语言变化后的统一失效路径。
+     *
+     * ⚠️ 状态失效（config、区域缓存、命中记录、调试边界、自动翻页、语言条）**每次回调都立即执行**；
+     * 只有提示与翻译器重建按「语向对」合并。`APIConfig` / 语言菜单会先写 Source 再写 Target，
+     * 第二次回调虽然距第一次不足 50ms，但语向对已经变了，必须用最新语向执行。
      */
     private fun handleLanguagePairChanged() {
-        val now = android.os.SystemClock.elapsedRealtime()
-        if (now - lastLanguageChangeHandledAt < LANGUAGE_CHANGE_COALESCE_MS) {
-            languageMenuController?.refresh()
-            return
-        }
-        lastLanguageChangeHandledAt = now
-
+        // 1) 状态失效：无条件执行，绝不能被去重跳过。
         config = loadConfig()
         regionCache.clear()
         capturePipeline?.resetCacheTracking()
-        if (!TranslationExecutionMode.isImage(this) && translatorText == null) {
-            initTranslator()
+        debugController?.dismissBoundaryDebug()
+        if (autoTranslateEngine.isAutoTranslating) {
+            // 外部入口改语言后，当前页必须按新语向重翻；状态机回 IDLE 并立即重新检测。
+            autoTranslateEngine.lastTranslatedHash = 0L
+            autoTranslateEngine.lastTranslatedTime = 0L
+            lastAutoFrameSeq = -1L
+            autoTranslateEngine.resetToIdle()
         }
         languageMenuController?.refresh()
+
+        // 2) 提示/翻译器重建按语向对合并；语向对变了就一定会用最新 (src, tgt) 执行。
+        val pair = config.sourceLang to config.targetLang
+        if (!languageChangeGate.shouldHandle(pair, android.os.SystemClock.elapsedRealtime())) return
+        if (!TranslationExecutionMode.isImage(this) && shouldRebuildTranslatorForLanguagePair()) {
+            initTranslator()
+        }
         checkLanguageHints()
+    }
+
+    /**
+     * 语言变更后是否需要重建文本翻译器：
+     * - 当前没有翻译器；
+     * - 新语向命中简繁替换表，而手里还是可能预建了 NLLB/LlamaCpp 委托的
+     *   [ChineseConversionTranslation] —— 交给 `TranslatorFactory` 重建以统一释放驻留的本地大模型。
+     */
+    private fun shouldRebuildTranslatorForLanguagePair(): Boolean {
+        if (translatorText == null) return true
+        if (translatorText !is ChineseConversionTranslation) return false
+        return ScriptVariant.directionOf(config.sourceLang, config.targetLang) != null &&
+            CcPack.enabled(prefs.getSharedPreferences()) &&
+            CcPack.isAvailable(this)
     }
 
     /**

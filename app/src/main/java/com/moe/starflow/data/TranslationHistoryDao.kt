@@ -137,8 +137,8 @@ interface TranslationHistoryDao {
             "INNER JOIN translation_history th ON th.id = pc.historyId " +
             "WHERE pc.pHash = :pHash AND pc.pHash2 = :pHash2 AND pc.pHash3 = :pHash3 AND pc.pHash4 = :pHash4 " +
             "AND pc.mode = :mode " +
-            "AND (:sourceLang IS NULL OR th.sourceLang = :sourceLang) " +
-            "AND (:targetLang IS NULL OR th.targetLang = :targetLang)"
+            "AND (:sourceLang IS NULL OR th.sourceLang = :sourceLang COLLATE NOCASE) " +
+            "AND (:targetLang IS NULL OR th.targetLang = :targetLang COLLATE NOCASE)"
     )
     suspend fun findCacheByExactHashExtendedScoped(
         pHash: Long,
@@ -157,7 +157,8 @@ interface TranslationHistoryDao {
             "WHERE pc.pHash = :pHash AND pc.mode = :mode " +
             "AND pc.crop_left = :cropLeft AND pc.crop_top = :cropTop " +
             "AND pc.crop_right = :cropRight AND pc.crop_bottom = :cropBottom " +
-            "AND th.sourceLang = :sourceLang AND th.targetLang = :targetLang LIMIT 1"
+            "AND th.sourceLang = :sourceLang COLLATE NOCASE " +
+            "AND th.targetLang = :targetLang COLLATE NOCASE LIMIT 1"
     )
     suspend fun findCacheByHashAndCropRectAndLangs(
         pHash: Long,
@@ -175,7 +176,8 @@ interface TranslationHistoryDao {
             "INNER JOIN translation_history th ON th.id = pc.historyId " +
             "WHERE pc.pHash = :pHash AND pc.mode = :mode " +
             "AND pc.cropWidth = :cropWidth AND pc.cropHeight = :cropHeight " +
-            "AND th.sourceLang = :sourceLang AND th.targetLang = :targetLang LIMIT 1"
+            "AND th.sourceLang = :sourceLang COLLATE NOCASE " +
+            "AND th.targetLang = :targetLang COLLATE NOCASE LIMIT 1"
     )
     suspend fun findCacheByHashAndSizeAndLangs(
         pHash: Long,
