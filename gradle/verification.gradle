@@ -1,9 +1,6 @@
 // Applied by :app. Selection happens before Kotlin/kapt compilation, not just at test execution.
 def testRoot = file('src/test/java')
 def sources = fileTree(testRoot) { include '**/*.kt', '**/*.java' }.files
-def guardPaths = rootProject.file('gradle/source-guards.txt').readLines('UTF-8')
-        .collect { it.trim() }.findAll { it && !it.startsWith('#') }
-def guardSources = guardPaths.collect { new File(testRoot, it).canonicalFile }.toSet()
 
 def classOf = { File source ->
     testRoot.canonicalFile.toPath().relativize(source.canonicalFile.toPath()).toString()
@@ -14,18 +11,12 @@ def verifySources = testSources.findAll { classOf(it).startsWith('com.moe.starfl
 def classes = testSources.collectEntries { [(classOf(it)): it.canonicalFile] }
 def requested = gradle.startParameter.taskNames.collect { it.tokenize(':').last() }
 def verifyMode = requested.contains('verifyStarFlow') || requested.contains('compileVerifyStarFlow')
-def guardMode = requested.contains('testSourceGuards')
 def allMode = requested.contains('testAllUnit')
-// A removed legacy test must not break APK packaging. Check the manifest only for verification requests.
-def verificationRequested = requested.any { it.startsWith('test') || it in ['verificationPlan', 'verifyStarFlow', 'compileVerifyStarFlow', 'check', 'build'] }
-def missingGuards = guardSources.findAll { !it.isFile() }
-if (verificationRequested && missingGuards) {
-    throw new GradleException("Update gradle/source-guards.txt: missing ${missingGuards*.name}")
-}
 def selectedClasses = providers.gradleProperty('testClasses').orNull?.split(',')
         ?.collect { it.trim() }?.findAll { it } ?: []
-if (([verifyMode, guardMode, allMode, !selectedClasses.isEmpty()].count { it }) > 1) {
-    throw new GradleException('Choose one verification mode per invocation: verifyStarFlow, focused, source guards, or all unit tests.')
+
+if (([verifyMode, allMode, !selectedClasses.isEmpty()].count { it }) > 1) {
+    throw new GradleException('Choose one verification mode per invocation: verifyStarFlow, focused, or all unit tests.')
 }
 if (requested.contains('testFocused') && !selectedClasses) {
     throw new GradleException('testFocused requires -PtestClasses=package.TestClass[,package.OtherTestClass]')
@@ -35,14 +26,10 @@ if (verifyMode && verifySources.isEmpty()) {
 }
 def unknown = selectedClasses.findAll { !classes.containsKey(it) }
 if (unknown) throw new GradleException("Unknown test classes (wildcards are not supported): ${unknown}")
-def selectedGuards = selectedClasses.findAll { guardSources.contains(classes[it]) }
-if (selectedGuards) {
-    throw new GradleException("Source-text guards are opt-in via :app:testSourceGuards: ${selectedGuards}")
-}
 
-def mode = verifyMode ? 'verify-starflow' : allMode ? 'all' : guardMode ? 'source-guards' : selectedClasses ? 'focused' : 'behavior'
-def selectedSources = (verifyMode ? verifySources : allMode ? (testSources - verifySources) : guardMode ? guardSources : selectedClasses
-        ? selectedClasses.collect { classes[it] } : testSources.findAll { !guardSources.contains(it.canonicalFile) && !verifySources.contains(it.canonicalFile) })
+def mode = verifyMode ? 'verify-starflow' : allMode ? 'all' : selectedClasses ? 'focused' : 'unit'
+def selectedSources = (verifyMode ? verifySources : selectedClasses
+        ? selectedClasses.collect { classes[it] } : (testSources - verifySources))
         .collect { it.canonicalFile }.toSet()
 def excluded = testSources.collect { it.canonicalFile }.toSet() - selectedSources
 
@@ -54,10 +41,9 @@ tasks.withType(JavaCompile).matching { it.name.endsWith('UnitTestJavaWithJavac')
     exclude { element -> excluded.contains(element.file.canonicalFile) }
 }
 tasks.withType(Test).configureEach {
-    if (verifyMode || guardMode || selectedClasses) {
+    if (verifyMode || selectedClasses) {
         filter.setIncludePatterns(*(selectedSources.collect { classOf(it) } as String[]))
     }
-    if (!guardMode && !allMode && !verifyMode) guardSources.each { filter.excludeTestsMatching(classOf(it)) }
     if (!verifyMode && !selectedClasses) verifySources.each { filter.excludeTestsMatching(classOf(it)) }
     if (verifyMode) {
         // Always execute requested journeys fresh even when class files have not changed.
@@ -81,7 +67,6 @@ tasks.register('verificationPlan') {
         logger.lifecycle("Verification mode: ${mode}; selected test classes: ${selectedSources.size()}/${testSources.size()}")
         logger.lifecycle("Shared fixture sources: ${sources.size() - testSources.size()}; excluded test sources: ${excluded.size()}")
         if (selectedClasses || verifyMode) selectedSources.sort { classOf(it) }.each { logger.lifecycle("  ${classOf(it)}") }
-        // Report the compiler's actual filtered input, so source selection is reviewable without running it.
         ['kaptGenerateStubsDebugUnitTestKotlin', 'compileDebugUnitTestKotlin'].each { taskName ->
             def compiler = tasks.named(taskName).get()
             def actual = compiler.sources.files.collect { it.canonicalFile }.toSet()
@@ -104,8 +89,7 @@ tasks.register('verifyStarFlow') {
     dependsOn 'testDebugUnitTest'
 }
 ['testFocused': 'Run explicitly named behavior test classes, compiling only those classes and fixtures.',
- 'testSourceGuards': 'Run legacy source-text checks explicitly; excluded from normal unit tests.',
- 'testAllUnit': 'Run all debug unit tests, including legacy source-text checks.'].each { name, text ->
+ 'testAllUnit': 'Run all debug unit tests (excluding the verify-starflow journey driver).'].each { name, text ->
     tasks.register(name) {
         group = 'verification'
         description = text
