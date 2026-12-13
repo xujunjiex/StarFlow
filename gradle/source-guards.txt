@@ -13,3 +13,5 @@ com/moe/starflow/mangaimport/reader/ReaderTopPillInsetTest.kt
 com/moe/starflow/novel/reader/NovelImageEditWiringTest.kt
 com/moe/starflow/novel/reader/NovelReaderTranslateRulesTest.kt
 com/moe/starflow/novel/translate/NovelImageConcurrencyGuardTest.kt
+com/moe/starflow/sr/SrEngineOptionsWiringTest.kt
+com/moe/starflow/translate/batch/ReaderTranslationNotifyTest.kt

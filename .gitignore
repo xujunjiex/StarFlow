@@ -52,8 +52,10 @@ docs/
 # Project instructions are shared: track the root AGENTS.md and project CLAUDE.md files.
 # Keep local Claude and Superpowers plugin data ignored.
 
-# Superpowers plugin data stays local; only the shared root AGENTS.md is tracked.
-.agents/
+# Superpowers plugin data stays local; track project verification skills under .agents/skills/ and root AGENTS.md.
+.agents/*
+!.agents/skills/
+!.agents/skills/**/scripts/
 AGENTS.md
 !/AGENTS.md
 

@@ -27,14 +27,16 @@ Gradle 包含 `:app`、`:sr` 和 `:llamacpp`；业务按功能包组织。修改
 .\gradlew.bat :app:assembleDebug
 ```
 
-Gradle 已启用 daemon、缓存和增量构建。测试范围与设备操作遵循 [协作规则](AGENTS.md)，聚焦测试入口见 [按需验证](gradle/README.md)。
+Gradle 已启用 daemon、缓存和增量构建。测试范围与设备操作遵循 [协作规则](AGENTS.md)，用户路径验证使用 [verify-starflow](.agents/skills/verify-starflow/SKILL.md)，Gradle 裁剪入口见 [按需验证](gradle/README.md)。
 
 ```powershell
-.\gradlew.bat :app:verificationPlan '-PtestClasses=com.moe.starflow.manga.OcrCancellationLifecycleTest'
-.\gradlew.bat :app:testFocused '-PtestClasses=com.moe.starflow.manga.OcrCancellationLifecycleTest'
+python .agents/skills/verify-starflow/scripts/control_starflow.py launch --run-id verify-01
+python .agents/skills/verify-starflow/scripts/control_starflow.py doctor --run-id verify-01
+python .agents/skills/verify-starflow/scripts/control_starflow.py drive navigation-shell --run-id verify-01
+python .agents/skills/verify-starflow/scripts/control_starflow.py cleanup --run-id verify-01
 ```
 
-`verificationPlan` 不编译或执行测试；`testFocused` 同时裁剪测试编译输入和运行选集。Robolectric 使用 `app/src/test/resources/robolectric.properties` 中的 SDK 配置，不能替代原生推理和视觉验证。
+需要底层聚焦单测时使用 `:app:testFocused -PtestClasses=完整类名`（可先用 `:app:verificationPlan` 核对编译选集）。Robolectric 使用 `app/src/test/resources/robolectric.properties` 中的 SDK 配置，不能替代原生推理和视觉验证。
 
 `patches/0001-ggml-stq1_0-1.25bit.patch` 为兼容备用补丁，不参与常规构建；当前固定的 llama.cpp 已包含 STQ1_0 支持。更换上游版本时再核对补丁、ABI 和模型兼容性。
 

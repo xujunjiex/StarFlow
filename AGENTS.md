@@ -35,7 +35,7 @@
 
 - 使用 Gradle Wrapper，复用项目已启用的 daemon 和增量缓存；日常不要加 `clean`、`--rerun-tasks` 或 `--no-daemon`。
 - 不把单元测试、源码守卫或 lint 作为每次任务的固定步骤。文档、文案及局部样式修改优先静态核对；需要 APK 时只执行必要打包。用户要求不测试时，不追加测试或 lint。
-- 行为修复需要验证时，先确定具体失败场景，默认只选 1–3 个能验证该行为的测试类，用 `:app:testFocused -PtestClasses=完整类名`；不要按包通配扩展到几百项。可先用 `:app:verificationPlan` 和同一属性检查选集，它不编译或执行测试。
+- 行为修复需要验证时，优先使用项目级验证技能 [verify-starflow](.agents/skills/verify-starflow/SKILL.md)（`python .agents/skills/verify-starflow/scripts/control_starflow.py`）驱动真实用户路径并留存 `out/verify-starflow/evidence/` 证据；需要底层回归时再选 1–3 个精确测试类跑 `:app:testFocused -PtestClasses=完整类名`，不要按包通配扩展到几百项。可先用 `:app:verificationPlan` 检查选集。
 - 只匹配源码字符串、函数名、格式或调用顺序的旧守卫默认不编译、不运行；清单见 `gradle/source-guards.txt`，确有接线审查需求才显式运行 `:app:testSourceGuards`。优先给真实输入、结果与生命周期写行为断言，不新增实现文本匹配断言。
 - 完整测试套件（`:app:testAllUnit`）仅在用户明确要求时运行。整个模块/包的回归和完整 lint 仅在用户要求或明确需要排查相应问题时执行。已通过的检查不重复跑；出现旧断言误报时先判定其有效性，不进入“改字符串断言 → 扩大回归”的循环。
 - **不在用户手机上自行验证**：不得自行启动应用、点击、滑动、按键、截屏、录屏、卸载或清数据。
