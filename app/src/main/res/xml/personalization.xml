@@ -71,6 +71,26 @@
             android:entries="@array/ball_action_entries"
             android:entryValues="@array/ball_action_values" />
 
+        <SwitchPreference
+            android:key="Ball_Mode_Switch_Enabled"
+            app:iconSpaceReserved="false"
+            android:defaultValue="false"
+            android:title="@string/ball_mode_switch_title"
+            android:summary="@string/ball_mode_switch_summary" />
+
+        <ListPreference
+            android:key="Quick_Tile_Mode"
+            app:iconSpaceReserved="false"
+            android:defaultValue="game"
+            android:title="@string/quick_tile_mode_title"
+            android:entries="@array/quick_tile_mode_entries"
+            android:entryValues="@array/quick_tile_mode_values" />
+
+        <Preference
+            android:key="add_quick_settings_tile"
+            app:iconSpaceReserved="false"
+            android:title="@string/quick_tile_add_title" />
+
     </PreferenceCategory>
 
     <PreferenceCategory

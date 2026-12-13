@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- 外圈悬浮球轮廓 -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.9"
+        android:pathData="M12,2.5A9.5,9.5 0 1,1 2.5,12A9.5,9.5 0 0,1 12,2.5Z" />
+    <!-- 中心四角星（星译标识） -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12,6.2L13.55,10.45L17.8,12L13.55,13.55L12,17.8L10.45,13.55L6.2,12L10.45,10.45Z" />
+</vector>

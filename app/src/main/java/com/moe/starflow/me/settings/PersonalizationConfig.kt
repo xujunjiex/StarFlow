@@ -436,6 +436,7 @@ class PersonalizationConfig : PreferenceFragmentCompat() {
         setupGesturePreference(gestureSingleClick, "Ball_Gesture_Single_Click")
         setupGesturePreference(gestureDoubleClick, "Ball_Gesture_Double_Click")
         setupGesturePreference(gestureLongPress, "Ball_Gesture_Long_Press")
+        setupQuickTilePreferences()
 
         mangaTextColor.setOnPreferenceChangeListener { _, newValue ->
             prefs.setInt("Manga_Text_Color", newValue as Int)
@@ -1388,6 +1389,57 @@ class PersonalizationConfig : PreferenceFragmentCompat() {
             .create()
         dialog.show()
         dialog.window?.setBackgroundDrawableResource(R.drawable.dialog_background)
+    }
+
+    private fun setupQuickTilePreferences() {
+        findPreference<ListPreference>(com.moe.starflow.translate.FloatingBallMode.PREF_QUICK_TILE_MODE)?.apply {
+            summaryProvider = Preference.SummaryProvider<ListPreference> { pref ->
+                getString(R.string.quick_tile_mode_summary, pref.entry ?: "")
+            }
+            setOnPreferenceChangeListener { _, _ ->
+                view?.post { com.moe.starflow.translate.StarFlowTileService.requestRefresh(requireContext()) }
+                true
+            }
+        }
+        findPreference<Preference>("add_quick_settings_tile")?.apply {
+            val canRequestAdd = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU
+            summary = getString(
+                if (canRequestAdd) R.string.quick_tile_add_summary_supported
+                else R.string.quick_tile_add_summary_legacy
+            )
+            setOnPreferenceClickListener {
+                requestAddQuickSettingsTile()
+                true
+            }
+        }
+    }
+
+    private fun requestAddQuickSettingsTile() {
+        val ctx = context ?: return
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.TIRAMISU) {
+            UiUtils.showToast(ctx, getString(R.string.quick_tile_add_unsupported), isShort = false)
+            return
+        }
+        val statusBarManager = ctx.getSystemService(android.app.StatusBarManager::class.java)
+        if (statusBarManager == null) {
+            UiUtils.showToast(ctx, getString(R.string.quick_tile_add_unsupported), isShort = false)
+            return
+        }
+        statusBarManager.requestAddTileService(
+            android.content.ComponentName(ctx, com.moe.starflow.translate.StarFlowTileService::class.java),
+            getString(R.string.qs_tile_floating_ball_label),
+            android.graphics.drawable.Icon.createWithResource(ctx, R.drawable.ic_qs_floating_ball),
+            ctx.mainExecutor,
+        ) { result ->
+            val appCtx = ctx.applicationContext
+            when (result) {
+                android.app.StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED ->
+                    UiUtils.showToast(appCtx, appCtx.getString(R.string.quick_tile_add_success), isShort = true)
+                android.app.StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED ->
+                    UiUtils.showToast(appCtx, appCtx.getString(R.string.quick_tile_add_already_added), isShort = true)
+                else -> Unit
+            }
+        }
     }
 
     private fun isAnyTranslationServiceRunning(): Boolean {

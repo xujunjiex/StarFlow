@@ -912,6 +912,7 @@ class TranslationCacheManager(private val context: Context) {
         targetLang: String,
         newEntry: CacheEntry
     ): Long = withContext(Dispatchers.IO) {
+        if (getMaxCacheCount() <= 0) return@withContext 0L
         var inheritedSessionId = newEntry.sessionId
         var inheritedCreatedAt = System.currentTimeMillis()
         val oldHistory = dao.findHistoryBySourceText(sourceText.trim(), sourceLang, targetLang)

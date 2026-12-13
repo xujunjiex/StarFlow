@@ -2480,4 +2480,22 @@
     <string name="gantt_group_unchaptered">未分章节</string>
     <string name="gantt_group_session_fmt">会话 #%1$s</string>
     <string name="gantt_group_default_session">默认会话（旧记录）</string>
+    <string name="qs_tile_floating_ball_label">星译悬浮球</string>
+    <string name="qs_tile_mode_game_short">游戏/视频</string>
+    <string name="qs_tile_mode_manga_short">漫画</string>
+    <string name="qs_tile_state_on">已开启</string>
+    <string name="qs_tile_state_off">未开启</string>
+    <string name="floating_menu_switch_to_manga">切换至漫画翻译</string>
+    <string name="floating_menu_switch_to_game">切换至游戏/视频翻译</string>
+    <string name="floating_menu_cannot_switch_auto">请先停止自动翻译</string>
+    <string name="ball_mode_switch_title">悬浮窗菜单显示模式切换</string>
+    <string name="ball_mode_switch_summary">开启后，在游戏/视频与漫画悬浮窗菜单中均显示互相切换入口</string>
+    <string name="quick_tile_mode_title">下拉快捷开关默认模式</string>
+    <string name="quick_tile_mode_summary">点击系统下拉面板「星译悬浮球」时默认开启：%1$s</string>
+    <string name="quick_tile_add_title">添加到系统下拉快捷设置</string>
+    <string name="quick_tile_add_summary_supported">点击一键将「星译悬浮球」添加到下拉快捷面板</string>
+    <string name="quick_tile_add_summary_legacy">请下拉系统通知栏点击编辑，将「星译悬浮球」拖入快捷开关面板</string>
+    <string name="quick_tile_add_already_added">「星译悬浮球」已在快捷设置面板中</string>
+    <string name="quick_tile_add_success">已添加「星译悬浮球」到下拉快捷设置</string>
+    <string name="quick_tile_add_unsupported">当前系统版本请手动下拉通知栏并点击编辑，将「星译悬浮球」拖入快捷面板</string>
 </resources>

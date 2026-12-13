@@ -601,6 +601,12 @@ class FloatingBallService : LifecycleService() {
     override fun onCreate() {
         super.onCreate()
         LogCollector.d(TAG, "FloatingBallService onCreate")
+        // 互斥：停止漫画翻译服务
+        try {
+            stopService(Intent(this, com.moe.starflow.manga.MangaFloatingService::class.java))
+        } catch (e: Exception) {
+            LogCollector.w(TAG, "Could not stop MangaFloatingService", e)
+        }
         com.moe.starflow.model.ModelLifecycleManager.registerHost("floating_ball")
         prefs = CustomPreference.getInstance(this)
 
@@ -759,6 +765,7 @@ class FloatingBallService : LifecycleService() {
             applyBallStyle()
         }
         setupScreenshotCollector()
+        StarFlowTileService.requestRefresh(this)
         LogCollector.d(TAG, "Full initialization complete")
     }
 
@@ -1007,7 +1014,8 @@ class FloatingBallService : LifecycleService() {
         // ⚠️ 必须传 ThemeManager.dialogContext：Service 自己拿的是系统默认浅色主题，
         // 标题/正文恒为深色字，压在随主题翻深的背景上会看不清
         val dlgCtx = ThemeManager.dialogContext(this)
-        val result = Dialogs.menuDialog(dlgCtx, isAutoTranslating, ocrLabel)
+        val showModeSwitch = prefs.getBoolean(FloatingBallMode.PREF_MODE_SWITCH_ENABLED, false)
+        val result = Dialogs.menuDialog(dlgCtx, isAutoTranslating, ocrLabel, showModeSwitch)
         val dialog = result.dialog
         val listView = result.listView
         val dlgBg = result.backgroundRes
@@ -1062,6 +1070,14 @@ class FloatingBallService : LifecycleService() {
                     GameMenuAction.AUTO_TRANSLATE -> {
                         toggleAutoTranslate()
                         dialog.dismiss()
+                    }
+                    GameMenuAction.SWITCH_MANGA -> {
+                        if (isAutoTranslating) {
+                            showToast(getString(R.string.floating_menu_cannot_switch_auto), true)
+                        } else {
+                            QuickTileLaunchActivity.launch(this@FloatingBallService, FloatingBallMode.MANGA)
+                            dialog.dismiss()
+                        }
                     }
                     GameMenuAction.CLOSE_BALL -> {
                         if (isAutoTranslating) {
@@ -3329,6 +3345,7 @@ class FloatingBallService : LifecycleService() {
             lifecycleScope.cancel()
             LogCollector.d(TAG, "FloatingBallService destroyed")
         } finally {
+            StarFlowTileService.requestRefresh(this)
             com.moe.starflow.model.ModelLifecycleManager.unregisterHost("floating_ball")
         }
     }

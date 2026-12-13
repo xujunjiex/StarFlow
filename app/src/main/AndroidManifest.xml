@@ -92,6 +92,25 @@
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
 
+        <service
+            android:name=".translate.StarFlowTileService"
+            android:enabled="true"
+            android:exported="true"
+            android:icon="@drawable/ic_qs_floating_ball"
+            android:label="@string/qs_tile_floating_ball_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <activity
+            android:name=".translate.QuickTileLaunchActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <!-- 漫画翻译悬浮窗服务 -->
         <provider
             android:name="androidx.core.content.FileProvider"

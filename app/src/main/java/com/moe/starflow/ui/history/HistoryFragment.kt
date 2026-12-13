@@ -283,11 +283,17 @@ class HistoryFragment : Fragment() {
         container.addView(compactCheck)
 
         val cacheCountValues = intArrayOf(0, 20, 50, 100, 200, 500)
+        val defaultCacheIdx = 3 // 默认 100
         val currentCacheCount = prefs.getString("translation_cache_count", "100").toIntOrNull() ?: 100
-        val currentCacheIdx = cacheCountValues.indexOfFirst { it == currentCacheCount }.coerceAtLeast(3)
+        val currentCacheIdx = cacheCountValues.indexOfFirst { it == currentCacheCount }
+            .let { if (it >= 0) it else defaultCacheIdx }
+
+        fun formatCacheLimitLabel(value: Int): String =
+            getString(R.string.cache_count_title) + ": " +
+                if (value == 0) getString(R.string.cache_disabled) else "$value"
 
         val cacheLabel = android.widget.TextView(requireContext()).apply {
-            text = getString(R.string.cache_count_title) + ": ${cacheCountValues[currentCacheIdx]}"
+            text = formatCacheLimitLabel(cacheCountValues[currentCacheIdx])
             textSize = 14f
             setTextColor(androidx.core.content.ContextCompat.getColor(requireContext(), R.color.text_secondary))
             setPadding(0, 24, 0, 8)
@@ -300,8 +306,7 @@ class HistoryFragment : Fragment() {
         }
         cacheSeekBar.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: android.widget.SeekBar, progress: Int, fromUser: Boolean) {
-                val v = cacheCountValues[progress]
-                cacheLabel.text = getString(R.string.cache_count_title) + ": " + if (v == 0) getString(R.string.cache_disabled) else "$v"
+                cacheLabel.text = formatCacheLimitLabel(cacheCountValues[progress])
             }
             override fun onStartTrackingTouch(sb: android.widget.SeekBar) {}
             override fun onStopTrackingTouch(sb: android.widget.SeekBar) {}

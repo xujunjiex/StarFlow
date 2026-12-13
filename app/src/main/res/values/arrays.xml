@@ -287,4 +287,14 @@
         <item>1</item>
         <item>2</item>
     </string-array>
+
+    <string-array name="quick_tile_mode_entries">
+        <item>@string/start_ball</item>
+        <item>@string/manga_button</item>
+    </string-array>
+
+    <string-array name="quick_tile_mode_values">
+        <item>game</item>
+        <item>manga</item>
+    </string-array>
 </resources>

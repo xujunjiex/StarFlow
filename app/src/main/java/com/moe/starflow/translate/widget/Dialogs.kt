@@ -58,6 +58,7 @@ enum class GameMenuAction : MenuAction {
     OCR_ENGINE,
     HISTORY,
     AUTO_TRANSLATE,
+    SWITCH_MANGA,
     CLOSE_BALL,
     BACK_MAIN,
 }
@@ -67,6 +68,7 @@ enum class MangaMenuAction : MenuAction {
     FONT_SIZE,
     MODEL,
     AUTO_TRANSLATE,
+    SWITCH_GAME,
     CLOSE_BALL,
     BACK_MAIN,
 }
@@ -109,7 +111,12 @@ object Dialogs {
     }
 
     @SuppressLint("MissingInflatedId")
-    fun menuDialog(ctx: Context, isAutoTranslating: Boolean, ocrEngineLabel: String = ""): DialogResult<GameMenuAction> {
+    fun menuDialog(
+        ctx: Context,
+        isAutoTranslating: Boolean,
+        ocrEngineLabel: String = "",
+        showModeSwitch: Boolean = false,
+    ): DialogResult<GameMenuAction> {
         // 动态构建菜单项：动作列表与 ListView 项同步追加，调用方不再靠魔法下标。
         val strItems = mutableListOf<String>()
         val imgItems = mutableListOf<Int>()
@@ -135,6 +142,9 @@ object Dialogs {
             add(GameMenuAction.AUTO_TRANSLATE, ctx.getString(R.string.game_stop_auto), R.drawable.stop_auto)
         } else {
             add(GameMenuAction.AUTO_TRANSLATE, ctx.getString(R.string.game_start_auto), R.drawable.start_auto)
+        }
+        if (showModeSwitch) {
+            add(GameMenuAction.SWITCH_MANGA, ctx.getString(R.string.floating_menu_switch_to_manga), R.drawable.language_switch)
         }
         add(GameMenuAction.CLOSE_BALL, ctx.getString(R.string.game_close_ball), R.drawable.close_service)
         add(GameMenuAction.BACK_MAIN, ctx.getString(R.string.game_back_main), R.drawable.back_home)
@@ -241,46 +251,39 @@ object Dialogs {
         isAutoTranslating: Boolean,
         cropLabel: String,
         modelLabel: String,
+        showModeSwitch: Boolean = false,
     ): DialogResult<MangaMenuAction> {
         val baseItems = if (isAutoTranslating) {
             ctx.resources.getStringArray(R.array.manga_menu_items_simple_auto_on)
         } else {
             ctx.resources.getStringArray(R.array.manga_menu_items_simple)
         }
-        val strlist = Array(baseItems.size) { i ->
-            when (i) {
-                0 -> "${baseItems[0]}\n$cropLabel"
-                2 -> "${baseItems[2]}\n$modelLabel"
-                else -> baseItems[i]
-            }
+        val strItems = mutableListOf<String>()
+        val imgItems = mutableListOf<Int>()
+        val actions = mutableListOf<MangaMenuAction>()
+
+        fun add(action: MangaMenuAction, label: String, icon: Int) {
+            actions.add(action)
+            strItems.add(label)
+            imgItems.add(icon)
         }
-        val imglist = if (isAutoTranslating) {
-            arrayOf(
-                R.drawable.crop_screen,
-                R.drawable.result_size,
-                R.drawable.model_manage,
-                R.drawable.stop_auto,
-                R.drawable.close_service,
-                R.drawable.back_home
-            )
-        } else {
-            arrayOf(
-                R.drawable.crop_screen,
-                R.drawable.result_size,
-                R.drawable.model_manage,
-                R.drawable.start_auto,
-                R.drawable.close_service,
-                R.drawable.back_home
-            )
-        }
-        val actions = listOf(
-            MangaMenuAction.CROP_POSITION,
-            MangaMenuAction.FONT_SIZE,
-            MangaMenuAction.MODEL,
+
+        add(MangaMenuAction.CROP_POSITION, "${baseItems[0]}\n$cropLabel", R.drawable.crop_screen)
+        add(MangaMenuAction.FONT_SIZE, baseItems[1], R.drawable.result_size)
+        add(MangaMenuAction.MODEL, "${baseItems[2]}\n$modelLabel", R.drawable.model_manage)
+        add(
             MangaMenuAction.AUTO_TRANSLATE,
-            MangaMenuAction.CLOSE_BALL,
-            MangaMenuAction.BACK_MAIN,
+            baseItems[3],
+            if (isAutoTranslating) R.drawable.stop_auto else R.drawable.start_auto,
         )
+        if (showModeSwitch) {
+            add(MangaMenuAction.SWITCH_GAME, ctx.getString(R.string.floating_menu_switch_to_game), R.drawable.language_switch)
+        }
+        add(MangaMenuAction.CLOSE_BALL, baseItems[4], R.drawable.close_service)
+        add(MangaMenuAction.BACK_MAIN, baseItems[5], R.drawable.back_home)
+
+        val strlist = strItems.toTypedArray()
+        val imglist = imgItems.toTypedArray()
         val menuScale = calculateMenuScale(ctx)
 
         val view = LayoutInflater.from(ctx).inflate(R.layout.dialog_manga_menu, null, false)

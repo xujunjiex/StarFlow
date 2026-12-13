@@ -20,10 +20,8 @@ import com.moe.starflow.translate.widget.*
 import com.moe.starflow.translate.autotranslate.*
 import com.moe.starflow.translate.screenshot.*
 
-import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.ActivityManager
 import android.app.AlertDialog
-import android.app.NotificationManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -31,15 +29,11 @@ import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.res.ColorStateList
 import android.graphics.Color
-import android.net.Uri
-import android.os.Build
 import android.os.Bundle
-import android.provider.Settings
 import com.moe.starflow.utils.LogCollector
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
-import android.view.accessibility.AccessibilityManager
 import android.widget.*
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
@@ -52,11 +46,6 @@ import com.moe.starflow.me.about.AboutMe
 import com.moe.starflow.utils.UpdateChecker
 import com.moe.starflow.R
 import com.moe.starflow.databinding.FragmentTranslateBinding
-import com.moe.starflow.me.apiconfig.ConfigurationStorage
-import com.moe.starflow.me.ManageActivity
-import com.moe.starflow.me.settings.SettingPageActivity
-import com.moe.starflow.download.ModelDownloadRepository
-import com.moe.starflow.download.ModelKey
 import com.moe.starflow.utils.Constants
 import com.moe.starflow.utils.CustomPreference
 import com.moe.starflow.utils.NotificationChecker
@@ -189,16 +178,20 @@ class TranslateFragment : Fragment() {
                     MangaFloatingService.stop(requireContext())
                     setMangaButtonState(false)
                 }
-                // checkScreenshotMethod 放最后，因为它会弹出授权窗口并返回 false，
-                // 授权成功后由 ScreenCapturePermissionActivity 自动启动服务
-                if (checkFloatingBall() && checkNotify() && checkTranslateAPI() && checkCombination() && checkScreenshotMethod("game")) {
-                    if (!TranslationExecutionMode.isImage(requireContext()) &&
-                        prefs.getInt("Text_API", Constants.TextApi.BING.id) == Constants.TextApi.AI.id &&
-                        prefs.getInt("Text_AI", Constants.TextAI.NLLB.id) == Constants.TextAI.NLLB.id
-                    ) {
-                        checkRAM()
+                when (val outcome = FloatingBallLaunchPrecheck.evaluate(requireContext(), prefs, FloatingBallMode.GAME)) {
+                    PrecheckOutcome.NeedMediaProjection ->
+                        ScreenCapturePermissionActivity.start(requireContext(), FloatingBallMode.GAME.serviceType)
+                    PrecheckOutcome.ReadyAccessibility -> {
+                        if (!TranslationExecutionMode.isImage(requireContext()) &&
+                            prefs.getInt("Text_API", Constants.TextApi.BING.id) == Constants.TextApi.AI.id &&
+                            prefs.getInt("Text_AI", Constants.TextAI.NLLB.id) == Constants.TextAI.NLLB.id
+                        ) {
+                            checkRAM()
+                        }
+                        launchFloatingBallService()
                     }
-                    launchFloatingBallService()
+                    is PrecheckOutcome.Blocked ->
+                        FloatingBallLaunchPrecheck.showIssueDialog(requireContext(), outcome.issue)
                 }
             } else {
                 stopFloatingBallService()
@@ -212,12 +205,16 @@ class TranslateFragment : Fragment() {
                 if (ServiceUtils.isServiceRunning(requireContext(), FloatingBallService::class.java)) {
                     stopFloatingBallService()
                 }
-                // checkScreenshotMethod 放最后，因为它会弹出授权窗口并返回 false，
-                // 授权成功后由 ScreenCapturePermissionActivity 自动启动服务
-                if (checkFloatingBall() && checkScreenshotMethod("manga")) {
-                    MangaFloatingService.start(requireContext())
-                    UiUtils.showToast(requireContext(), getString(R.string.manga_started), isShort = false)
-                    setMangaButtonState(true)
+                when (val outcome = FloatingBallLaunchPrecheck.evaluate(requireContext(), prefs, FloatingBallMode.MANGA)) {
+                    PrecheckOutcome.NeedMediaProjection ->
+                        ScreenCapturePermissionActivity.start(requireContext(), FloatingBallMode.MANGA.serviceType)
+                    PrecheckOutcome.ReadyAccessibility -> {
+                        MangaFloatingService.start(requireContext())
+                        UiUtils.showToast(requireContext(), getString(R.string.manga_started), isShort = false)
+                        setMangaButtonState(true)
+                    }
+                    is PrecheckOutcome.Blocked ->
+                        FloatingBallLaunchPrecheck.showIssueDialog(requireContext(), outcome.issue)
                 }
             } else {
                 MangaFloatingService.stop(requireContext())
@@ -350,14 +347,6 @@ class TranslateFragment : Fragment() {
         }
     }
 
-    private fun checkCombination(): Boolean =
-        if (prefs.getString("Source_Language", "ja") == prefs.getString("Target_Language", "zh")) {
-            UiUtils.showToast(requireContext(), getString(R.string.invalid_combination), isShort = false)
-            false
-        } else {
-            true
-        }
-
     private fun setTitleAndButton(isRunning: Boolean) {
         // selectedAPI/engineSubtitle 双行状态栏（OCR 模型/翻译模型）由 refreshEngineStatusBar() 统一管理，
         // 服务启停广播不覆盖（否则双行会被欢迎文案冲掉）
@@ -383,535 +372,6 @@ class TranslateFragment : Fragment() {
             binding.mangaButton.backgroundTintList =
                 ColorStateList.valueOf(Color.parseColor("#6200EE"))
         }
-    }
-
-    private fun checkTranslateAPI(): Boolean {
-        val imageMode = TranslationExecutionMode.isImage(requireContext())
-        val textApi = prefs.getInt("Text_API", Constants.TextApi.BING.id)
-        val textAi = prefs.getInt("Text_AI", Constants.TextAI.NLLB.id)
-        val picApi = prefs.getInt("Pic_API", Constants.PicApi.BAIDU.id)
-
-        val ret: Boolean = when {
-            !imageMode -> when (textApi) {
-                Constants.TextApi.AI.id -> {
-                    // 用磁盘文件检查 NLLB 是否已完整下载，替代旧的 Download_NLLB 布尔标记
-                    val nllbDownloaded = ModelDownloadRepository.getInstance(requireContext())
-                        .isFullyDownloaded(ModelKey.NLLB_GROUP)
-                    if (textAi == Constants.TextAI.NLLB.id && !nllbDownloaded) {
-                        LogCollector.d(TAG, "NLLB fully downloaded: $nllbDownloaded")
-                        val dialog = AlertDialog.Builder(requireContext())
-                            .setTitle(R.string.nllb_not_download_title)
-                            .setMessage(R.string.nllb_not_download_content)
-                            .setCancelable(false)
-                            .setPositiveButton(R.string.go_to_download) { _, _ ->
-                                val intent =
-                                    Intent(requireContext(), ManageActivity::class.java).apply {
-                                        putExtra(
-                                            ManageActivity.EXTRA_FRAGMENT_TYPE,
-                                            ManageActivity.TYPE_FRAGMENT_MANAGE_NLLB
-                                        )
-                                    }
-                                startActivity(intent)
-                            }
-                            .setNegativeButton(R.string.user_cancel, null)
-                            .create()
-                        dialog.show()
-                        dialog.window?.setBackgroundDrawableResource(R.drawable.dialog_background)
-                        false
-                    } else if (textAi == Constants.TextAI.HYMT2.id &&
-                        com.moe.starflow.llamacpp.LlamaCppModelStore.also { it.init(requireContext()) }
-                            .let { store -> store.active()?.let { store.fileMissing(it) } ?: true }
-                    ) {
-                        val dialog = AlertDialog.Builder(requireContext())
-                            .setTitle(R.string.llamacpp_no_active_model)
-                            .setMessage(R.string.llamacpp_description)
-                            .setCancelable(false)
-                            .setPositiveButton(R.string.go_to_download) { _, _ ->
-                                val intent =
-                                    Intent(requireContext(), ManageActivity::class.java).apply {
-                                        putExtra(
-                                            ManageActivity.EXTRA_FRAGMENT_TYPE,
-                                            ManageActivity.TYPE_FRAGMENT_MANAGE_LLAMACPP
-                                        )
-                                    }
-                                startActivity(intent)
-                            }
-                            .setNegativeButton(R.string.user_cancel, null)
-                            .create()
-                        dialog.show()
-                        dialog.window?.setBackgroundDrawableResource(R.drawable.dialog_background)
-                        false
-                    } else {
-                        true
-                    }
-                }
-
-                Constants.TextApi.BING.id -> {
-                    true
-                }
-
-                Constants.TextApi.NIUTRANS.id -> {
-                    if (prefs.getString("Niutrans_EncryptedKey", "") == "") {
-                        val dialog = AlertDialog.Builder(requireContext())
-                            .setTitle(R.string.api_not_config_title)
-                            .setMessage(
-                                getString(
-                                    R.string.api_not_config_content,
-                                    getString(R.string.niuapi_name)
-                                )
-                            )
-                            .setCancelable(false)
-                            .setPositiveButton(R.string.go_to_config) { _, _ ->
-                                val intent =
-                                    Intent(requireContext(), ManageActivity::class.java).apply {
-                                        putExtra(
-                                            ManageActivity.EXTRA_FRAGMENT_TYPE,
-                                            ManageActivity.TYPE_FRAGMENT_MANAGE_NIU_API
-                                        )
-                                    }
-                                startActivity(intent)
-                            }
-                            .setNegativeButton(R.string.user_cancel, null)
-                            .create()
-                        dialog.show()
-                        dialog.window?.setBackgroundDrawableResource(R.drawable.dialog_background)
-                        false
-                    } else {
-                        true
-                    }
-                }
-
-                Constants.TextApi.OPENAI.id -> {
-                    val providerList = ConfigurationStorage.loadAllProviders(prefs)
-                    val selectedProvider = prefs.getInt("OpenAI_Selected_Provider", 0)
-                    if (providerList.isEmpty() || selectedProvider >= providerList.size) {
-                        val dialog = AlertDialog.Builder(requireContext())
-                            .setTitle(R.string.api_not_config_title)
-                            .setMessage(R.string.custom_api_not_config_content)
-                            .setCancelable(false)
-                            .setPositiveButton(R.string.go_to_config) { _, _ ->
-                                val intent = Intent(requireContext(), ManageActivity::class.java).apply {
-                                    putExtra(ManageActivity.EXTRA_FRAGMENT_TYPE, ManageActivity.TYPE_FRAGMENT_MANAGE_OPENAI_API)
-                                    putExtra(ManageActivity.EXTRA_CUSTOM_CODE, 0)
-                                    putExtra(ManageActivity.EXTRA_IS_NEW, true)
-                                }
-                                startActivity(intent)
-                            }
-                            .setNegativeButton(R.string.user_cancel, null)
-                            .create()
-                        dialog.show()
-                        dialog.window?.setBackgroundDrawableResource(R.drawable.dialog_background)
-                        false
-                    } else {
-                        true
-                    }
-                }
-
-                Constants.TextApi.VOLC.id -> {
-                    if (prefs.getString("Volc_ACCOUNT_EncryptedKey", "") == "") {
-                        val dialog = AlertDialog.Builder(requireContext())
-                            .setTitle(R.string.api_not_config_title)
-                            .setMessage(
-                                getString(
-                                    R.string.api_not_config_content,
-                                    getString(R.string.volcapi_name)
-                                )
-                            )
-                            .setCancelable(false)
-                            .setPositiveButton(R.string.go_to_config) { _, _ ->
-                                val intent =
-                                    Intent(requireContext(), ManageActivity::class.java).apply {
-                                        putExtra(
-                                            ManageActivity.EXTRA_FRAGMENT_TYPE,
-                                            ManageActivity.TYPE_FRAGMENT_MANAGE_VOLC_API
-                                        )
-                                    }
-                                startActivity(intent)
-                            }
-                            .setNegativeButton(R.string.user_cancel, null)
-                            .create()
-                        dialog.show()
-                        dialog.window?.setBackgroundDrawableResource(R.drawable.dialog_background)
-                        false
-                    } else {
-                        true
-                    }
-                }
-
-                Constants.TextApi.AZURE.id -> {
-                    if (prefs.getString("Azure_EncryptedKey", "") == "") {
-                        val dialog = AlertDialog.Builder(requireContext())
-                            .setTitle(R.string.api_not_config_title)
-                            .setMessage(
-                                getString(
-                                    R.string.api_not_config_content,
-                                    getString(R.string.azureapi_name)
-                                )
-                            )
-                            .setCancelable(false)
-                            .setPositiveButton(R.string.go_to_config) { _, _ ->
-                                val intent =
-                                    Intent(requireContext(), ManageActivity::class.java).apply {
-                                        putExtra(
-                                            ManageActivity.EXTRA_FRAGMENT_TYPE,
-                                            ManageActivity.TYPE_FRAGMENT_MANAGE_AZURE_API
-                                        )
-                                    }
-                                startActivity(intent)
-                            }
-                            .setNegativeButton(R.string.user_cancel, null)
-                            .create()
-                        dialog.show()
-                        dialog.window?.setBackgroundDrawableResource(R.drawable.dialog_background)
-                        false
-                    } else {
-                        true
-                    }
-                }
-
-                Constants.TextApi.DEEPL.id -> {
-                    if (prefs.getString("DeepL_Translate_APIKEY_EncryptedKey", "") == "") {
-                        val dialog = AlertDialog.Builder(requireContext())
-                            .setTitle(R.string.api_not_config_title)
-                            .setMessage(
-                                getString(
-                                    R.string.api_not_config_content,
-                                    getString(R.string.deeplapi_name)
-                                )
-                            )
-                            .setCancelable(false)
-                            .setPositiveButton(R.string.go_to_config) { _, _ ->
-                                val intent =
-                                    Intent(requireContext(), ManageActivity::class.java).apply {
-                                        putExtra(
-                                            ManageActivity.EXTRA_FRAGMENT_TYPE,
-                                            ManageActivity.TYPE_FRAGMENT_MANAGE_DEEPL_API
-                                        )
-                                    }
-                                startActivity(intent)
-                            }
-                            .setNegativeButton(R.string.user_cancel, null)
-                            .create()
-                        dialog.show()
-                        dialog.window?.setBackgroundDrawableResource(R.drawable.dialog_background)
-                        false
-                    } else {
-                        true
-                    }
-                }
-
-                Constants.TextApi.BAIDU.id -> {
-                    if (prefs.getString("Baidu_Translate_ACCOUNT_EncryptedKey", "") == "") {
-                        val dialog = AlertDialog.Builder(requireContext())
-                            .setTitle(R.string.api_not_config_title)
-                            .setMessage(
-                                getString(
-                                    R.string.api_not_config_content,
-                                    getString(R.string.baiduapi_name)
-                                )
-                            )
-                            .setCancelable(false)
-                            .setPositiveButton(R.string.go_to_config) { _, _ ->
-                                val intent =
-                                    Intent(requireContext(), ManageActivity::class.java).apply {
-                                        putExtra(
-                                            ManageActivity.EXTRA_FRAGMENT_TYPE,
-                                            ManageActivity.TYPE_FRAGMENT_MANAGE_BAIDU_API
-                                        )
-                                    }
-                                startActivity(intent)
-                            }
-                            .setNegativeButton(R.string.user_cancel, null)
-                            .create()
-                        dialog.show()
-                        dialog.window?.setBackgroundDrawableResource(R.drawable.dialog_background)
-                        false
-                    } else {
-                        true
-                    }
-                }
-
-                Constants.TextApi.TENCENT.id -> {
-                    if (prefs.getString("Tencent_Cloud_ACCOUNT_EncryptedKey", "") == "") {
-                        val dialog = AlertDialog.Builder(requireContext())
-                            .setTitle(R.string.api_not_config_title)
-                            .setMessage(
-                                getString(
-                                    R.string.api_not_config_content,
-                                    getString(R.string.tencentapi_name)
-                                )
-                            )
-                            .setCancelable(false)
-                            .setPositiveButton(R.string.go_to_config) { _, _ ->
-                                val intent =
-                                    Intent(requireContext(), ManageActivity::class.java).apply {
-                                        putExtra(
-                                            ManageActivity.EXTRA_FRAGMENT_TYPE,
-                                            ManageActivity.TYPE_FRAGMENT_MANAGE_TENCENT_API
-                                        )
-                                    }
-                                startActivity(intent)
-                            }
-                            .setNegativeButton(R.string.user_cancel, null)
-                            .create()
-                        dialog.show()
-                        dialog.window?.setBackgroundDrawableResource(R.drawable.dialog_background)
-                        false
-                    } else {
-                        true
-                    }
-                }
-
-                else -> {
-                    val apiList = ConfigurationStorage.loadTextConfigList(prefs)
-                    val selectedIndex = prefs.getInt("Custom_Text_API", 0)
-                    if (apiList.isEmpty() || selectedIndex >= apiList.size) {
-                        val dialog = AlertDialog.Builder(requireContext())
-                            .setTitle(R.string.api_not_config_title)
-                            .setMessage(R.string.custom_api_not_config_content)
-                            .setCancelable(false)
-                            .setPositiveButton(R.string.go_to_config) { _, _ ->
-                                val intent = Intent(requireContext(), ManageActivity::class.java).apply {
-                                    putExtra(ManageActivity.EXTRA_FRAGMENT_TYPE, ManageActivity.TYPE_FRAGMENT_MANAGE_CUSTOM_TEXT_API)
-                                    putExtra(ManageActivity.EXTRA_CUSTOM_CODE, 0)
-                                    putExtra(ManageActivity.EXTRA_IS_NEW, true)
-                                }
-                                startActivity(intent)
-                            }
-                            .setNegativeButton(R.string.user_cancel, null)
-                            .create()
-                        dialog.show()
-                        dialog.window?.setBackgroundDrawableResource(R.drawable.dialog_background)
-                        false
-                    } else {
-                        true
-                    }
-                }
-            }
-
-            else -> when (picApi) {
-                Constants.PicApi.BAIDU.id -> {
-                    if (prefs.getString("Baidu_Translate_ACCOUNT_EncryptedKey", "") == "") {
-                        val dialog = AlertDialog.Builder(requireContext())
-                            .setTitle(R.string.api_not_config_title)
-                            .setMessage(
-                                getString(
-                                    R.string.api_not_config_content,
-                                    getString(R.string.baiduapi_name)
-                                )
-                            )
-                            .setCancelable(false)
-                            .setPositiveButton(R.string.go_to_config) { _, _ ->
-                                val intent =
-                                    Intent(requireContext(), ManageActivity::class.java).apply {
-                                        putExtra(
-                                            ManageActivity.EXTRA_FRAGMENT_TYPE,
-                                            ManageActivity.TYPE_FRAGMENT_MANAGE_BAIDU_API
-                                        )
-                                    }
-                                startActivity(intent)
-                            }
-                            .setNegativeButton(R.string.user_cancel, null)
-                            .create()
-                        dialog.show()
-                        dialog.window?.setBackgroundDrawableResource(R.drawable.dialog_background)
-                        false
-                    } else {
-                        true
-                    }
-                }
-
-                Constants.PicApi.TENCENT.id -> {
-                    if (prefs.getString("Tencent_Cloud_ACCOUNT_EncryptedKey", "") == "") {
-                        val dialog = AlertDialog.Builder(requireContext())
-                            .setTitle(R.string.api_not_config_title)
-                            .setMessage(
-                                getString(
-                                    R.string.api_not_config_content,
-                                    getString(R.string.tencentapi_name)
-                                )
-                            )
-                            .setCancelable(false)
-                            .setPositiveButton(R.string.go_to_config) { _, _ ->
-                                val intent =
-                                    Intent(requireContext(), ManageActivity::class.java).apply {
-                                        putExtra(
-                                            ManageActivity.EXTRA_FRAGMENT_TYPE,
-                                            ManageActivity.TYPE_FRAGMENT_MANAGE_TENCENT_API
-                                        )
-                                    }
-                                startActivity(intent)
-                            }
-                            .setNegativeButton(R.string.user_cancel, null)
-                            .create()
-                        dialog.show()
-                        dialog.window?.setBackgroundDrawableResource(R.drawable.dialog_background)
-                        false
-                    } else {
-                        true
-                    }
-                }
-
-                else -> {
-                    val apiList = ConfigurationStorage.loadPicConfigList(prefs)
-                    val selectedIndex = prefs.getInt("Custom_Pic_API", 0)
-                    if (apiList.isEmpty() || selectedIndex >= apiList.size) {
-                        val dialog = AlertDialog.Builder(requireContext())
-                            .setTitle(R.string.api_not_config_title)
-                            .setMessage(R.string.custom_api_not_config_content)
-                            .setCancelable(false)
-                            .setPositiveButton(R.string.go_to_config) { _, _ ->
-                                val intent = Intent(requireContext(), ManageActivity::class.java).apply {
-                                    putExtra(ManageActivity.EXTRA_FRAGMENT_TYPE, ManageActivity.TYPE_FRAGMENT_MANAGE_CUSTOM_PIC_API)
-                                    putExtra(ManageActivity.EXTRA_CUSTOM_CODE, 0)
-                                    putExtra(ManageActivity.EXTRA_IS_NEW, true)
-                                }
-                                startActivity(intent)
-                            }
-                            .setNegativeButton(R.string.user_cancel, null)
-                            .create()
-                        dialog.show()
-                        dialog.window?.setBackgroundDrawableResource(R.drawable.dialog_background)
-                        false
-                    } else {
-                        true
-                    }
-                }
-            }
-        }
-        return ret
-    }
-
-    private fun checkAccessibilityService(): Boolean {
-        val accessibilityManager =
-            requireContext().getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
-        val enabledServices =
-            accessibilityManager.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
-
-        // 用 ComponentName 对象对比，兼容各厂商返回的 ID 格式差异
-        // （Xiaomi/HyperOS 返回短格式 com.moe.starflow/.translate.xxx，
-        //  原生 Android 返回完整格式 com.moe.starflow/com.moe.starflow.translate.xxx）
-        val expected = android.content.ComponentName(
-            requireContext(),
-            ScreenShotAccessibilityService::class.java
-        )
-        val ret = enabledServices.any {
-            expected == android.content.ComponentName.unflattenFromString(it.id)
-        }
-        LogCollector.d(TAG, "enabled: ${enabledServices.map { it.id }}, expected: $expected, result: $ret")
-        if (!ret) {
-            val dialog = AlertDialog.Builder(requireContext())
-                .setTitle(R.string.not_accessibility_service_title)
-                .setMessage(R.string.not_accessibility_service_content)
-                .setPositiveButton(R.string.go_to_grant) { _, _ ->
-                    val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                    intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                    startActivity(intent)
-                }
-                .setNegativeButton(R.string.user_cancel, null)
-                .setCancelable(false)
-                .create()
-            dialog.show()
-            dialog.window?.setBackgroundDrawableResource(R.drawable.dialog_background)
-        }
-        return ret
-    }
-
-    // 检查截图方式是否可用
-    // 对于 MediaProjection 模式：始终弹出授权窗口，授权成功后由 ScreenCapturePermissionActivity 自动启动服务
-    // 返回 false 表示异步处理（授权窗口已弹出），返回 true 表示可直接继续
-    private fun checkScreenshotMethod(serviceType: String): Boolean {
-        val method = prefs.getString("Screenshot_Method", "0").toIntOrNull() ?: 0
-        return when (method) {
-            0 -> {
-                // MediaProjection 模式：始终弹出授权窗口
-                // 不再检查 MediaProjectionIntentHolder.intent 是否已存在，
-                // 每次点击都重新授权，确保用户知情同意
-                ScreenCapturePermissionActivity.start(requireContext(), serviceType)
-                false  // 异步处理，授权结果由 ScreenCapturePermissionActivity.onActivityResult 处理
-            }
-            1 -> {
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-                    // 无障碍截图依赖 AccessibilityService.takeScreenshot()（API 30+）。
-                    // 这里不静默降级成录屏，由用户自己在设置里切换。
-                    showAccessibilityScreenshotUnsupported()
-                    false
-                } else {
-                    // AccessibilityService 模式：检查服务是否开启
-                    checkAccessibilityService()
-                }
-            }
-            else -> false
-        }
-    }
-
-    /** 低版本仍选着「无障碍截图」时的阻塞提示。切换方式交给用户，不自动改写偏好。 */
-    private fun showAccessibilityScreenshotUnsupported() {
-        val dialog = AlertDialog.Builder(requireContext())
-            .setTitle(R.string.screenshot_accessibility_unsupported_title)
-            .setMessage(R.string.screenshot_accessibility_unsupported_content)
-            .setCancelable(false)
-            .setPositiveButton(R.string.go_to_settings) { _, _ ->
-                startActivity(
-                    Intent(requireContext(), SettingPageActivity::class.java).apply {
-                        putExtra(
-                            SettingPageActivity.EXTRA_FRAGMENT_TYPE,
-                            SettingPageActivity.TYPE_FRAGMENT_TRANSLATE_MODE,
-                        )
-                    }
-                )
-            }
-            .setNegativeButton(R.string.user_cancel, null)
-            .create()
-        dialog.show()
-        dialog.window?.setBackgroundDrawableResource(R.drawable.dialog_background)
-    }
-
-    private fun checkFloatingBall(): Boolean {
-        // 检测是否有悬浮窗权限
-        val ret = Settings.canDrawOverlays(requireContext())
-        if (!ret) {
-            val dialog = AlertDialog.Builder(requireContext())
-                .setTitle(R.string.not_floating_title)
-                .setMessage(R.string.not_floating_content)
-                .setPositiveButton(R.string.go_to_grant) { _, _ ->
-                    val intent = Intent(
-                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                        Uri.parse("package:${requireContext().packageName}")
-                    )
-                    startActivity(intent)
-                }
-                .setNegativeButton(R.string.user_cancel, null)
-                .setCancelable(false)
-                .create()
-            dialog.show()
-            dialog.window?.setBackgroundDrawableResource(R.drawable.dialog_background)
-        }
-        return ret
-    }
-
-    private fun checkNotify(): Boolean {
-        val notificationManager =
-            requireContext().getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val ret = notificationManager.areNotificationsEnabled()
-        if (!ret) {
-            val dialog = AlertDialog.Builder(requireContext())
-                .setTitle(R.string.not_notify_title)
-                .setMessage(R.string.not_notify_content)
-                .setPositiveButton(R.string.go_to_grant) { _, _ ->
-                    val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-                        putExtra(Settings.EXTRA_APP_PACKAGE, requireContext().packageName)
-                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                    }
-                    startActivity(intent)
-                }
-                .setNegativeButton(R.string.user_cancel, null)
-                .setCancelable(false)
-                .create()
-            dialog.show()
-            dialog.window?.setBackgroundDrawableResource(R.drawable.dialog_background)
-        }
-        return ret
     }
 
     private fun checkRAM() {

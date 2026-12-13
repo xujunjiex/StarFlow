@@ -2483,4 +2483,22 @@
     <string name="gantt_group_unchaptered">No chapter</string>
     <string name="gantt_group_session_fmt">Session #%1$s</string>
     <string name="gantt_group_default_session">Default session (legacy)</string>
+    <string name="qs_tile_floating_ball_label">StarFlow Ball</string>
+    <string name="qs_tile_mode_game_short">Game / Video</string>
+    <string name="qs_tile_mode_manga_short">Manga</string>
+    <string name="qs_tile_state_on">Active</string>
+    <string name="qs_tile_state_off">Off</string>
+    <string name="floating_menu_switch_to_manga">Switch to Manga</string>
+    <string name="floating_menu_switch_to_game">Switch to Game/Video</string>
+    <string name="floating_menu_cannot_switch_auto">Please stop auto-translate first</string>
+    <string name="ball_mode_switch_title">Floating menu mode switch</string>
+    <string name="ball_mode_switch_summary">Show a button in both floating ball menus to switch directly between Game/Video and Manga translation</string>
+    <string name="quick_tile_mode_title">Quick Settings tile default mode</string>
+    <string name="quick_tile_mode_summary">Default floating ball started from Quick Settings: %1$s</string>
+    <string name="quick_tile_add_title">Add Quick Settings tile</string>
+    <string name="quick_tile_add_summary_supported">Tap to add "StarFlow Ball" to your pull-down Quick Settings panel</string>
+    <string name="quick_tile_add_summary_legacy">Pull down Quick Settings, tap Edit, and drag "StarFlow Ball" into active tiles</string>
+    <string name="quick_tile_add_already_added">"StarFlow Ball" is already in your Quick Settings panel</string>
+    <string name="quick_tile_add_success">Added "StarFlow Ball" to Quick Settings</string>
+    <string name="quick_tile_add_unsupported">Please pull down Quick Settings, tap Edit, and add "StarFlow Ball" manually</string>
 </resources>

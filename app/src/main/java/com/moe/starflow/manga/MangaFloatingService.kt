@@ -510,6 +510,7 @@ class MangaFloatingService : LifecycleService(),
 
         // 权限就绪，正常初始化 UI
         initializeViews()
+        com.moe.starflow.translate.StarFlowTileService.requestRefresh(this)
         displayMonitor = DisplayGeometryMonitor(this) { invalidateDisplayGeometry() }
         setupScreenshotCollector()
 
@@ -533,6 +534,9 @@ class MangaFloatingService : LifecycleService(),
             updateForegroundTypeForMediaProjection()
             val initialized = (screenshotProvider as? MediaProjectionProvider)?.ensureInitialized() ?: false
             LogCollector.d(TAG, "Shooter init result: $initialized")
+            if (initialized) {
+                com.moe.starflow.translate.StarFlowTileService.requestRefresh(this)
+            }
             if (pendingAutoStart && initialized) {
                 pendingAutoStart = false
                 LogCollector.d(TAG, "Starting pending auto-translate")
@@ -592,6 +596,7 @@ class MangaFloatingService : LifecycleService(),
             androidx.localbroadcastmanager.content.LocalBroadcastManager.getInstance(this).sendBroadcast(stopIntent)
             LogCollector.d(TAG, "MangaFloatingService destroyed")
         } finally {
+            com.moe.starflow.translate.StarFlowTileService.requestRefresh(this)
             // 交由进程级 ModelLifecycleManager 在后台经非阻塞锁统一回收空闲视觉/OCR/擦除模型，
             // 避免在主线程阻塞或误杀同时仍在阅读器中运行的后台章节任务。
             com.moe.starflow.model.ModelLifecycleManager.unregisterHost("manga_floating")
@@ -931,8 +936,12 @@ class MangaFloatingService : LifecycleService(),
         // ⚠️ 必须用 ThemeManager.dialogContext：Service 自己拿的是系统默认浅色主题，
         // 标题/正文恒为深色字，压在 dialog_background 翻出来的深色背景上会看不清
         val dlgCtx = ThemeManager.dialogContext(this)
+        val showModeSwitch = prefs.getBoolean(
+            com.moe.starflow.translate.FloatingBallMode.PREF_MODE_SWITCH_ENABLED,
+            false,
+        )
         val result = Dialogs.mangaMenuDialogSimple(
-            dlgCtx, autoTranslateEngine.isAutoTranslating, cropLabel, modelLabel
+            dlgCtx, autoTranslateEngine.isAutoTranslating, cropLabel, modelLabel, showModeSwitch
         )
         val dialog = result.dialog
         val listView = result.listView
@@ -994,6 +1003,17 @@ class MangaFloatingService : LifecycleService(),
                     } else {
                         adapter.updateLabel(autoIdx, getString(R.string.manga_menu_auto_translate))
                         adapter.updateIcon(autoIdx, R.drawable.start_auto)
+                    }
+                }
+                MangaMenuAction.SWITCH_GAME -> {
+                    if (autoTranslateEngine.isAutoTranslating) {
+                        showToast(getString(R.string.floating_menu_cannot_switch_auto), true)
+                    } else {
+                        dialog.dismiss()
+                        com.moe.starflow.translate.QuickTileLaunchActivity.launch(
+                            this@MangaFloatingService,
+                            com.moe.starflow.translate.FloatingBallMode.GAME,
+                        )
                     }
                 }
                 MangaMenuAction.CLOSE_BALL -> {
