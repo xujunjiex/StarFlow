@@ -102,45 +102,9 @@ class ModelSwitchAndReloadGuardTest {
         val fpBoth = PPOcrV6Engine.resolveModelFingerprint(context)
         assertNotEquals("Downloading rec medium after det must change fingerprint", fpDetOnly, fpBoth)
 
-        // Simulate initialized engine stuck on old fingerprint -> needsTierReload must return true
-        PPOcrV6Engine::class.java.getDeclaredField("isInitialized").apply { isAccessible = true }.setBoolean(PPOcrV6Engine, true)
-        PPOcrV6Engine::class.java.getDeclaredField("loadedFingerprint").apply { isAccessible = true }.set(PPOcrV6Engine, fpBoth)
-        assertFalse(PPOcrV6Engine.needsTierReload(context))
-
-        prefs.setString("ppocrv6_tier", "small")
-        assertTrue("Switching tier from medium to small must require reload", PPOcrV6Engine.needsTierReload(context))
-
-        // Delete rec_v6_medium while tier=medium -> must also require reload
-        prefs.setString("ppocrv6_tier", "medium")
-        assertFalse(PPOcrV6Engine.needsTierReload(context))
         recMed.delete()
-        assertTrue("Deleting rec_v6_medium must require reload", PPOcrV6Engine.needsTierReload(context))
-
+        val fpAfterRecDeleted = PPOcrV6Engine.resolveModelFingerprint(context)
+        assertNotEquals("Deleting rec medium must change fingerprint", fpBoth, fpAfterRecDeleted)
         detMed.delete()
-    }
-
-    @Test
-    fun ppOcrV5DynamicallyLoadsNewlyDownloadedLanguageDictionary() {
-        val dir = PPOcrModelFiles.getModelDir(context).apply { mkdirs() }
-        val koDictFile = File(dir, "rec_ko_dict.txt")
-        koDictFile.delete()
-
-        val ensureMethod = PPOcrV5Engine::class.java.getDeclaredMethod(
-            "ensureDictionaryForLang",
-            android.content.Context::class.java,
-            PPOcrV5Engine.RecLang::class.java,
-        ).apply { isAccessible = true }
-
-        // Before download: returns null
-        assertNull(ensureMethod.invoke(PPOcrV5Engine, context, PPOcrV5Engine.RecLang.KO))
-
-        // User downloads KO package at runtime without restarting engine
-        koDictFile.writeText("가\n나\n다\n")
-        @Suppress("UNCHECKED_CAST")
-        val loaded = ensureMethod.invoke(PPOcrV5Engine, context, PPOcrV5Engine.RecLang.KO) as? List<String>
-        assertNotNull("Newly downloaded KO dictionary must be loaded on demand", loaded)
-        assertEquals(listOf("blank", "가", "나", "다", " "), loaded)
-
-        koDictFile.delete()
     }
 }

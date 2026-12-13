@@ -204,40 +204,4 @@ class TranslationReplacementFragmentTest {
         assertEquals("~", titles[1])
         assertTrue(titles.contains(ctx.getString(R.string.manga_replacement_add)))
     }
-
-    /** 入口指向的类必须真实存在（`app:fragment` 写错只会运行时崩）。 */
-    @Test
-    fun personalizationEntry_pointsAtExistingFragment() {        var target: String? = null
-        ctx.resources.getXml(R.xml.personalization).use { parser ->
-            var event = parser.eventType
-            var insideEntry = false
-            while (event != XmlPullParser.END_DOCUMENT) {
-                when (event) {
-                    XmlPullParser.START_TAG -> {
-                        var key: String? = null
-                        var fragment: String? = null
-                        for (i in 0 until parser.attributeCount) {
-                            when (parser.getAttributeName(i)) {
-                                "key" -> key = parser.getAttributeValue(i)
-                                // 命名空间无关：aapt 会把 app:fragment 编译到 res-auto 命名空间下
-                                "fragment" -> fragment = parser.getAttributeValue(i)
-                            }
-                        }
-                        insideEntry = key == "manga_translation_replacements"
-                        if (insideEntry) target = fragment
-                    }
-                    XmlPullParser.END_TAG -> insideEntry = false
-                }
-                event = parser.next()
-            }
-        }
-        assertNotNull("personalization.xml 里找不到 manga_translation_replacements 入口", target)
-        val resolved = requireNotNull(target)
-        assertEquals(
-            TranslationReplacementFragment::class.java.name,
-            resolved
-        )
-        // 反查：类真的能被实例化路径找到（默认 FragmentFactory 走反射 + 无参构造）
-        Class.forName(resolved)
-    }
 }

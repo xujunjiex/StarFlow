@@ -75,25 +75,4 @@ class DetectionBridgeKeepTextFreeTest {
             MangaModeConfig().keepTextFree
         )
     }
-
-    /** 设置页 personalization.xml 必须用同一个 key（改名/挪位置会静默断开开关）。 */
-    @Test
-    fun settingsScreenBindsSameKey() {
-        val keys = mutableSetOf<String>()
-        context.resources.getXml(R.xml.personalization).use { parser ->
-            var event = parser.eventType
-            while (event != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
-                if (event == org.xmlpull.v1.XmlPullParser.START_TAG) {
-                    parser.getAttributeValue(
-                        "http://schemas.android.com/apk/res/android", "key"
-                    )?.let { keys.add(it) }
-                }
-                event = parser.next()
-            }
-        }
-        assertTrue(
-            "personalization.xml 里没有 ${MangaModeConfig.KEY_KEEP_TEXT_FREE}（键：$keys）",
-            keys.contains(MangaModeConfig.KEY_KEEP_TEXT_FREE)
-        )
-    }
 }

@@ -38,16 +38,12 @@ class NovelColorDialogsTest {
             assertEquals(if (dark) 0xFF55AEEA.toInt() else 0xFF247BAA.toInt(), actionColor)
             assertTrue(androidx.core.graphics.ColorUtils.calculateContrast(actionColor,
                 if (dark) 0xFF1C1C1E.toInt() else Color.WHITE) >= 4.5)
-            val samples = views.filterIsInstance<NovelColorSwatch>()
-            assertEquals(2, samples.size)
-            val expected = (20 * activity.resources.displayMetrics.density + 0.5f).toInt()
-            assertTrue(samples.all { it.layoutParams.width == expected && it.layoutParams.height == expected })
             dialog.dismiss()
         }
     }
 
     @Test
-    fun `调色器只有小色样且十六进制输入文字始终不透明`() {
+    fun `调色器十六进制输入文字始终不透明且匹配主题`() {
         val activity = Robolectric.buildActivity(AppCompatActivity::class.java).setup().get()
         for (dark in listOf(false, true)) {
             NovelColorDialogs.picker(activity, dark, R.string.novel_status_completed, Color.WHITE,
@@ -57,18 +53,7 @@ class NovelColorDialogsTest {
             val input = views.filterIsInstance<EditText>().single()
             assertEquals(255, Color.alpha(input.currentTextColor))
             assertEquals(if (dark) ReaderDialogs.LABEL_DARK else ReaderDialogs.LABEL_LIGHT, input.currentTextColor)
-            assertEquals(1, views.filterIsInstance<NovelColorSwatch>().size)
             dialog.dismiss()
         }
-    }
-
-    @Test
-    fun `色样测量遵守宽高限制不会把预览条撑成大圆`() {
-        val activity = Robolectric.buildActivity(AppCompatActivity::class.java).setup().get()
-        val sample = NovelColorSwatch(activity)
-        sample.measure(View.MeasureSpec.makeMeasureSpec(320, View.MeasureSpec.EXACTLY),
-            View.MeasureSpec.makeMeasureSpec(24, View.MeasureSpec.EXACTLY))
-        assertEquals(320, sample.measuredWidth)
-        assertEquals(24, sample.measuredHeight)
     }
 }

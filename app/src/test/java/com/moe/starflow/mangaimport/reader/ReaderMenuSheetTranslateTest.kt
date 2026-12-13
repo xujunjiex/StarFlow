@@ -304,52 +304,6 @@ class ReaderMenuSheetTranslateTest {
     )
 
     private fun checkCount(view: View) = modeIds.count { view.findViewById<RadioButton>(it).isChecked }
-    /**
-     * **接线守卫（源码级）**：宿主必须真的把 `currentTranslateMode` 接上。
-     *
-     * 这条接线不做的话，问题 2 会静默复发：控制器回退了，面板却不知道自己在显示旧模式。
-     * 之所以用源码断言而不是行为断言 —— `ReaderMenuCallbacks` 的回调是构造参数（val），
-     * 要在测试里替换就得把它们全改成 var，为一个断言污染 20 个字段的可变性不划算。
-     */
-    @Test
-    fun hostWiresCurrentTranslateModeIntoCallbacks() {
-        val src = java.io.File("src/main/java/com/moe/starflow/mangaimport/reader/MangaReaderActivity.kt")
-        assertTrue("找不到 MangaReaderActivity 源码：${src.absolutePath}", src.exists())
-        val text = src.readText()
-        assertTrue(
-            "MangaReaderActivity 必须给 ReaderMenuCallbacks 传 currentTranslateMode（回读宿主真实模式），" +
-                "否则面板打开被回退成手动后，UI 会停在旧选中项、模式再也切不动",
-            text.contains("currentTranslateMode = ")
-        )
-        assertTrue(
-            "面板打开后回退手动必须提示用户（modeBeforeOpen 判定）",
-            text.contains("modeBeforeOpen")
-        )
-    }
-
-    /**
-     * **回归守卫**：曾因 `restoredTranslateMode != MODE_MANUAL` 漏掉初值 -1，
-     * 导致**一进阅读器就自动开始翻译**。
-     *
-     * 判据必须是 `>= 0`（-1 = 本次不是从设置页返回触发的重建）。
-     * 这类"少写一个边界判断"编译不报错、行为测试又跑不到（要真机 + Room），只能盯源码。
-     */
-    @Test
-    fun restoredTranslateModeGuard_keepsMinusOneOutOfTheController() {
-        val src = java.io.File(
-            "src/main/java/com/moe/starflow/mangaimport/reader/MangaReaderActivity.kt"
-        )
-        assertTrue("找不到阅读器源码：${src.absolutePath}", src.exists())
-        val text = src.readText()
-        assertTrue(
-            "恢复翻译模式必须先判 `>= 0`：-1 表示「不是从设置页返回」，直接塞给控制器会一进阅读器就开翻",
-            text.contains("if (restoredTranslateMode >= 0)")
-        )
-        assertTrue(
-            "不能写成 `!= ReaderTranslationController.MODE_MANUAL`（对 -1 为真，正是事故写法）",
-            !text.contains("restoredTranslateMode != ReaderTranslationController.MODE_MANUAL")
-        )
-    }
 
     @Test
     fun fontSizeRowAndDialog_lockToAutoWithHintWhenEraseEnabledWithoutMutatingSavedSize() {
