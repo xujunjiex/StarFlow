@@ -1,0 +1,182 @@
+// Applied by :app. Fast mechanical guardrails for recurring StarFlow mistakes.
+// Every failure names the supported replacement.
+// Inline exception format (must include reason, future YYYY-MM-DD expiry, and human approval):
+//   // starflow-allow: <reason> (expires YYYY-MM-DD, approved: <name>)
+
+import groovy.xml.XmlSlurper
+import java.time.LocalDate
+
+def allowPattern = ~/starflow-allow:\s*(.+?)\s*\(expires\s+(\d{4}-\d{2}-\d{2}),\s*approved:\s*([^)]+)\)/
+def isAllowed = { String line, String location, List<String> violations ->
+    def m = (line =~ allowPattern)
+    if (!m.find()) return false
+    def expiry = LocalDate.parse(m.group(2))
+    if (expiry.isBefore(LocalDate.now())) {
+        violations.add("${location}: expired starflow-allow (${m.group(2)}) — remove exception or renew with human approval.")
+        return false
+    }
+    return true
+}
+
+tasks.register('checkStarFlowInvariants') {
+    group = 'verification'
+    description = 'Enforce mechanical StarFlow invariants (dialog theme, i18n parity, SAF manifest, reader notices, library migrations, test hygiene, markdown hygiene).'
+
+    doLast {
+        def violations = []
+        def mainJava = file('src/main/java')
+        def testJava = file('src/test/java')
+        def resDir = file('src/main/res')
+        def manifest = file('src/main/AndroidManifest.xml')
+
+        // 1. Incompatible MaterialAlertDialogBuilder
+        fileTree(mainJava) { include '**/*.kt', '**/*.java' }.files.each { f ->
+            def rel = rootProject.relativePath(f)
+            f.readLines('UTF-8').eachWithIndex { line, idx ->
+                if (line.contains('MaterialAlertDialogBuilder') && !line.trim().startsWith('//') && !line.trim().startsWith('*')) {
+                    def loc = "${rel}:${idx + 1}"
+                    if (!isAllowed(line, loc, violations)) {
+                        violations.add("${loc}: MaterialAlertDialogBuilder is incompatible with Theme.MT — use android.app.AlertDialog (or ReaderDialogs.context in readers) or BottomSheetDialogFragment.")
+                    }
+                }
+            }
+        }
+
+        // 2a. Stale values-en* resource directory
+        resDir.listFiles()?.findAll { it.isDirectory() && it.name ==~ /values-en(-.*)?/ }?.each { dir ->
+            violations.add("${rootProject.relativePath(dir)}: stale values-en directory overrides default English strings — edit app/src/main/res/values/strings.xml instead.")
+        }
+
+        // 2b. values/strings.xml vs values-zh/strings.xml translatable key parity (catches drift on debug builds too)
+        def enStrings = new File(resDir, 'values/strings.xml')
+        def zhStrings = new File(resDir, 'values-zh/strings.xml')
+        if (enStrings.isFile() && zhStrings.isFile()) {
+            def parseKeys = { File xmlFile ->
+                def parsed = new XmlSlurper(false, false).parse(xmlFile)
+                parsed.string.findAll { it.@translatable.text() != 'false' }.collect { it.@name.text() }.toSet()
+            }
+            def enKeys = parseKeys(enStrings)
+            def zhKeys = parseKeys(zhStrings)
+            def missingInZh = (enKeys - zhKeys).sort()
+            def missingInEn = (zhKeys - enKeys).sort()
+            if (!missingInZh.isEmpty()) {
+                violations.add("app/src/main/res/values-zh/strings.xml: missing ${missingInZh.size()} key(s) present in values/strings.xml: ${missingInZh.take(10)} — add Chinese translations to values-zh/strings.xml.")
+            }
+            if (!missingInEn.isEmpty()) {
+                violations.add("app/src/main/res/values/strings.xml: missing ${missingInEn.size()} key(s) present in values-zh/strings.xml: ${missingInEn.take(10)} — add English defaults to values/strings.xml.")
+            }
+        }
+
+        // 3. Forbidden legacy external storage permissions in AndroidManifest.xml
+        if (manifest.isFile()) {
+            def bannedPerms = ['READ_EXTERNAL_STORAGE', 'WRITE_EXTERNAL_STORAGE', 'MANAGE_EXTERNAL_STORAGE']
+            manifest.readLines('UTF-8').eachWithIndex { line, idx ->
+                bannedPerms.each { perm ->
+                    if (line.contains(perm) && !line.trim().startsWith('<!--')) {
+                        def loc = "app/src/main/AndroidManifest.xml:${idx + 1}"
+                        if (!isAllowed(line, loc, violations)) {
+                            violations.add("${loc}: forbidden permission ${perm} — use Storage Access Framework (ActivityResultContracts.OpenMultipleDocuments / OpenDocumentTree) and app-private storage.")
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Direct Toast.makeText in manga/novel readers
+        ['com/moe/starflow/mangaimport/reader', 'com/moe/starflow/novel/reader'].each { sub ->
+            def dir = new File(mainJava, sub)
+            if (dir.isDirectory()) {
+                fileTree(dir) { include '**/*.kt', '**/*.java' }.files.each { f ->
+                    def rel = rootProject.relativePath(f)
+                    f.readLines('UTF-8').eachWithIndex { line, idx ->
+                        if (line.contains('Toast.makeText(') && !line.trim().startsWith('//') && !line.trim().startsWith('*')) {
+                            def loc = "${rel}:${idx + 1}"
+                            if (!isAllowed(line, loc, violations)) {
+                                violations.add("${loc}: direct Toast.makeText in reader — use AppNotice.show(...) or notifyUser(...) so notices are not swallowed on finish.")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Destructive Room migration in library/
+        def libraryDir = new File(mainJava, 'com/moe/starflow/library')
+        if (libraryDir.isDirectory()) {
+            fileTree(libraryDir) { include '**/*.kt', '**/*.java' }.files.each { f ->
+                def rel = rootProject.relativePath(f)
+                f.readLines('UTF-8').eachWithIndex { line, idx ->
+                    if (line.contains('fallbackToDestructiveMigration') && !line.trim().startsWith('//') && !line.trim().startsWith('*')) {
+                        def loc = "${rel}:${idx + 1}"
+                        if (!isAllowed(line, loc, violations)) {
+                            violations.add("${loc}: fallbackToDestructiveMigration is forbidden in library/ (erases user books) — write an explicit Room Migration.")
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. Test anti-patterns: source-text guards (src/main/...) and silent assumeTrue in default unit tests
+        fileTree(testJava) { include '**/*.kt', '**/*.java'; exclude 'com/moe/starflow/verify/**' }.files.each { f ->
+            def rel = rootProject.relativePath(f)
+            f.readLines('UTF-8').eachWithIndex { line, idx ->
+                def trimmed = line.trim()
+                if (trimmed.startsWith('//') || trimmed.startsWith('*')) return
+                def loc = "${rel}:${idx + 1}"
+                if (line =~ /src\/main\/(java|res|AndroidManifest)/) {
+                    if (!isAllowed(line, loc, violations)) {
+                        violations.add("${loc}: source-text guard reading src/main/ — test behavior through public seams or add a verify-starflow user journey instead.")
+                    }
+                }
+                if (line =~ /\b(assumeTrue|assumeFalse)\s*\(/) {
+                    if (!isAllowed(line, loc, violations)) {
+                        violations.add("${loc}: silent assumeTrue/assumeFalse in default unit suite — create a deterministic synthetic fixture in test code instead of skipping on missing local samples.")
+                    }
+                }
+            }
+        }
+
+        // 7. Tracked guideline/doc Markdown hygiene: LF line endings and no machine-local paths
+        def docFiles = []
+        ['AGENTS.md', 'CLAUDE.md', 'gradle/README.md', 'guard/README.md'].each { rel ->
+            def f = rootProject.file(rel)
+            if (f.isFile()) docFiles.add(f)
+        }
+        docFiles.addAll(rootProject.fileTree('app/src/main/java') { include '**/CLAUDE.md' }.files)
+        def skillsDir = rootProject.file('.agents/skills')
+        if (skillsDir.isDirectory()) {
+            docFiles.addAll(rootProject.fileTree(skillsDir) { include '**/*.md' }.files)
+        }
+        def localPathPattern = ~/(?i)[a-z]:[\\\/](?:users|home)[\\\/]|\/(?:users|home)\/[a-z0-9_.-]+\//
+        docFiles.unique().each { f ->
+            def rel = rootProject.relativePath(f)
+            def bytes = f.bytes
+            if (bytes.length > 0 && new String(bytes, 'UTF-8').contains('\r\n')) {
+                violations.add("${rel}: CRLF line endings detected — convert to UTF-8 with LF.")
+            }
+            f.readLines('UTF-8').eachWithIndex { line, idx ->
+                if (line =~ localPathPattern) {
+                    def loc = "${rel}:${idx + 1}"
+                    if (!isAllowed(line, loc, violations)) {
+                        violations.add("${loc}: machine-local path in tracked doc — replace with repo-relative path.")
+                    }
+                }
+            }
+        }
+
+        if (!violations.isEmpty()) {
+            def msg = new StringBuilder('\nStarFlow invariant check failed (')
+            msg.append(violations.size()).append(' violation(s)):\n')
+            violations.each { v -> msg.append('  - ').append(v).append('\n') }
+            throw new GradleException(msg.toString())
+        }
+        logger.lifecycle('StarFlow invariants check passed (7 rules, 0 violations).')
+    }
+}
+
+// Wire into build, check, and verifyStarFlow so mistakes fail immediately without remembering a separate command.
+['preDebugBuild', 'preReleaseBuild', 'check', 'verifyStarFlow'].each { taskName ->
+    tasks.matching { it.name == taskName }.configureEach {
+        dependsOn 'checkStarFlowInvariants'
+    }
+}

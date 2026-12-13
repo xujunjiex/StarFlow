@@ -148,7 +148,7 @@ class FloatingLanguageCatalogTest {
     fun textTarget_scriptTableAddsZhTwOnlyWhenDownloaded() {
         prefs.setInt("Text_API", Constants.TextApi.AI.id)
         prefs.setInt("Text_AI", Constants.TextAI.NLLB.id)
-        org.junit.Assume.assumeTrue("测试环境已有简繁表时跳过", CcPack.missingFiles(app).isNotEmpty())
+        CcPack.dir(app).deleteRecursively()
 
         val before = available(
             FloatingLanguageCatalog.resolvePicker(app, prefs, FloatingMode.MANGA, 2)

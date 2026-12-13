@@ -27,8 +27,7 @@ Gradle 模块为 `:app`、`:sr`、`:llamacpp`（仅 `arm64-v8a`，版本约束�
 ## 界面、主题与国际化陷阱
 
 - **偏好文件隔离**：SR/Anime4K 写默认偏好文件，阅读器模式写 `manga_reader`，不得混传；既有 PascalCase 键名不可改动。
-- **语言与文案**：`LanguageManager` 仅覆盖 locale，禁止复制整份 `Configuration`（会冻结方向/尺寸/密度）；Activity 与 Service 均须接入。文案双份维护于 `values/strings.xml` 与 `values-zh/strings.xml`（`MissingTranslation` 已配置为 release fatal lint），不保留陈旧 `values-en/`。
-- **主题与弹窗**：全局主题由 `ThemeManager` 管理，但 `mangaimport/reader/` 面板按 `darkPanel` 独立隔离，勿替换为全局语义色。当前主题不兼容 `MaterialAlertDialogBuilder`，弹窗统一使用 `android.app.AlertDialog` 或 `BottomSheetDialogFragment`。
+- **语言与主题**：`LanguageManager` 仅覆盖 locale，禁止复制整份 `Configuration`（会冻结方向/尺寸/密度）；Activity 与 Service 均须接入。`mangaimport/reader/` 面板按 `darkPanel` 独立隔离，勿替换为全局语义色。
 - **控件与浮层**：常驻浮层走 `TYPE_APPLICATION_OVERLAY`，后台任务不向其他应用上方显示阅读器 UI；`ArrayAdapter.clear()` 传副本并用 `getItem()` 读取过滤项；`SeekBar.setProgress(v, true)` 仅控制动画、不触发用户拖动分支。
 
 ## 日志、崩溃与发布约定
