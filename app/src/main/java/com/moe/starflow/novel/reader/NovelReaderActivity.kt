@@ -308,17 +308,10 @@ class NovelReaderActivity : AppCompatActivity() {
     private var carryAnchor: NovelAnchor? = null
 
     /**
-     * **正在翻译 / 刚翻完**的那几段（琥珀高亮底）。
-     *
-     * 用户要求：译文到达必须重排，位置总有轻微偏移；把这一批高亮出来，用户偏移后还能一眼
-     * 找到刚翻的是哪几段。手动 / 自动 / 增量都要有。
-     *
-     * ⚠️ 一批翻完**不清**（不清才找得到"刚翻完的内容"），只在换章 / 清空译文 / 换阅读模式时清。
+     * 选择模式 / 翻译高亮 / 插图聚焦与三态的唯一所有者（见 [NovelSelectionHighlightState]）。
+     * 宿主不再保留这些字段的第二份副本，统一经它读写并同步给两个适配器。
      */
-    private var activeBatch: Set<Int> = emptySet()
-
-    /** 本批**翻失败**的段（淡红高亮底）—— 由 [refreshFailedHighlight] 从失败明细同步。 */
-    private var failedBatch: Set<Int> = emptySet()
+    private val highlightState = NovelSelectionHighlightState()
 
     /** 最近一次分页用的视口尺寸（px）。尺寸变了必须重排，否则页边界对不上真实视口。 */
     private var pagedWidth = 0
@@ -382,45 +375,10 @@ class NovelReaderActivity : AppCompatActivity() {
     /** Visible adapter range last used to calculate the scroll-mode translate controls. */
     private var lastScrollChromeRange: IntRange? = null
 
-    /**
-     * **选择模式**（长按正文进入）里选中的段号，按选中顺序。
-     *
-     * 这是文本阅读器唯一的「重翻」入口（用户明确要求：不要像漫画那样让翻译按钮凭缓存命中
-     * 变成重翻，而是长按多选任意段落来翻/重翻）。退出方式见 [exitSelection]。
-     */
-    private val selectedPara = linkedSetOf<Int>()
-    private var selecting = false
-
     // ===== 图片翻译（epub 插图）=====
 
     /** 本章图片段的译文载荷（`段号 -> 载荷`）：长按翻译 / 队列翻完都会刷新它。 */
     private var imageTranslations: Map<Int, NovelImageTranslation> = emptyMap()
-
-    /**
-     * 每张图的显示态（`段号 -> 三态`）。**会话级内存态**，默认译文态。
-     *
-     * ⚠️ 刻意不落库（与漫画一致：翻页重置为译文）：它是"我这一刻想看什么"，
-     * 不是译文本身的数据。落库会让下次打开阅读器仍停在上次随手切的"原图"上，
-     * 用户以为译文丢了。
-     */
-    private val imageVisuals = HashMap<Int, NovelImageVisual>()
-
-    /**
-     * **上一次翻译完成的那几段**（用户口径 2026-10-04：「上一次翻译完成的段落，不管是对比还是
-     * 原文模式，都要换一个背景色用来提示刚刚翻译的是哪一段，4 种翻译模式都要有这个机制」）。
-     *
-     * ⚠️ 只留**最后一次**（不是累积的集合）：语义是"刚刚翻的是哪几段"，用来在译文到达引起的
-     * 重排之后重新对上阅读位置。它在原文/双语/译文三种显示模式下都画（高亮按**段号**算，
-     * 与显示文本无关），4 种翻译模式（手动/自动/增量/整章）共用 [onUnitSettled] 这一条接线。
-     * 换章时清空（下一条见 [loadChapter]），别的章翻完不影响当前章的高亮。
-     */
-    private var recentPara: Set<Int> = emptySet()
-
-    /**
-     * 当前**聚焦的那张插图**（长按选中）：只有它显示右下角那排按钮
-     * （三态 / 重翻 / 删除，见 [NovelImageControls]）。点别处、翻页、切章都清掉。
-     */
-    private var focusedImagePara: Int? = null
 
     /** 在途的图片翻译（长按触发那次）；切章/退出要取消。⚠️ `@Volatile`：队列线程会读它判"这张图在翻"。 */
     @Volatile
@@ -714,7 +672,7 @@ class NovelReaderActivity : AppCompatActivity() {
         // 插图全屏查看器也要收（Dialog 持 window token，切后台还开着就是窗口泄漏）
         imageViewer?.dismiss()
         imageViewer = null
-        focusedImagePara = null
+        highlightState.clearFocusedImage()
         queue?.stop()
         queueRunning = false
         // 队列停了 → 通知栏那条"正在翻译"立刻收掉（后台也一样：队列已停，别留假进度）
@@ -948,7 +906,7 @@ class NovelReaderActivity : AppCompatActivity() {
     private fun onUnitSettled(chapter: Int, paras: List<Int>) {
         if (chapter != chapterIndex || paras.isEmpty()) return
         // 高亮只留**最后一次**翻完的那几个段（"刚刚翻译的是哪一段"），随下一次落库自然替换
-        recentPara = paras.toSet()
+        highlightState.setRecentParas(paras.toSet())
         runOnUiThread {
             refreshRecentHighlight()
             if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return@runOnUiThread
@@ -971,7 +929,7 @@ class NovelReaderActivity : AppCompatActivity() {
             // 读库期间用户可能已经换章：那次结果作废（新章进来时 loadChapter 自己会再取一次）
             if (chapter != chapterIndex) return
             imageTranslations = map
-            imageVisuals.keys.retainAll(map.keys)
+            highlightState.retainImageVisuals(map.keys)
             refreshImageChrome()
             // ⚠️ 浮层组也要跟着重算：插图算「可翻单位」，一张图翻完可能就让这一页"没有待翻段了"
             // （文本那条路是靠 `loadChapter` 末尾那次刷新，这条轻量路径得自己补）
@@ -983,8 +941,9 @@ class NovelReaderActivity : AppCompatActivity() {
 
     /** 「刚翻完」的高亮刷新（两种阅读模式各自的视图都要落到）。 */
     private fun refreshRecentHighlight() {
-        pageAdapter.setRecentBatch(recentPara)
-        scrollAdapter.setRecentBatch(recentPara)
+        val recent = highlightState.recentParas
+        pageAdapter.setRecentBatch(recent)
+        scrollAdapter.setRecentBatch(recent)
     }
 
     /**
@@ -1014,13 +973,13 @@ class NovelReaderActivity : AppCompatActivity() {
         // 为什么选中图片返回直接就退出阅读器？」—— 两处理必须是同一套心智。
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (selecting) {
+                if (highlightState.isSelecting) {
                     exitSelection()
                     return
                 }
-                if (focusedImagePara != null) {
+                if (highlightState.focusedImagePara != null) {
                     // ⚠️ 只退出编辑模式，**不打断在途翻译**（见 onLongPressImage 的说明）
-                    focusedImagePara = null
+                    highlightState.clearFocusedImage()
                     refreshImageChrome()
                     return
                 }
@@ -1296,16 +1255,14 @@ class NovelReaderActivity : AppCompatActivity() {
         if (w <= 0f || h <= 0f) return
         // 选择模式：点段落 = 加/减选，点空白 = 退出。九宫格（翻页 / 显隐 chrome）**让位** ——
         // 选段过程中误翻页是最烦的一种；chrome 上的按钮是独立视图，照常可点。
-        if (selecting) {
+        if (highlightState.isSelecting) {
             val para = paragraphAt(x, y)
             when {
                 para == null -> exitSelection()
                 !isTranslatablePara(para) ->
                     showOverlayToast(getString(R.string.novel_select_not_translatable), error = false)
                 else -> {
-                    if (!selectedPara.add(para)) selectedPara.remove(para)
-                    // 取消到一段不剩 = 已经没有选择了，直接退出选择模式（不留一个空的选择态）
-                    if (selectedPara.isEmpty()) selecting = false
+                    highlightState.toggleSelection(para)
                     refreshSelectionUi()
                 }
             }
@@ -1319,7 +1276,7 @@ class NovelReaderActivity : AppCompatActivity() {
         // ④ 点插图 = 看全图（**整张图都是触发范围**）
         // ⑤ 九宫格：中格显隐 UI、上下/左右半屏翻页
         imageControlAt(x, y)?.let { button ->
-            val para = focusedImagePara
+            val para = highlightState.focusedImagePara
             if (para != null) {
                 when (button) {
                     NovelImageButton.TRANSLATE -> translateImageNow(para)
@@ -1349,8 +1306,7 @@ class NovelReaderActivity : AppCompatActivity() {
         }
         // 点了别的段（不是正在编辑的那张图）→ **退出编辑模式**（按钮跟着收掉），再按九宫格处理。
         // ⚠️ 点正在编辑的那张图本身已经在上面被"打开查看器"接管了（查看器自带那排按钮）。
-        if (focusedImagePara != null) {
-            focusedImagePara = null
+        if (highlightState.clearFocusedImage()) {
             refreshImageChrome()
         }
         if (inChromeToggleZone(x, y, w, h)) {
@@ -1427,13 +1383,11 @@ class NovelReaderActivity : AppCompatActivity() {
             showOverlayToast(getString(R.string.novel_select_not_translatable), error = false)
             return
         }
-        if (!selecting) {
-            selecting = true
-            selectedPara.clear()
+        if (!highlightState.isSelecting) {
+            highlightState.beginSelection()
             showOverlayToast(getString(R.string.novel_select_hint), error = false)
         }
-        if (!selectedPara.add(para)) selectedPara.remove(para)
-        if (selectedPara.isEmpty()) selecting = false
+        highlightState.toggleSelection(para)
         refreshSelectionUi()
     }
 
@@ -1452,7 +1406,7 @@ class NovelReaderActivity : AppCompatActivity() {
      */
     private fun onLongPressImage(paraIndex: Int) {
         exitSelection()
-        focusedImagePara = paraIndex
+        highlightState.setFocusedImage(paraIndex)
         refreshImageChrome()
         showOverlayToast(getString(R.string.novel_image_edit_hint), error = false)
     }
@@ -1573,8 +1527,8 @@ class NovelReaderActivity : AppCompatActivity() {
                 if (!isActive) return@launch
                 if (chapter == chapterIndex) {
                     imageTranslations = imageTranslations + (paraIndex to payload)
-                    imageVisuals[paraIndex] = NovelImageVisual.TRANSLATED
-                    focusedImagePara = paraIndex
+                    highlightState.setImageVisual(paraIndex, NovelImageVisual.TRANSLATED)
+                    highlightState.setFocusedImage(paraIndex)
                     // 不 submit 整章内容，避免阅读位置跳动。
                     refreshImageChrome()
                 }
@@ -1608,8 +1562,8 @@ class NovelReaderActivity : AppCompatActivity() {
             showImageTextDialog(payload.translatedText)
             return
         }
-        val next = imageVisualOf(paraIndex).next()
-        imageVisuals[paraIndex] = next
+        val next = highlightState.visualOf(paraIndex).next()
+        highlightState.setImageVisual(paraIndex, next)
         refreshImageChrome()
         showOverlayToast(getString(visualLabelRes(next)), error = false)
     }
@@ -1683,10 +1637,9 @@ class NovelReaderActivity : AppCompatActivity() {
                 }
             if (chapter == chapterIndex) {
                 imageTranslations = imageTranslations - paraIndex
-                imageVisuals.remove(paraIndex)
+                highlightState.removeImageVisual(paraIndex)
                 // 这张图已经不是"刚翻完"了（用户刚把译文删了）
-                if (recentPara.contains(paraIndex)) {
-                    recentPara = recentPara - paraIndex
+                if (highlightState.removeRecentPara(paraIndex)) {
                     refreshRecentHighlight()
                 }
                 refreshImageChrome()
@@ -1697,7 +1650,7 @@ class NovelReaderActivity : AppCompatActivity() {
     }
 
     private fun imageVisualOf(paraIndex: Int): NovelImageVisual =
-        imageVisuals[paraIndex] ?: NovelImageVisual.TRANSLATED
+        highlightState.visualOf(paraIndex)
 
     private fun visualLabelRes(v: NovelImageVisual): Int = when (v) {
         NovelImageVisual.TRANSLATED -> R.string.novel_image_visual_translated
@@ -1740,13 +1693,13 @@ class NovelReaderActivity : AppCompatActivity() {
         content?.paragraphs?.firstOrNull { it.index == paraIndex }?.isTranslatable() == true
 
     /**
-     * 聚焦插图（[focusedImagePara]）右下角那排按钮的命中测试。
+     * 聚焦插图（[NovelSelectionHighlightState.focusedImagePara]）右下角那排按钮的命中测试。
      *
      * ⚠️ 坐标要减掉**页/条目**的 left/top：按钮是画在页内坐标里的（与绘制同一份几何）。
      * 这也是它必须分模式判的原因 —— 分页看页内坐标，滚动看条目内坐标。
      */
     private fun imageControlAt(x: Float, y: Float): NovelImageButton? {
-        val focus = focusedImagePara ?: return null
+        val focus = highlightState.focusedImagePara ?: return null
         if (isScrollMode()) {
             val rv = binding.novelScroll
             val child = rv.findChildViewUnder(x, y) ?: return null
@@ -1769,15 +1722,13 @@ class NovelReaderActivity : AppCompatActivity() {
      * `refreshTranslations → loadChapter` 也会走一遍翻页路径，在那里清会让选择凭空消失。
      */
     private fun exitSelection() {
-        if (!selecting && selectedPara.isEmpty()) return
-        selecting = false
-        selectedPara.clear()
+        if (!highlightState.clearSelection()) return
         refreshSelectionUi()
     }
 
     /** 选择态变化后刷新正文高亮与右下浮层。 */
     private fun refreshSelectionUi() {
-        val sel = selectedPara.toSet()
+        val sel = highlightState.selectedParas
         pageAdapter.setSelected(sel)
         scrollAdapter.setSelected(sel)
         refreshTranslationChrome()
@@ -1785,8 +1736,9 @@ class NovelReaderActivity : AppCompatActivity() {
 
     /** 「正在翻译 / 刚翻完」的高亮刷新（两种阅读模式各自的视图都要落到）。 */
     private fun refreshActiveHighlight() {
-        pageAdapter.setActiveBatch(activeBatch)
-        scrollAdapter.setActiveBatch(activeBatch)
+        val active = highlightState.activeBatch
+        pageAdapter.setActiveBatch(active)
+        scrollAdapter.setActiveBatch(active)
         refreshFailedHighlight()
     }
 
@@ -1798,10 +1750,10 @@ class NovelReaderActivity : AppCompatActivity() {
      */
     private fun refreshFailedHighlight() {
         val failed = chapterFailures[chapterIndex].orEmpty().map { it.paraIndex }.toSet()
-        if (failed == failedBatch) return
-        failedBatch = failed
-        pageAdapter.setFailedBatch(failed)
-        scrollAdapter.setFailedBatch(failed)
+        if (!highlightState.setFailedBatch(failed)) return
+        val current = highlightState.failedBatch
+        pageAdapter.setFailedBatch(current)
+        scrollAdapter.setFailedBatch(current)
     }
 
     // ===== 翻页 / 翻段 / 切章 =====
@@ -1831,8 +1783,7 @@ class NovelReaderActivity : AppCompatActivity() {
         // （用户口径：「退出编辑模式隐藏相关按钮」；翻页就是离开那张图）
         markUserNavigation()
         carryAnchor = null
-        if (focusedImagePara != null) {
-            focusedImagePara = null
+        if (highlightState.clearFocusedImage()) {
             refreshImageChrome()
         }
         val pages = content?.pages ?: return
@@ -1966,8 +1917,8 @@ class NovelReaderActivity : AppCompatActivity() {
         exitSelection()
         // 换章：位置由目标章自己决定，不许带上上一章的带位锚点；高亮同理
         carryAnchor = null
-        activeBatch = emptySet()
-        failedBatch = emptySet()
+        highlightState.clearActiveBatch()
+        highlightState.clearFailedBatch()
         refreshActiveHighlight()
         persistProgress(immediate = true)
         loadChapter(index, atLastPage = atLastPage)
@@ -2126,8 +2077,7 @@ class NovelReaderActivity : AppCompatActivity() {
         // 换章 → 「刚翻的是哪几段」作废（段号在另一章里指向别的内容）。
         // ⚠️ 判据是**入口处**的 `chapterIndex`（真正换章时它还是旧章）：同一章的译文到达重排
         // 也会走这里，那时**不能**清 —— 否则刚点亮的高亮立刻被自己抹掉。
-        if (index != chapterIndex && recentPara.isNotEmpty()) {
-            recentPara = emptySet()
+        if (index != chapterIndex && highlightState.clearRecent()) {
             refreshRecentHighlight()
         }
         val navigationAtRequest = userNavigationGeneration
@@ -2165,8 +2115,8 @@ class NovelReaderActivity : AppCompatActivity() {
             translations = map
             imageTranslations = imageMap
             // 换章后段号对不上：把本章不存在的显示态清掉（否则下章的同一段号会继承上一章的三态）
-            imageVisuals.keys.retainAll(imageMap.keys)
-            focusedImagePara = null
+            highlightState.retainImageVisuals(imageMap.keys)
+            highlightState.clearFocusedImage()
 
             // 同章加载期间用户若已主动导航（读库/排版都可能耗时几百毫秒），不能再用请求时
             // 捕获的旧锚点强制分页或落位 —— 取最新 pendingAnchor。
@@ -2449,7 +2399,7 @@ class NovelReaderActivity : AppCompatActivity() {
             // ⚠️ 这里**不能**用 translatableOnScreen()：本页一个可翻译段都没有时窗口会退化成章首
             currentPageSpanIndexes = { currentPageParaIndexes() },
             chapterParaIndexes = { book2, ch -> selectableInChapter(book2, ch) },
-            translatedIndexes = { book2, ch -> translations.keys.toSet() },
+            translatedIndexes = { _, _ -> translations.keys.toSet() },
             // 图片段判据：队列靠它把插图段拆成"独占一批"并串行化（OCR 单例）
             isImagePara = { _, para -> isImagePara(para) },
             // ⚠️ 排除「翻译本章」任务已占住的段：那些段在翻完前库里还是 IDLE，
@@ -2518,8 +2468,9 @@ class NovelReaderActivity : AppCompatActivity() {
      * 分页几何一点没变（插图高度与显示态无关）。
      */
     private fun refreshImageChrome() {
-        pageAdapter.setImageState(imageVisuals.toMap(), focusedImagePara, imageTranslations)
-        scrollAdapter.setImageState(imageVisuals.toMap(), focusedImagePara, imageTranslations)
+        val snapshot = highlightState.snapshot()
+        pageAdapter.setImageState(snapshot.imageVisuals, snapshot.focusedImagePara, imageTranslations)
+        scrollAdapter.setImageState(snapshot.imageVisuals, snapshot.focusedImagePara, imageTranslations)
         // 查看器开着时也要跟上（在里面点翻译/切换三态/删除，画面上必须立刻变）
         imageViewer?.refresh()
     }
@@ -2664,11 +2615,11 @@ class NovelReaderActivity : AppCompatActivity() {
      *
      * ⚠️ 新增任何「宿主能改、面板要显示」的状态，都加到这里 —— 漏了就是那一处 UI 不同步。
      */
-    private fun hostStateToPanel() = NovelPanelHostState(
+    private fun hostStateToPanel() = NovelPanelHostStateFactory.build(
         chapterIndex = chapterIndex,
         chapterStats = chapterStats,
-        chapterTotals = chapterTotals.toMap(),
-        chapterChars = chapterChars.toMap(),
+        chapterTotals = chapterTotals,
+        chapterChars = chapterChars,
         chapterFailures = chapterFailures,
         translateMode = NovelPanelStyle.translateMode(prefs),
         readerMode = NovelPanelStyle.readerMode(prefs),
@@ -2689,7 +2640,7 @@ class NovelReaderActivity : AppCompatActivity() {
         // 章任务状态（卡片按钮文案 + 徽章 + 「等待」行）：应用级宿主是唯一真值
         chapterJobs = chapterHost?.chapterJobs?.value.orEmpty().associateBy { it.chapterIndex },
         waitingBatches = chapterHost?.waitingByChapter().orEmpty(),
-                    activeBatches = chapterHost?.activeByChapter().orEmpty(),
+        activeBatches = chapterHost?.activeByChapter().orEmpty(),
         concurrency = NovelPanelStyle.storedConcurrency(
             PreferenceManager.getDefaultSharedPreferences(this),
         ),
@@ -2850,11 +2801,12 @@ class NovelReaderActivity : AppCompatActivity() {
             return
         }
         val translated = chromeTranslated()
+        val selected = highlightState.selectedParas
         // ⚠️ 「已翻」判据要把**插图的译文载荷**也算上（`translations` 只装文本段）：
         // 开关开着时插图能被多选，只认文本的话会出现"选中了一张已翻的插图，却没有清除按钮"。
-        val selectedUntranslated = selectedPara.count { !isUnitTranslated(it) }
-        val selectedTranslated = selectedPara.count { isUnitTranslated(it) }
-        val action = if (selectedPara.isNotEmpty()) {
+        val selectedUntranslated = selected.count { !isUnitTranslated(it) }
+        val selectedTranslated = selected.count { isUnitTranslated(it) }
+        val action = if (selected.isNotEmpty()) {
             NovelTranslateChrome.actionForSelection(selectedUntranslated, selectedTranslated)
         } else {
             NovelTranslateChrome.actionFor(chromeUntranslated())
@@ -2885,15 +2837,15 @@ class NovelReaderActivity : AppCompatActivity() {
                     -> R.drawable.ic_refresh
                 }
             )
-            val label = if (action != null) actionLabel(action, selectedPara.size)
+            val label = if (action != null) actionLabel(action, selected.size)
                 else getString(R.string.reader_tab_translate)
             // ⚠️ 没选中任何段时不要报「翻译 0 段」（读屏会念出来）：退回不带计数的普通文案
             binding.btnTranslate.contentDescription =
-                if (selectedPara.isNotEmpty()) label else getString(R.string.reader_tab_translate)
+                if (selected.isNotEmpty()) label else getString(R.string.reader_tab_translate)
             // 选择模式下按钮左边显示动作 + 段数：只有两个图标，区分不出「重翻」和「翻译+重翻」。
             // ⚠️ 判据是**选中集非空**（不是 selecting）：取消到一段不剩时按钮已经退回普通语义，
             // 显示「翻译 0 段」就自相矛盾了
-            val showLabel = selectedPara.isNotEmpty()
+            val showLabel = selected.isNotEmpty()
             binding.tvTranslateAction.visibility = if (showLabel) View.VISIBLE else View.GONE
             if (showLabel) binding.tvTranslateAction.text = label
         } else {
@@ -2989,7 +2941,7 @@ class NovelReaderActivity : AppCompatActivity() {
         translateModeChangeId += 1
         // 选择模式：单击就是**按选择翻**（翻译 / 重翻 / 翻译+重翻）——
         // 意图已经由选择集说清了，不走下面那套「双击=取消」的判定
-        if (selecting && selectedPara.isNotEmpty() &&
+        if (highlightState.isSelecting && highlightState.selectedCount > 0 &&
             NovelPanelStyle.translateMode(prefs) == NovelTranslateMode.MANUAL && !queueRunning &&
             translationJob?.isActive != true && imageJob?.isActive != true
         ) {
@@ -3032,7 +2984,7 @@ class NovelReaderActivity : AppCompatActivity() {
     private fun canStartAutoFromTranslateButton(): Boolean =
         NovelPanelStyle.translateMode(prefs) == NovelTranslateMode.MANUAL &&
             !queueRunning && translationJob?.isActive != true && imageJob?.isActive != true &&
-            !selecting && focusedImagePara == null
+            !highlightState.isSelecting && highlightState.focusedImagePara == null
 
     private fun scheduleManualTranslateClick(now: Long) {
         lastTranslateClickMs = 0L
@@ -3218,7 +3170,7 @@ class NovelReaderActivity : AppCompatActivity() {
      */
     private fun translateSelectionNow() {
         val b = book ?: return
-        val wanted = selectedPara.sorted()
+        val wanted = highlightState.selectedParas.sorted()
         if (wanted.isEmpty()) return
         val q = queueOrNull()
         if (q == null) {
@@ -3659,8 +3611,7 @@ class NovelReaderActivity : AppCompatActivity() {
                     imageStageText = null
                     imageStageChapter = -1
                 }
-                if (inflightParas != activeBatch) {
-                    activeBatch = inflightParas
+                if (highlightState.setActiveBatch(inflightParas)) {
                     refreshActiveHighlight()
                 }
                 when (st.phase) {
@@ -4010,7 +3961,7 @@ class NovelReaderActivity : AppCompatActivity() {
                     NovelPanelStyle.setTranslateImages(prefs, on)
                     if (!on) {
                         // 关掉时把"这张图还等着翻"的焦点与浮层收掉，免得停在一张永远不动的图上
-                        focusedImagePara = null
+                        highlightState.clearFocusedImage()
                         refreshImageChrome()
                     }
                     content?.let { scrollTranslated = computeScrollTranslated(it) }
@@ -4075,9 +4026,9 @@ class NovelReaderActivity : AppCompatActivity() {
             if (index == chapterIndex) {
                 translations = emptyMap()
                 // 译文都没了，"刚翻的是哪几段"也就无从谈起
-                activeBatch = emptySet()
-                failedBatch = emptySet()
-                recentPara = emptySet()
+                highlightState.clearActiveBatch()
+                highlightState.clearFailedBatch()
+                highlightState.clearRecent()
                 loadChapter(index, anchor = pendingAnchor)
             }
             refreshChapterStats()
@@ -4089,7 +4040,7 @@ class NovelReaderActivity : AppCompatActivity() {
      * 右下角「清除译文」（长按多选后用）：**先弹窗报清多少段**，确认才动手（用户明确要求）。
      */
     private fun confirmClearSelectedTranslations() {
-        val n = selectedPara.count { translations.containsKey(it) }
+        val n = highlightState.selectedParas.count { translations.containsKey(it) }
         if (n <= 0) return
         // 共享实现：弹窗用对应 night 模式的上下文建，底与字同源（见 ReaderDialogs）
         ReaderDialogs.show(this, NovelPanelStyle.isDarkBackground(bgMode, prefs)) {
@@ -4111,7 +4062,7 @@ class NovelReaderActivity : AppCompatActivity() {
     private fun clearSelectedTranslations() {
         val b = book ?: return
         val chapter = chapterIndex
-        val target = selectedPara.filter { translations.containsKey(it) }.sorted()
+        val target = highlightState.selectedParas.filter { translations.containsKey(it) }.sorted()
         if (target.isEmpty()) return
         // ⚠️ **清译文 = 用户的一次显式编辑 → 当场停掉前台的自动/增量队列并回退手动**（用户口径 2026-10-04）。
         //
@@ -4136,7 +4087,7 @@ class NovelReaderActivity : AppCompatActivity() {
             // 期间用户可能已经翻到别的章：那就别把他拽回来
             if (chapter == chapterIndex) {
                 // 清掉的段不该再亮"刚翻完"（那已经不是"刚翻完"了）
-                recentPara = recentPara - target.toSet()
+                highlightState.removeRecentParas(target.toSet())
                 refreshRecentHighlight()
                 loadChapter(chapter, anchor = pendingAnchor)
             }
