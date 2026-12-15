@@ -118,7 +118,7 @@ class NovelTranslationQueue(
     /** 当前页显示的段（按顺序）—— 手动/自动的锚点。 */
     private val currentPageParaIndexes: () -> List<Int>,
     /**
-     * 当前视野里**全部**段（含不可翻译的图片/短行）—— **只用来给增量窗口定位起点**。
+     * 当前视野里**全部**段（含不可翻译的图片/SKIP 符号段）—— **只用来给增量窗口定位起点**。
      * ⚠️ 别拿 [currentPageParaIndexes] 顶替（宿主传进来的那份已滤掉不可翻译段）：本页一个可翻译段
      * 都没有时窗口会退化成「章首」，窗口左边界与 `remaining` 全算错
      * （用户报的「始终 0 批」有一半来自这里）。调用方没接就回落到它（等价旧行为）。
@@ -174,6 +174,8 @@ class NovelTranslationQueue(
     val state: StateFlow<NovelQueueState> = _state.asStateFlow()
 
     private var job: Job? = null
+    /** 队列运行代次：旧 job 的 finally 不得清掉新 job 刚占用的 [imageBusy]。 */
+    private val runGeneration = java.util.concurrent.atomic.AtomicLong(0)
     @Volatile
     private var panelOpen = false
     private val wakeSignal = Channel<Unit>(Channel.CONFLATED)
@@ -266,12 +268,16 @@ class NovelTranslationQueue(
         onBatchSettled: suspend (Int, NovelBatchResult) -> Unit,
     ) {
         job?.cancel()
+        job = null
+        val generation = runGeneration.incrementAndGet()
+        imageBusy.set(false)
         failedAnchors.clear()
         if (mode == NovelTranslateMode.MANUAL) {
             _state.value = NovelQueueState()
             return
         }
         job = scope.launch {
+          try {
             var batchesDone = 0
             // 在飞批的账本（锚点 → 占位）：**纯内存**，随 job 消失。并发调度的唯一依据就是它。
             //
@@ -310,7 +316,7 @@ class NovelTranslationQueue(
                     awaitWake(SLOT_POLL_MS)
                     continue
                 }
-                // 当前视野里**全部**段（含不可翻译的图片/短行）—— 两个用途：① 增量窗口定位起点；
+                // 当前视野里**全部**段（含不可翻译的图片/SKIP 符号段）—— 两个用途：① 增量窗口定位起点；
                 // ② **防抖的「屏」标识**。⚠️ 不能拿 `page`（已滤掉不可翻译段）顶替：本页一个可翻译段
                 // 都没有时窗口会退化成「章首」，窗口左边界与 `remaining` 全算错。
                 val spanPage = currentPageSpanIndexes()
@@ -447,52 +453,67 @@ class NovelTranslationQueue(
                 )
 
                 // 本地推理串行由请求工作线程保证；这里仅控制批次调度。
-                launch {
-                    try {
-                        runInFlight(book, chapter, batch) { result ->
-                            synchronized(lock) {
-                                if (result.isEmpty) {
-                                    // 内容性失败（空响应 / 解析不出编号 / 锁超时）：记账跳过，别死循环重试
-                                    LogCollector.w(TAG, "第 $chapter 章一批（${batch.size} 段）失败：${result.error}")
-                                    failedAnchors += anchor
-                                } else {
-                                    batchesDone += 1
+                try {
+                    launch {
+                        try {
+                            runInFlight(book, chapter, batch) { result ->
+                                synchronized(lock) {
+                                    if (result.isEmpty) {
+                                        // 内容性失败（空响应 / 解析不出编号 / 锁超时）：记账跳过，别死循环重试
+                                        LogCollector.w(TAG, "第 $chapter 章一批（${batch.size} 段）失败：${result.error}")
+                                        failedAnchors += anchor
+                                    } else {
+                                        batchesDone += 1
+                                    }
                                 }
+                                // ⚠️ 失败**也必须**通知宿主：面板要立刻显示这一批失败（带原始原因）
+                                onBatchSettled(chapter, result)
                             }
-                            // ⚠️ 失败**也必须**通知宿主：面板要立刻显示这一批失败（带原始原因）
-                            onBatchSettled(chapter, result)
-                        }
-                    } finally {
-                        val idle = synchronized(lock) {
-                            inflight.remove(anchor)
-                            inflightParas.removeAll(batch)
-                            inflightParasView = inflightParas.toSet()
-                            // ⚠️ **一批一落定就把它从高亮里摘掉**（"出结果立刻擦"，别让它黄到下一批起飞）：
-                            // 状态里的段号换成"还剩下的在飞段"，全空就整块黄底消失。
-                            val remaining = inflightParas.toList().sorted()
-                            val cur = _state.value
-                            if ((cur.phase == NovelQueuePhase.TRANSLATING ||
-                                    cur.phase == NovelQueuePhase.WAITING_LOCK) &&
-                                cur.batchParaIndexes != remaining
-                            ) {
-                                _state.value = cur.copy(batchParaIndexes = remaining)
+                        } finally {
+                            val idle = synchronized(lock) {
+                                inflight.remove(anchor)
+                                inflightParas.removeAll(batch)
+                                inflightParasView = inflightParas.toSet()
+                                // ⚠️ **一批一落定就把它从高亮里摘掉**（"出结果立刻擦"，别让它黄到下一批起飞）：
+                                // 状态里的段号换成"还剩下的在飞段"，全空就整块黄底消失。
+                                val remaining = inflightParas.toList().sorted()
+                                val cur = _state.value
+                                if (runGeneration.get() == generation &&
+                                    (cur.phase == NovelQueuePhase.TRANSLATING ||
+                                        cur.phase == NovelQueuePhase.WAITING_LOCK) &&
+                                    cur.batchParaIndexes != remaining
+                                ) {
+                                    _state.value = cur.copy(batchParaIndexes = remaining)
+                                }
+                                inflight.isEmpty()
                             }
-                            inflight.isEmpty()
+                            // ⚠️ **有批收尾（在飞清零）→ 排一次防抖**（用户口径 2026-10-04：
+                            // 「黄色翻译中的背景在上一批翻译完后就会立刻跳到当前正在翻的页面」）。
+                            // 认领下一批之前先停一拍，黄底之间才看得见间隔；`N > 1`（增量）时
+                            // 只要还有别的批在飞就不会被它拖住。
+                            if (batchHasImage && runGeneration.get() == generation) imageBusy.set(false)
+                            if (idle) settled.set(true)
+                            notifyStateChanged()
                         }
-                        // ⚠️ **有批收尾（在飞清零）→ 排一次防抖**（用户口径 2026-10-04：
-                        // 「黄色翻译中的背景在上一批翻译完后就会立刻跳到当前正在翻的页面」）。
-                        // 认领下一批之前先停一拍，黄底之间才看得见间隔；`N > 1`（增量）时
-                        // 只要还有别的批在飞就不会被它拖住。
-                        if (batchHasImage) imageBusy.set(false)
-                        if (idle) settled.set(true)
-                        notifyStateChanged()
                     }
+                } catch (t: Throwable) {
+                    // launch 本身失败（scope 已取消等）：回滚认领与 imageBusy，不能留下永久锁。
+                    if (batchHasImage && runGeneration.get() == generation) imageBusy.set(false)
+                    synchronized(lock) {
+                        inflight.remove(anchor)
+                        inflightParas.removeAll(batch)
+                        inflightParasView = inflightParas.toSet()
+                    }
+                    throw t
                 }
 
                 // 错峰：只在「并发 > 1 且还没占满」时等 —— 占满了本来就要等槽位，
                 // 并发 == 1 时完全不等（节奏由防抖控制，与旧版行为一致）
                 if (slots > 1 && synchronized(lock) { inflight.size } < slots) delay(staggerMs())
             }
+          } finally {
+            if (runGeneration.get() == generation) imageBusy.set(false)
+          }
         }
     }
 
@@ -617,15 +638,23 @@ class NovelTranslationQueue(
         batch: List<Int>,
     ): NovelBatchResult {
         _state.value = NovelQueueState(NovelQueuePhase.TRANSLATING, chapterIndex, batch)
-        return translator.translateBatch(
-            book = book, chapterIndex = chapterIndex, paragraphs = paragraphsOf(book, chapterIndex),
-            paraIndexes = batch, sourceLang = sourceLang(), targetLang = targetLang(), translatorName = translatorName(),
-        )
+        return try {
+            translator.translateBatch(
+                book = book, chapterIndex = chapterIndex, paragraphs = paragraphsOf(book, chapterIndex),
+                paraIndexes = batch, sourceLang = sourceLang(), targetLang = targetLang(), translatorName = translatorName(),
+            )
+        } finally {
+            // 手动/选段/整章不属于常驻队列：无论正常完成还是取消，结束后都复位，
+            // 不能把状态永久停在 TRANSLATING（界面会一直显示翻译中/残留黄底批次）。
+            _state.value = NovelQueueState()
+        }
     }
 
     fun stop() {
+        runGeneration.incrementAndGet()
         job?.cancel()
         job = null
+        imageBusy.set(false)
         // ⚠️ 光取消协程**不会中止已经发出的 HTTP 请求**：那些请求会继续跑到服务端返回，
         // 白烧额度、退出也被拖慢。用户口径 2026-10-03「退出阅读器要**立刻终止**自动/增量翻译」
         // → 连在途请求一起中止。引擎侧语义是「取消该实例上所有在飞请求」，

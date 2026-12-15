@@ -9,7 +9,7 @@ import com.moe.starflow.manga.config.TranslationTextRules
  * 传反，而一旦传反，译文会被写到**错误的段落下标**上 —— 这是静默错位，显示出来只是
  * 「某几段翻译得不对」，极难定位。用数据类把两者绑死，从类型上消灭这个错误。
  *
- * ⚠️ 更要紧的是**不能用「在文本列表里的位置」当 paraIndex**：一章里只要出现图片段或过短段
+ * ⚠️ 更要紧的是**不能用「在文本列表里的位置」当 paraIndex**：一章里只要出现图片段或 SKIP 符号段
  * （占 index 但不参与翻译），位置与真实 paraIndex 就错开了，译文会整体偏移。
  */
 data class NovelUnit(val paraIndex: Int, val text: String)

@@ -2,7 +2,6 @@ package com.moe.starflow.novel.reader
 
 import android.text.StaticLayout
 import com.moe.starflow.novel.translate.NovelParagraph
-import com.moe.starflow.novel.translate.NovelParagraphType
 
 /**
  * 段级 `StaticLayout` 缓存（[NovelPaginator.paginate] 的度量来源）。
@@ -110,7 +109,7 @@ object NovelPaginator {
         pageHeightPx: Float,
         keepParagraphsWhole: Boolean = true,
     ): List<NovelPage> {
-        val visible = paragraphs.filter { it.type != NovelParagraphType.SKIP }
+        val visible = paragraphs
         if (visible.isEmpty()) return emptyList()
 
         val pageHeight = pageHeightPx.coerceAtLeast(1f)
@@ -232,7 +231,8 @@ object NovelPaginator {
         images: Map<Int, NovelImage> = emptyMap(),
         cancellationCheck: () -> Unit = {},
     ): List<NovelPage> {
-        val visible = paragraphs.filter { it.type != NovelParagraphType.SKIP }
+        // SKIP 段也必须分页显示（只是不送翻译）；分页只排除真正没有段落的章。
+        val visible = paragraphs
         if (visible.isEmpty() || widthPx <= 0 || heightPx <= 0) return emptyList()
 
         val contentWidth = style.contentWidthPx(widthPx)
@@ -509,7 +509,9 @@ object NovelPaginator {
                 if (hit != null) return@walk
                 val heights = heightsOf(seg.paraIndex) ?: return@walk
                 val range = NovelPageGeometry.lineRange(seg, heights) ?: return@walk
-                if (seg.paraIndex != targetVis || targetLine !in range) return@walk
+                // targetVis 是可见下标，seg.paraIndex 是段号 —— 必须经 visIndexOf 映射后再比，
+                // 否则非连续段号/前导 SKIP/IMAGE 时会把锚点判成不存在（强分失效）。
+                if (visIndexOf[seg.paraIndex] != targetVis || targetLine !in range) return@walk
                 // 段顶 + 该段前 targetLine 行的高度之和（行区间已夹住，targetLine 必在区间内）
                 var off = 0f
                 for (l in range.first until targetLine) off += heights[l]

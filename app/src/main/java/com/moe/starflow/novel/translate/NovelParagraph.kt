@@ -6,18 +6,19 @@ import com.moe.starflow.novel.parser.NovelFontSizeSpan
  * 段落类型。
  *
  * [IMAGE] 是图片占位（HTML 里的 `<img>` 转出的 `📷 [图片]` 标记）；
- * [SKIP] 是过短到没有翻译价值的段落（"……"、分隔符、单字对白）。
+ * [SKIP] 是不含任何文字/数字码点的非空块（纯标点、符号、分隔符，如 `■`、`……。`、`***`、
+ * `---`、`！？`、`ーーー`），按内容判据而不是长度分类。
  *
- * 两者都不参与翻译。之所以分开而不是合并成一个「不翻」类型：展示语义不同 ——
- * 图片占位将来要渲染成图，短段则是直接不显示。
+ * 两者都不参与翻译，但**都必须原样显示**（原文/译文/双语、翻页、滚动、导出）：
+ * SKIP 只表示「不送翻译」，不是「不可显示」；图片占位有图时渲染成图、无图时显示占位文本。
  */
 enum class NovelParagraphType { TEXT, IMAGE, SKIP }
 
 /**
  * 一个段落。
  *
- * [index] 是切分后的数组下标（含 IMAGE / SKIP 段），**是译文对应的唯一 key**。
- * 译文表主键里的 `paraIndex` 就是它。
+ * [index] 是切分后的数组下标（每个非空块顺序占 `0..N-1`，含 IMAGE / SKIP 段），
+ * **是译文对应的唯一 key**。译文表主键里的 `paraIndex` 就是它。
  */
 data class NovelParagraph(
     val index: Int,

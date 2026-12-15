@@ -13,7 +13,7 @@ import com.moe.starflow.novel.translate.NovelParagraph
 object NovelScrollMapping {
 
     /**
-     * 滚动列表里显示的段落：与分页同口径（排除 SKIP，它们不显示）。
+     * 滚动列表里显示的段落：与分页同口径（**所有非空段落**，含 SKIP 与 IMAGE）。
      *
      * ⚠️ 直接就是 [ChapterContent.visibleParas]（`by lazy`，每个 ChapterContent 算一次），
      * **别在这里现 `filter`**：这个列表被 `getItemCount()`（RecyclerView 每次布局都问）、
@@ -26,8 +26,8 @@ object NovelScrollMapping {
      * 段落号 → item 下标。
      *
      * - 精确命中 → 该下标
-     * - 落在被跳过的段（SKIP）上 → **下一个可见段**（不要回退，回退会让用户看到已经读过的内容）
-     * - 超出本章内容（旧缓存里的更大值）→ **末段**，与 `NovelChapterRepository.pageOfParagraph` 同口径
+     * - 非连续段号（夹具/旧缓存）→ 下一个可见段；超出范围 → **末段**，与
+     *   `NovelChapterRepository.pageOfParagraph` 同口径
      */
     fun positionOf(content: ChapterContent, paraIndex: Int): Int {
         val list = visibleParagraphs(content)

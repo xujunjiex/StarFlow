@@ -26,6 +26,17 @@ data class NovelAnchor(val paraIndex: Int = 0, val fraction: Float = 0f) {
         if (textLength <= 1) 0 else ((textLength - 1) * fraction.coerceIn(0f, 1f)).toInt()
 }
 
+/**
+ * 在途加载完成时决定落位锚点：同一章加载期间用户已主动导航（代次变化），
+ * 必须按最新 [latestPending] 落位，不能用请求时捕获的过期 [requested] 把用户拽回旧页。
+ */
+internal fun resolveLandingAnchor(
+    requested: NovelAnchor,
+    latestPending: NovelAnchor,
+    requestedGeneration: Long,
+    currentGeneration: Long,
+): NovelAnchor = if (requestedGeneration != currentGeneration) latestPending else requested
+
 object NovelAnchors {
 
     /** 页锚点：本页**第一个** segment 的段号 + 它在该段显示文本里的比例。 */

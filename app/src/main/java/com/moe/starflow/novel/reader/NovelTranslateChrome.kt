@@ -25,8 +25,8 @@ enum class NovelTranslateAction {
  * 「这段能不能翻」的唯一判据（纯函数）。
  *
  * ⚠️ 别把 [NovelParagraphType.SKIP] / [NovelParagraphType.IMAGE] 算进「待翻译」：
- * 短行（`……`、`嗯。`）与图片标记**按设计永远不翻译**，把它们算成「没翻」的话，
- * 含这类段的一页永远判不出「整页都翻过了」，翻译按钮就常驻且点了没反应。
+ * 纯标点/符号段（`■`、`……。`、`ーーー`）与图片标记**按设计永远不翻译**（但照常显示），
+ * 把它们算成「没翻」的话，含这类段的一页永远判不出「整页都翻过了」，翻译按钮就常驻且点了没反应。
  */
 internal fun NovelParagraph.isTranslatable(): Boolean =
     type == NovelParagraphType.TEXT && originalText.isNotBlank()

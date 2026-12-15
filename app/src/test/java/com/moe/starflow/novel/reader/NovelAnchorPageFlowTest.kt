@@ -27,8 +27,7 @@ class NovelAnchorPageFlowTest {
 
     /** 合成度量：每 [charsPerLine] 字一行、等行高。 */
     private fun metrics(paragraphs: List<NovelParagraph>): Pair<List<IntArray>, List<FloatArray>> {
-        val visible = paragraphs.filter { it.type != NovelParagraphType.SKIP }
-        val starts = visible.map { p ->
+        val starts = paragraphs.map { p ->
             val lines = (p.originalText.length + charsPerLine - 1) / charsPerLine
             IntArray(lines.coerceAtLeast(1)) { it * charsPerLine }
         }
@@ -44,8 +43,7 @@ class NovelAnchorPageFlowTest {
     private fun paginate(paragraphs: List<NovelParagraph>, anchor: NovelAnchor?): List<NovelPage> {
         val (starts, heights) = metrics(paragraphs)
         val forceBreak = anchor?.let { a ->
-            val vi = paragraphs.filter { it.type != NovelParagraphType.SKIP }
-                .indexOfFirst { it.index == a.paraIndex }
+            val vi = paragraphs.indexOfFirst { it.index == a.paraIndex }
             if (vi < 0) null else vi to (a.charOffsetOf(paragraphs[vi].originalText.length) / charsPerLine)
         }
         if (forceBreak == null) {

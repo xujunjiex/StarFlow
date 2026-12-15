@@ -1,5 +1,8 @@
 package com.moe.starflow.novel.reader
 
+import com.moe.starflow.novel.translate.NovelParagraph
+import com.moe.starflow.novel.translate.NovelParagraphType
+
 /**
  * 正文显示三态。
  *
@@ -57,6 +60,17 @@ object NovelPageBilingual {
 
     /** 双语模式下原文与译文之间的分隔。 */
     const val BILINGUAL_SEPARATOR = "\n"
+
+    /**
+     * 段落显示文本：SKIP 段只表示不翻译，**必须原样显示一次**（双语模式也不拼两遍，
+     * 即使外部误传入译文也忽略）。其余段落仍按三态规则决定。
+     */
+    fun displayText(paragraph: NovelParagraph, translated: String?, mode: NovelDisplayMode): String =
+        if (paragraph.type == NovelParagraphType.SKIP) {
+            paragraph.originalText
+        } else {
+            displayText(paragraph.originalText, translated, mode)
+        }
 
     fun displayText(original: String, translated: String?, mode: NovelDisplayMode): String = when {
         translated.isNullOrEmpty() -> original

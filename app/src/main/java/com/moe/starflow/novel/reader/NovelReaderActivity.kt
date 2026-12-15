@@ -309,6 +309,16 @@ class NovelReaderActivity : AppCompatActivity() {
      */
     private var loadToken = 0
 
+    /**
+     * 用户主动导航代次（turnPage / goToPage / pager 拖动 / 滚动用户拖动时递增）。
+     * 在途 loadChapter 完成时若同章但代次已变，仍更新内容/适配器，
+     * 但落位必须按最新 [pendingAnchor]，绝不把用户拽回旧页。
+     */
+    private var userNavigationGeneration = 0L
+
+    /** 刷新译文的单飞任务：新请求取消旧请求，避免旧 Room 快照晚到覆盖新快照。 */
+    private var refreshTranslationsJob: Job? = null
+
     /** Loading a newer chapter/reflow supersedes the old full-chapter parse and pagination job. */
     private var chapterLoadJob: Job? = null
     private var chapterLoadingRunnable: Runnable? = null
@@ -752,6 +762,8 @@ class NovelReaderActivity : AppCompatActivity() {
         finishChapterLoading(loadToken)
         chapterLoadJob?.cancel()
         chapterLoadJob = null
+        refreshTranslationsJob?.cancel()
+        refreshTranslationsJob = null
         com.moe.starflow.library.LibrarySessions.release {
             finishingLifecycle?.join()
             try { closingLease?.close() } finally { libraryReadLease.close() }
@@ -1023,6 +1035,10 @@ class NovelReaderActivity : AppCompatActivity() {
         // 滚动模式：滚动即翻段，同步当前段/进度条/lastRead
         binding.novelScroll.clipToPadding = false
         binding.novelScroll.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrollStateChanged(rv: RecyclerView, newState: Int) {
+                if (newState == RecyclerView.SCROLL_STATE_DRAGGING) markUserNavigation()
+            }
+
             override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
                 cancelPendingManualTranslateClick()
                 lastTranslateClickMs = 0L
@@ -1147,7 +1163,10 @@ class NovelReaderActivity : AppCompatActivity() {
         override fun onPageScrollStateChanged(state: Int) {
             pagerScrollState = state
             // 用户开始拖动 = 真的在导航 → 松掉带位锚点（之后的位置按他停下的那一页算）
-            if (state == ViewPager2.SCROLL_STATE_DRAGGING) carryAnchor = null
+            if (state == ViewPager2.SCROLL_STATE_DRAGGING) {
+                markUserNavigation()
+                carryAnchor = null
+            }
             // 滚动/吸附结束：把三个 transformer 留在页面上的 alpha/位移/折叠全部复位。
             // 漫画是靠 onPageSelected → notifyItemChanged → onBindViewHolder 里的
             // resetItemTransform 达到同样效果的；这里直接复位，省一次重绑。
@@ -1763,9 +1782,14 @@ class NovelReaderActivity : AppCompatActivity() {
      * 直接 `gotoChapter(±1)`，于是在**本章最后一页点一下右半屏就跳到下一章**（还没有任何提示）。
      * 切章只保留**显式入口**：目录、底部胶囊左右按钮、面板章卡片、通知跳章。
      */
+    private fun markUserNavigation() {
+        userNavigationGeneration += 1
+    }
+
     private fun turnPage(delta: Int) {
         // 用户点按翻页 = 真的在导航 → 松掉带位锚点，也**退出插图编辑模式**
         // （用户口径：「退出编辑模式隐藏相关按钮」；翻页就是离开那张图）
+        markUserNavigation()
         carryAnchor = null
         if (focusedImagePara != null) {
             focusedImagePara = null
@@ -1803,6 +1827,7 @@ class NovelReaderActivity : AppCompatActivity() {
     }
 
     private fun scrollByParagraph(delta: Int) {
+        markUserNavigation()
         val lm = binding.novelScroll.layoutManager as? LinearLayoutManager ?: return
         val first = lm.findFirstVisibleItemPosition()
         if (first == RecyclerView.NO_POSITION) return
@@ -1837,6 +1862,7 @@ class NovelReaderActivity : AppCompatActivity() {
      * 拖了没反应就是「控件在、功能不在」。滚动模式的 [page] 是 [NovelScrollProgress] 的格。
      */
     private fun goToPage(page: Int) {
+        markUserNavigation()
         cancelPendingManualTranslateClick()
         lastTranslateClickMs = 0L
         val pages = content?.pages ?: return
@@ -1890,6 +1916,7 @@ class NovelReaderActivity : AppCompatActivity() {
             toast(R.string.novel_last_chapter)
             return
         }
+        markUserNavigation()
         cancelPendingManualTranslateClick()
         lastTranslateClickMs = 0L
         // 选择集是按**段号**记的，换章后段号会撞上别的段 —— 必须先清
@@ -2060,6 +2087,7 @@ class NovelReaderActivity : AppCompatActivity() {
             recentPara = emptySet()
             refreshRecentHighlight()
         }
+        val navigationAtRequest = userNavigationGeneration
         val token = ++loadToken
         chapterLoadJob?.cancel()
         beginChapterLoading(token)
@@ -2097,10 +2125,18 @@ class NovelReaderActivity : AppCompatActivity() {
             imageVisuals.keys.retainAll(imageMap.keys)
             focusedImagePara = null
 
+            // 同章加载期间用户若已主动导航（读库/排版都可能耗时几百毫秒），不能再用请求时
+            // 捕获的旧锚点强制分页或落位 —— 取最新 pendingAnchor。
+            val sameChapterAtLoad = index == chapterIndex
+            val paginateAnchor = if (sameChapterAtLoad) {
+                resolveLandingAnchor(anchor, pendingAnchor, navigationAtRequest, userNavigationGeneration)
+            } else {
+                anchor
+            }
             // ⚠️ 分页模式把锚点交给分页器：**锚点必须落在页首**。不给这一步的话，`pageOf`
             // 只能给到"含锚点的那一页"，锚点可能落在页尾 —— 译文比原文短时它会被挤到上一页，
             // 读者看到的就是「翻译完回到前一页」（用户报的）。滚动模式不用页，不传。
-            val pageAnchor = if (isScrollMode() || atLastPage) null else anchor
+            val pageAnchor = if (isScrollMode() || atLastPage) null else paginateAnchor
             val loaded = repository.load(
                 b, index, translations, NovelPanelStyle.displayMode(prefs), style, w, h, pageAnchor,
                 imageTranslations = imageMap,
@@ -2110,6 +2146,13 @@ class NovelReaderActivity : AppCompatActivity() {
             if (token != loadToken) {
                 return@launch
             }
+            // 分页本身也是挂起点：完成后重新算一次落位锚点，期间用户再次导航也要跟上最新位置。
+            val landingAnchor = if (sameChapterAtLoad) {
+                resolveLandingAnchor(anchor, pendingAnchor, navigationAtRequest, userNavigationGeneration)
+            } else {
+                anchor
+            }
+            val navigationAtLanding = userNavigationGeneration
             pagedWidth = w
             pagedHeight = h
             chapterIndex = index
@@ -2132,48 +2175,65 @@ class NovelReaderActivity : AppCompatActivity() {
                 val pos = if (atLastPage) {
                     (scrollAdapter.itemCount - 1).coerceAtLeast(0)
                 } else {
-                    NovelScrollMapping.positionOf(loaded, anchor.paraIndex)
+                    NovelScrollMapping.positionOf(loaded, landingAnchor.paraIndex)
                 }
                 binding.novelScroll.scrollToPosition(pos)
                 // ⚠️ 段内比例要等这一段**量出高度**才换得出像素，所以 post 到布局之后再补一次滚动。
                 // 不做这一步：长段（整章一段的样本）每次重排都被吸回段首 —— 就是「位置跳变」。
-                if (anchor.fraction > 0f && !atLastPage) {
+                if (landingAnchor.fraction > 0f && !atLastPage) {
                     binding.novelScroll.post {
-                        if (token != loadToken) return@post
+                        // 落地后用户又导航了：这次 post 校正已过期，绝不能再把用户拽回去。
+                        if (token != loadToken || userNavigationGeneration != navigationAtLanding) return@post
                         val v = (binding.novelScroll.layoutManager as? LinearLayoutManager)
                             ?.findViewByPosition(pos)
                         if (v != null && v.height > 0) {
-                            binding.novelScroll.scrollBy(0, (v.height * anchor.fraction).roundToInt())
+                            binding.novelScroll.scrollBy(0, (v.height * landingAnchor.fraction).roundToInt())
                         }
                     }
                 }
             } else {
                 pageAdapter.submit(loaded, style, textColor, bgColor)
-                val page = if (atLastPage) {
-                    loaded.pages.lastIndex.coerceAtLeast(0)
+                val pagerBusy = sameChapterAtLoad &&
+                    pagerScrollState != ViewPager2.SCROLL_STATE_IDLE
+                if (pagerBusy) {
+                    // 用户正在拖动/吸附：只更新适配器里的最新内容，绝不 setCurrentItem 抢位置。
+                    // 等 pager 落定后 onPageSelected → onPaged 会基于新内容重取 pendingAnchor。
+                    carryAnchor = null
+                    val last = loaded.pages.lastIndex.coerceAtLeast(0)
+                    if (binding.novelPager.currentItem > last) {
+                        binding.novelPager.setCurrentItem(last, false)
+                    }
                 } else {
-                    // ⚠️ 用 anchor 版而不是 `pageOfParagraph`：后者给的是「含该段的**第一页**」，
-                    // 段跨页时那是段首所在的页，会把读者从段中间拽回段首
-                    NovelAnchors.pageOf(loaded.pages, loaded.displayTexts, anchor)
+                    val page = if (atLastPage) {
+                        loaded.pages.lastIndex.coerceAtLeast(0)
+                    } else {
+                        // ⚠️ 用 anchor 版而不是 `pageOfParagraph`：后者给的是「含该段的**第一页**」，
+                        // 段跨页时那是段首所在的页，会把读者从段中间拽回段首
+                        NovelAnchors.pageOf(loaded.pages, loaded.displayTexts, landingAnchor)
+                    }
+                    // 带位重排：把逻辑锚点钉住（见 [carryAnchor]），落位后 onPaged 不许重取。
+                    //
+                    // ⚠️ `atLastPage`（在章首页点「上一页」翻到上一章末页）**不能钉传进来的
+                    // `anchor`**：那条路传的是签名默认值 `NovelAnchor(0)`，钉住它等于宣布
+                    // 「读者在这一章的第一段」。于是紧接着的 `snapPagerToAnchor` 会
+                    // 算出 want = pageOf(NovelAnchor(0)) = 0 而 `cur` 是末页 → 立刻
+                    // `setCurrentItem(0)`：**「上一页」翻到的是上一章的首页而不是末页**，
+                    // 而且 `persistProgress` 会把 lastReadParaIndex 落成 0，下次打开从章首开始。
+                    // 钉的必须是**实际落位那一页**的锚点（或在途期间用户已导航后的最新锚点）。
+                    val pinned =
+                        if (atLastPage) NovelAnchors.ofPage(loaded.pages, loaded.displayTexts, page)
+                        else landingAnchor
+                    carryAnchor = pinned
+                    binding.novelPager.setCurrentItem(page, false)
+                    onPaged(page)
+                    // ⚠️ 布局稳定后**再校一次**：页数缩水到当前页号以下时 ViewPager2 会把位置
+                    // 重置到第 0 页（实测），紧随的 setCurrentItem 通常能兜住，这里再兜一层。
+                    binding.novelPager.post {
+                        if (token == loadToken && userNavigationGeneration == navigationAtLanding) {
+                            snapPagerToAnchor(pinned)
+                        }
+                    }
                 }
-                binding.novelPager.setCurrentItem(page, false)
-                // 带位重排：把逻辑锚点钉住（见 [carryAnchor]），落位后 onPaged 不许重取。
-                //
-                // ⚠️ `atLastPage`（在章首页点「上一页」翻到上一章末页）**不能钉传进来的
-                // `anchor`**：那条路传的是签名默认值 `NovelAnchor(0)`，钉住它等于宣布
-                // 「读者在这一章的第一段」。于是紧接着的第 1089 行 `snapPagerToAnchor` 会
-                // 算出 want = pageOf(NovelAnchor(0)) = 0 而 `cur` 是末页 → 立刻
-                // `setCurrentItem(0)`：**「上一页」翻到的是上一章的首页而不是末页**，
-                // 而且 `persistProgress` 会把 lastReadParaIndex 落成 0，下次打开从章首开始。
-                // 钉的必须是**实际落位那一页**的锚点。
-                val pinned =
-                    if (atLastPage) NovelAnchors.ofPage(loaded.pages, loaded.displayTexts, page)
-                    else anchor
-                carryAnchor = pinned
-                onPaged(page)
-                // ⚠️ 布局稳定后**再校一次**：页数缩水到当前页号以下时 ViewPager2 会把位置
-                // 重置到第 0 页（实测），紧随的 setCurrentItem 通常能兜住，这里再兜一层。
-                binding.novelPager.post { if (token == loadToken) snapPagerToAnchor(pinned) }
             }
             refreshOverlay()
             refreshTranslationChrome()
@@ -2335,12 +2395,12 @@ class NovelReaderActivity : AppCompatActivity() {
             translatorName = { "novel" },
             batchSize = { NovelPanelStyle.batchSize(prefs) },
             debounceMs = { NovelPanelStyle.debounceMs(prefs) },
-            // ⚠️ 两条都只喂**可翻译段**（`isTranslatable`）：图片与 <4 字的短行按设计永不翻译，
+            // ⚠️ 两条都只喂**可翻译段**（`isTranslatable`）：图片与 SKIP 符号段按设计永不翻译，
             // 混进来会让锚点落在它们身上 → 引擎把整批滤空 → 队列当"一批失败"弹红条（假失败）
             // ⚠️ 例外：**「同时翻译图片」开着时**插图段也算可翻单位（一张图 = 一个段 = 一次 OCR），
             // 成批规则由 `NovelBatchPlanner.splitImageUnits` 保证"图片独占一批"（见 isImagePara）。
             currentPageParaIndexes = { selectableOnScreen() },
-            // 当前视野**全部**段（含不可翻译的图片/短行）—— 只用来给增量窗口定位起点
+            // 当前视野**全部**段（含不可翻译的图片/SKIP 符号段）—— 只用来给增量窗口定位起点
             // ⚠️ 这里**不能**用 translatableOnScreen()：本页一个可翻译段都没有时窗口会退化成章首
             currentPageSpanIndexes = { currentPageParaIndexes() },
             chapterParaIndexes = { book2, ch -> selectableInChapter(book2, ch) },
@@ -2471,12 +2531,19 @@ class NovelReaderActivity : AppCompatActivity() {
     private fun refreshTranslations() {
         val b = book ?: return
         val ch = chapterIndex
-        lifecycleScope.launch {
-            val map = runCatching { chapterStore().loadTranslations(b, ch) }
-                .getOrDefault(emptyMap())
-            // 读译文期间用户可能已经换章：那次结果作废（新章进来时 loadChapter 自己会再取一次），
-            // 否则会把上一章的译文贴到新章上
-            if (ch != chapterIndex) return@launch
+        // 单飞可取消：新请求取消旧请求，避免旧的 Room 快照晚于新快照回写覆盖。
+        refreshTranslationsJob?.cancel()
+        val job = lifecycleScope.launch {
+            val map = try {
+                chapterStore().loadTranslations(b, ch)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                emptyMap()
+            }
+            // 读译文期间可能已取消/换章：旧结果作废（新章进来时 loadChapter 会再取一次），
+            // 否则会把旧快照/上一章译文贴到新章上。
+            if (!isActive || ch != chapterIndex) return@launch
             // ⚠️ `content == null` 时必须照样往下走：首次进入本章一句译文都没有时
             // `map == translations`（都是空表）成立，早退就会让正文永远不加载。
             if (map == translations && content != null) {
@@ -2486,6 +2553,7 @@ class NovelReaderActivity : AppCompatActivity() {
             translations = map
             loadChapter(chapterIndex, anchor = pendingAnchor)
         }
+        refreshTranslationsJob = job
     }
 
     private fun refreshChapterStats() {
@@ -2535,7 +2603,7 @@ class NovelReaderActivity : AppCompatActivity() {
             val chars = runCatching { repository.charCountOf(b, index) }.getOrDefault(0)
             pendingTotalFetches.remove(index)
             // ⚠️ **0 也要落账**：不落的话章行的「还不知道」判据永远为真，于是每次绑定都再问一次
-            // （空章 / 整章都是短行时最明显 —— 同一章被反复解析）
+            // （空章 / 整章都是 SKIP 符号段时最明显 —— 同一章被反复解析）
             chapterTotals[index] = n
             chapterChars[index] = chars
             // 目录与面板共用同一份分母：目录开着时也要跟着刷新，否则两处判据会分叉
@@ -2831,7 +2899,7 @@ class NovelReaderActivity : AppCompatActivity() {
     /**
      * 当前视野里**可翻**的段号：翻页模式 = 本页各 segment 的段号，滚动模式 = 可见段。
      *
-     * ⚠️ 必须滤掉图片与短行（[isTranslatable]）：它们**按设计永远不翻译**，
+     * ⚠️ 必须滤掉图片与 SKIP 符号段（[isTranslatable]）：它们**按设计永远不翻译**（但仍显示），
      * 算进「待翻译」的话含 `……` 的一页永远判不出「整页翻完了」，翻译按钮就常驻且点了没反应。
      * ⚠️ 例外：**「同时翻译图片」开着**时插图段算可翻单位（一张图 = 一个段）——
      * 与队列的 `currentPageParaIndexes` 同一份判据（[selectableOnScreen]），
@@ -4040,8 +4108,14 @@ class NovelReaderActivity : AppCompatActivity() {
         showOverlay(getString(R.string.novel_download_writing), autoDismiss = false)
         lifecycleScope.launch {
             // 导出落点 = 手机的 Download（MediaStore），与漫画同一条路同一个提示语
-            val r = runCatching { NovelExport.exportBook(this@NovelReaderActivity, b, repository, t, kind) }
-                .getOrElse { Result.failure(it) }
+            val r = try {
+                NovelExport.exportBook(this@NovelReaderActivity, b, repository, t, kind)
+            } catch (cancelled: CancellationException) {
+                showOverlay(null)
+                throw cancelled
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
             showOverlay(null)
             r.onSuccess { showOverlayToast(getString(R.string.toast_saved_to_download, it), error = false) }
                 .onFailure { showOverlayToast(getString(R.string.novel_download_failed, it.message.orEmpty()), error = true) }

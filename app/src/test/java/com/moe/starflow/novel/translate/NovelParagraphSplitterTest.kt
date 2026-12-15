@@ -41,10 +41,31 @@ class NovelParagraphSplitterTest {
     }
 
     @Test
-    fun `过短段落被标为 SKIP`() {
+    fun `仅标点符号段落被标为 SKIP`() {
         val ps = NovelParagraphSplitter.split("正文一\n\n……\n\n正文二")
         assertEquals(NovelParagraphType.SKIP, ps[1].type)
-        assertTrue(ps[1].originalText.length < NovelParagraphSplitter.MIN_TEXT_LENGTH)
+    }
+
+    @Test
+    fun `段落分类按内容判据而不是长度`() {
+        val samples = listOf(
+            "うん。" to NovelParagraphType.TEXT,
+            "「え？」" to NovelParagraphType.TEXT,
+            "「はい」" to NovelParagraphType.TEXT,
+            "No." to NovelParagraphType.TEXT,
+            "あー" to NovelParagraphType.TEXT,
+            "■" to NovelParagraphType.SKIP,
+            "……。" to NovelParagraphType.SKIP,
+            "***" to NovelParagraphType.SKIP,
+            "---" to NovelParagraphType.SKIP,
+            "！？" to NovelParagraphType.SKIP,
+            "ーーー" to NovelParagraphType.SKIP,
+            "……！！" to NovelParagraphType.SKIP,
+        )
+        val ps = NovelParagraphSplitter.split(samples.joinToString("\n\n") { it.first })
+        assertEquals(samples.map { it.second }, ps.map { it.type })
+        assertEquals(samples.map { it.first }, ps.map { it.originalText })
+        assertEquals((0 until samples.size).toList(), ps.map { it.index })
     }
 
     /** SKIP / IMAGE 段**照样占 index** —— 它们的译文行也存在于库里，只是状态恒为 IDLE。 */
@@ -84,10 +105,10 @@ class NovelParagraphSplitterTest {
         }
     }
 
-    /** 切分规则版本是译文失效机制的开关，改成 0 或删掉会让旧译文静默错位。 */
+    /** 本次只改 TEXT/SKIP 分类判据，不改变段号映射，版本保持 3。 */
     @Test
-    fun `切分版本号是正数`() {
-        assertTrue(NovelParagraphSplitter.SPLIT_VERSION >= 1)
+    fun `切分版本号保持 3`() {
+        assertEquals(3, NovelParagraphSplitter.SPLIT_VERSION)
     }
 
     @Test

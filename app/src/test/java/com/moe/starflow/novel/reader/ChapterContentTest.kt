@@ -8,12 +8,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * 「本章为空」的判据回归守卫。
+ * 「本章为空」与可见段的判据回归守卫。
  *
- * 用户可见的故障：整章正文都是不足 4 字的短行（例如一章全是「……」「嗯。」）时，
- * `paragraphs` 非空而**可显示的段**为空 —— 判据只看 `paragraphs.isEmpty()` 的话
- * 既不显示「本章为空」、页适配器又是 0 项，用户看到**一块没有任何解释的白屏**，
- * 而且这一章的段数分母恒为 0（永远算不出翻译进度）。
+ * SKIP 只表示不参与翻译（纯标点/符号），不是不可显示：整章都是 `■`/`……` 时
+ * 段落仍要全部可见、页表仍有内容，只有 `paragraphs` 本身为空才算空章。
  */
 class ChapterContentTest {
 
@@ -27,9 +25,10 @@ class ChapterContentTest {
     )
 
     @Test
-    fun `整章都是不可显示段时判为空`() {
+    fun `整章只有 SKIP 段也不算空`() {
         val only = listOf(NovelParagraph(0, NovelParagraphType.SKIP, "……"))
-        assertTrue("全是 SKIP 段就是没有东西可显示", content(only).isEmpty)
+        assertFalse("SKIP 段仍要显示，整章只有它也不算空", content(only).isEmpty)
+        assertEquals(listOf(0), content(only).visibleParas.map { it.index })
     }
 
     @Test
@@ -58,6 +57,6 @@ class ChapterContentTest {
             NovelParagraph(1, NovelParagraphType.SKIP, "……"),
             NovelParagraph(2, NovelParagraphType.TEXT, "再一段"),
         )
-        assertEquals(listOf(0, 2), content(paras).visibleParas.map { it.index })
+        assertEquals(listOf(0, 1, 2), content(paras).visibleParas.map { it.index })
     }
 }

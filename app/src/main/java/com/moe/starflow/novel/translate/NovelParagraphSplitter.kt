@@ -11,14 +11,19 @@ import com.moe.starflow.novel.parser.NovelFontSizeSpan
  * 所以这里只做顺序扫描，不碰任何无序集合。
  *
  * ### [SPLIT_VERSION]
- * 切分规则一旦变更（段界、最短长度、分类判据），旧 `paraIndex` 会整体错位。
- * **改规则必须递增此常量** —— 译文查询按版本过滤，旧译文自动失效重翻，
- * 而不是悄悄显示在错误的段落上。
+ * 只要段的**切分边界或数量**变化（导致旧 `paraIndex` 落错段），就必须递增此常量 ——
+ * 译文查询按版本过滤，旧译文自动失效重翻，而不是悄悄显示在错误的段落上。
+ * 仅调整段类型判据（TEXT / SKIP）不会改变每个非空块占用的 `0..N-1` 段号映射，
+ * 因此不递增（当前保持 3）。
+ *
+ * ### 段类型与显示解耦
+ * [NovelParagraphType.SKIP] 只表示「不送翻译」（纯标点/符号等），**不是不可显示**：
+ * 所有非空块在阅读器与导出中都必须原样显示一次，段号也不能跳过。
  */
 object NovelParagraphSplitter {
 
     /**
-     * 切分规则版本。改规则就 +1，理由见类注释。
+     * 切分规则版本。段界/段号映射变化时 +1，理由见类注释。
      *
      * ⚠️ 译文表的主键是 `(novelId, novelKey, chapterIndex, paraIndex)`，**不含 splitVersion** ——
      * 旧版本的行会占着同一批主键，新版本的行 `insertIgnore` 静默写不进去（"补齐分母"与
@@ -33,9 +38,6 @@ object NovelParagraphSplitter {
      * 「一段（文字 + 标记）」变成「两段」）—— 含内嵌图片的章段号整体后移，旧译文会静默错位。
      */
     const val SPLIT_VERSION = 3
-
-    /** 短于此长度的段落不翻译（短对白、分隔符、"……"）。 */
-    const val MIN_TEXT_LENGTH = 4
 
     /**
      * 图片占位标记（由 `HtmlTextExtractor` 产出）。
@@ -97,11 +99,7 @@ object NovelParagraphSplitter {
             // 空段不占 index：否则连续空行会往 index 里塞一堆无用段，
             // 而译文表每个 index 都要落一行，白白撑大数据库
             if (trimmed.isEmpty()) continue
-            val type = when {
-                IMAGE_PREFIX.containsMatchIn(trimmed) -> NovelParagraphType.IMAGE
-                trimmed.length < MIN_TEXT_LENGTH -> NovelParagraphType.SKIP
-                else -> NovelParagraphType.TEXT
-            }
+            val type = typeOf(trimmed)
             out.add(NovelParagraph(index = index, type = type, originalText = trimmed))
             index++
         }
@@ -128,18 +126,33 @@ object NovelParagraphSplitter {
                     val to = minOf(span.end, textEnd)
                     if (from >= to) null else NovelFontSizeSpan(from - textStart, to - textStart, span.scale)
                 }
-                val type = when {
-                    IMAGE_PREFIX.containsMatchIn(text) -> NovelParagraphType.IMAGE
-                    text.length < MIN_TEXT_LENGTH -> NovelParagraphType.SKIP
-                    else -> NovelParagraphType.TEXT
-                }
-                out.add(NovelParagraph(index, type, text, localSpans))
+                out.add(NovelParagraph(index, typeOf(text), text, localSpans))
                 index++
             }
             if (separator == normalized.length) break
             start = separator + 2
         }
         return out
+    }
+
+    private fun typeOf(text: String): NovelParagraphType = when {
+        IMAGE_PREFIX.containsMatchIn(text) -> NovelParagraphType.IMAGE
+        hasTextContent(text) -> NovelParagraphType.TEXT
+        else -> NovelParagraphType.SKIP
+    }
+
+    /**
+     * 是否含至少一个文字/数字码点（按 Unicode codePoint 判，排除长音符 `ー` U+30FC）。
+     * 纯标点、符号、分隔线等没有可翻译内容，标成 SKIP；但它们在阅读与导出中仍原样显示。
+     */
+    private fun hasTextContent(text: String): Boolean {
+        var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            if (Character.isLetterOrDigit(cp) && cp != 0x30FC) return true
+            i += Character.charCount(cp)
+        }
+        return false
     }
 
     private data class MappedText(val text: String, val spans: List<NovelFontSizeSpan>)

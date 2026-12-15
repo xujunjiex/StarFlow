@@ -15,18 +15,18 @@ import org.junit.Test
  * - 三态按钮按**整章**判过 → 翻到没译文的地方按钮还在，点了看不出变化
  * - 翻译按钮的图标按**整章**有没有译文判过（漫画那套「缓存命中就变重翻」）→
  *   本页一句译文都没有，按钮却是刷新图标
- * - 「都翻译过了」若把短行/图片也算进去 → 含 `……` 的页永远判不出翻完
+ * - 「都翻译过了」若把 SKIP 符号段/图片也算进去 → 含 `……` 的页永远判不出翻完
  */
 class NovelTranslateChromeTest {
 
     private fun para(index: Int, text: String, type: NovelParagraphType = NovelParagraphType.TEXT) =
         NovelParagraph(index, type, text)
 
-    /** 短行（< 4 字）与图片标记**按设计永不翻译**，不能算进「待翻译」。 */
+    /** SKIP 符号段与图片标记**按设计永不翻译**（但仍显示），不能算进「待翻译」。 */
     @Test
-    fun `短句与图片不算可翻译段`() {
+    fun `符号段与图片不算可翻译段`() {
         assertFalse(para(0, "……", NovelParagraphType.SKIP).isTranslatable())
-        assertFalse(para(0, "嗯。", NovelParagraphType.SKIP).isTranslatable())
+        assertFalse(para(0, "■", NovelParagraphType.SKIP).isTranslatable())
         assertFalse(para(0, "📷 [图片] 插图", NovelParagraphType.IMAGE).isTranslatable())
         assertFalse(para(0, "   ").isTranslatable())
         assertTrue(para(0, "He lit the lamp at dusk.").isTranslatable())

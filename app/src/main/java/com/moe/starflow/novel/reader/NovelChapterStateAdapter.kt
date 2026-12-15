@@ -54,7 +54,7 @@ internal fun isChapterDone(
  *
  * ⚠️ 给**精确值**（千位分隔）而不是「1.2 万字」：这一格是给用户**估翻译费用**用的，
  * 费用按字符数算，四舍五入到"万"就估不准了。
- * ⚠️ 数量只是**可翻译段**的字数（与分母同口径），不含图片占位与不足 4 字的短行。
+ * ⚠️ 数量只是**可翻译段**的字数（与分母同口径），不含图片占位与 `SKIP` 符号段。
  */
 internal fun chapterCharLabel(context: Context, count: Int): String =
     context.getString(R.string.novel_chapter_chars, String.format(Locale.US, "%,d", count))

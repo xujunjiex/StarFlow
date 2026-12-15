@@ -23,7 +23,7 @@ import java.io.File
  *
  * @param paragraphs **原文**段落（译文查找、句子统计用）
  * @param displayTexts `paraIndex -> 当前要显示的完整文本`：原文 / 译文 / 「原文+译文」
- *   由 [NovelPageBilingual.displayText] 统一决定
+ *   由 [NovelPageBilingual.displayText] 统一决定；SKIP 段始终原样透传一次、忽略译文
  * @param pages 按 [displayTexts] 分出来的页。**字符区间是 [displayTexts] 里的下标**
  */
 data class ChapterContent(
@@ -33,7 +33,7 @@ data class ChapterContent(
     val displayTexts: Map<Int, String>,
     val pages: List<NovelPage>,
     /**
-     * 可翻译段号（TEXT 且非空白）。
+     * 可翻译段号（TEXT 且非空白；SKIP/IMAGE 默认不在内）。
      *
      * ⚠️ 算一次存着，别让调用方各自 `filter`：进度条判「这一页翻完没有」、浮层判
      * 「还有没有待翻的段」都要它，而 `refreshOverlay` 在滚动模式下是跟着滚动回调走的。
@@ -57,7 +57,9 @@ data class ChapterContent(
     val displayFontSizeSpans: Map<Int, List<com.moe.starflow.novel.parser.NovelFontSizeSpan>> = emptyMap(),
 ) {
     /**
-     * 非 SKIP 的段（滚动列表就是按这个顺序排的）。
+     * 滚动列表里显示的段落：**所有非空段落**（含 SKIP 与 IMAGE）。
+     *
+     * SKIP 只表示不参与翻译（纯标点/符号），不是不可显示；滚动、分页、导出口径一致。
      *
      * ⚠️ **算一次就存住**：`NovelScrollMapping.visibleParagraphs` 以前每次现 `filter`，
      * 而它被 `getItemCount()`（RecyclerView 每次布局都问）、每个 item 的绑定、
@@ -68,19 +70,14 @@ data class ChapterContent(
      * `ChapterContent(...)` 的地方）会漏传它，于是"列表是空的"这种假象会静默传播；
      * 派生属性没有这个口子。它不参与 data class 的 equals/hashCode（那是对的）。
      */
-    val visibleParas: List<NovelParagraph> by lazy {
-        paragraphs.filter { it.type != NovelParagraphType.SKIP }
-    }
+    val visibleParas: List<NovelParagraph> by lazy { paragraphs }
 
     /**
-     * 有没有东西可显示。
+     * 有没有东西可显示：只由段落表本身是否为空决定。
      *
-     * ⚠️ 不能只看 `paragraphs.isEmpty()`：`NovelParagraphSplitter` 会把不足 4 字的段标成
-     * SKIP、分页器又把 SKIP 整段滤掉 —— 于是「整章都是『……』」的章 `paragraphs` 非空、
-     * `visibleParas` 为空 → 不显示「本章为空」，页适配器 0 项、**白屏且没有任何解释**，
-     * 章行分母也恒为 0。判据要落在"有没有可显示的段"上。
+     * 整章都是 `■` / `……` 等 SKIP 段时它们照常显示，不是空章。
      */
-    val isEmpty: Boolean get() = paragraphs.isEmpty() || visibleParas.isEmpty()
+    val isEmpty: Boolean get() = paragraphs.isEmpty()
 
     /** 某段在本章当前该显示的完整文本。 */
     fun displayOf(paraIndex: Int): String = displayTexts[paraIndex].orEmpty()
@@ -170,7 +167,7 @@ class NovelChapterRepository(
     /**
      * 某章**有多少段可翻译**（章行显示的"分母"）。
      *
-     * ⚠️ 口径必须是**可翻译段**（TEXT 且非空白），不能是"所有段落"：短行（`……`）与图片
+     * ⚠️ 口径必须是**可翻译段**（TEXT 且非空白），不能是"所有段落"：SKIP（纯标点/符号）与图片
      * 按设计永远不翻译，把它们算进分母的话，含这类段的章**永远达不到**"已翻完"。
      * 同理，分母也不能用「数据库里这一章有几行」（那是按批惰性写的）—— 见
      * `NovelChapterTranslator.ensureChapterRows`。
@@ -195,7 +192,7 @@ class NovelChapterRepository(
      * 某章**可翻译正文有多少字**（面板里「本章多少字」，用户拿它估翻译费用）。
      *
      * ⚠️ 口径必须与「分母」一致：只算**可翻译段**（TEXT 且非空白）的字符数 —— 那才是真正会
-     * 发给翻译引擎的量。把图片占位（`📷 [图片]`）与不足 4 字的短行算进去会把费用估虚高。
+     * 发给翻译引擎的量。把图片占位（`📷 [图片]`）与 SKIP 符号段算进去会把费用估虚高。
      */
     suspend fun charCountOf(book: ImportedNovel, chapterIndex: Int): Int {
         val key = chapterKey(book, chapterIndex)
@@ -342,7 +339,7 @@ class NovelChapterRepository(
 
         // 显示文本：分页与绘制的唯一共同来源（见类注释）
         val displayParas = paras.map { p ->
-            val displayText = NovelPageBilingual.displayText(p.originalText, translations[p.index], displayMode)
+            val displayText = NovelPageBilingual.displayText(p, translations[p.index], displayMode)
             // Original-only text and the original half of bilingual text retain EPUB CSS ranges.
             // A translated-only string has different character offsets and uses the base size.
             val displaySpans = if (
@@ -387,7 +384,6 @@ class NovelChapterRepository(
             emptyMap()
         }
 
-        val visible = paras.filter { it.type != NovelParagraphType.SKIP }
         val paginationContext = currentCoroutineContext()
         ChapterContent(
             chapterIndex = chapterIndex,
@@ -398,7 +394,7 @@ class NovelChapterRepository(
                 displayParas, style, widthPx, heightPx, anchor, layoutCache, images,
                 cancellationCheck = { paginationContext.ensureActive() },
             ),
-            translatableIndexes = visible
+            translatableIndexes = paras
                 .filter { it.isTranslatable() || (includeImages && it.type == NovelParagraphType.IMAGE) }
                 .mapTo(HashSet()) { it.index },
             images = images,
@@ -408,26 +404,67 @@ class NovelChapterRepository(
     }
 
     /**
-     * 图片译文载荷的版本号（进缓存键）。用「条数 + 每张载荷的 hashCode」——
-     * 载荷是 data class（矩形/原文/译文都参与 equals），重翻一次键就变。
+     * 图片译文载荷的版本号（进缓存键）。
+     *
+     * 不能用聚合 `hashCode()`（碰撞/等长替换可能得到同一个值）：按有序段号把载荷的
+     * 每个字段（语言、引擎、plainText、每个文字块的矩形/原文/译文/竖排/字号）编码进
+     * SHA-256，内容或顺序变化都会换键。
      */
-    private fun revisionOfImages(images: Map<Int, NovelImageTranslation>): Int {
-        var h = images.size
-        for ((k, v) in images) h = h * 31 + k * 31 + v.hashCode()
-        return h
+    private fun revisionOfImages(images: Map<Int, NovelImageTranslation>): String {
+        if (images.isEmpty()) return "0"
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        fun int(v: Int) {
+            md.update(java.nio.ByteBuffer.allocate(4).putInt(v).array())
+        }
+        fun byte(v: Boolean) {
+            md.update((if (v) 1 else 0).toByte())
+        }
+        fun text(v: String?) {
+            if (v == null) {
+                int(-1)
+            } else {
+                val bytes = v.toByteArray(Charsets.UTF_8)
+                int(bytes.size)
+                md.update(bytes)
+            }
+        }
+        for (k in images.keys.sorted()) {
+            val v = images.getValue(k)
+            int(k)
+            text(v.sourceLang)
+            text(v.targetLang)
+            text(v.ocrEngine)
+            text(v.plainText)
+            int(v.blocks.size)
+            for (b in v.blocks) {
+                int(b.left)
+                int(b.top)
+                int(b.right)
+                int(b.bottom)
+                text(b.original)
+                text(b.translated)
+                byte(b.vertical)
+                int(b.fontSize.toRawBits())
+            }
+        }
+        return "${images.size}:${md.digest().joinToString("") { "%02x".format(it) }}"
     }
 
     /**
-     * 译文集的版本号（进缓存键）。
+     * 译文集的版本号（进缓存键）：按有序段号对 `(key, text)` 的 UTF-8 字节做 SHA-256。
      *
-     * 用「条数 + 每条的段号与长度」而不是 `hashCode()`：需要的是「内容变了键就变」，
-     * 而 `Map.hashCode` 对调换顺序/等长替换可能给出同一个值 —— 那样会命中过期页表，
-     * 正好复现「译文到达后页面没重排」的问题。遍历一遍几百个段很便宜。
+     * 旧实现只算「条数 + 段号 + 长度」，同长度重翻会命中旧缓存（页面显示旧译文）。
+     * 现在覆盖全部 key 与完整内容，且对 Map 迭代顺序不敏感。
      */
-    private fun revisionOf(translations: Map<Int, String>): Int {
-        var h = translations.size
-        for ((k, v) in translations) h = h * 31 + k * 31 + v.length
-        return h
+    private fun revisionOf(translations: Map<Int, String>): String {
+        if (translations.isEmpty()) return "0"
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        for (k in translations.keys.sorted()) {
+            val bytes = translations.getValue(k).toByteArray(Charsets.UTF_8)
+            md.update(java.nio.ByteBuffer.allocate(8).putInt(k).putInt(bytes.size).array())
+            md.update(bytes)
+        }
+        return "${translations.size}:${md.digest().joinToString("") { "%02x".format(it) }}"
     }
 
     /**

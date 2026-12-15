@@ -95,7 +95,7 @@ class NovelBatchPlannerTest {
     }
 
     /**
-     * ⚠️ **本页一个可翻译段都没有**（图片页 / 整页都是 <4 字的短行 / 段落都在别页）时，
+     * ⚠️ **本页一个可翻译段都没有**（图片页 / 整页都是 SKIP 符号段 / 段落都在别页）时，
      * 增量**不能**直接停住：那时窗口起点由「当前页全部段」给出（`aheadStartPara`），从它往后接着翻。
      *
      * 原来的 `pageParaIndexes.maxOrNull() ?: return null` 会让增量永远停在
@@ -316,7 +316,7 @@ class NovelBatchPlannerTest {
         assertEquals(listOf(listOf(0, 2)), r.map { it.paraIndexes })
     }
 
-    /** 过短段（SKIP）既不进文本请求也不独自成请求。 */
+    /** 符号段（SKIP）既不进文本请求也不独自成请求。 */
     @Test
     fun `过短段不进任何请求`() {
         assertTrue(runs(5).isEmpty())

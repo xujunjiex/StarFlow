@@ -7,6 +7,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertSame
@@ -72,7 +73,7 @@ class NovelChapterRepositoryTest {
 
     /**
      * 字数的口径必须和**翻译时真正发出去的字符**一致：只算可翻译段。
-     * 图片占位（`📷 [图片]`）与不足 4 字的短行（`……`）按设计永不翻译，算进去会把费用估虚高。
+     * 图片占位（`📷 [图片]`）与 SKIP 符号段（`……`）按设计永不翻译，算进去会把费用估虚高。
      */
     @Test
     fun `字数只算可翻译段`() = runBlocking {
@@ -128,6 +129,58 @@ class NovelChapterRepositoryTest {
             includeImages = true,
         )
         assertTrue("开关开着时插图要进可翻译集（进度条才不会提前变绿）", imagePara.index in on.translatableIndexes)
+    }
+
+    @Test
+    fun `SKIP 段在三种模式下原样显示一次且不参与翻译统计`() = runBlocking {
+        val text = "第一章\n\n■\n\n……。\n\n正文"
+        val repo = NovelChapterRepository()
+        val book = bookOf(text)
+        val paras = repo.paragraphsOf(book, 0)
+        val skip1 = paras.first { it.originalText == "■" }
+        val skip2 = paras.first { it.originalText == "……。" }
+        val body = paras.first { it.originalText == "正文" }
+        val bogus = mapOf(skip1.index to "误译一", skip2.index to "误译二", body.index to "译文")
+
+        assertEquals(2, repo.paragraphCountOf(book, 0))
+        assertEquals("第一章".length + "正文".length, repo.charCountOf(book, 0))
+
+        for (mode in NovelDisplayMode.entries) {
+            val c = repo.load(book, 0, bogus, mode, style, 1080, 1920)
+            assertFalse(c.isEmpty)
+            assertEquals("■", c.displayOf(skip1.index))
+            assertEquals("……。", c.displayOf(skip2.index))
+            assertEquals(
+                when (mode) {
+                    NovelDisplayMode.ORIGINAL -> "正文"
+                    NovelDisplayMode.TRANSLATED -> "译文"
+                    NovelDisplayMode.BILINGUAL -> "正文" + NovelPageBilingual.BILINGUAL_SEPARATOR + "译文"
+                },
+                c.displayOf(body.index),
+            )
+            val segments = c.pages.flatMap { it.segments }
+            assertTrue("SKIP 段必须参与分页", segments.any { it.paraIndex == skip1.index })
+            assertTrue("SKIP 段必须参与分页", segments.any { it.paraIndex == skip2.index })
+            assertTrue("可翻译段必须参与分页", segments.any { it.paraIndex == body.index })
+            assertTrue(skip1.index !in c.translatableIndexes)
+            assertTrue(skip2.index !in c.translatableIndexes)
+            assertTrue(body.index in c.translatableIndexes)
+        }
+    }
+
+    @Test
+    fun `整章只有符号段不算空且全部可见`() = runBlocking {
+        val repo = NovelChapterRepository()
+        val book = bookOf("■\n\n……。\n\n***")
+        val c = repo.load(book, 0, mapOf(0 to "误译"), NovelDisplayMode.BILINGUAL, style, 1080, 1920)
+
+        assertFalse("整章都是符号段也必须有可显示内容", c.isEmpty)
+        assertEquals(listOf("■", "……。", "***"), c.paragraphs.map { it.originalText })
+        assertEquals(listOf("■", "……。", "***"), c.paragraphs.map { c.displayOf(it.index) })
+        assertEquals(listOf(0, 1, 2), c.pages.single().segments.map { it.paraIndex })
+        assertTrue(c.translatableIndexes.isEmpty())
+        assertEquals(0, repo.paragraphCountOf(book, 0))
+        assertEquals(0, repo.charCountOf(book, 0))
     }
 
     @Test
@@ -196,6 +249,49 @@ class NovelChapterRepositoryTest {
         )
         assertNotSame("译文到达必须重算", original, translated)
         assertEquals("把这句翻成很长的一段译文", translated.displayOf(1))
+    }
+
+    @Test
+    fun `同长度不同译文重翻必须刷新 ChapterContent`() = runBlocking {
+        val repo = NovelChapterRepository()
+        val b = bookOf("第一章\n\n正文甲\n\n正文乙")
+        val first = mapOf(1 to "译文甲", 2 to "译文乙")
+        val second = mapOf(1 to "新译甲", 2 to "新译乙")
+        val c1 = repo.load(b, 0, first, NovelDisplayMode.TRANSLATED, style, 1080, 1920)
+        val c2 = repo.load(b, 0, second, NovelDisplayMode.TRANSLATED, style, 1080, 1920)
+        assertNotSame("同长度重翻不能命中旧缓存", c1, c2)
+        assertEquals("新译甲", c2.displayOf(1))
+        assertEquals("新译乙", c2.displayOf(2))
+    }
+
+    @Test
+    fun `图片译文载荷内容变化时重算页表`() = runBlocking {
+        val repo = NovelChapterRepository()
+        val b = bookOf("第一章\n\n📷 [图片]")
+        val imageIndex = repo.paragraphsOf(b, 0).first { it.originalText.contains("[图片]") }.index
+        val base = com.moe.starflow.novel.translate.NovelImageTranslation(
+            sourceLang = "ja",
+            targetLang = "zh",
+            ocrEngine = "eng",
+            blocks = listOf(
+                com.moe.starflow.novel.translate.NovelImageTextBlock(1, 2, 30, 40, "原文", "译文"),
+            ),
+        )
+        val changed = base.copy(
+            blocks = listOf(
+                com.moe.starflow.novel.translate.NovelImageTextBlock(1, 2, 30, 40, "原文", "新译"),
+            ),
+        )
+        val c1 = repo.load(
+            b, 0, emptyMap(), NovelDisplayMode.TRANSLATED, style, 1080, 1920,
+            imageTranslations = mapOf(imageIndex to base),
+        )
+        val c2 = repo.load(
+            b, 0, emptyMap(), NovelDisplayMode.TRANSLATED, style, 1080, 1920,
+            imageTranslations = mapOf(imageIndex to changed),
+        )
+        assertNotSame("图片载荷内容变了必须重算", c1, c2)
+        assertEquals("新译", c2.imageTranslations.getValue(imageIndex).translatedText)
     }
 
     /** 同样的译文再取一次应命中缓存（否则每批译文到达都重排一遍）。 */

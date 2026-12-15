@@ -9,9 +9,11 @@ import android.provider.MediaStore
 import com.moe.starflow.novel.data.ImportedNovel
 import com.moe.starflow.novel.translate.NovelChapterTranslator
 import com.moe.starflow.novel.translate.NovelParagraph
-import com.moe.starflow.novel.translate.NovelParagraphType
 import com.moe.starflow.utils.LogCollector
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.BufferedWriter
 import java.io.OutputStreamWriter
@@ -43,8 +45,7 @@ object NovelExport {
         }
         return buildString {
             for (p in paragraphs) {
-                if (p.type == NovelParagraphType.SKIP) continue
-                append(NovelPageBilingual.displayText(p.originalText, translations[p.index], mode))
+                append(NovelPageBilingual.displayText(p, translations[p.index], mode))
                 append('\n')
             }
         }
@@ -95,15 +96,21 @@ object NovelExport {
         repository: NovelChapterRepository,
         kind: Kind,
         loadTranslations: suspend (Int) -> Map<Int, String>,
-    ): Result<String> = runCatching {
-        // ⚠️ 必须切 IO：调用方是 `lifecycleScope.launch`（= Main.immediate），不切的话
-        // 整本书的取章 + 拼接 + 写盘全在主线程上，几百章的书直接把 UI 卡住
-        withContext(Dispatchers.IO) {
-            val display = displayName(book, kind)
-            writeToDownloads(context, display) { w ->
-                writeBook(w, book, repository, kind, loadTranslations)
-            }
-        }
+    ): Result<String> = try {
+        Result.success(
+            // ⚠️ 必须切 IO：调用方是 `lifecycleScope.launch`（= Main.immediate），不切的话
+            // 整本书的取章 + 拼接 + 写盘全在主线程上，几百章的书直接把 UI 卡住
+            withContext(Dispatchers.IO) {
+                val display = displayName(book, kind)
+                writeToDownloads(context, display) { w ->
+                    writeBook(w, book, repository, kind, loadTranslations)
+                }
+            },
+        )
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (e: Exception) {
+        Result.failure(e)
     }
 
     /**
@@ -124,9 +131,17 @@ object NovelExport {
     ) {
         val chapters = repository.chaptersOf(book)
         for (i in chapters.indices) {
+            currentCoroutineContext().ensureActive()
             val paragraphs = repository.paragraphsOf(book, i)
             if (paragraphs.isEmpty()) continue
-            val translations = runCatching { loadTranslations(i) }.getOrDefault(emptyMap())
+            val translations = try {
+                loadTranslations(i)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (e: Exception) {
+                LogCollector.w(TAG, "导出读取第 $i 章译文失败，按原文继续", e)
+                emptyMap()
+            }
             writeChapter(w, chapters[i].title, buildChapterText(paragraphs, translations, kind))
         }
     }
@@ -156,19 +171,39 @@ object NovelExport {
             val out = resolver.openOutputStream(uri)
                 ?: throw IllegalStateException("无法打开导出文件输出流：$display")
             out.use { BufferedWriter(OutputStreamWriter(it, Charsets.UTF_8)).use { w -> body(w) } }
+            // 取消可能发生在写盘/关闭流期间且不再有挂起点：主动检查一次再宣布成功。
+            currentCoroutineContext().ensureActive()
             return actualDisplayName(resolver, uri) ?: display
+        } catch (cancelled: CancellationException) {
+            deletePartial(resolver, uri)
+            throw cancelled
         } catch (e: Exception) {
             LogCollector.e(TAG, "导出到 Download 失败 name=$display", e)
-            uri?.let { runCatching { resolver.delete(it, null, null) } }
+            deletePartial(resolver, uri)
             throw e
         }
     }
 
+    private fun deletePartial(resolver: ContentResolver, uri: Uri?) {
+        if (uri == null) return
+        try {
+            resolver.delete(uri, null, null)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (e: Exception) {
+            LogCollector.w(TAG, "删除未完成导出文件失败 uri=$uri", e)
+        }
+    }
+
     /** 回读实际文件名：重名时 MediaStore 会写成 `名字 (1).txt`，提示用户时要给真的那个。 */
-    private fun actualDisplayName(resolver: ContentResolver, uri: Uri): String? = runCatching {
+    private fun actualDisplayName(resolver: ContentResolver, uri: Uri): String? = try {
         resolver.query(uri, arrayOf(MediaStore.Downloads.DISPLAY_NAME), null, null, null)
             ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
-    }.getOrNull()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (e: Exception) {
+        null
+    }
 
     /** 写一章：标题行 + 空行 + 正文 + 空行（与旧实现拼接出的字节完全一致）。 */
     internal fun writeChapter(w: Writer, title: String, body: String) {

@@ -45,6 +45,14 @@ class NovelDisplayModeTest {
         }
     }
 
+    @Test
+    fun `SKIP 段在任何模式下都只原样显示一次并忽略译文`() {
+        val skip = NovelParagraph(0, NovelParagraphType.SKIP, "……")
+        for (mode in NovelDisplayMode.entries) {
+            assertEquals("……", NovelPageBilingual.displayText(skip, "误译", mode))
+        }
+    }
+
     // ===== prefs 编解码 =====
 
     @Test
@@ -98,9 +106,9 @@ class NovelDisplayModeTest {
     )
 
     @Test
-    fun `滚动列表排除 SKIP 段但保留 IMAGE 占位`() {
+    fun `滚动列表包含 SKIP 段与 IMAGE 占位`() {
         assertEquals(
-            listOf(0, 2, 3, 4),
+            listOf(0, 1, 2, 3, 4),
             NovelScrollMapping.visibleParagraphs(content).map { it.index },
         )
     }
@@ -108,25 +116,37 @@ class NovelDisplayModeTest {
     @Test
     fun `段落号映射到 item 下标`() {
         assertEquals(0, NovelScrollMapping.positionOf(content, 0))
-        assertEquals(1, NovelScrollMapping.positionOf(content, 2))
-        assertEquals(3, NovelScrollMapping.positionOf(content, 4))
+        assertEquals(1, NovelScrollMapping.positionOf(content, 1))
+        assertEquals(2, NovelScrollMapping.positionOf(content, 2))
+        assertEquals(4, NovelScrollMapping.positionOf(content, 4))
     }
 
-    /** 落在被排除的段上时，应定位到**下一个可见段**，而不是回退到开头。 */
+    /** 非连续段号（夹具/旧缓存）应定位到下一个可见段，而不是回退到开头。 */
     @Test
-    fun `段落号落在被跳过的段上时定位到下一段`() {
-        assertEquals("段 1 是 SKIP，应落到段 2", 1, NovelScrollMapping.positionOf(content, 1))
+    fun `非连续段号定位到下一个可见段`() {
+        val sparse = ChapterContent(
+            chapterIndex = 0,
+            title = "",
+            paragraphs = listOf(
+                NovelParagraph(2, NovelParagraphType.TEXT, "甲"),
+                NovelParagraph(5, NovelParagraphType.TEXT, "乙"),
+            ),
+            displayTexts = emptyMap(),
+            pages = emptyList(),
+        )
+        assertEquals(1, NovelScrollMapping.positionOf(sparse, 3))
     }
 
     @Test
     fun `超出范围时定位到末段`() {
-        assertEquals(3, NovelScrollMapping.positionOf(content, 999))
+        assertEquals(4, NovelScrollMapping.positionOf(content, 999))
     }
 
     @Test
     fun `item 下标反查段落号`() {
         assertEquals(0, NovelScrollMapping.paraIndexOf(content, 0))
-        assertEquals(2, NovelScrollMapping.paraIndexOf(content, 1))
+        assertEquals(1, NovelScrollMapping.paraIndexOf(content, 1))
+        assertEquals(2, NovelScrollMapping.paraIndexOf(content, 2))
         assertNull(NovelScrollMapping.paraIndexOf(content, 99))
     }
 

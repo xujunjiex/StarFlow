@@ -70,6 +70,23 @@ class NovelAnchorTest {
         assertTrue("空页表不崩", NovelAnchors.pageOf(emptyList(), texts, NovelAnchor(0, 0.5f)) == 0)
     }
 
+    @Test
+    fun `在途加载期间用户已导航时落位用最新锚点而不是过期锚点`() {
+        val requested = NovelAnchor(1, 0.2f)
+        val latest = NovelAnchor(7, 0.75f)
+
+        assertEquals(
+            "用户已主动导航 → 必须按最新 pendingAnchor 落位，不能被旧请求锚点拉回",
+            latest,
+            resolveLandingAnchor(requested, latest, requestedGeneration = 3L, currentGeneration = 4L),
+        )
+        assertEquals(
+            "用户没导航 → 保持请求时的锚点",
+            requested,
+            resolveLandingAnchor(requested, latest, requestedGeneration = 4L, currentGeneration = 4L),
+        )
+    }
+
     /** 滚动锚点：滚过这一段多少 = 比例；拿不到高度时退回段顶。 */    @Test
     fun `滚动锚点按段内已滚过的比例算`() {
         assertEquals(NovelAnchor(7, 0f), NovelAnchors.ofScroll(7, scrolledIntoItemPx = 0, itemHeightPx = 800))

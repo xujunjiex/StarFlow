@@ -3,6 +3,7 @@ package com.moe.starflow.novel.reader
 import com.moe.starflow.novel.translate.NovelParagraph
 import com.moe.starflow.novel.translate.NovelParagraphType
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -25,8 +26,7 @@ class NovelPaginatorTest {
         charsPerLine: Int,
         lineHeightPx: Float = 50f,
     ): Measured {
-        val visible = paragraphs.filter { it.type != NovelParagraphType.SKIP }
-        val starts = visible.map { p ->
+        val starts = paragraphs.map { p ->
             val n = ((p.originalText.length + charsPerLine - 1) / charsPerLine).coerceAtLeast(1)
             IntArray(n) { i -> i * charsPerLine }
         }
@@ -39,8 +39,7 @@ class NovelPaginatorTest {
         charsPerLine: Int,
         vararg lineHeights: Float,
     ): Measured {
-        val visible = paragraphs.filter { it.type != NovelParagraphType.SKIP }
-        val starts = visible.map { p ->
+        val starts = paragraphs.map { p ->
             val n = ((p.originalText.length + charsPerLine - 1) / charsPerLine).coerceAtLeast(1)
             IntArray(n) { i -> i * charsPerLine }
         }
@@ -52,8 +51,6 @@ class NovelPaginatorTest {
         )
     }
 
-    private val visible = { ps: List<NovelParagraph> -> ps.filter { it.type != NovelParagraphType.SKIP } }
-
     /**
      * 硬约束守卫：对**每一段**，其全部 segment 必须首尾相接且完整覆盖 `[0, 长度)`，无重叠无丢字。
      */
@@ -62,8 +59,8 @@ class NovelPaginatorTest {
         for (seg in pages.flatMap { it.segments }) {
             byPara.getOrPut(seg.paraIndex) { mutableListOf() }.add(seg)
         }
-        val expected = visible(paragraphs)
-        assertEquals("segment 覆盖的段数应与可见段数一致", expected.size, byPara.size)
+        val expected = paragraphs
+        assertEquals("segment 覆盖的段数应与全部非空段落数一致", expected.size, byPara.size)
         for (p in expected) {
             val segs = byPara[p.index] ?: error("段 ${p.index} 没有任何 segment")
             var cursor = 0
@@ -157,6 +154,33 @@ class NovelPaginatorTest {
         )
     }
 
+    @Test
+    fun `锚点偏移按可见下标映射而不是直接比较段号`() {
+        val paras = listOf(
+            NovelParagraph(0, NovelParagraphType.SKIP, "■"),
+            NovelParagraph(2, NovelParagraphType.TEXT, "abc"),
+            NovelParagraph(5, NovelParagraphType.IMAGE, "📷 [图片]"),
+            NovelParagraph(8, NovelParagraphType.TEXT, "de"),
+        )
+        val starts = paras.map { intArrayOf(0) }
+        val heights = listOf(
+            floatArrayOf(50f),
+            floatArrayOf(100f),
+            floatArrayOf(200f),
+            floatArrayOf(50f),
+        )
+        val pages = NovelPaginator.paginateByLines(paras, starts, heights, 20f, 1000f)
+        assertEquals(1, pages.size)
+        val visOf = mapOf(0 to 0, 2 to 1, 5 to 2, 8 to 3)
+
+        // vis 2 = 段 5（前导 SKIP/IMAGE + 非连续段号），段顶 = 50 + 20 + 100 + 20 = 190
+        assertEquals(190f, NovelPaginator.offsetInPage(pages, visOf, 2, 0, heights, 20f)!!, 0.01f)
+        // vis 3 = 段 8，段顶 = 190 + 200 + 20 = 410
+        assertEquals(410f, NovelPaginator.offsetInPage(pages, visOf, 3, 0, heights, 20f)!!, 0.01f)
+        assertTrue(NovelPaginator.shouldForceBreak(pages, visOf, 3, 0, heights, 20f, 500f))
+        assertFalse(NovelPaginator.shouldForceBreak(pages, visOf, 2, 0, heights, 20f, 1000f))
+    }
+
     /**
      * 行区间必须**首尾相接**地覆盖整段 —— 行区间是渲染的唯一几何来源，
      * 这里断了的话画出来就少一行或多一行。
@@ -202,7 +226,7 @@ class NovelPaginatorTest {
         }
     }
 
-    /** 段落号 → 该段的逐行高度（测试里段落号与可见下标一一对应）。 */
+    /** 段落号 → 该段的逐行高度（这些夹具的段落号与下标连续一一对应）。 */
     private fun visibleIndex(measured: Measured): (Int) -> FloatArray = { paraIndex ->
         measured.heights[paraIndex]
     }
@@ -253,7 +277,7 @@ class NovelPaginatorTest {
     }
 
     @Test
-    fun `SKIP 段不进分页`() {
+    fun `SKIP 段也参与分页且保留正文顺序`() {
         val paras = listOf(
             textPara(0, "正文一"),
             NovelParagraph(1, NovelParagraphType.SKIP, "……"),
@@ -261,19 +285,19 @@ class NovelPaginatorTest {
         )
         val m = measured(paras, charsPerLine = 5)
         val pages = NovelPaginator.paginateByLines(paras, m.starts, m.heights, 0f, 500f)
-        assertEquals(listOf(0, 2), pages.single().segments.map { it.paraIndex })
+        assertEquals(listOf(0, 1, 2), pages.single().segments.map { it.paraIndex })
         assertFullCoverage(paras, pages)
     }
 
     @Test
-    fun `空段落列表得到空页表`() {
+    fun `空段落列表得到空页表但全是符号段仍会分页`() {
         assertTrue(NovelPaginator.paginateByLines(emptyList(), emptyList(), emptyList(), 50f, 200f).isEmpty())
-        // 全是 SKIP 也等于没有可显示内容
         val onlySkip = listOf(NovelParagraph(0, NovelParagraphType.SKIP, "……"))
-        assertTrue(
-            NovelPaginator.paginateByLines(onlySkip, listOf(intArrayOf(0)), listOf(floatArrayOf(50f)), 0f, 200f)
-                .isEmpty()
+        val pages = NovelPaginator.paginateByLines(
+            onlySkip, listOf(intArrayOf(0)), listOf(floatArrayOf(50f)), 0f, 200f,
         )
+        assertEquals(listOf(0), pages.single().segments.map { it.paraIndex })
+        assertFullCoverage(onlySkip, pages)
     }
 
     @Test

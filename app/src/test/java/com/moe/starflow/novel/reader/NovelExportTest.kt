@@ -1,18 +1,27 @@
 package com.moe.starflow.novel.reader
 
+import android.content.ContentProvider
+import android.content.ContentValues
 import android.content.Context
+import android.content.pm.ProviderInfo
+import android.database.Cursor
+import android.net.Uri
+import android.os.ParcelFileDescriptor
 import com.moe.starflow.novel.data.ImportedNovel
 import com.moe.starflow.novel.model.NovelFormat
 import com.moe.starflow.novel.translate.NovelParagraph
 import com.moe.starflow.novel.translate.NovelParagraphType
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowContentResolver
 import java.io.File
 import java.io.StringWriter
 
@@ -54,13 +63,19 @@ class NovelExportTest {
     }
 
     @Test
-    fun `SKIP 段不进导出`() {
+    fun `SKIP 段原样导出一次并忽略译文`() {
         val paras = listOf(
             para(0, "one"),
             NovelParagraph(1, NovelParagraphType.SKIP, "……"),
             para(2, "three"),
         )
-        assertEquals("one\nthree\n", NovelExport.buildChapterText(paras, emptyMap(), NovelExport.Kind.ORIGINAL))
+        val tr = mapOf(0 to "一", 1 to "误译", 2 to "三")
+        assertEquals("one\n……\nthree\n", NovelExport.buildChapterText(paras, tr, NovelExport.Kind.ORIGINAL))
+        assertEquals("一\n……\n三\n", NovelExport.buildChapterText(paras, tr, NovelExport.Kind.TRANSLATED))
+        assertEquals(
+            "one\n一\n……\nthree\n三\n",
+            NovelExport.buildChapterText(paras, tr, NovelExport.Kind.BILINGUAL),
+        )
     }
 
     /** 文件名里的非法字符要清掉（书名来自用户文件，什么都可能有）。 */
@@ -122,6 +137,97 @@ class NovelExportTest {
         assertTrue("章序必须是 1 → 2", content.indexOf(titles[0]) < content.indexOf(titles[1]))
         assertTrue("有译文的章要出译文：$content", content.contains("T1") && content.contains("T2"))
         assertTrue("未翻译的章必须回落原文：$content", content.contains("这是正文第二段"))
+    }
+
+    @Test
+    fun `writeBook 取消时传播取消而不是把译文降级成原文`() = runBlocking {
+        val book = bookOf(9, "书", txtFile("第一章 起\n\n这是正文第一段\n\n第二章 承\n\n这是正文第二段"))
+        val repo = NovelChapterRepository()
+        val w = StringWriter()
+
+        var cancelled = false
+        try {
+            NovelExport.writeBook(w, book, repo, NovelExport.Kind.TRANSLATED) { i ->
+                if (i == 0) throw CancellationException("export cancelled")
+                mapOf(1 to "T2")
+            }
+        } catch (e: CancellationException) {
+            cancelled = true
+        }
+
+        assertTrue("取消必须原样传播，不能被 runCatching 吞成失败或回落原文", cancelled)
+        assertEquals("取消时不应写出原文替代译文", "", w.toString())
+    }
+
+    @Test
+    fun `exportBook 写入中途取消时删除不完整 MediaStore 文件并传播取消`() {
+        val file = File(ctx.cacheDir, "novel_export_cancel_${System.nanoTime()}.txt")
+        val provider = ExportProvider(file)
+        provider.attachInfo(ctx, ProviderInfo().apply { authority = "media"; exported = true })
+        ShadowContentResolver.registerProviderInternal("media", provider)
+        val book = bookOf(9, "书", txtFile("第一章 起\n\n这是正文第一段\n\n第二章 承\n\n这是正文第二段"))
+        val repo = NovelChapterRepository()
+
+        var cancelled = false
+        runBlocking {
+            try {
+                NovelExport.exportBook(ctx, book, repo, NovelExport.Kind.TRANSLATED) { i ->
+                    if (i == 0) mapOf(0 to "T1", 1 to "译文一") else throw CancellationException("cancel mid export")
+                }
+                throw AssertionError("取消必须抛出 CancellationException，而不是返回 Result")
+            } catch (e: CancellationException) {
+                cancelled = true
+            }
+        }
+
+        assertTrue("写入中途取消必须传播 CancellationException", cancelled)
+        assertTrue("MediaStore 必须真的创建过文件", provider.inserted)
+        assertTrue("取消后必须删除未完成的 MediaStore 文件", provider.deleted)
+        assertFalse("未完成文件不应留在磁盘上", file.exists())
+    }
+
+    private class ExportProvider(val file: File) : ContentProvider() {
+        val target = Uri.parse("content://media/external/downloads/42")
+        var inserted = false
+        var deleted = false
+
+        override fun onCreate(): Boolean = true
+
+        override fun insert(uri: Uri, values: ContentValues?): Uri? {
+            inserted = true
+            return target
+        }
+
+        override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor =
+            ParcelFileDescriptor.open(
+                file,
+                ParcelFileDescriptor.MODE_CREATE or
+                    ParcelFileDescriptor.MODE_TRUNCATE or
+                    ParcelFileDescriptor.MODE_WRITE_ONLY,
+            )
+
+        override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int {
+            deleted = true
+            file.delete()
+            return 1
+        }
+
+        override fun query(
+            uri: Uri,
+            projection: Array<out String>?,
+            selection: String?,
+            selectionArgs: Array<out String>?,
+            sortOrder: String?,
+        ): Cursor? = null
+
+        override fun update(
+            uri: Uri,
+            values: ContentValues?,
+            selection: String?,
+            selectionArgs: Array<out String>?,
+        ): Int = 1
+
+        override fun getType(uri: Uri): String = "text/plain"
     }
 
     /**

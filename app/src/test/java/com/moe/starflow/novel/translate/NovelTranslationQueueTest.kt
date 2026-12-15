@@ -3,7 +3,10 @@ package com.moe.starflow.novel.translate
 import com.moe.starflow.novel.data.ImportedNovel
 import com.moe.starflow.novel.model.NovelFormat
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -91,7 +94,7 @@ class NovelTranslationQueueTest {
     )
 
     /**
-     * ⚠️ **本页一个可翻译段都没有**（图片页 / 整页都是 <4 字短行）时，增量必须拿「当前页**全部**段」
+     * ⚠️ **本页一个可翻译段都没有**（图片页 / 整页都是 SKIP 符号段）时，增量必须拿「当前页**全部**段」
      * 定位窗口起点 —— 既不能退回章首（会翻到用户早就不看的地方），也不能停住
      * （用户报的「当前页段数不足 → 增量始终 0 批」）。
      */
@@ -272,6 +275,77 @@ class NovelTranslationQueueTest {
         val got = q.translateOneBatch(book(), 0)
         assertEquals(mapOf(2 to "译2", 3 to "译3"), got.translations)
         assertEquals(listOf(listOf(2, 3)), t.batches)
+        q.stop()
+    }
+
+    @Test
+    fun `手动翻一批完成后状态复位且清空批次`() = runTest {
+        val t = FakeTranslator()
+        val translated = mutableSetOf<Int>()
+        val q = queue(backgroundScope, t, translated, page = { listOf(2, 3) }, chapterSize = 6, batchSize = 2)
+        q.start(book(), NovelTranslateMode.MANUAL, currentChapter = { 0 }) { _, r -> translated += r.translations.keys }
+
+        val got = q.translateOneBatch(book(), 0)
+
+        assertEquals(mapOf(2 to "译2", 3 to "译3"), got.translations)
+        assertEquals(NovelQueuePhase.IDLE, q.state.value.phase)
+        assertTrue("批次高亮必须清空", q.state.value.batchParaIndexes.isEmpty())
+        q.stop()
+    }
+
+    @Test
+    fun `按段翻译完成后状态复位且清空批次`() = runTest {
+        val t = FakeTranslator()
+        val q = queue(backgroundScope, t, mutableSetOf(), page = { listOf(0, 1) }, chapterSize = 4, batchSize = 2)
+
+        q.translateExact(book(), 0, listOf(0, 1))
+
+        assertEquals(NovelQueuePhase.IDLE, q.state.value.phase)
+        assertTrue("批次高亮必须清空", q.state.value.batchParaIndexes.isEmpty())
+        q.stop()
+    }
+
+    @Test
+    fun `取消翻译后状态复位且不残留批次`() = runTest {
+        val t = FakeTranslator().apply { holdMs = 10_000 }
+        val q = queue(backgroundScope, t, mutableSetOf(), page = { listOf(0, 1) }, chapterSize = 4, batchSize = 2)
+        q.start(book(), NovelTranslateMode.MANUAL, currentChapter = { 0 }) { _, _ -> }
+
+        val job = launch { q.translateExact(book(), 0, listOf(0, 1)) }
+        runCurrent()
+        assertEquals(NovelQueuePhase.TRANSLATING, q.state.value.phase)
+        assertEquals(listOf(0, 1), q.state.value.batchParaIndexes)
+
+        job.cancelAndJoin()
+
+        assertEquals(NovelQueuePhase.IDLE, q.state.value.phase)
+        assertTrue("取消后批次高亮必须清空", q.state.value.batchParaIndexes.isEmpty())
+        q.stop()
+    }
+
+    @Test
+    fun `取消含图批后重启队列不遗留 imageBusy 锁死`() = runTest {
+        val t = FakeTranslator().apply { holdMs = 10_000 }
+        val translated = mutableSetOf<Int>()
+        val q = queue(
+            backgroundScope, t, translated,
+            page = { listOf(0, 1) }, chapterSize = 2, batchSize = 2, isImage = { true },
+        )
+        q.start(
+            book(), NovelTranslateMode.AHEAD, quota = NovelQuota.of(5), currentChapter = { 0 },
+        ) { _, r -> translated += r.translations.keys }
+        advanceTimeBy(10)
+        assertEquals("前提：含图批已经起飞", 1, t.batches.size)
+
+        q.stop()
+        t.holdMs = 0
+        q.start(
+            book(), NovelTranslateMode.AHEAD, quota = NovelQuota.of(5), currentChapter = { 0 },
+        ) { _, r -> translated += r.translations.keys }
+        advanceTimeBy(10_000)
+
+        assertEquals("取消后重启必须能继续翻含图批", 2, t.batches.size)
+        assertEquals(setOf(0, 1), translated)
         q.stop()
     }
 
