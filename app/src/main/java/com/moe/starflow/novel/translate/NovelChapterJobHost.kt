@@ -6,6 +6,7 @@ import androidx.preference.PreferenceManager
 import com.moe.starflow.data.TranslationHistoryDatabase
 import com.moe.starflow.novel.data.ImportedNovel
 import com.moe.starflow.novel.data.NovelStorageDir
+import com.moe.starflow.novel.reader.NovelChapterHostHandle
 import com.moe.starflow.novel.reader.NovelChapterRepository
 import com.moe.starflow.novel.reader.NovelPanelStyle
 import com.moe.starflow.novel.reader.isTranslatable
@@ -82,7 +83,7 @@ class NovelChapterJobHost(
     val book: ImportedNovel,
     private val scope: CoroutineScope,
     private val loadParagraphs: (suspend (Int) -> List<NovelParagraph>)? = null,
-) : ChapterJobSource {
+) : ChapterJobSource, NovelChapterHostHandle {
 
     private companion object {
         const val TAG = "NovelChapterJob"
@@ -145,7 +146,7 @@ class NovelChapterJobHost(
      * （用户口径 2026-10-03：「两套任务不要重复烧额度」）。默认空 = 没有前台队列（后台任务场景）。
      */
     @Volatile
-    var queueInFlightParas: (chapterIndex: Int) -> Set<Int> = { emptySet() }
+    override var queueInFlightParas: (chapterIndex: Int) -> Set<Int> = { emptySet() }
 
     // ===== 翻译器（按值缓存：本地引擎每造一次都要重载模型，别每批现造）=====
 
@@ -187,7 +188,7 @@ class NovelChapterJobHost(
      * 往已销毁的 Activity 上刷 UI）。null 时整章任务照常跑，只是没有"第 i/N 张"的浮层。
      */
     @Volatile
-    var onImageStage: ((chapter: Int, index: Int, total: Int) -> Unit)? = null
+    override var onImageStage: ((chapter: Int, index: Int, total: Int) -> Unit)? = null
 
     /**
      * **一个请求单位翻完并落库**（`(chapterIndex, 段号)`）→ 阅读器立刻把那一段/那张图上屏。
@@ -199,7 +200,7 @@ class NovelChapterJobHost(
      * （连续文本一个、每张插图各一个），用户要**先完成先显示**，而不是等整批跑完一起出现。
      */
     @Volatile
-    var onUnitSettled: ((chapter: Int, paraIndexes: List<Int>) -> Unit)? = null
+    override var onUnitSettled: ((chapter: Int, paraIndexes: List<Int>) -> Unit)? = null
 
     /**
      * 图片翻译宿主（**面板开关关着时返回 null** —— 那时整章任务照旧只翻文字）。
@@ -214,7 +215,7 @@ class NovelChapterJobHost(
         }.also { imagePipeline = it }
         return NovelImageHost(
             fileOf = { b, ch, para -> imageFileOf(b, ch, para) },
-            translate = { file, src, tgt -> pipeline.translate(file, src, tgt) },
+            translate = { file, src, tgt -> pipeline.translate(file, src, tgt) { false } },
         )
     }
 
@@ -235,7 +236,7 @@ class NovelChapterJobHost(
 
     /** 模型 / 引擎配置变了 → 释放并丢掉缓存的那份（下次用到时按新配置重建）。 */
     @Synchronized
-    fun invalidateTranslator() {
+    override fun invalidateTranslator() {
         val old = translatorCache
         translatorCache = null
         old?.release()
@@ -245,7 +246,7 @@ class NovelChapterJobHost(
 
     /** 清理指定章的分母补齐缓存（供阅读器清章后同步失效后台缓存）。 */
     @Synchronized
-    fun forgetChapterCache(book: ImportedNovel, chapterIndex: Int) {
+    override fun forgetChapterCache(book: ImportedNovel, chapterIndex: Int) {
         translatorCache?.forgetChapter(book, chapterIndex)
     }
 
@@ -268,7 +269,7 @@ class NovelChapterJobHost(
 
     /** 每章一个任务（含暂停/取消状态）——面板据此切按钮文案与「等待」行。 */
     private val chapterStateScope = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
-    val chapterJobs: StateFlow<List<ChapterJob>> = combine(runner.jobs, chapterPreparation) { jobs, preparing ->
+    override val chapterJobs: StateFlow<List<ChapterJob>> = combine(runner.jobs, chapterPreparation) { jobs, preparing ->
         preparing + jobs.filterNot { job -> preparing.any { it.chapterIndex == job.chapterIndex } }
     }.stateIn(chapterStateScope, SharingStarted.Eagerly, emptyList())
     val chapterInFlight = runner.inFlightTasks
@@ -276,7 +277,7 @@ class NovelChapterJobHost(
     /** 排队中（还没开始翻）的单元号。 */
     val waitingPages: StateFlow<Set<Int>> = runner.waitingPages
 
-    fun jobOf(chapterIndex: Int): ChapterJob? = chapterPreparation.value.firstOrNull { it.chapterIndex == chapterIndex }
+    override fun jobOf(chapterIndex: Int): ChapterJob? = chapterPreparation.value.firstOrNull { it.chapterIndex == chapterIndex }
         ?: runner.jobOf(chapterIndex)
 
     fun isRunning(): Boolean = chapterPreparation.value.isNotEmpty() || runner.isBusy()
@@ -286,7 +287,7 @@ class NovelChapterJobHost(
 
     // ===== UI 挂载 =====
 
-    fun bindUi(
+    override fun bindUi(
         /** 超长批确认（返回 false = 取消这一批）。没挂 UI 时预警直接放行。 */
         confirmOversize: suspend (Int, Int) -> Boolean,
         /** 一批落定 / 任务收尾时回调（宿主负责切主线程刷新界面）。 */
@@ -297,16 +298,16 @@ class NovelChapterJobHost(
         everAttached = true
     }
 
-    fun unbindUi() {
+    override fun unbindUi() {
         uiConfirmOversize = null
         uiChanged = null
     }
 
-    fun addJobFinishedListener(listener: (Int, Int, Int, Boolean) -> Unit) {
+    override fun addJobFinishedListener(listener: (Int, Int, Int, Boolean) -> Unit) {
         finishedListeners += listener
     }
 
-    fun removeJobFinishedListener(listener: (Int, Int, Int, Boolean) -> Unit) {
+    override fun removeJobFinishedListener(listener: (Int, Int, Int, Boolean) -> Unit) {
         finishedListeners -= listener
     }
 
@@ -416,21 +417,30 @@ class NovelChapterJobHost(
         task.start()
     }
 
-    fun pause(chapterIndex: Int) = synchronized(unitLock) {
+    override fun startChapterJob(
+        chapterIndex: Int,
+        label: String,
+        retranslateAll: Boolean,
+        onEmpty: (() -> Unit)?,
+    ) {
+        startChapter(chapterIndex, label, retranslateAll, onEmpty)
+    }
+
+    override fun pause(chapterIndex: Int) = synchronized(unitLock) {
         _chapterPreparation.value = chapterPreparation.value.map {
             if (it.chapterIndex == chapterIndex && it.state == ChapterJobState.QUEUED) it.copy(state = ChapterJobState.PAUSED) else it
         }
         runner.pause(chapterIndex)
     }
 
-    fun resume(chapterIndex: Int) = synchronized(unitLock) {
+    override fun resume(chapterIndex: Int) = synchronized(unitLock) {
         _chapterPreparation.value = chapterPreparation.value.map {
             if (it.chapterIndex == chapterIndex && it.state == ChapterJobState.PAUSED) it.copy(state = ChapterJobState.QUEUED) else it
         }
         runner.resume(chapterIndex)
     }
 
-    fun cancel(chapterIndex: Int) = synchronized(unitLock) {
+    override fun cancel(chapterIndex: Int) = synchronized(unitLock) {
         _chapterPreparation.value = chapterPreparation.value.map {
             if (it.chapterIndex == chapterIndex) it.copy(state = ChapterJobState.CANCELLED) else it
         }
@@ -471,7 +481,7 @@ class NovelChapterJobHost(
     }
 
     /** 所有正在跑的章各自的「等待」批（面板一次性取用）。 */
-    fun waitingByChapter(): Map<Int, List<NovelWaitingBatch>> {
+    override fun waitingByChapter(): Map<Int, List<NovelWaitingBatch>> {
         val chapters = runner.jobs.value.filter { it.isActive }.map { it.chapterIndex }
         if (chapters.isEmpty()) return emptyMap()
         return chapters.associateWith { waitingBatches(it) }.filterValues { it.isNotEmpty() }
@@ -488,6 +498,12 @@ class NovelChapterJobHost(
      * 小说没有 OCR，准备阶段是个空操作，真正该高亮的只有**已经进翻译段**的那几批
      * （与漫画面板「识别中 / 翻译中」分开显示同一口径，2026-09-28）。
      */
+    override fun activeByChapter(): Map<Int, List<NovelWaitingBatch>> {
+        val chapters = runner.jobs.value.filter { it.isActive }.map { it.chapterIndex }
+        if (chapters.isEmpty()) return emptyMap()
+        return chapters.associateWith { activeBatches(it) }.filterValues { it.isNotEmpty() }
+    }
+
     fun activeBatches(chapterIndex: Int): List<NovelWaitingBatch> {
         val ids = synchronized(unitLock) { chapterUnits[chapterIndex] } ?: return emptyList()
         val inflight = runner.translatingPages()
@@ -501,20 +517,13 @@ class NovelChapterJobHost(
      * ⚠️ 给阅读器的自动/增量队列做去重用：它们只看库里的 SUCCESS 行，而章任务的段在翻完前
      * 库里还是 IDLE —— 不排除就会**同一段同时发两次请求**（白烧额度、两倍内存）。
      */
-    fun inFlightAndWaitingParas(chapterIndex: Int): Set<Int> {
+    override fun inFlightAndWaitingParas(chapterIndex: Int): Set<Int> {
         val ids = synchronized(unitLock) { chapterUnits[chapterIndex] } ?: return emptySet()
         // `ChapterJobRunner` 自带锁，这里不用 host 的 unitLock 包它（避免锁序交叉）
         val owned = runner.runningOwnedPages() + runner.waitingPages.value
         return ids.filter { it in owned }
             .flatMap { id -> synchronized(unitLock) { units[id]?.paraIndexes.orEmpty() } }
             .toSet()
-    }
-
-    /** 正在翻的批（所有章）—— 面板一次性取用，与 [waitingByChapter] 同一套形状。 */
-    fun activeByChapter(): Map<Int, List<NovelWaitingBatch>> {
-        val chapters = runner.jobs.value.filter { it.isActive }.map { it.chapterIndex }
-        if (chapters.isEmpty()) return emptyMap()
-        return chapters.associateWith { activeBatches(it) }.filterValues { it.isNotEmpty() }
     }
 
     // ===== 内部 =====
@@ -646,7 +655,7 @@ class NovelChapterJobHost(
     private val imageStage = ConcurrentHashMap<Int, String>()
 
     /** 这一章当前的插图进度文案（没有 = null）。阅读器的整章芯片也读它。 */
-    fun imageStageTextOf(chapterIndex: Int): String? = imageStage[chapterIndex]
+    override fun imageStageTextOf(chapterIndex: Int): String? = imageStage[chapterIndex]
 
     /** 插图进度：写文案 + 让通知栏/面板立刻刷新（[TranslationJobRegistry.notifyChanged]）。 */
     private fun onImageStageInternal(chapterIndex: Int, index: Int, total: Int) {

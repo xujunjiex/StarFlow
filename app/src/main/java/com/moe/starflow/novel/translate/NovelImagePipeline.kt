@@ -46,6 +46,18 @@ import kotlin.coroutines.resume
 /** 一次图片翻译的结果：[payload] 与 [error] 必有其一（都为空 = 调用方取消了）。 */
 class NovelImageOutcome(val payload: NovelImageTranslation?, val error: String?)
 
+/** 插图流水线的窄句柄（阅读器控制器持有；测试可注入假实现）。 */
+interface NovelImagePipelineHandle {
+    suspend fun translate(
+        file: File,
+        sourceLang: String,
+        targetLang: String,
+        isCancelled: () -> Boolean,
+    ): NovelImageOutcome
+
+    fun release()
+}
+
 /**
  * 源语言是不是**这个 OCR 引擎组不支持**（纯函数，顶层 → 单测直接调）。
  *
@@ -93,7 +105,7 @@ class NovelImagePipeline(
     context: Context,
     /** 文本翻译引擎（**延迟取**：本地模型每造一次都要重载，不能在这儿常驻）。 */
     private val api: () -> TranslationTextAPI?,
-) {
+) : NovelImagePipelineHandle {
 
     private companion object {
         const val TAG = "NovelImage"
@@ -124,7 +136,7 @@ class NovelImagePipeline(
     private var picTranslatorKey: String = ""
 
     /** 释放图片接口（宿主换配置/退出时可选调用；不调用也只会随管线实例一起被回收）。 */
-    fun release() {
+    override fun release() {
         picTranslator?.release()
         picTranslator = null
     }
@@ -145,11 +157,11 @@ class NovelImagePipeline(
      * @param file 插图文件（epub 条目已经解出来落盘，见 `NovelChapterRepository.imagesOf`）
      * @param isCancelled 取消检测（阅读器退出 / 用户切走）；返回 true 时尽早收手
      */
-    suspend fun translate(
+    override suspend fun translate(
         file: File,
         sourceLang: String,
         targetLang: String,
-        isCancelled: () -> Boolean = { false },
+        isCancelled: () -> Boolean,
     ): NovelImageOutcome = withContext(Dispatchers.IO + OcrExecution.context(isCancelled)) {
         translateOnIo(file, sourceLang, targetLang, isCancelled)
     }

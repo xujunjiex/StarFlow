@@ -36,6 +36,16 @@ interface NovelBatchTranslator {
 }
 
 /**
+ * 阅读器缓存的整批翻译器句柄：队列只需要 [NovelBatchTranslator]，
+ * 宿主还需要判断底层引擎是否存活、切换配置/退出时显式释放、清章时清缓存。
+ */
+interface NovelCachedTranslator : NovelBatchTranslator {
+    fun isEngineAlive(): Boolean
+    fun release()
+    fun forgetChapter(book: ImportedNovel, chapterIndex: Int)
+}
+
+/**
  * **图片段翻译的宿主钩子**（注入 [NovelChapterTranslator]）。
  *
  * 图片段的翻译不是"把文字发出去"，而是「取插图 → OCR → 翻译 → 渲染载荷」——
@@ -108,7 +118,7 @@ class NovelChapterTranslator(
     private val onUnitSettled: ((Int, List<Int>) -> Unit)? = null,
     private val traceContext: android.content.Context? = null,
     private val traceModeLabel: String = "NOVEL_BATCH",
-) : NovelBatchTranslator {
+) : NovelCachedTranslator {
 
     companion object {
         private const val TAG = "NovelChapterTranslator"
@@ -339,15 +349,15 @@ class NovelChapterTranslator(
     }
 
     /** 释放持有的底层翻译引擎（宿主销毁或切换配置时调用）。 */
-    fun release() {
+    override fun release() {
         engine?.release()
     }
 
     /** 底层翻译引擎是否仍处于可用态（排除已被进程级空闲回收的共享实例）。 */
-    fun isEngineAlive(): Boolean = engine?.isAlive() == true
+    override fun isEngineAlive(): Boolean = engine?.isAlive() == true
 
     /** 清理指定章的分母补齐缓存（与外部存储实例删章后保持同步）。 */
-    fun forgetChapter(book: ImportedNovel, chapterIndex: Int) {
+    override fun forgetChapter(book: ImportedNovel, chapterIndex: Int) {
         ensuredChapters.remove(ensureKey(book, chapterIndex, includeImages = false))
         ensuredChapters.remove(ensureKey(book, chapterIndex, includeImages = true))
     }
