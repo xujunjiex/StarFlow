@@ -1,50 +1,91 @@
 package com.moe.starflow.novel.reader
 
 import android.text.StaticLayout
+import com.moe.starflow.novel.parser.NovelFontSizeSpan
 import com.moe.starflow.novel.translate.NovelParagraph
 
 /**
- * 段级 `StaticLayout` 缓存（[NovelPaginator.paginate] 的度量来源）。
+ * 一段的紧凑行度量：每行起点（段内字符偏移）+ 每行真实高度。
+ *
+ * 只保留分页需要的两个数组，不长期持有重量级 [StaticLayout]；锚点行号直接在这份
+ * `lineStarts` 上二分查找，与 `StaticLayout.getLineForOffset` 等价。
+ */
+internal class LineMetrics(
+    val lineStarts: IntArray,
+    val lineHeights: FloatArray,
+) {
+    /** 与 `StaticLayout.getLineForOffset` 等价：最后一个 `lineStart <= offset` 的行。 */
+    fun lineForOffset(offset: Int): Int {
+        if (lineStarts.isEmpty()) return 0
+        var low = 0
+        var high = lineStarts.lastIndex
+        while (low < high) {
+            val mid = (low + high + 1) ushr 1
+            if (lineStarts[mid] <= offset) low = mid else high = mid - 1
+        }
+        return low
+    }
+}
+
+/** 从 `StaticLayout` 提取紧凑行度量（分页与缓存写入共用）。 */
+internal fun lineMetricsOf(layout: StaticLayout): LineMetrics =
+    LineMetrics(
+        IntArray(layout.lineCount) { layout.getLineStart(it) },
+        FloatArray(layout.lineCount) { (layout.getLineBottom(it) - layout.getLineTop(it)).toFloat() },
+    )
+
+/**
+ * 段级行度量缓存（[NovelPaginator.paginate] 的度量来源）。
  *
  * ⚠️ **为什么必须有**：`paginate` 要为**整章每一段**建一次 `StaticLayout`，而译文每落一批
  * 就会让内容缓存的键失效、重排整章 —— 改动 3 段却重排 300 段。无章节标记的 txt
  * （`TxtChapterSplitter.wholeBook`，整本当一章）段数上万，每批重排上万次文本排版，
  * 用户看到的就是「翻一批要等好几秒」。有了它，每批只需重建显示文本真的变了的那几段。
  *
+ * 缓存的是紧凑的 [LineMetrics]（不持有 `StaticLayout`），容量 4096 覆盖整本大章改几段；
+ * 查找/写入持锁，未命中时在**锁外**构建 `StaticLayout`，避免取消中的旧任务与新任务争锁。
+ *
  * 键里带上 `text` **本身**（不只是 hashCode）：哈希碰撞会拿到**另一段的排版**，
  * 画出来的就是串行错位的正文 —— 这种错不会报错，只会"看着不对"。
- *
- * ⚠️ 只给分页器用（它跑在 IO 线程上）：`StaticLayout` 的读取不是线程安全的，
- * 同一个实例别同时给主线程的绘制用（`NovelPageView` 有自己的缓存）。
  */
-internal class NovelLayoutCache(private val maxEntries: Int = 256) {
+internal class NovelLayoutCache(private val maxEntries: Int = 4096) {
 
     private data class Key(
         val paraIndex: Int,
         val text: String,
-        val fontSizeSpans: List<com.moe.starflow.novel.parser.NovelFontSizeSpan>,
+        val fontSizeSpans: List<NovelFontSizeSpan>,
         val style: NovelTextStyle,
         val width: Int,
     )
 
-    private val entries = object : LinkedHashMap<Key, StaticLayout>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, StaticLayout>): Boolean =
+    private val entries = object : LinkedHashMap<Key, LineMetrics>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, LineMetrics>): Boolean =
             size > maxEntries
     }
 
-    /** 命中就复用同一份 layout（行起点/行高同源，分页与绘制共用一套几何这条不变量不受影响）。 */
-    @Synchronized
-    fun layout(
+    /** 命中复用同一份行度量；未命中先在锁外构建 layout 再提取度量，最后加锁写入。 */
+    fun metrics(
         paraIndex: Int,
         text: String,
-        fontSizeSpans: List<com.moe.starflow.novel.parser.NovelFontSizeSpan>,
         style: NovelTextStyle,
         contentWidth: Int,
+        fontSizeSpans: List<NovelFontSizeSpan> = emptyList(),
         build: () -> StaticLayout,
-    ): StaticLayout {
+    ): LineMetrics {
         val key = Key(paraIndex, text, fontSizeSpans, style, contentWidth)
+        find(key)?.let { return it }
+        val measured = lineMetricsOf(build())
+        return store(key, measured)
+    }
+
+    @Synchronized
+    private fun find(key: Key): LineMetrics? = entries[key]
+
+    @Synchronized
+    private fun store(key: Key, measured: LineMetrics): LineMetrics {
         entries[key]?.let { return it }
-        return build().also { entries[key] = it }
+        entries[key] = measured
+        return measured
     }
 
     @Synchronized
@@ -245,7 +286,7 @@ object NovelPaginator {
         // Do not retain one StaticLayout per paragraph. A single XHTML can legitimately
         // contain tens of thousands of OCR paragraphs; keeping every layout alive while
         // paginating that chapter caused large memory spikes. Keep only compact line metrics
-        // here; NovelLayoutCache remains a bounded 256-entry cache for later drawing/reflow.
+        // here; NovelLayoutCache stores the same compact metrics (bounded at 4096 entries).
         val lineStarts = ArrayList<IntArray>(visible.size)
         val lineHeights = ArrayList<FloatArray>(visible.size)
         var target: Pair<Int, Int>? = null
@@ -257,22 +298,24 @@ object NovelPaginator {
                 lineStarts.add(intArrayOf(0))
                 lineHeights.add(floatArrayOf(imageSize.height))
             } else {
-                val layout = layoutCache
-                    ?.layout(p.index, p.originalText, p.fontSizeSpans, style, contentWidth) {
+                val metrics = layoutCache
+                    ?.metrics(p.index, p.originalText, style, contentWidth, p.fontSizeSpans) {
                         NovelTextRenderer.build(p.originalText, style, contentWidth, fontSizeSpans = p.fontSizeSpans)
                     }
-                    ?: NovelTextRenderer.build(p.originalText, style, contentWidth, fontSizeSpans = p.fontSizeSpans)
-                lineStarts.add(IntArray(layout.lineCount) { layout.getLineStart(it) })
-                lineHeights.add(FloatArray(layout.lineCount) {
-                    (layout.getLineBottom(it) - layout.getLineTop(it)).toFloat()
-                })
+                    ?: lineMetricsOf(
+                        NovelTextRenderer.build(
+                            p.originalText, style, contentWidth, fontSizeSpans = p.fontSizeSpans,
+                        ),
+                    )
+                lineStarts.add(metrics.lineStarts)
+                lineHeights.add(metrics.lineHeights)
 
-                // Resolve the saved anchor while this paragraph's layout is in hand. The
-                // layout can then be released before processing the next paragraph.
+                // Resolve the saved anchor directly from cached line metrics (no StaticLayout
+                // rebuild on cache hit). Binary search matches StaticLayout.getLineForOffset.
                 if (anchor?.paraIndex == p.index) {
                     val len = p.originalText.length
                     val off = anchor.charOffsetOf(len).coerceIn(0, (len - 1).coerceAtLeast(0))
-                    target = i to layout.getLineForOffset(off)
+                    target = i to metrics.lineForOffset(off)
                 }
             }
         }

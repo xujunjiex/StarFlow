@@ -13,6 +13,8 @@ import com.moe.starflow.manga.types.TranslatedBubble
 import com.moe.starflow.novel.translate.NovelImageTranslation
 import com.moe.starflow.novel.translate.NovelImageVisual
 import com.moe.starflow.utils.CustomPreference
+import java.nio.ByteBuffer
+import java.security.MessageDigest
 
 /**
  * 插图的**译文覆盖层**（把载荷画回图片上）与它的渲染缓存。
@@ -81,21 +83,30 @@ internal object NovelImageOverlay {
         // 图片接口只返回文本：没有坐标可画，阅读器用文本弹窗展示。
         if (payload.blocks.isEmpty()) return null
         // ⚠️ 底图先取（它自己有缓存，命中就是一次 LRU 查找）：`renderScale` 由**实际底图宽**算出来，
-        // 而底图宽取决于采样率（解码缓存按文件路径存、可能先被别的目标宽解过）—— 把倍率写进键里，
-        // 才不会拿"上一次用另一个倍率渲的那张"顶上（那会糊一点点，且很难查）。
+        // 而底图宽取决于采样率与目标宽；把目标宽与倍率都写进键里，才不会拿"上一张别的尺寸/倍率"
+        // 顶上去（那会糊一点点，且很难查）。
         val base = NovelImageStore.bitmapOf(image, targetWidth) ?: return null
         // 文字按**最终绘制尺寸**光栅化（见类注释）：底图比目标小 = 这张图要被放大显示
         val renderScale = renderScaleFor(targetWidth, base.width)
         val sp = PreferenceManager.getDefaultSharedPreferences(context)
-        val allowDisplace = sp.getBoolean(TranslationCacheManager.KEY_OVERLAP_DISPLACE, false)
-        val key = "${image.file.absolutePath}|${visual.name}|${payload.hashCode()}|$targetWidth|$renderScale|$allowDisplace"
+        val cfg = TranslationCacheManager(context).getOverlayConfig(sp)
+        val customPrefs = CustomPreference.getInstance(context)
+        val fontName = customPrefs.getString("Custom_Result_Font", "").orEmpty()
+        val density = context.resources.displayMetrics.density
+        val key = buildString {
+            append(image.file.absolutePath).append('|')
+            append(visual.name).append('|')
+            append(targetWidth).append('|')
+            append(renderScale).append('|')
+            append(payloadFingerprint(payload)).append('|')
+            append(overlayConfigFingerprint(cfg, fontName, density))
+        }
         cache.get(key)?.let { if (!it.isRecycled) return it }
         // ⚠️ 载荷的坐标是**原图像素**（OCR 时已换算回原图坐标系），而底图是按显示宽度
         // **采样解码**出来的（原图 2000 宽、这里只有 900）—— 矩形与字号都要按同一个倍率缩回去，
         // 否则译文会整体偏向图的右下、大半画在图外（`NovelImageOverlayTest` 的缩放假守卫卡这条）。
         val scale = base.width.toFloat() / image.width.coerceAtLeast(1)
         val rendered = try {
-            val cfg = TranslationCacheManager(context).getOverlayConfig(sp)
             OverlayRenderer.renderOverlay(
                 original = base,
                 regions = bubblesOf(
@@ -112,7 +123,7 @@ internal object NovelImageOverlay {
                 bgColor = cfg.bgColor,
                 useOriginalText = visual == NovelImageVisual.ORIGINAL,
                 verticalDirection = cfg.textDirection,
-                fontTypeface = OverlayRenderer.loadResultTypeface(context, CustomPreference.getInstance(context)),
+                fontTypeface = OverlayRenderer.loadResultTypeface(context, customPrefs),
                 align = cfg.horizontalAlign,
                 trackingRatio = cfg.trackingRatio,
                 leadingRatio = cfg.leadingRatio,
@@ -121,7 +132,7 @@ internal object NovelImageOverlay {
                 bgCornerDp = cfg.bgCornerDp,
                 bgFeatherDp = cfg.bgFeatherDp,
                 replacementRules = cfg.replacementRules,
-                density = context.resources.displayMetrics.density,
+                density = density,
                 renderScale = renderScale,
                 baseScale = 1f,
             )
@@ -133,6 +144,89 @@ internal object NovelImageOverlay {
         }
         if (rendered != null) cache.put(key, rendered)
         return rendered
+    }
+
+    /** 强载荷内容指纹（SHA-256）：不依赖可能碰撞的 `payload.hashCode()`。 */
+    internal fun payloadFingerprint(payload: NovelImageTranslation): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        fun int(v: Int) {
+            md.update(ByteBuffer.allocate(4).putInt(v).array())
+        }
+        fun bool(v: Boolean) {
+            md.update((if (v) 1 else 0).toByte())
+        }
+        fun float(v: Float) = int(v.toRawBits())
+        fun text(v: String?) {
+            if (v == null) {
+                int(-1)
+            } else {
+                val bytes = v.toByteArray(Charsets.UTF_8)
+                int(bytes.size)
+                md.update(bytes)
+            }
+        }
+        text(payload.sourceLang)
+        text(payload.targetLang)
+        text(payload.ocrEngine)
+        text(payload.plainText)
+        int(payload.blocks.size)
+        for (b in payload.blocks) {
+            int(b.left)
+            int(b.top)
+            int(b.right)
+            int(b.bottom)
+            text(b.original)
+            text(b.translated)
+            bool(b.vertical)
+            float(b.fontSize)
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    /** 渲染配置指纹：覆盖 `OverlayRenderer.renderOverlay` 实际读取的样式/偏好字段。 */
+    internal fun overlayConfigFingerprint(
+        cfg: TranslationCacheManager.OverlayConfig,
+        fontName: String,
+        density: Float,
+    ): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        fun int(v: Int) {
+            md.update(ByteBuffer.allocate(4).putInt(v).array())
+        }
+        fun bool(v: Boolean) {
+            md.update((if (v) 1 else 0).toByte())
+        }
+        fun float(v: Float) = int(v.toRawBits())
+        fun text(v: String?) {
+            if (v == null) {
+                int(-1)
+            } else {
+                val bytes = v.toByteArray(Charsets.UTF_8)
+                int(bytes.size)
+                md.update(bytes)
+            }
+        }
+        float(cfg.fontSize)
+        bool(cfg.autoFit)
+        float(cfg.fontScale)
+        int(cfg.textColor)
+        int(cfg.bgColor)
+        text(cfg.textDirection.name)
+        text(fontName)
+        text(cfg.horizontalAlign.name)
+        float(cfg.trackingRatio)
+        float(cfg.leadingRatio)
+        bool(cfg.mergeOverlap)
+        bool(cfg.allowOverlapDisplace)
+        float(cfg.bgCornerDp)
+        float(cfg.bgFeatherDp)
+        float(density)
+        int(cfg.replacementRules.size)
+        for (r in cfg.replacementRules) {
+            text(r.from)
+            text(r.to)
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
     }
 
     /**

@@ -9,6 +9,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -129,6 +130,67 @@ class NovelChapterImageTest {
         repo.evictAll()
         repo.load(b, 0, emptyMap(), NovelDisplayMode.TRANSLATED, style, 600, 900)
         assertEquals("第二次加载不该多出文件", first, dir.listFiles()!!.map { it.name }.sorted())
+    }
+
+    /**
+     * **首次解析只读一次源包**：带图 EPUB 冷加载时 `paragraphsOf` 走统一章节源路径，把段落与
+     * 插图缓存一起填充；再查 `imagesOf` 不应重新打开源文件。
+     */
+    @Test
+    fun `首次解析同时缓存段落与插图不再二次读包`() = runBlocking {
+        val file = epub("OEBPS/img.png" to pngBytes(30, 40))
+        val root = tmp.newFolder("novel_import_once")
+        val repo = NovelChapterRepository(imagesRoot = root)
+        val book = bookOf(file)
+
+        val paras = repo.paragraphsOf(book, 0)
+        assertTrue(paras.any { it.type == NovelParagraphType.IMAGE })
+        assertTrue("删掉源文件以证明后续插图查询只来自缓存", file.delete())
+
+        val images = repo.imagesOf(book, 0)
+        assertEquals("首次解析应同时填充插图缓存，不再二次读包", 1, images.size)
+    }
+
+    /**
+     * **解不出的插图不算可翻单位**：否则「同时翻译图片」开着时，含损坏/缺失插图的章永远
+     * 达不到已翻完，进度条一直差一格。
+     */
+    @Test
+    fun `已解析图片模式下缺失插图不计入可翻集合`() = runBlocking {
+        val root = tmp.newFolder("novel_import_broken")
+        val file = epub("OEBPS/img.png" to pngBytes(20, 20))
+        val valid = NovelChapterRepository(imagesRoot = root).load(
+            bookOf(file), 0, emptyMap(), NovelDisplayMode.TRANSLATED, style, 600, 900,
+            includeImages = true,
+        )
+        val validPara = valid.paragraphs.first { it.type == NovelParagraphType.IMAGE }
+        assertTrue("能解出的插图仍算可翻单位", validPara.index in valid.translatableIndexes)
+
+        // 覆盖成缺少 img.png 的包：images 表为空，该图片段不应再占可翻名额
+        val missingFile = epub()
+        val missing = NovelChapterRepository(imagesRoot = root).load(
+            bookOf(missingFile), 0, emptyMap(), NovelDisplayMode.TRANSLATED, style, 600, 900,
+            includeImages = true,
+        )
+        val missingPara = missing.paragraphs.first { it.type == NovelParagraphType.IMAGE }
+        assertTrue("缺失图片解析不出 NovelImage", missing.images.isEmpty())
+        assertFalse(
+            "缺失插图不能算可翻",
+            missingPara.index in missing.translatableIndexes,
+        )
+    }
+
+    @Test
+    fun `不同目标宽度不复用低分辨率位图缓存`() {
+        NovelImageStore.clear()
+        val file = File(tmp.root, "width_key.png").apply { writeBytes(pngBytes(600, 300)) }
+        val image = NovelImage(file, 600, 300)
+        val small = NovelImageStore.bitmapOf(image, 150)
+        val large = NovelImageStore.bitmapOf(image, 1200)
+        assertNotNull(small)
+        assertNotNull(large)
+        assertNotSame("低分辨率缓存不能顶替大目标宽度", small, large)
+        NovelImageStore.clear()
     }
 
     @Test

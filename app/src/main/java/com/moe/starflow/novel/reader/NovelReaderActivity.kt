@@ -79,7 +79,10 @@ import com.moe.starflow.utils.UiUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -127,6 +130,9 @@ class NovelReaderActivity : AppCompatActivity() {
         /** 视口尺寸变化后的重排防抖（尺寸是连续事件，见 [scheduleRepaginate]）。 */
         private const val REPAGINATE_DEBOUNCE_MS = 180L
 
+        /** 翻页进度写库防抖：连续翻页合并成一次落盘（切章 / onPause 立即排入 IO 队列）。 */
+        private const val PROGRESS_WRITE_DEBOUNCE_MS = 250L
+
         /** 快速章节不闪等待态；长章节超过此时间后展示进度动画。 */
         private const val CHAPTER_LOADING_INDICATOR_DELAY_MS = 180L
 
@@ -156,6 +162,24 @@ class NovelReaderActivity : AppCompatActivity() {
                 putExtra("library_location", session.locationId)
                 putExtra("library_book_uuid", session.database.catalog().book("novel", novelId)?.uuid)
             }
+
+        /** 串行 IO 队列里执行的真实写库；只持应用 context，避免 Activity 生命周期取消导致丢进度。 */
+        private fun writeProgressToStore(context: Context, value: ImportedNovel) {
+            try {
+                NovelStore.patch(context, value) {
+                    it.copy(
+                        lastReadChapter = value.lastReadChapter,
+                        lastReadParaIndex = value.lastReadParaIndex,
+                        lastReadPage = value.lastReadPage,
+                        lastReadAt = value.lastReadAt,
+                    )
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (e: Exception) {
+                LogCollector.w(TAG, "保存阅读进度失败 id=${value.id}", e)
+            }
+        }
     }
 
     private lateinit var binding: ActivityNovelReaderBinding
@@ -326,6 +350,18 @@ class NovelReaderActivity : AppCompatActivity() {
     /** 本次离开是去「个性化设置」页 —— 返回时重建 Activity，让设置项真正生效。 */
     private var returnedFromSettings = false
 
+    /**
+     * 进度持久化（M5）的独立串行 IO 写入队列。
+     *
+     * 不复用 `lifecycleScope`：`onPause` / 退出时它可能已被取消，写库会丢；队列里的写库只持
+     * 应用 context。翻页短防抖合并，切章 / `onPause` / `onDestroy` 立即入队。
+     */
+    private val progressWriteScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val progressWrites = Channel<ImportedNovel>(Channel.UNLIMITED)
+    private val progressWriteLock = Any()
+    private var progressWriterJob: Job? = null
+    private var progressDebounceJob: Job? = null
+
     /** 仿真/覆盖动画共享状态（与漫画同一份实现）。 */
     private val animState = ReaderAnimationState()
 
@@ -466,7 +502,9 @@ class NovelReaderActivity : AppCompatActivity() {
             if (e is kotlinx.coroutines.CancellationException) throw e
             com.moe.starflow.utils.AppNotice.show(this@NovelReaderActivity, e.message ?: "入口已失效"); finish(); return@launch
         }
-        val foundBook = NovelStore.load(this@NovelReaderActivity).firstOrNull { it.id == id }
+        val foundBook = withContext(Dispatchers.IO) {
+            NovelStore.load(this@NovelReaderActivity).firstOrNull { it.id == id }
+        }
         if (foundBook == null) {
             LogCollector.w(TAG, "找不到书籍 id=$id，关闭阅读器")
             finish()
@@ -731,7 +769,7 @@ class NovelReaderActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
-        persistProgress()
+        persistProgress(immediate = true)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -754,6 +792,8 @@ class NovelReaderActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        if (book != null) persistProgress(immediate = true)
+        closeProgressWriter()
         cancelPendingManualTranslateClick()
         lastTranslateClickMs = 0L
         val closingLease = librarySourceLease
@@ -1865,13 +1905,16 @@ class NovelReaderActivity : AppCompatActivity() {
         markUserNavigation()
         cancelPendingManualTranslateClick()
         lastTranslateClickMs = 0L
-        val pages = content?.pages ?: return
+        val c = content ?: return
         if (isScrollMode()) {
+            // 滚动模式页表恒为空（loadChapter 传 paginate=false），必须按内容存在与否
+            // 而不是按 pages 判空，否则进度条拖拽会被空页表提前挡掉。
             seekScrollTo(NovelScrollProgress.fractionOfStep(page))
             return
         }
         // 用户拖进度条 = 真的在导航 → 松掉带位锚点
         carryAnchor = null
+        val pages = c.pages
         val p = page.coerceIn(0, pages.lastIndex.coerceAtLeast(0))
         binding.novelPager.setCurrentItem(p, false)
         onPaged(p)
@@ -1926,7 +1969,7 @@ class NovelReaderActivity : AppCompatActivity() {
         activeBatch = emptySet()
         failedBatch = emptySet()
         refreshActiveHighlight()
-        persistProgress()
+        persistProgress(immediate = true)
         loadChapter(index, atLastPage = atLastPage)
     }
 
@@ -2142,6 +2185,8 @@ class NovelReaderActivity : AppCompatActivity() {
                 imageTranslations = imageMap,
                 // 开关开着时插图也算"可翻译段"：否则含插图的页在图还没翻时就变绿（进度条说谎）
                 includeImages = imagesEnabled(),
+                // 滚动模式不需要整章页表：跳过分页（同时避免与翻页条目共用缓存）
+                paginate = !isScrollMode(),
             )
             if (token != loadToken) {
                 return@launch
@@ -2239,7 +2284,7 @@ class NovelReaderActivity : AppCompatActivity() {
             refreshTranslationChrome()
             refreshImageChrome()
             updateChapterTocLabel()
-            persistProgress()
+            persistProgress(immediate = true)
             restartQueueIfNeeded()
             queue?.notifyStateChanged()
         }
@@ -2484,7 +2529,9 @@ class NovelReaderActivity : AppCompatActivity() {
         // ⚠️ 带位重排（译文到达/改排版）期间**不许**把锚点重取成页首：页首比逻辑位置靠前，
         // 每批退一点、逐批累积，用户看到的就是"位置一直往回跑"（见 [carryAnchor]）。
         // 用户自己翻开这一页时才重取（那时 carryAnchor 已经被清掉）。
-        pendingAnchor = carryAnchor ?: NovelAnchors.ofPage(c.pages, c.displayTexts, position)
+        if (!isScrollMode()) {
+            pendingAnchor = carryAnchor ?: NovelAnchors.ofPage(c.pages, c.displayTexts, position)
+        }
         refreshOverlay()
         // ⚠️ **翻页必须重算浮层**：判据是「当前页有没有译文」，翻到别的页当然会变。
         // 早先这里只刷进度条，于是翻译/三态按钮停在上一次 `loadChapter` 时的状态（用户报的
@@ -3813,7 +3860,7 @@ class NovelReaderActivity : AppCompatActivity() {
     }
 
     private fun openPersonalization(preferenceKey: String? = null) {
-        persistProgress()
+        persistProgress(immediate = true)
         returnedFromSettings = true
         startActivity(Intent(this, SettingPageActivity::class.java)
             .putExtra(SettingPageActivity.EXTRA_FRAGMENT_TYPE, SettingPageActivity.TYPE_FRAGMENT_PERSONALIZATION)
@@ -3931,7 +3978,8 @@ class NovelReaderActivity : AppCompatActivity() {
                 },
                 onRotate = { updateRotateMode((rotateMode + 1) % 3, persist = true) },
                 onBookData = { com.moe.starflow.library.BookDataActivity.open(this,
-                    com.moe.starflow.library.BookRef(book!!.libraryLocationId, "novel", book!!.bookUuid), runtimePages = content?.pages?.size) },
+                    com.moe.starflow.library.BookRef(book!!.libraryLocationId, "novel", book!!.bookUuid),
+                    runtimePages = if (isScrollMode()) null else content?.pages?.size) },
                 onSettings = { openPersonalization() },
                 onTranslateMode = { m ->
                     cancelPendingManualTranslateClick()
@@ -4169,7 +4217,7 @@ class NovelReaderActivity : AppCompatActivity() {
     private var librarySourceLease: java.io.Closeable? = null
     private val libraryReadLease by lazy { com.moe.starflow.library.LibrarySessions.use() }
 
-    private fun persistProgress() {
+    private fun persistProgress(immediate: Boolean = false) {
         val b = book ?: return
         val updated = b.copy(
             lastReadChapter = chapterIndex,
@@ -4178,9 +4226,46 @@ class NovelReaderActivity : AppCompatActivity() {
             lastReadAt = System.currentTimeMillis(),
         )
         book = updated
-        NovelStore.patch(this, updated) { it.copy(lastReadChapter = updated.lastReadChapter,
-            lastReadParaIndex = updated.lastReadParaIndex, lastReadPage = updated.lastReadPage,
-            lastReadAt = updated.lastReadAt) }
+        scheduleProgressWrite(updated, immediate)
+    }
+
+    /**
+     * 进度写库排队：翻页走短防抖合并连续翻页；切章 / `onPause` / `onDestroy` 立即入队。
+     * 单一消费协程串行执行 `NovelStore.patch`，避免并发写乱序。
+     */
+    private fun scheduleProgressWrite(value: ImportedNovel, immediate: Boolean) {
+        synchronized(progressWriteLock) {
+            if (progressWriterJob == null) {
+                val appContext = applicationContext
+                progressWriterJob = progressWriteScope.launch {
+                    for (pending in progressWrites) writeProgressToStore(appContext, pending)
+                }
+            }
+            progressDebounceJob?.cancel()
+            progressDebounceJob = null
+            if (immediate) {
+                progressWrites.trySend(value)
+            } else {
+                progressDebounceJob = progressWriteScope.launch {
+                    delay(PROGRESS_WRITE_DEBOUNCE_MS)
+                    synchronized(progressWriteLock) {
+                        if (isActive) {
+                            progressDebounceJob = null
+                            progressWrites.trySend(value)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** 关闭进度队列前先确保最后一次 immediate 写入已入队；消费协程会把队列排空后自然退出。 */
+    private fun closeProgressWriter() {
+        synchronized(progressWriteLock) {
+            progressDebounceJob?.cancel()
+            progressDebounceJob = null
+            progressWrites.close()
+        }
     }
 
     // ===== 沉浸 =====

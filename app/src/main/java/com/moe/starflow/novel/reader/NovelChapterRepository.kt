@@ -227,6 +227,7 @@ class NovelChapterRepository(
             val key = chapterKey(book, chapterIndex)
             chapterImages.get(key)?.let { return@withContext it }
 
+            // 兜底：段落缓存来自旧路径或插图缓存被单独淘汰时，只补读这一章源包一次。
             val meta = chaptersOf(book).getOrNull(chapterIndex) ?: return@withContext emptyMap()
             val source = try {
                 NovelParsers.forFormat(book.format).loadChapterSource(File(book.localRoot), meta.locator)
@@ -237,18 +238,28 @@ class NovelChapterRepository(
                 ChapterSource.EMPTY
             }
 
-            val dir = NovelStorageDir.imageCacheDir(root, book).apply { mkdirs() }
-            val out = HashMap<Int, NovelImage>()
-            var i = 0
-            for (p in paras) {
-                if (p.type != NovelParagraphType.IMAGE) continue
-                val bytes = source.images.getOrNull(i)
-                i++
-                if (bytes == null || bytes.isEmpty()) continue
-                imageAt(dir, bytes)?.let { out[p.index] = it }
-            }
-            out.also { chapterImages.put(key, it) }
+            imagesFromSource(root, book, paras, source).also { chapterImages.put(key, it) }
         }
+
+    /** 把 [source] 里的图片按内容哈希落盘、量尺寸，并映射到图片段号。 */
+    private fun imagesFromSource(
+        root: File,
+        book: ImportedNovel,
+        paras: List<NovelParagraph>,
+        source: ChapterSource,
+    ): Map<Int, NovelImage> {
+        val dir = NovelStorageDir.imageCacheDir(root, book).apply { mkdirs() }
+        val out = HashMap<Int, NovelImage>()
+        var i = 0
+        for (p in paras) {
+            if (p.type != NovelParagraphType.IMAGE) continue
+            val bytes = source.images.getOrNull(i)
+            i++
+            if (bytes == null || bytes.isEmpty()) continue
+            imageAt(dir, bytes)?.let { out[p.index] = it }
+        }
+        return out
+    }
 
     /** 一张图落盘 + 量出原始像素尺寸；不是能解码的图片（SVG 残留、损坏条目）返回 null。 */
     private fun imageAt(dir: File, bytes: ByteArray): NovelImage? {
@@ -284,9 +295,38 @@ class NovelChapterRepository(
         withContext(Dispatchers.IO) {
             val meta = chaptersOf(book).getOrNull(chapterIndex) ?: return@withContext emptyList()
             val key = chapterKey(book, chapterIndex)
-            paragraphs.get(key) ?: run {
+            paragraphs.get(key)?.let { return@withContext it }
+            val parser = NovelParsers.forFormat(book.format)
+            val root = imagesRoot
+            if (root != null) {
+                // 统一章节源路径：一次 loadChapterSource 同时拿到正文与内嵌图片，紧接着填好
+                // 段落缓存和插图缓存，避免带图 EPUB 冷加载开两次 ZipFile、跑两遍 extractChapter。
+                val source = try {
+                    parser.loadChapterSource(File(book.localRoot), meta.locator)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (e: Exception) {
+                    LogCollector.e(TAG, "读章失败 ch=$chapterIndex locator=${meta.locator}", e)
+                    ChapterSource.EMPTY
+                }
+                val split = NovelParagraphSplitter.split(source.text, source.fontSizeSpans)
+                paragraphs.put(key, split)
+                if (split.any { it.type == NovelParagraphType.IMAGE }) {
+                    val images = try {
+                        imagesFromSource(root, book, split, source)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (e: Exception) {
+                        LogCollector.w(TAG, "本章插图加载失败 ch=$chapterIndex", e)
+                        emptyMap()
+                    }
+                    chapterImages.put(key, images)
+                }
+                split
+            } else {
+                // 无图路径（翻译任务 / 导出 / 单测）：保持轻量，只读正文、不解图。
                 val chapterText = try {
-                    NovelParsers.forFormat(book.format).loadChapterText(File(book.localRoot), meta.locator)
+                    parser.loadChapterText(File(book.localRoot), meta.locator)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (e: Exception) {
@@ -330,25 +370,19 @@ class NovelChapterRepository(
          * 与面板分母（`paragraphCountOf(includeImages = true)`）是同一个口径。
          */
         includeImages: Boolean = false,
+        /**
+         * 是否整章分页。滚动模式传 false：跳过 [NovelPaginator.paginate]，直接返回空 `pages`。
+         *
+         * ⚠️ 必须进缓存键：否则滚动模式产出的空页表会被翻页模式命中（整章空白），
+         * 或翻页页表被滚动模式复用。
+         */
+        paginate: Boolean = true,
     ): ChapterContent = withContext(Dispatchers.IO) {
         val title = chaptersOf(book).getOrNull(chapterIndex)?.title.orEmpty()
         val paras = paragraphsOf(book, chapterIndex)
         if (paras.isEmpty()) {
             return@withContext ChapterContent(chapterIndex, title, emptyList(), emptyMap(), emptyList())
         }
-
-        // 显示文本：分页与绘制的唯一共同来源（见类注释）
-        val displayParas = paras.map { p ->
-            val displayText = NovelPageBilingual.displayText(p, translations[p.index], displayMode)
-            // Original-only text and the original half of bilingual text retain EPUB CSS ranges.
-            // A translated-only string has different character offsets and uses the base size.
-            val displaySpans = if (
-                displayText == p.originalText || displayText.startsWith(p.originalText + "\n")
-            ) p.fontSizeSpans else emptyList()
-            p.copy(originalText = displayText, fontSizeSpans = displaySpans)
-        }
-        val displayTexts = displayParas.associate { it.index to it.originalText }
-        val displayFontSizeSpans = displayParas.associate { it.index to it.fontSizeSpans }
 
         // Auto only changes geometry when this chapter has a matching EPUB size span. Avoid a
         // needless full-chapter repagination for books whose CSS declarations are unused.
@@ -366,12 +400,26 @@ class NovelChapterRepository(
             // ⚠️ 图片译文载荷也要进键：重翻一张图会换掉矩形与文字
             revisionOfImages(imageTranslations) +
             // 开关也要进键：它决定 translatableIndexes（进度条绿块判据）
-            (if (includeImages) ":img" else "")
+            (if (includeImages) ":img" else "") +
+            ":paginate=$paginate"
 
         // ⚠️ 先查缓存再算显示文本：`displayParas` 是 O(段数) 的对象分配，双语模式下每段还要
         // 拼一次字符串，而 `loadChapter` 每次改排版 / 切显示模式 / 切背景 / 译文到达都会调到这里。
         // 命中缓存时这些结果**原样丢掉** —— 键里没有任何一项依赖它们，所以可以提前返回。
         content.get(key)?.let { return@withContext it }
+
+        // 显示文本：分页与绘制的唯一共同来源（见类注释）
+        val displayParas = paras.map { p ->
+            val displayText = NovelPageBilingual.displayText(p, translations[p.index], displayMode)
+            // Original-only text and the original half of bilingual text retain EPUB CSS ranges.
+            // A translated-only string has different character offsets and uses the base size.
+            val displaySpans = if (
+                displayText == p.originalText || displayText.startsWith(p.originalText + "\n")
+            ) p.fontSizeSpans else emptyList()
+            p.copy(originalText = displayText, fontSizeSpans = displaySpans)
+        }
+        val displayTexts = displayParas.associate { it.index to it.originalText }
+        val displayFontSizeSpans = displayParas.associate { it.index to it.fontSizeSpans }
 
         // 插图（没有 imagesRoot / 没有图片时是空表）：解图是 I/O + 落盘，只在这里做一次，
         // 结果进 chapterImages 缓存，同章重排（改字号/译文到达）不再碰压缩包
@@ -390,12 +438,22 @@ class NovelChapterRepository(
             title = title,
             paragraphs = paras,
             displayTexts = displayTexts,
-            pages = NovelPaginator.paginate(
-                displayParas, style, widthPx, heightPx, anchor, layoutCache, images,
-                cancellationCheck = { paginationContext.ensureActive() },
-            ),
+            pages = if (!paginate) {
+                emptyList()
+            } else {
+                NovelPaginator.paginate(
+                    displayParas, style, widthPx, heightPx, anchor, layoutCache, images,
+                    cancellationCheck = { paginationContext.ensureActive() },
+                )
+            },
             translatableIndexes = paras
-                .filter { it.isTranslatable() || (includeImages && it.type == NovelParagraphType.IMAGE) }
+                .filter {
+                    it.isTranslatable() ||
+                        (includeImages && it.type == NovelParagraphType.IMAGE &&
+                            // 配了 imagesRoot 时插图是否可翻以“真的解出来了”为准：
+                            // 损坏/缺失的图永远翻不了，不能占着可翻名额让进度条卡死。
+                            (imagesRoot == null || it.index in images))
+                }
                 .mapTo(HashSet()) { it.index },
             images = images,
             imageTranslations = imageTranslations,
@@ -503,5 +561,6 @@ class NovelChapterRepository(
         chapterImages.evictAll()
         layoutCache.clear()
         NovelImageStore.clear()
+        NovelImageOverlay.clear()
     }
 }

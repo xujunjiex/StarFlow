@@ -1,9 +1,12 @@
 package com.moe.starflow.novel.reader
 
+import com.moe.starflow.data.TranslationCacheManager
+import com.moe.starflow.manga.config.ReplacementRule
 import com.moe.starflow.manga.types.TextDirection
 import com.moe.starflow.novel.translate.NovelImageTextBlock
 import com.moe.starflow.novel.translate.NovelImageTranslation
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -91,5 +94,72 @@ class NovelImageOverlayTest {
     fun `底图宽为 0 时兜底`() {
         assertEquals(2f, NovelImageOverlay.renderScaleFor(drawnWidth = 900, baseWidth = 0), 0.001f)
         assertEquals(1f, NovelImageOverlay.renderScaleFor(drawnWidth = 0, baseWidth = 900), 0.001f)
+    }
+
+    // ===== 覆盖层缓存键（配置/载荷变化必须换键，避免旧图顶替）=====
+
+    /**
+     * 载荷指纹必须是强内容指纹：这里用 Java 字符串哈希碰撞 `"Aa"` / `"BB"` 构造两个
+     * `hashCode` 完全相同、内容不同的载荷，弱 `payload.hashCode()` 会命中旧覆盖层。
+     */
+    @Test
+    fun `载荷内容指纹不受 hashCode 碰撞影响`() {
+        fun payloadWithOriginal(original: String) = NovelImageTranslation(
+            sourceLang = "ja",
+            targetLang = "zh",
+            ocrEngine = "ppocrv6",
+            blocks = listOf(
+                NovelImageTextBlock(10, 20, 110, 60, original, "你好", vertical = false, fontSize = 18f),
+            ),
+        )
+        val a = payloadWithOriginal("Aa")
+        val b = payloadWithOriginal("BB")
+        assertEquals("夹具必须真的同 hashCode", a.hashCode(), b.hashCode())
+        assertNotEquals(
+            "hashCode 碰撞的不同载荷必须产出不同指纹",
+            NovelImageOverlay.payloadFingerprint(a),
+            NovelImageOverlay.payloadFingerprint(b),
+        )
+        assertEquals(
+            "相同载荷指纹必须稳定",
+            NovelImageOverlay.payloadFingerprint(a),
+            NovelImageOverlay.payloadFingerprint(payloadWithOriginal("Aa")),
+        )
+    }
+
+    /** 渲染配置指纹必须覆盖 OverlayRenderer 实际读取的偏好字段。 */
+    @Test
+    fun `配置指纹覆盖字体字号颜色自动适配与替换规则`() {
+        val baseCfg = TranslationCacheManager.OverlayConfig()
+        val base = NovelImageOverlay.overlayConfigFingerprint(baseCfg, "regular", 2f)
+        assertEquals(base, NovelImageOverlay.overlayConfigFingerprint(baseCfg.copy(), "regular", 2f))
+
+        assertNotEquals(
+            "字号变化必须换键",
+            base,
+            NovelImageOverlay.overlayConfigFingerprint(baseCfg.copy(fontSize = 22f), "regular", 2f),
+        )
+        assertNotEquals(
+            "字体变化必须换键",
+            base,
+            NovelImageOverlay.overlayConfigFingerprint(baseCfg, "custom-ttf", 2f),
+        )
+        assertNotEquals(
+            "文字颜色变化必须换键",
+            base,
+            NovelImageOverlay.overlayConfigFingerprint(baseCfg.copy(textColor = 0xFF112233.toInt()), "regular", 2f),
+        )
+        assertNotEquals(
+            "autoFit 变化必须换键",
+            base,
+            NovelImageOverlay.overlayConfigFingerprint(baseCfg.copy(autoFit = false), "regular", 2f),
+        )
+        assertNotEquals(
+            "替换规则变化必须换键",
+            base,
+            NovelImageOverlay.overlayConfigFingerprint(
+                baseCfg.copy(replacementRules = listOf(ReplacementRule("A", "B"))), "regular", 2f,
+            ),
+        )
     }
 }

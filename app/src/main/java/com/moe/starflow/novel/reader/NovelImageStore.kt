@@ -42,8 +42,9 @@ internal object NovelImageStore {
 
     /** 取一段插图解码后的位图（缓存未命中就现解；解不出来返回 null = 这一页不画图）。 */
     fun bitmapOf(image: NovelImage, targetWidth: Int): Bitmap? {
-        // 键用**文件路径**：仓库按内容哈希落盘，同一张图被多章引用时天然共用一份缓存
-        val key = image.file.absolutePath
+        // 键 = 文件路径 + 目标宽度：仓库按内容哈希落盘，同一张图被多章引用时共用一份；
+        // 但旋转/分屏/全屏查看器换了目标宽后不能拿低分辨率采样位图顶替。
+        val key = "${image.file.absolutePath}@$targetWidth"
         cache.get(key)?.let { if (!it.isRecycled) return it }
         val bmp = decode(image.file, targetWidth) ?: return null
         cache.put(key, bmp)

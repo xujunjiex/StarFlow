@@ -306,6 +306,40 @@ class NovelChapterRepositoryTest {
         )
     }
 
+    /**
+     * 滚动模式不需要整章页表：跳过 `NovelPaginator.paginate` 并返回空 `pages`，且
+     * `paginate` 必须进缓存键 —— 否则滚动结果会被翻页模式命中（页面变空白）或被反向覆盖。
+     */
+    @Test
+    fun `滚动模式跳过分页且与翻页缓存互不串用`() = runBlocking {
+        val repo = NovelChapterRepository()
+        val b = bookOf(twoChapters)
+        val paged = repo.load(b, 0, emptyMap(), NovelDisplayMode.TRANSLATED, style, 1080, 1920)
+        assertTrue(paged.pages.isNotEmpty())
+
+        val scroll = repo.load(
+            b, 0, emptyMap(), NovelDisplayMode.TRANSLATED, style, 1080, 1920,
+            paginate = false,
+        )
+        assertNotSame(paged, scroll)
+        assertTrue("滚动模式应直接跳过整章分页", scroll.pages.isEmpty())
+        assertTrue("跳过页表仍要返回段落", scroll.paragraphs.isNotEmpty())
+        assertTrue("跳过页表仍要返回显示文本", scroll.displayTexts.isNotEmpty())
+
+        assertEquals(
+            scroll,
+            repo.load(
+                b, 0, emptyMap(), NovelDisplayMode.TRANSLATED, style, 1080, 1920,
+                paginate = false,
+            ),
+        )
+        assertSame(
+            "滚动模式的缓存条目不能被翻页模式命中",
+            paged,
+            repo.load(b, 0, emptyMap(), NovelDisplayMode.TRANSLATED, style, 1080, 1920),
+        )
+    }
+
     @Test
     fun `切显示模式会重新分页`() = runBlocking {
         val repo = NovelChapterRepository()
