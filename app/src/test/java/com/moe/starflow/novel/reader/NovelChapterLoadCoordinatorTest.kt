@@ -1,0 +1,388 @@
+package com.moe.starflow.novel.reader
+
+import com.moe.starflow.data.NovelChapterStat
+import com.moe.starflow.data.NovelFailureRow
+import com.moe.starflow.novel.data.ImportedNovel
+import com.moe.starflow.novel.model.NovelFormat
+import com.moe.starflow.novel.translate.NovelImageTranslation
+import com.moe.starflow.novel.translate.NovelParagraph
+import com.moe.starflow.novel.translate.NovelParagraphType
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * `NovelChapterLoadCoordinator` 的行为单测（纯 JVM，不依赖 Android View 或源码文本守卫）。
+ *
+ * 用测试协程调度器与可控挂起点验证公共接缝：
+ * - 过期加载按 loadToken 丢弃；
+ * - 同章在途加载期间用户导航后按最新 pendingAnchor 落位（H4）；
+ * - refreshTranslations 单飞可取消，旧快照不得覆盖新快照（M7）；
+ * - scheduleRepaginate 防抖合并与 destroy 取消在途任务；
+ * - ensureChapterTotal 去重与 totals/chars 通知；
+ * - 滚动模式 paginate=false（H6）与 atLastPage 钉实际落位页。
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+class NovelChapterLoadCoordinatorTest {
+
+    @Test
+    fun `loadToken 后发覆盖先发并丢弃过期结果`() = runTest {
+        val host = RecordingHost()
+        val coordinator = coordinator(this, host)
+
+        val firstGate = CompletableDeferred<ChapterContent>()
+        val secondGate = CompletableDeferred<ChapterContent>()
+        var calls = 0
+        host.contentLoader = {
+            val gate = if (calls++ == 0) firstGate else secondGate
+            // 模拟不响应取消的旧请求：即使旧结果晚回，也只能被 loadToken 丢弃
+            withContext(NonCancellable) { gate.await() }
+        }
+        val oldContent = pageContent(0)
+        val newContent = pageContent(1)
+
+        coordinator.loadChapter(0, anchor = NovelAnchor(0, 0.1f))
+        runCurrent()
+        coordinator.loadChapter(0, anchor = NovelAnchor(0, 0.75f))
+        runCurrent()
+
+        secondGate.complete(newContent)
+        advanceUntilIdle()
+        assertEquals(1, host.renders.size)
+        assertSame(newContent, coordinator.content)
+        assertSame(newContent, host.renders.last().content)
+
+        firstGate.complete(oldContent)
+        advanceUntilIdle()
+        assertEquals("过期结果不得覆盖最新内容", 1, host.renders.size)
+        assertSame(newContent, coordinator.content)
+    }
+
+    @Test
+    fun `同章在途加载期间用户导航后按最新 pendingAnchor 落位`() = runTest {
+        val host = RecordingHost()
+        val coordinator = coordinator(this, host)
+
+        val gate = CompletableDeferred<ChapterContent>()
+        host.contentLoader = { gate.await() }
+        val loaded = pageContent(0)
+        val requested = NovelAnchor(0, 0.1f)
+        val latest = NovelAnchor(0, 0.75f)
+
+        coordinator.loadChapter(0, anchor = requested)
+        runCurrent()
+
+        coordinator.markUserNavigation()
+        coordinator.setPendingAnchor(latest)
+        gate.complete(loaded)
+        advanceUntilIdle()
+
+        val render = host.renders.single()
+        assertEquals("落位锚点必须是导航后的最新 pendingAnchor", latest, render.anchor)
+        assertEquals(2, render.page)
+        assertEquals(latest, render.pinned)
+        assertEquals("carryAnchor 钉住逻辑位置", latest, coordinator.carryAnchor)
+        assertEquals("pendingAnchor 跟随落位", latest, coordinator.pendingAnchor)
+    }
+
+    @Test
+    fun `refreshTranslations 单飞可取消且旧快照不覆盖新快照`() = runTest {
+        val host = RecordingHost()
+        val coordinator = coordinator(this, host)
+
+        val oldGate = CompletableDeferred<Map<Int, String>>()
+        val oldMap = mapOf(0 to "旧译文")
+        val newMap = mapOf(0 to "新译文")
+        var calls = 0
+        host.translationsLoader = { _, _ ->
+            when (++calls) {
+                1 -> withContext(NonCancellable) { oldGate.await() }
+                else -> newMap
+            }
+        }
+
+        coordinator.refreshTranslations()
+        runCurrent() // 第一次刷新挂在旧快照上
+
+        coordinator.refreshTranslations()
+        runCurrent()
+        advanceUntilIdle()
+        assertEquals("新快照生效", newMap, coordinator.translations)
+        val request = host.contentRequests.single()
+        assertEquals(newMap, request.translations)
+
+        oldGate.complete(oldMap)
+        advanceUntilIdle()
+        assertEquals("旧快照晚到不得覆盖新快照", newMap, coordinator.translations)
+        assertEquals("旧请求不得再触发加载", 1, host.contentRequests.size)
+    }
+
+    @Test
+    fun `scheduleRepaginate 防抖合并为一次加载`() = runTest {
+        val host = RecordingHost()
+        val coordinator = coordinator(this, host)
+
+        coordinator.scheduleRepaginate()
+        advanceTimeBy(NovelChapterLoadCoordinator.REPAGINATE_DEBOUNCE_MS / 2)
+        coordinator.scheduleRepaginate()
+        advanceTimeBy(NovelChapterLoadCoordinator.REPAGINATE_DEBOUNCE_MS / 2)
+        assertEquals("防抖窗口内不触发加载", 0, host.contentRequests.size)
+
+        advanceUntilIdle()
+        assertEquals("连续尺寸变化合并成一次加载", 1, host.contentRequests.size)
+        assertEquals(1, host.renders.size)
+    }
+
+    @Test
+    fun `destroy 取消在途防抖任务与章节加载`() = runTest {
+        val host = RecordingHost()
+        val coordinator = coordinator(this, host)
+        coordinator.scheduleRepaginate()
+        advanceTimeBy(1)
+        coordinator.destroy()
+        advanceUntilIdle()
+        assertEquals(0, host.contentRequests.size)
+        assertTrue(host.renders.isEmpty())
+
+        val loadHost = RecordingHost()
+        val loading = coordinator(this, loadHost)
+        val gate = CompletableDeferred<ChapterContent>()
+        loadHost.contentLoader = {
+            withContext(NonCancellable) { gate.await() }
+        }
+        loading.loadChapter(0)
+        runCurrent()
+        assertEquals(1, loadHost.contentRequests.size)
+        loading.destroy()
+        gate.complete(pageContent(0))
+        advanceUntilIdle()
+        assertTrue("destroy 后在途加载不得再上屏", loadHost.renders.isEmpty())
+    }
+
+    @Test
+    fun `ensureChapterTotal 去重且更新 chapterTotals chapterChars 并通知`() = runTest {
+        val host = RecordingHost()
+        val coordinator = coordinator(this, host)
+        val gate = CompletableDeferred<Unit>()
+        host.images = true
+        host.totalLoader = { _, _, _ ->
+            gate.await()
+            42
+        }
+        host.charsLoader = { _, _ -> 1234 }
+
+        coordinator.ensureChapterTotal(1)
+        coordinator.ensureChapterTotal(1)
+        runCurrent()
+        coordinator.ensureChapterTotal(1)
+        assertEquals("同一章只拉取一次总段数", 1, host.totalCalls)
+        assertTrue(host.totalResolved.isEmpty())
+        assertTrue(host.lastTotalIncludeImages)
+
+        gate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals("同一章只拉取一次字数", 1, host.charsCalls)
+        assertEquals(42, coordinator.chapterTotals[1])
+        assertEquals(1234, coordinator.chapterChars[1])
+        assertEquals(listOf(Triple(1, 42, 1234)), host.totalResolved)
+
+        coordinator.ensureChapterTotal(1)
+        advanceUntilIdle()
+        assertEquals("已有缓存不再重复拉取", 1, host.totalCalls)
+        assertEquals(1, host.totalResolved.size)
+    }
+
+    @Test
+    fun `滚动模式加载传 paginate false 并按段定位`() = runTest {
+        val host = RecordingHost()
+        host.scrollMode = true
+        val coordinator = coordinator(this, host)
+
+        coordinator.loadChapter(0, anchor = NovelAnchor(0, 0.75f))
+        advanceUntilIdle()
+
+        val request = host.contentRequests.single()
+        assertFalse("滚动模式必须跳过分页", request.paginate)
+        assertNull("滚动模式不向分页器传锚点", request.anchor)
+        val render = host.renders.single()
+        assertTrue(render.scrollMode)
+        assertEquals(
+            NovelScrollMapping.positionOf(render.content, 0),
+            render.scrollPosition,
+        )
+    }
+
+    @Test
+    fun `atLastPage 钉实际落位末页锚点`() = runTest {
+        val host = RecordingHost()
+        val coordinator = coordinator(this, host)
+        val loaded = pageContent(0)
+        host.contentLoader = { loaded }
+
+        coordinator.loadChapter(0, atLastPage = true)
+        advanceUntilIdle()
+
+        val expected = NovelAnchors.ofPage(loaded.pages, loaded.displayTexts, loaded.pages.lastIndex)
+        val render = host.renders.single()
+        assertEquals(loaded.pages.lastIndex, render.page)
+        assertEquals(expected, render.pinned)
+        assertEquals("atLastPage 不得钉默认 NovelAnchor(0)", expected, coordinator.carryAnchor)
+        assertEquals(expected, coordinator.pendingAnchor)
+    }
+
+    private fun coordinator(scope: TestScope, host: RecordingHost): NovelChapterLoadCoordinator {
+        val coordinator = NovelChapterLoadCoordinator(scope, host)
+        coordinator.setBook(bookOf())
+        coordinator.setChapterCount(3)
+        coordinator.restorePosition(0, NovelAnchor(0))
+        return coordinator
+    }
+
+    private fun bookOf() = ImportedNovel(
+        id = 1L,
+        title = "测试书",
+        localRoot = "/tmp/novel",
+        format = NovelFormat.TXT,
+        chapterCount = 3,
+        addedAt = 1L,
+    )
+
+    /** 整章一段 400 字，被切成 4 页（每页 100 字），方便断言锚点落位页。 */
+    private fun pageContent(chapter: Int = 0): ChapterContent {
+        val text = "x".repeat(400)
+        val paragraphs = listOf(NovelParagraph(0, NovelParagraphType.TEXT, text))
+        val pages = (0 until 4).map { i ->
+            NovelPage(listOf(PageSegment(0, i * 100, (i + 1) * 100, i * 5, (i + 1) * 5)))
+        }
+        return ChapterContent(
+            chapterIndex = chapter,
+            title = "章$chapter",
+            paragraphs = paragraphs,
+            displayTexts = mapOf(0 to text),
+            pages = pages,
+            translatableIndexes = setOf(0),
+        )
+    }
+
+    private class RecordingHost : NovelChapterLoadCoordinator.Host {
+        var scrollMode = false
+        var images = false
+        var display = NovelDisplayMode.TRANSLATED
+        var style = NovelTextStyle(40f, 1f, 0f, 21f, keepParagraphsWhole = false)
+        var pagerBusy = false
+
+        var translationsLoader: suspend (ImportedNovel, Int) -> Map<Int, String> =
+            { _, _ -> emptyMap() }
+        var imageTranslationsLoader: suspend (ImportedNovel, Int) -> Map<Int, NovelImageTranslation> =
+            { _, _ -> emptyMap() }
+        var contentLoader: suspend (NovelChapterLoadCoordinator.ChapterLoadRequest) -> ChapterContent =
+            { request ->
+                ChapterContent(request.chapterIndex, "", emptyList(), emptyMap(), emptyList())
+            }
+        var statsLoader: suspend (ImportedNovel) -> Map<Int, NovelChapterStat> =
+            { emptyMap() }
+        var failuresLoader: suspend (ImportedNovel) -> Map<Int, List<NovelFailureRow>> =
+            { emptyMap() }
+        var totalLoader: suspend (ImportedNovel, Int, Boolean) -> Int =
+            { _, _, _ -> 0 }
+        var charsLoader: suspend (ImportedNovel, Int) -> Int =
+            { _, _ -> 0 }
+
+        val contentRequests = mutableListOf<NovelChapterLoadCoordinator.ChapterLoadRequest>()
+        val renders = mutableListOf<NovelChapterLoadCoordinator.ChapterRender>()
+        val totalResolved = mutableListOf<Triple<Int, Int, Int>>()
+        var statsRefreshedCount = 0
+        var chromeRefreshOnlyCount = 0
+        var switchCount = 0
+        var totalCalls = 0
+        var charsCalls = 0
+        var lastTotalIncludeImages = false
+
+        override fun isScrollMode(): Boolean = scrollMode
+        override fun imagesEnabled(): Boolean = images
+        override fun displayMode(): NovelDisplayMode = display
+        override fun textStyle(): NovelTextStyle = style
+        override fun viewport(): NovelChapterLoadCoordinator.Viewport =
+            NovelChapterLoadCoordinator.Viewport(1080, 1920)
+        override fun isPagerBusy(): Boolean = pagerBusy
+
+        override suspend fun loadTranslations(
+            book: ImportedNovel,
+            chapterIndex: Int,
+        ): Map<Int, String> = translationsLoader(book, chapterIndex)
+
+        override suspend fun loadImageTranslations(
+            book: ImportedNovel,
+            chapterIndex: Int,
+        ): Map<Int, NovelImageTranslation> = imageTranslationsLoader(book, chapterIndex)
+
+        override suspend fun loadContent(
+            request: NovelChapterLoadCoordinator.ChapterLoadRequest,
+        ): ChapterContent {
+            contentRequests += request
+            return contentLoader(request)
+        }
+
+        override suspend fun loadChapterStats(book: ImportedNovel): Map<Int, NovelChapterStat> =
+            statsLoader(book)
+
+        override suspend fun loadChapterFailures(
+            book: ImportedNovel,
+        ): Map<Int, List<NovelFailureRow>> = failuresLoader(book)
+
+        override suspend fun loadChapterTotal(
+            book: ImportedNovel,
+            chapterIndex: Int,
+            includeImages: Boolean,
+        ): Int {
+            totalCalls++
+            lastTotalIncludeImages = includeImages
+            return totalLoader(book, chapterIndex, includeImages)
+        }
+
+        override suspend fun loadChapterChars(book: ImportedNovel, chapterIndex: Int): Int {
+            charsCalls++
+            return charsLoader(book, chapterIndex)
+        }
+
+        override fun onChapterSwitch() {
+            switchCount++
+        }
+
+        override fun onChapterLoadingStarted(token: Int) = Unit
+
+        override fun onChapterLoadingFinished(token: Int) = Unit
+
+        override fun onImageTranslationsReplaced(
+            imageTranslations: Map<Int, NovelImageTranslation>,
+        ) = Unit
+
+        override fun onChapterRendered(render: NovelChapterLoadCoordinator.ChapterRender) {
+            renders += render
+        }
+
+        override fun onTranslationChromeRefreshOnly() {
+            chromeRefreshOnlyCount++
+        }
+
+        override fun onChapterStatsRefreshed() {
+            statsRefreshedCount++
+        }
+
+        override fun onChapterTotalResolved(index: Int, total: Int, chars: Int) {
+            totalResolved += Triple(index, total, chars)
+        }
+    }
+}

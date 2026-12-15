@@ -127,9 +127,6 @@ class NovelReaderActivity : AppCompatActivity() {
         /** 翻译按钮双击判定窗口（**与漫画同一个值**，语义也一致）。 */
         private const val DOUBLE_CLICK_MS = 300L
 
-        /** 视口尺寸变化后的重排防抖（尺寸是连续事件，见 [scheduleRepaginate]）。 */
-        private const val REPAGINATE_DEBOUNCE_MS = 180L
-
         /** 翻页进度写库防抖：连续翻页合并成一次落盘（切章 / onPause 立即排入 IO 队列）。 */
         private const val PROGRESS_WRITE_DEBOUNCE_MS = 250L
 
@@ -190,15 +187,15 @@ class NovelReaderActivity : AppCompatActivity() {
     /** ⚠️ 与漫画阅读器同一个 prefs 文件：背景/翻页动画/旋转/自动翻页是**共用设置**。 */
     private lateinit var prefs: SharedPreferences
 
-    private var book: ImportedNovel? = null
-    private var chapterIndex = 0
-    private var chapterCount = 0
-    private var content: ChapterContent? = null
-    private var translations: Map<Int, String> = emptyMap()
-    private var chapterStats: Map<Int, NovelChapterStat> = emptyMap()
-
-    /** 失败明细（章行展开显示原因）；与 chapterStats 一起推给面板。 */
-    private var chapterFailures: Map<Int, List<NovelFailureRow>> = emptyMap()
+    /**
+     * 章加载/重排/统计的唯一状态所有者（A + B 组字段）。
+     *
+     * Activity 不再保留第二份副本：阅读位置、内容、译文、统计与三个在途任务全部经它读写。
+     * 宿主回调 [loadHost] 负责把状态接到 View / 库读取 / 提示上。
+     */
+    private val loadCoordinator: NovelChapterLoadCoordinator by lazy {
+        NovelChapterLoadCoordinator(lifecycleScope, loadHost)
+    }
 
     /**
      * 手动「翻一批」/ 长按多选翻译的在途任务。
@@ -213,14 +210,6 @@ class NovelReaderActivity : AppCompatActivity() {
      * 退出阅读器也继续翻，进度在前台服务通知栏里。
      */
     private var translationJob: Job? = null
-
-    /**
-     * 滚动模式的「已翻译」格集合（进度条绿条），在 [loadChapter] 里随内容与译文一起重算。
-     *
-     * 单位是 [NovelScrollProgress.STEPS] 格（不是段下标，也不是页）——
-     * 与 [refreshOverlay] 推进度条时用的是同一套坐标。
-     */
-    private var scrollTranslated: Set<Int> = emptySet()
 
     /** 上下 UI（顶部三个浮层 + 底部胶囊 + 右下翻译浮层组）是否隐藏。 */
     private var chromeHidden = false
@@ -285,59 +274,11 @@ class NovelReaderActivity : AppCompatActivity() {
     private var wasQueueRunning = false
 
     /**
-     * 当前阅读锚点（段号 + **段内比例**），见 [NovelAnchor]。
-     *
-     * ⚠️ 只有段号是不够的：段可以长到跨好几页（整章一段的样本就是），按段号恢复会落到
-     * **段首那一页/段顶**，于是每翻一批译文重排一次就把读者拽回去（用户报的「翻译之后位置跳变」）。
-     * 所有"重新加载但保持位置"的路径都传它；[persistProgress] 只存段号（断点续读的既有格式）。
-     */
-    private var pendingAnchor = NovelAnchor(0)
-
-    /**
-     * **带位重排**期间用的逻辑锚点（见 [onPaged]）。
-     *
-     * ⚠️ 这是「翻译之后位置一直往回跑」的修法：`NovelAnchors.pageOf` 只能给到**页**，
-     * 而落位后 [onPaged] 会把锚点重取成"这一页的页首" —— 页首永远比逻辑位置靠前，
-     * 于是每重排一批就后退最多一屏，**误差逐批累积、单向走**（实测 5 批丢掉一半位置）。
-     * 所以带位重排期间必须把锚点**钉在逻辑位置上**，只有用户真的自己导航才允许重取。
-     *
-     * 清除时机只能是**用户真导航**（滑动/点按翻页/拖进度条/切章）——
-     * 不能靠"落地后清"：ViewPager2 会在同一帧末再补派发一次 `onPageSelected`，
-     * 那次会把锚点又打回页首。
-     */
-    private var carryAnchor: NovelAnchor? = null
-
-    /**
      * 选择模式 / 翻译高亮 / 插图聚焦与三态的唯一所有者（见 [NovelSelectionHighlightState]）。
      * 宿主不再保留这些字段的第二份副本，统一经它读写并同步给两个适配器。
      */
     private val highlightState = NovelSelectionHighlightState()
 
-    /** 最近一次分页用的视口尺寸（px）。尺寸变了必须重排，否则页边界对不上真实视口。 */
-    private var pagedWidth = 0
-    private var pagedHeight = 0
-
-    /**
-     * `loadChapter` 的序号。**并发加载按序号丢弃过期结果**（见 [loadChapter] 说明）。
-     *
-     * 这是本阅读器最容易踩的一个坑：加载是异步的、慢的（读文件 + 整章 StaticLayout 分页），
-     * 而触发它的路径又多（进入、每次尺寸变化、译文到达、改排版），
-     * 一旦让过期结果落地就会把用户已经翻好的位置拽回去 —— 表现为「翻页/切章都没反应」。
-     */
-    private var loadToken = 0
-
-    /**
-     * 用户主动导航代次（turnPage / goToPage / pager 拖动 / 滚动用户拖动时递增）。
-     * 在途 loadChapter 完成时若同章但代次已变，仍更新内容/适配器，
-     * 但落位必须按最新 [pendingAnchor]，绝不把用户拽回旧页。
-     */
-    private var userNavigationGeneration = 0L
-
-    /** 刷新译文的单飞任务：新请求取消旧请求，避免旧 Room 快照晚到覆盖新快照。 */
-    private var refreshTranslationsJob: Job? = null
-
-    /** Loading a newer chapter/reflow supersedes the old full-chapter parse and pagination job. */
-    private var chapterLoadJob: Job? = null
     private var chapterLoadingRunnable: Runnable? = null
 
     /** 本次离开是去「个性化设置」页 —— 返回时重建 Activity，让设置项真正生效。 */
@@ -361,9 +302,6 @@ class NovelReaderActivity : AppCompatActivity() {
     /** pager 最近一次的滚动状态。跳页（无滚动）与落定要区分开，见 [normalizePageTransforms]。 */
     private var pagerScrollState = ViewPager2.SCROLL_STATE_IDLE
 
-    /** 在途的防抖重排（尺寸变化用），见 [scheduleRepaginate]。 */
-    private var repaginateJob: Job? = null
-
     /**
      * 上一次由**布局**补刷进度条时用的首可见段（见 [setupOverlays] 里的 layout listener）。
      *
@@ -376,9 +314,6 @@ class NovelReaderActivity : AppCompatActivity() {
     private var lastScrollChromeRange: IntRange? = null
 
     // ===== 图片翻译（epub 插图）=====
-
-    /** 本章图片段的译文载荷（`段号 -> 载荷`）：长按翻译 / 队列翻完都会刷新它。 */
-    private var imageTranslations: Map<Int, NovelImageTranslation> = emptyMap()
 
     /** 在途的图片翻译（长按触发那次）；切章/退出要取消。⚠️ `@Volatile`：队列线程会读它判"这张图在翻"。 */
     @Volatile
@@ -451,7 +386,7 @@ class NovelReaderActivity : AppCompatActivity() {
         rotateMode = prefs.getInt(KEY_ROTATE, 0)
 
         val id = intent.getLongExtra(EXTRA_NOVEL_ID, -1L)
-        val startupLoadToken = loadToken
+        val startupLoadToken = loadCoordinator.loadToken
         val startupJob = lifecycleScope.launch {
         try {
             com.moe.starflow.library.LibrarySessions.prepare(this@NovelReaderActivity)
@@ -469,7 +404,7 @@ class NovelReaderActivity : AppCompatActivity() {
             return@launch
         }
         var loaded = foundBook
-        book = loaded
+        loadCoordinator.setBook(loaded)
         librarySourceLease = com.moe.starflow.library.LibrarySources.acquire(java.io.File(loaded.localRoot))
 
         // ⚠️ 传 `novel_import/` 作为插图落盘根目录：epub 里的插图在这一层解出来，
@@ -494,11 +429,11 @@ class NovelReaderActivity : AppCompatActivity() {
                     lastReadPage = if (needsPositionReset) 0 else loaded.lastReadPage,
                 )
                 NovelStore.update(this@NovelReaderActivity, loaded)
-                book = loaded
+                loadCoordinator.setBook(loaded)
             }
-            chapterCount = actualChapterCount
+            loadCoordinator.setChapterCount(actualChapterCount)
         } else {
-            chapterCount = loaded.chapterCount
+            loadCoordinator.setChapterCount(loaded.chapterCount)
         }
         pageAdapter = NovelPageAdapter()
         scrollAdapter = NovelScrollAdapter()
@@ -506,33 +441,36 @@ class NovelReaderActivity : AppCompatActivity() {
         binding.novelScroll.layoutManager = LinearLayoutManager(this@NovelReaderActivity)
         binding.novelScroll.adapter = scrollAdapter
 
-        chapterIndex = loaded.lastReadChapter.coerceAtLeast(0)
+        var initialChapter = loaded.lastReadChapter.coerceAtLeast(0)
         // 断点续读只存了段号（既有格式），段内比例从段首起算
-        pendingAnchor = NovelAnchor(loaded.lastReadParaIndex)
+        var initialAnchor = NovelAnchor(loaded.lastReadParaIndex)
 
         // **通知栏点进来的目标章**：章节后台任务的通知带着 chapterIndex，直接定位到那一章
         // （没有这个 extra 就走断点续读。⚠️ `TranslationJobService` 已经在传它了。）
         intent.getIntExtra(EXTRA_CHAPTER_INDEX, -1)
-            .takeIf { it in 0 until chapterCount }
+            .takeIf { it in 0 until loadCoordinator.chapterCount }
             ?.let {
-                chapterIndex = it
+                initialChapter = it
                 // 目标章要从**章首**看：段内比例从第一段起算（断点续读的位置与这一章无关）
-                pendingAnchor = NovelAnchor(0)
+                initialAnchor = NovelAnchor(0)
             }
 
         if (savedInstanceState != null) {
             returnedFromSettings = savedInstanceState.getBoolean(STATE_FROM_SETTINGS, false)
-            chapterIndex = savedInstanceState.getInt(STATE_CURRENT_CHAPTER, chapterIndex)
-            pendingAnchor = NovelAnchor(savedInstanceState.getInt(STATE_ANCHOR_PARA, pendingAnchor.paraIndex),
-                savedInstanceState.getFloat(STATE_ANCHOR_FRACTION, pendingAnchor.fraction))
+            initialChapter = savedInstanceState.getInt(STATE_CURRENT_CHAPTER, initialChapter)
+            initialAnchor = NovelAnchor(
+                savedInstanceState.getInt(STATE_ANCHOR_PARA, initialAnchor.paraIndex),
+                savedInstanceState.getFloat(STATE_ANCHOR_FRACTION, initialAnchor.fraction),
+            )
         }
-        if (chapterIndex !in 0 until chapterCount ||
-            parsedChapters.getOrNull(chapterIndex)?.isAuxiliary == true
+        if (initialChapter !in 0 until loadCoordinator.chapterCount ||
+            parsedChapters.getOrNull(initialChapter)?.isAuxiliary == true
         ) {
-            chapterIndex = parsedChapters.indexOfFirst { !it.isAuxiliary }
+            initialChapter = parsedChapters.indexOfFirst { !it.isAuxiliary }
                 .takeIf { it >= 0 } ?: 0
-            pendingAnchor = NovelAnchor(0)
+            initialAnchor = NovelAnchor(0)
         }
+        loadCoordinator.restorePosition(initialChapter, initialAnchor)
 
         // 章批量翻译的**应用级宿主**：同一本书永远只有一份（任务/进度不会分裂）
         chapterHost = NovelTranslationHub.hostFor(this@NovelReaderActivity, loaded).also { host ->
@@ -544,7 +482,7 @@ class NovelReaderActivity : AppCompatActivity() {
         // 任务收尾提示（失败/取消不喊完成；用户口径：取消时不报"本章完成 x/y"）
         val finished: (Int, Int, Int, Boolean) -> Unit = { ch, ok, total, cancelled ->
             runOnUiThread {
-                if (!cancelled && ch == chapterIndex && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                if (!cancelled && ch == loadCoordinator.chapterIndex && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
                     showOverlayToast(getString(R.string.reader_translate_chapter_finished, ok, total), error = false)
                 }
             }
@@ -562,15 +500,15 @@ class NovelReaderActivity : AppCompatActivity() {
         // ⚠️ **先渲染正文**：首次进入绝不能只有「译文读回来」那一条链才会加载内容 ——
         // 那条链在「本章一句译文都没有」时会判定「没变化」直接返回，结果第一次进阅读器
         // 一片空白，必须切一次章才显示（用户实测反馈）。
-        loadChapter(chapterIndex, anchor = pendingAnchor)
+        loadCoordinator.reloadCurrentChapter()
         if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) onReaderStarted()
 
         lifecycleScope.launch {
             // 清理上次异常退出留下的「翻译中」标记（进程被杀时退出清理不会执行）
             runCatching { chapterStore().resetStale(loaded) }
                 .onFailure { LogCollector.w(TAG, "清理残留翻译状态失败", it) }
-            refreshChapterStats()
-            refreshTranslations()
+            loadCoordinator.refreshChapterStats()
+            loadCoordinator.refreshTranslations()
         }
         }
         startupJob.invokeOnCompletion {
@@ -703,14 +641,14 @@ class NovelReaderActivity : AppCompatActivity() {
      */
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        val current = book ?: return
+        val current = loadCoordinator.book ?: return
         try { com.moe.starflow.library.LibrarySessions.checkReaderIntent(this, intent, "novel", current.id) }
         catch (e: Exception) { com.moe.starflow.utils.AppNotice.show(this, e.message ?: "入口已失效"); return }
         if (intent.getLongExtra(EXTRA_NOVEL_ID, current.id) != current.id) return
         setIntent(intent)
         val target = intent.getIntExtra(EXTRA_CHAPTER_INDEX, -1)
-        if (target < 0 || target >= chapterCount) return
-        if (target == chapterIndex) return
+        if (target < 0 || target >= loadCoordinator.chapterCount) return
+        if (target == loadCoordinator.chapterIndex) return
         gotoChapter(target)
     }
 
@@ -732,9 +670,9 @@ class NovelReaderActivity : AppCompatActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        outState.putInt(STATE_CURRENT_CHAPTER, chapterIndex)
-        outState.putInt(STATE_ANCHOR_PARA, pendingAnchor.paraIndex)
-        outState.putFloat(STATE_ANCHOR_FRACTION, pendingAnchor.fraction)
+        outState.putInt(STATE_CURRENT_CHAPTER, loadCoordinator.chapterIndex)
+        outState.putInt(STATE_ANCHOR_PARA, loadCoordinator.pendingAnchor.paraIndex)
+        outState.putFloat(STATE_ANCHOR_FRACTION, loadCoordinator.pendingAnchor.fraction)
         outState.putBoolean(STATE_FROM_SETTINGS, returnedFromSettings)
     }
 
@@ -746,22 +684,19 @@ class NovelReaderActivity : AppCompatActivity() {
         // ⚠️ 旋转/分屏会改浮层窗口的系统栏内缩量，而胶囊高度可能没变 → 必须主动重推，
         //    否则浮层没有重新校准的机会，提示条会带旧内缩量偏上去压住胶囊（与漫画侧同一条）
         pushNoticeTopBelowPill()
-        scheduleRepaginate()
+        loadCoordinator.scheduleRepaginate()
     }
 
     override fun onDestroy() {
-        if (book != null) persistProgress(immediate = true)
+        if (loadCoordinator.book != null) persistProgress(immediate = true)
         closeProgressWriter()
         cancelPendingManualTranslateClick()
         lastTranslateClickMs = 0L
         val closingLease = librarySourceLease
         librarySourceLease = null
         val finishingLifecycle = lifecycleScope.coroutineContext[kotlinx.coroutines.Job]
-        finishChapterLoading(loadToken)
-        chapterLoadJob?.cancel()
-        chapterLoadJob = null
-        refreshTranslationsJob?.cancel()
-        refreshTranslationsJob = null
+        finishChapterLoading(loadCoordinator.loadToken)
+        loadCoordinator.destroy()
         com.moe.starflow.library.LibrarySessions.release {
             finishingLifecycle?.join()
             try { closingLease?.close() } finally { libraryReadLease.close() }
@@ -787,7 +722,7 @@ class NovelReaderActivity : AppCompatActivity() {
         // 兜底：`onStop` 没走到时（进程被杀之类）也别把查看器窗口留在系统里
         imageViewer?.dismiss()
         imageViewer = null
-        book?.let { NovelTranslationHub.releaseIfIdle(it.id, it.translationKey) }
+        loadCoordinator.book?.let { NovelTranslationHub.releaseIfIdle(it.id, it.translationKey) }
         if (::repository.isInitialized) repository.evictAll()
         // ⚠️ 状态浮层是**进程级 TYPE_APPLICATION_OVERLAY 系统窗口**，不清会挂在桌面/别的应用上
         TranslationStatusOverlay.getInstance(this@NovelReaderActivity).dismiss()
@@ -808,7 +743,10 @@ class NovelReaderActivity : AppCompatActivity() {
 
     // ===== 依赖 =====
 
-    private fun db() = com.moe.starflow.library.LibrarySessions.forLocation(this, book?.libraryLocationId.orEmpty())
+    private fun db() = com.moe.starflow.library.LibrarySessions.forLocation(
+        this,
+        loadCoordinator.book?.libraryLocationId.orEmpty(),
+    )
 
     private var cachedTranslator: NovelChapterTranslator? = null
     private var cachedTranslatorFingerprint: String? = null
@@ -868,7 +806,7 @@ class NovelReaderActivity : AppCompatActivity() {
      * `chapter != chapterIndex` 就永远是 false —— 这种自己跟自己比的写法编译器不报错）。
      */
     private fun onImageStage(chapter: Int, index: Int, total: Int) {
-        if (chapter != chapterIndex) return
+        if (chapter != loadCoordinator.chapterIndex) return
         imageStageText = if (index <= 0 || total <= 0) {
             null
         } else {
@@ -904,7 +842,7 @@ class NovelReaderActivity : AppCompatActivity() {
      * ⚠️ 章节号不匹配就整个丢掉（整章任务可能在翻**别的章**；那章的译文由 `loadChapter` 负责）。
      */
     private fun onUnitSettled(chapter: Int, paras: List<Int>) {
-        if (chapter != chapterIndex || paras.isEmpty()) return
+        if (chapter != loadCoordinator.chapterIndex || paras.isEmpty()) return
         // 高亮只留**最后一次**翻完的那几个段（"刚刚翻译的是哪一段"），随下一次落库自然替换
         highlightState.setRecentParas(paras.toSet())
         runOnUiThread {
@@ -922,20 +860,20 @@ class NovelReaderActivity : AppCompatActivity() {
      * 文本段则相反：译文比原文长，**必须重排**并回到同一锚点（那是既有的 `refreshTranslations`）。
      */
     private suspend fun applyUnitResult(chapter: Int, paras: List<Int>) {
-        val b = book ?: return
+        val b = loadCoordinator.book ?: return
         if (paras.all { onImageParagraph(it) }) {
             val map = runCatching { chapterStore().loadImageTranslations(b, chapter) }
                 .getOrDefault(emptyMap())
             // 读库期间用户可能已经换章：那次结果作废（新章进来时 loadChapter 自己会再取一次）
-            if (chapter != chapterIndex) return
-            imageTranslations = map
+            if (chapter != loadCoordinator.chapterIndex) return
+            loadCoordinator.replaceImageTranslations(map)
             highlightState.retainImageVisuals(map.keys)
             refreshImageChrome()
             // ⚠️ 浮层组也要跟着重算：插图算「可翻单位」，一张图翻完可能就让这一页"没有待翻段了"
             // （文本那条路是靠 `loadChapter` 末尾那次刷新，这条轻量路径得自己补）
             refreshTranslationChrome()
         } else {
-            refreshTranslations()
+            loadCoordinator.refreshTranslations()
         }
     }
 
@@ -990,8 +928,8 @@ class NovelReaderActivity : AppCompatActivity() {
         })
         binding.btnBack.setOnClickListener { finish() }
         binding.btnMenu.setOnClickListener { showMenu() }
-        binding.btnPrev.setOnClickListener { gotoChapter(chapterIndex - 1) }
-        binding.btnNext.setOnClickListener { gotoChapter(chapterIndex + 1) }
+        binding.btnPrev.setOnClickListener { gotoChapter(loadCoordinator.chapterIndex - 1) }
+        binding.btnNext.setOnClickListener { gotoChapter(loadCoordinator.chapterIndex + 1) }
         // ⚠️ 点整颗胶囊（不是只点章名那半）：页码那半也在这颗胶囊里，点上去同样该开目录
         binding.topPill.setOnClickListener { openToc() }
         // 提示条紧贴胶囊下沿 —— 章名换行会把胶囊撑高，高度一变就重推（与漫画同一接线）。
@@ -1035,7 +973,7 @@ class NovelReaderActivity : AppCompatActivity() {
         binding.novelScroll.clipToPadding = false
         binding.novelScroll.addOnScrollListener(object : RecyclerView.OnScrollListener() {
             override fun onScrollStateChanged(rv: RecyclerView, newState: Int) {
-                if (newState == RecyclerView.SCROLL_STATE_DRAGGING) markUserNavigation()
+                if (newState == RecyclerView.SCROLL_STATE_DRAGGING) loadCoordinator.markUserNavigation()
             }
 
             override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
@@ -1125,7 +1063,7 @@ class NovelReaderActivity : AppCompatActivity() {
                     val d = if (isVerticalMode()) dy else dx
                     if (kotlin.math.abs(d) < edgeSwipeMinPx) return
                     forward = d < 0
-                    val last = content?.pages?.lastIndex ?: return
+                    val last = loadCoordinator.content?.pages?.lastIndex ?: return
                     atEdge = if (forward) currentPage() >= last else currentPage() <= 0
                 }
                 if (!atEdge) return
@@ -1163,8 +1101,8 @@ class NovelReaderActivity : AppCompatActivity() {
             pagerScrollState = state
             // 用户开始拖动 = 真的在导航 → 松掉带位锚点（之后的位置按他停下的那一页算）
             if (state == ViewPager2.SCROLL_STATE_DRAGGING) {
-                markUserNavigation()
-                carryAnchor = null
+                loadCoordinator.markUserNavigation()
+                loadCoordinator.clearCarryAnchor()
             }
             // 滚动/吸附结束：把三个 transformer 留在页面上的 alpha/位移/折叠全部复位。
             // 漫画是靠 onPageSelected → notifyItemChanged → onBindViewHolder 里的
@@ -1185,8 +1123,8 @@ class NovelReaderActivity : AppCompatActivity() {
         val w = binding.root.width
         val h = binding.root.height
         if (w <= 0 || h <= 0) return
-        if (w != pagedWidth || h != pagedHeight) {
-            scheduleRepaginate()
+        if (w != loadCoordinator.pagedWidth || h != loadCoordinator.pagedHeight) {
+            loadCoordinator.scheduleRepaginate()
             return
         }
         if (isScrollMode()) return
@@ -1393,7 +1331,7 @@ class NovelReaderActivity : AppCompatActivity() {
 
     /** 这一段是不是"有图可操作的插图段"（图片翻译功能是否可用与开关无关：长按是显式指令）。 */
     private fun onImageParagraph(paraIndex: Int): Boolean =
-        content?.images?.containsKey(paraIndex) == true
+        loadCoordinator.content?.images?.containsKey(paraIndex) == true
 
     /**
      * 长按插图：**只进编辑模式**（把按钮亮出来），**不自动开翻**。
@@ -1438,14 +1376,14 @@ class NovelReaderActivity : AppCompatActivity() {
      * 后落库的那次覆盖前一次（用户看到"翻了两次、结果还闪一下"）。
      */
     private fun imageInFlightElsewhere(paraIndex: Int): Boolean {
-        if (chapterHost?.inFlightAndWaitingParas(chapterIndex)?.contains(paraIndex) == true) return true
+        if (chapterHost?.inFlightAndWaitingParas(loadCoordinator.chapterIndex)?.contains(paraIndex) == true) return true
         val st = queueState
         if ((st.phase == NovelQueuePhase.TRANSLATING || st.phase == NovelQueuePhase.WAITING_LOCK) &&
             paraIndex in st.batchParaIndexes
         ) {
             return true
         }
-        return manualImageInFlight(chapterIndex).contains(paraIndex)
+        return manualImageInFlight(loadCoordinator.chapterIndex).contains(paraIndex)
     }
 
     /**
@@ -1455,9 +1393,9 @@ class NovelReaderActivity : AppCompatActivity() {
      * 「同时翻译图片」开关限制（那个开关管的是自动/增量/整章批量翻译要不要带上插图）。
      */
     private fun translateImageNow(paraIndex: Int) {
-        val b = book ?: return
-        val chapter = chapterIndex
-        val file = content?.images?.get(paraIndex)?.file ?: return
+        val b = loadCoordinator.book ?: return
+        val chapter = loadCoordinator.chapterIndex
+        val file = loadCoordinator.content?.images?.get(paraIndex)?.file ?: return
         // ⚠️ 同一张图已经在别处翻（整章/队列/手动上一张）→ 不重复发，告诉用户等一下
         if (imageInFlightElsewhere(paraIndex)) {
             showOverlayToast(getString(R.string.novel_image_already_translating), error = false)
@@ -1525,17 +1463,17 @@ class NovelReaderActivity : AppCompatActivity() {
                     return@launch
                 }
                 if (!isActive) return@launch
-                if (chapter == chapterIndex) {
-                    imageTranslations = imageTranslations + (paraIndex to payload)
+                if (chapter == loadCoordinator.chapterIndex) {
+                    loadCoordinator.putImageTranslation(paraIndex, payload)
                     highlightState.setImageVisual(paraIndex, NovelImageVisual.TRANSLATED)
                     highlightState.setFocusedImage(paraIndex)
                     // 不 submit 整章内容，避免阅读位置跳动。
                     refreshImageChrome()
                 }
-                refreshChapterStats()
+                loadCoordinator.refreshChapterStats()
                 if (payload.blocks.isEmpty() && !payload.plainText.isNullOrBlank()) {
                     showOverlayToast(getString(R.string.image_translate_text_only), error = false)
-                    if (chapter == chapterIndex && !isFinishing) {
+                    if (chapter == loadCoordinator.chapterIndex && !isFinishing) {
                         showImageTextDialog(payload.translatedText)
                     }
                 } else {
@@ -1557,7 +1495,7 @@ class NovelReaderActivity : AppCompatActivity() {
 
     /** 三态循环（译文 → 识别原文 → 原图 → 译文）。 */
     private fun cycleImageVisual(paraIndex: Int) {
-        val payload = imageTranslations[paraIndex]
+        val payload = loadCoordinator.imageTranslations[paraIndex]
         if (payload != null && payload.blocks.isEmpty() && !payload.plainText.isNullOrBlank()) {
             showImageTextDialog(payload.translatedText)
             return
@@ -1592,16 +1530,18 @@ class NovelReaderActivity : AppCompatActivity() {
      * 而"点开看大图 / 对这张图下指令"是用户的显式动作（与长按同一口径）。
      */
     private fun openImageViewer(paraIndex: Int) {
-        if (content?.images?.get(paraIndex) == null) return
+        if (loadCoordinator.content?.images?.get(paraIndex) == null) return
         // 已经开着就先收掉（收尾会把自己那份引用清空），避免叠出第二个窗口
         imageViewer?.dismiss()
         imageViewer = NovelImageViewer(
             activity = this,
             paraIndex = paraIndex,
             host = object : NovelImageViewer.Host {
-                override fun imageOf(paraIndex: Int): NovelImage? = content?.images?.get(paraIndex)
+                override fun imageOf(paraIndex: Int): NovelImage? =
+                    loadCoordinator.content?.images?.get(paraIndex)
                 override fun visualOf(paraIndex: Int): NovelImageVisual = imageVisualOf(paraIndex)
-                override fun payloadOf(paraIndex: Int): NovelImageTranslation? = imageTranslations[paraIndex]
+                override fun payloadOf(paraIndex: Int): NovelImageTranslation? =
+                    loadCoordinator.imageTranslations[paraIndex]
                 override fun onTranslateImage(paraIndex: Int) = translateImageNow(paraIndex)
                 override fun onToggleImageVisual(paraIndex: Int) = cycleImageVisual(paraIndex)
                 override fun onDeleteImageTranslation(paraIndex: Int) = deleteImageTranslation(paraIndex)
@@ -1615,9 +1555,9 @@ class NovelReaderActivity : AppCompatActivity() {
 
     /** 删除这一张图的译文（回落原图；与文本段的"清除译文"同一语义）。 */
     private fun deleteImageTranslation(paraIndex: Int) {
-        val b = book ?: return
-        val chapter = chapterIndex
-        if (!imageTranslations.containsKey(paraIndex)) return
+        val b = loadCoordinator.book ?: return
+        val chapter = loadCoordinator.chapterIndex
+        if (!loadCoordinator.imageTranslations.containsKey(paraIndex)) return
         // ⚠️ **这张图正在翻**（整章/队列/手动在途）→ 先别删：删了之后那一批落库会把它**写回来**
         // （用户看到的是"删了又出现"）。让用户等这批结束再删。
         if (imageInFlightElsewhere(paraIndex)) {
@@ -1635,8 +1575,8 @@ class NovelReaderActivity : AppCompatActivity() {
                     )
                     return@launch
                 }
-            if (chapter == chapterIndex) {
-                imageTranslations = imageTranslations - paraIndex
+            if (chapter == loadCoordinator.chapterIndex) {
+                loadCoordinator.removeImageTranslation(paraIndex)
                 highlightState.removeImageVisual(paraIndex)
                 // 这张图已经不是"刚翻完"了（用户刚把译文删了）
                 if (highlightState.removeRecentPara(paraIndex)) {
@@ -1644,7 +1584,7 @@ class NovelReaderActivity : AppCompatActivity() {
                 }
                 refreshImageChrome()
             }
-            refreshChapterStats()
+            loadCoordinator.refreshChapterStats()
             showOverlayToast(getString(R.string.novel_image_deleted), error = false)
         }
     }
@@ -1690,7 +1630,7 @@ class NovelReaderActivity : AppCompatActivity() {
     }
 
     private fun isTranslatablePara(paraIndex: Int): Boolean =
-        content?.paragraphs?.firstOrNull { it.index == paraIndex }?.isTranslatable() == true
+        loadCoordinator.content?.paragraphs?.firstOrNull { it.index == paraIndex }?.isTranslatable() == true
 
     /**
      * 聚焦插图（[NovelSelectionHighlightState.focusedImagePara]）右下角那排按钮的命中测试。
@@ -1749,7 +1689,8 @@ class NovelReaderActivity : AppCompatActivity() {
      * 「还没轮到」和「翻失败了」（用户口径 2026-10-03）。
      */
     private fun refreshFailedHighlight() {
-        val failed = chapterFailures[chapterIndex].orEmpty().map { it.paraIndex }.toSet()
+        val failed = loadCoordinator.chapterFailures[loadCoordinator.chapterIndex]
+            .orEmpty().map { it.paraIndex }.toSet()
         if (!highlightState.setFailedBatch(failed)) return
         val current = highlightState.failedBatch
         pageAdapter.setFailedBatch(current)
@@ -1774,19 +1715,15 @@ class NovelReaderActivity : AppCompatActivity() {
      * 直接 `gotoChapter(±1)`，于是在**本章最后一页点一下右半屏就跳到下一章**（还没有任何提示）。
      * 切章只保留**显式入口**：目录、底部胶囊左右按钮、面板章卡片、通知跳章。
      */
-    private fun markUserNavigation() {
-        userNavigationGeneration += 1
-    }
-
     private fun turnPage(delta: Int) {
         // 用户点按翻页 = 真的在导航 → 松掉带位锚点，也**退出插图编辑模式**
         // （用户口径：「退出编辑模式隐藏相关按钮」；翻页就是离开那张图）
-        markUserNavigation()
-        carryAnchor = null
+        loadCoordinator.markUserNavigation()
+        loadCoordinator.clearCarryAnchor()
         if (highlightState.clearFocusedImage()) {
             refreshImageChrome()
         }
-        val pages = content?.pages ?: return
+        val pages = loadCoordinator.content?.pages ?: return
         if (pages.isEmpty()) {
             // ⚠️ 空页表也不许切章（原来这里也是直接 gotoChapter）
             showChapterEdge(delta)
@@ -1818,7 +1755,7 @@ class NovelReaderActivity : AppCompatActivity() {
     }
 
     private fun scrollByParagraph(delta: Int) {
-        markUserNavigation()
+        loadCoordinator.markUserNavigation()
         val lm = binding.novelScroll.layoutManager as? LinearLayoutManager ?: return
         val first = lm.findFirstVisibleItemPosition()
         if (first == RecyclerView.NO_POSITION) return
@@ -1853,10 +1790,10 @@ class NovelReaderActivity : AppCompatActivity() {
      * 拖了没反应就是「控件在、功能不在」。滚动模式的 [page] 是 [NovelScrollProgress] 的格。
      */
     private fun goToPage(page: Int) {
-        markUserNavigation()
+        loadCoordinator.markUserNavigation()
         cancelPendingManualTranslateClick()
         lastTranslateClickMs = 0L
-        val c = content ?: return
+        val c = loadCoordinator.content ?: return
         if (isScrollMode()) {
             // 滚动模式页表恒为空（loadChapter 传 paginate=false），必须按内容存在与否
             // 而不是按 pages 判空，否则进度条拖拽会被空页表提前挡掉。
@@ -1864,7 +1801,7 @@ class NovelReaderActivity : AppCompatActivity() {
             return
         }
         // 用户拖进度条 = 真的在导航 → 松掉带位锚点
-        carryAnchor = null
+        loadCoordinator.clearCarryAnchor()
         val pages = c.pages
         val p = page.coerceIn(0, pages.lastIndex.coerceAtLeast(0))
         binding.novelPager.setCurrentItem(p, false)
@@ -1901,42 +1838,27 @@ class NovelReaderActivity : AppCompatActivity() {
     }
 
     private fun gotoChapter(index: Int, atLastPage: Boolean = false) {
-        if (chapterCount <= 0) return
+        if (loadCoordinator.chapterCount <= 0) return
         if (index < 0) {
             toast(R.string.novel_first_chapter)
             return
         }
-        if (index >= chapterCount) {
+        if (index >= loadCoordinator.chapterCount) {
             toast(R.string.novel_last_chapter)
             return
         }
-        markUserNavigation()
+        loadCoordinator.markUserNavigation()
         cancelPendingManualTranslateClick()
         lastTranslateClickMs = 0L
         // 选择集是按**段号**记的，换章后段号会撞上别的段 —— 必须先清
         exitSelection()
         // 换章：位置由目标章自己决定，不许带上上一章的带位锚点；高亮同理
-        carryAnchor = null
+        loadCoordinator.clearCarryAnchor()
         highlightState.clearActiveBatch()
         highlightState.clearFailedBatch()
         refreshActiveHighlight()
         persistProgress(immediate = true)
-        loadChapter(index, atLastPage = atLastPage)
-    }
-
-    /**
-     * 尺寸变了要重排，但**必须防抖**。
-     *
-     * 重排 = 读文件 + 对整章跑 `StaticLayout` + 重建全部页，很重。而尺寸变化是**连续事件**：
-     * 旋转、分屏、MIUI 小窗缩放都会在一秒内派发几十次布局回调 —— 每次都重排会把主线程压死，
-     * 现场表现就是「整个画面卡住不刷新」。这里只在尺寸稳定下来之后排一次。
-     */
-    private fun scheduleRepaginate() {
-        repaginateJob?.cancel()
-        repaginateJob = lifecycleScope.launch {
-            delay(REPAGINATE_DEBOUNCE_MS)
-            loadChapter(chapterIndex, anchor = pendingAnchor)
-        }
+        loadCoordinator.loadChapter(index, atLastPage = atLastPage)
     }
 
     // ===== 模式 / 背景 / 动画 =====
@@ -1947,7 +1869,7 @@ class NovelReaderActivity : AppCompatActivity() {
         // 阅读模式换了 → 选中的段在两套视图上表达方式也不同，直接清掉，别留个看不见的选择
         exitSelection()
         // 模式换了，页/段坐标系都不一样了：带位锚点作废
-        carryAnchor = null
+        loadCoordinator.clearCarryAnchor()
         // 高亮换成另一套视图（新建/复用的 item 都靠它落到正确底色）
         refreshActiveHighlight()
         binding.novelPager.visibility = if (scroll) View.GONE else View.VISIBLE
@@ -2059,173 +1981,154 @@ class NovelReaderActivity : AppCompatActivity() {
     // ===== 加载 =====
 
     /**
-     * 加载并渲染一章。
-     *
-     * ⚠️ **并发加载必须按序号丢弃过期结果**（[loadToken]）：这个函数会被很多条路径调到 ——
-     * onCreate、每次窗口尺寸变化（[realignPagerAfterResize]）、译文到达（[refreshTranslations]）、
-     * 改排版/改显示模式。每次都要读文件 + 对整章跑 `StaticLayout` 分页，**几百毫秒很正常**。
-     * 不做序号保护的话，早先发出的那次加载会在用户已经翻页/换章之后再落地，把
-     * `chapterIndex`、`content` 和 `setCurrentItem` 一起**拽回旧章旧页**：
-     * 表现就是「翻页卡在第一页、点目录切章也没用、整个画面像卡死不会刷新」。踩过。
-     *
-     * @param anchor 要定位到的阅读锚点（段号 + 段内比例，见 [NovelAnchor]）；
-     *   译文到达 / 改排版都会重排，重排后**必须回到同一个位置**，否则每翻一批就跳一次
-     * @param atLastPage 本章末尾（切上一章时停在末页）
+     * 章加载/重排/统计的宿主回调：只把 coordinator 的状态接到 View、库读取与提示上。
+     * 不保留 A+B 字段的第二份副本，所有读写都经 [loadCoordinator]。
      */
-    private fun loadChapter(index: Int, anchor: NovelAnchor = NovelAnchor(0), atLastPage: Boolean = false) {
-        val b = book ?: return
-        // 换章 → 「刚翻的是哪几段」作废（段号在另一章里指向别的内容）。
-        // ⚠️ 判据是**入口处**的 `chapterIndex`（真正换章时它还是旧章）：同一章的译文到达重排
-        // 也会走这里，那时**不能**清 —— 否则刚点亮的高亮立刻被自己抹掉。
-        if (index != chapterIndex && highlightState.clearRecent()) {
-            refreshRecentHighlight()
-        }
-        val navigationAtRequest = userNavigationGeneration
-        val token = ++loadToken
-        chapterLoadJob?.cancel()
-        beginChapterLoading(token)
-        chapterLoadJob = lifecycleScope.launch {
-            val style = NovelPanelStyle.textStyle(this@NovelReaderActivity, prefs)
+    private val loadHost: NovelChapterLoadCoordinator.Host = object : NovelChapterLoadCoordinator.Host {
+        override fun isScrollMode(): Boolean = this@NovelReaderActivity.isScrollMode()
+
+        override fun imagesEnabled(): Boolean = this@NovelReaderActivity.imagesEnabled()
+
+        override fun displayMode(): NovelDisplayMode = NovelPanelStyle.displayMode(prefs)
+
+        override fun textStyle(): NovelTextStyle =
+            NovelPanelStyle.textStyle(this@NovelReaderActivity, prefs)
+
+        override fun viewport(): NovelChapterLoadCoordinator.Viewport {
             val w = binding.root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
             val h = binding.root.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+            return NovelChapterLoadCoordinator.Viewport(w, h)
+        }
 
-            // ⚠️ **本章译文必须在这里按章取**，不能沿用上一次的 `translations`：
-            // 那个表是「paraIndex -> 译文」，换章后 paraIndex 会撞上，于是新章每一段都显示
-            // **上一章同一段号的译文** —— 用户看到的就是「切了章内容却一点没变」。
-            // 而且分页是在「显示文本」上做的，译文换了就必须重排。
-            val store = chapterStore()
-            val map = try {
-                store.loadTranslations(b, index)
-            } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                translations
+        override fun isPagerBusy(): Boolean =
+            pagerScrollState != ViewPager2.SCROLL_STATE_IDLE
+
+        override suspend fun loadTranslations(
+            book: ImportedNovel,
+            chapterIndex: Int,
+        ): Map<Int, String> = chapterStore().loadTranslations(book, chapterIndex)
+
+        override suspend fun loadImageTranslations(
+            book: ImportedNovel,
+            chapterIndex: Int,
+        ): Map<Int, NovelImageTranslation> = chapterStore().loadImageTranslations(book, chapterIndex)
+
+        override suspend fun loadContent(
+            request: NovelChapterLoadCoordinator.ChapterLoadRequest,
+        ): ChapterContent = repository.load(
+            request.book,
+            request.chapterIndex,
+            request.translations,
+            request.displayMode,
+            request.style,
+            request.widthPx,
+            request.heightPx,
+            request.anchor,
+            imageTranslations = request.imageTranslations,
+            includeImages = request.includeImages,
+            paginate = request.paginate,
+        )
+
+        override suspend fun loadChapterStats(book: ImportedNovel): Map<Int, NovelChapterStat> =
+            chapterStore().chapterStats(book)
+
+        override suspend fun loadChapterFailures(book: ImportedNovel): Map<Int, List<NovelFailureRow>> =
+            chapterStore().failuresOf(book)
+
+        override suspend fun loadChapterTotal(
+            book: ImportedNovel,
+            chapterIndex: Int,
+            includeImages: Boolean,
+        ): Int = repository.paragraphCountOf(book, chapterIndex, includeImages)
+
+        override suspend fun loadChapterChars(book: ImportedNovel, chapterIndex: Int): Int =
+            repository.charCountOf(book, chapterIndex)
+
+        override fun onChapterSwitch() {
+            if (highlightState.clearRecent()) refreshRecentHighlight()
+        }
+
+        override fun onChapterLoadingStarted(token: Int) {
+            beginChapterLoading(token)
+        }
+
+        override fun onChapterLoadingFinished(token: Int) {
+            if (!isDestroyed && ::binding.isInitialized) {
+                binding.novelLoading.post { finishChapterLoading(token) }
             }
-            // 图片段的译文载荷（矩形 + OCR 原文 + 译文）：**与文本译文分开读**，缺了它插图就画不出覆盖层
-            val imageMap = try {
-                store.loadImageTranslations(b, index)
-            } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                emptyMap()
-            }
-            if (token != loadToken) {
-                return@launch
-            }
-            translations = map
-            imageTranslations = imageMap
+        }
+
+        override fun onImageTranslationsReplaced(
+            imageTranslations: Map<Int, NovelImageTranslation>,
+        ) {
             // 换章后段号对不上：把本章不存在的显示态清掉（否则下章的同一段号会继承上一章的三态）
-            highlightState.retainImageVisuals(imageMap.keys)
+            highlightState.retainImageVisuals(imageTranslations.keys)
             highlightState.clearFocusedImage()
+        }
 
-            // 同章加载期间用户若已主动导航（读库/排版都可能耗时几百毫秒），不能再用请求时
-            // 捕获的旧锚点强制分页或落位 —— 取最新 pendingAnchor。
-            val sameChapterAtLoad = index == chapterIndex
-            val paginateAnchor = if (sameChapterAtLoad) {
-                resolveLandingAnchor(anchor, pendingAnchor, navigationAtRequest, userNavigationGeneration)
-            } else {
-                anchor
-            }
-            // ⚠️ 分页模式把锚点交给分页器：**锚点必须落在页首**。不给这一步的话，`pageOf`
-            // 只能给到"含锚点的那一页"，锚点可能落在页尾 —— 译文比原文短时它会被挤到上一页，
-            // 读者看到的就是「翻译完回到前一页」（用户报的）。滚动模式不用页，不传。
-            val pageAnchor = if (isScrollMode() || atLastPage) null else paginateAnchor
-            val loaded = repository.load(
-                b, index, translations, NovelPanelStyle.displayMode(prefs), style, w, h, pageAnchor,
-                imageTranslations = imageMap,
-                // 开关开着时插图也算"可翻译段"：否则含插图的页在图还没翻时就变绿（进度条说谎）
-                includeImages = imagesEnabled(),
-                // 滚动模式不需要整章页表：跳过分页（同时避免与翻页条目共用缓存）
-                paginate = !isScrollMode(),
-            )
-            if (token != loadToken) {
-                return@launch
-            }
-            // 分页本身也是挂起点：完成后重新算一次落位锚点，期间用户再次导航也要跟上最新位置。
-            val landingAnchor = if (sameChapterAtLoad) {
-                resolveLandingAnchor(anchor, pendingAnchor, navigationAtRequest, userNavigationGeneration)
-            } else {
-                anchor
-            }
-            val navigationAtLanding = userNavigationGeneration
-            pagedWidth = w
-            pagedHeight = h
-            chapterIndex = index
-            content = loaded
-            paragraphsByIndex = loaded.paragraphs.associateBy { it.index }
-            scrollTranslated = computeScrollTranslated(loaded)
+        override fun onChapterRendered(render: NovelChapterLoadCoordinator.ChapterRender) {
+            val loaded = render.content
             showStatus(if (loaded.isEmpty) getString(R.string.novel_empty_chapter) else null)
-
             val textColor = NovelPanelStyle.textColor(bgMode, prefs)
             val bgColor = NovelPanelStyle.backgroundColor(bgMode, prefs)
-            if (isScrollMode()) {
+            if (render.scrollMode) {
                 // 上下间距落在**列表**上而不是每一段上：落在每段上会变成段间距。
                 // clipToPadding=false → 正文可以滚到浮层底下再滑走，而不是被硬切一刀
-                binding.novelScroll.setPadding(0, style.topPaddingPx.toInt(), 0, style.bottomPaddingPx.toInt())
-                scrollAdapter.submit(loaded, style, textColor, bgColor)
+                binding.novelScroll.setPadding(
+                    0,
+                    render.style.topPaddingPx.toInt(),
+                    0,
+                    render.style.bottomPaddingPx.toInt(),
+                )
+                scrollAdapter.submit(loaded, render.style, textColor, bgColor)
                 // 换章/重排后一定要让 layout listener 再补刷一次进度条（防死循环的闸门要复位）
                 lastLayoutScrollItem = -1
                 lastLayoutScrollLastItem = -1
                 lastScrollChromeRange = null
-                val pos = if (atLastPage) {
-                    (scrollAdapter.itemCount - 1).coerceAtLeast(0)
-                } else {
-                    NovelScrollMapping.positionOf(loaded, landingAnchor.paraIndex)
-                }
-                binding.novelScroll.scrollToPosition(pos)
+                binding.novelScroll.scrollToPosition(render.scrollPosition)
                 // ⚠️ 段内比例要等这一段**量出高度**才换得出像素，所以 post 到布局之后再补一次滚动。
                 // 不做这一步：长段（整章一段的样本）每次重排都被吸回段首 —— 就是「位置跳变」。
-                if (landingAnchor.fraction > 0f && !atLastPage) {
+                if (render.anchor.fraction > 0f && !render.atLastPage) {
                     binding.novelScroll.post {
                         // 落地后用户又导航了：这次 post 校正已过期，绝不能再把用户拽回去。
-                        if (token != loadToken || userNavigationGeneration != navigationAtLanding) return@post
+                        if (!loadCoordinator.isCurrentLoad(render.token) ||
+                            loadCoordinator.userNavigationGeneration != render.navigationGeneration
+                        ) {
+                            return@post
+                        }
                         val v = (binding.novelScroll.layoutManager as? LinearLayoutManager)
-                            ?.findViewByPosition(pos)
+                            ?.findViewByPosition(render.scrollPosition)
                         if (v != null && v.height > 0) {
-                            binding.novelScroll.scrollBy(0, (v.height * landingAnchor.fraction).roundToInt())
+                            binding.novelScroll.scrollBy(
+                                0,
+                                (v.height * render.anchor.fraction).roundToInt(),
+                            )
                         }
                     }
                 }
             } else {
-                pageAdapter.submit(loaded, style, textColor, bgColor)
-                val pagerBusy = sameChapterAtLoad &&
-                    pagerScrollState != ViewPager2.SCROLL_STATE_IDLE
-                if (pagerBusy) {
+                pageAdapter.submit(loaded, render.style, textColor, bgColor)
+                if (render.pagerBusy) {
                     // 用户正在拖动/吸附：只更新适配器里的最新内容，绝不 setCurrentItem 抢位置。
                     // 等 pager 落定后 onPageSelected → onPaged 会基于新内容重取 pendingAnchor。
-                    carryAnchor = null
                     val last = loaded.pages.lastIndex.coerceAtLeast(0)
                     if (binding.novelPager.currentItem > last) {
                         binding.novelPager.setCurrentItem(last, false)
                     }
                 } else {
-                    val page = if (atLastPage) {
-                        loaded.pages.lastIndex.coerceAtLeast(0)
-                    } else {
-                        // ⚠️ 用 anchor 版而不是 `pageOfParagraph`：后者给的是「含该段的**第一页**」，
-                        // 段跨页时那是段首所在的页，会把读者从段中间拽回段首
-                        NovelAnchors.pageOf(loaded.pages, loaded.displayTexts, landingAnchor)
-                    }
-                    // 带位重排：把逻辑锚点钉住（见 [carryAnchor]），落位后 onPaged 不许重取。
-                    //
-                    // ⚠️ `atLastPage`（在章首页点「上一页」翻到上一章末页）**不能钉传进来的
-                    // `anchor`**：那条路传的是签名默认值 `NovelAnchor(0)`，钉住它等于宣布
-                    // 「读者在这一章的第一段」。于是紧接着的 `snapPagerToAnchor` 会
-                    // 算出 want = pageOf(NovelAnchor(0)) = 0 而 `cur` 是末页 → 立刻
-                    // `setCurrentItem(0)`：**「上一页」翻到的是上一章的首页而不是末页**，
-                    // 而且 `persistProgress` 会把 lastReadParaIndex 落成 0，下次打开从章首开始。
-                    // 钉的必须是**实际落位那一页**的锚点（或在途期间用户已导航后的最新锚点）。
-                    val pinned =
-                        if (atLastPage) NovelAnchors.ofPage(loaded.pages, loaded.displayTexts, page)
-                        else landingAnchor
-                    carryAnchor = pinned
+                    val page = render.page
+                    val pinned = render.pinned
                     binding.novelPager.setCurrentItem(page, false)
                     onPaged(page)
                     // ⚠️ 布局稳定后**再校一次**：页数缩水到当前页号以下时 ViewPager2 会把位置
                     // 重置到第 0 页（实测），紧随的 setCurrentItem 通常能兜住，这里再兜一层。
-                    binding.novelPager.post {
-                        if (token == loadToken && userNavigationGeneration == navigationAtLanding) {
-                            snapPagerToAnchor(pinned)
+                    if (pinned != null) {
+                        binding.novelPager.post {
+                            if (loadCoordinator.isCurrentLoad(render.token) &&
+                                loadCoordinator.userNavigationGeneration == render.navigationGeneration
+                            ) {
+                                snapPagerToAnchor(pinned)
+                            }
                         }
                     }
                 }
@@ -2238,14 +2141,28 @@ class NovelReaderActivity : AppCompatActivity() {
             restartQueueIfNeeded()
             queue?.notifyStateChanged()
         }
-        chapterLoadJob?.invokeOnCompletion {
-            if (!isDestroyed && ::binding.isInitialized) {
-                binding.novelLoading.post { finishChapterLoading(token) }
-            }
+
+        override fun onTranslationChromeRefreshOnly() {
+            refreshTranslationChrome()
+        }
+
+        override fun onChapterStatsRefreshed() {
+            // 失败明细变了 → 正文里那几段的「失败」红底跟着变
+            refreshFailedHighlight()
+            // 目录开着时也推一份：它和面板用的是同一套判据，不能只更新面板
+            tocHandle?.update(loadCoordinator.chapterStats, loadCoordinator.chapterTotals.toMap())
+            // 这一句里已经把章级状态推给面板了（见 updateChapterTocLabel）
+            updateChapterTocLabel()
+        }
+
+        override fun onChapterTotalResolved(index: Int, total: Int, chars: Int) {
+            // 目录与面板共用同一份分母：目录开着时也要跟着刷新，否则两处判据会分叉
+            tocHandle?.update(loadCoordinator.chapterStats, loadCoordinator.chapterTotals.toMap())
+            pushPanelState()
         }
     }
 
-    /** 仅较慢的章节才显示等待层，加载请求以 [loadToken] 保证与最新任务对应。 */
+    /** 仅较慢的章节才显示等待层，加载请求以 coordinator 的 loadToken 保证与最新任务对应。 */
     private fun beginChapterLoading(token: Int) {
         val alreadyVisible = binding.novelLoading.visibility == View.VISIBLE
         chapterLoadingRunnable?.let(binding.novelLoading::removeCallbacks)
@@ -2261,7 +2178,7 @@ class NovelReaderActivity : AppCompatActivity() {
         if (alreadyVisible) return
 
         val showLoading = Runnable {
-            if (token != loadToken || isFinishing || isDestroyed) return@Runnable
+            if (!loadCoordinator.isCurrentLoad(token) || isFinishing || isDestroyed) return@Runnable
             binding.novelLoading.alpha = 0f
             binding.novelLoading.visibility = View.VISIBLE
             binding.novelLoading.animate().alpha(1f).setDuration(140L).start()
@@ -2271,7 +2188,7 @@ class NovelReaderActivity : AppCompatActivity() {
     }
 
     private fun finishChapterLoading(token: Int) {
-        if (token != loadToken || !::binding.isInitialized) return
+        if (!loadCoordinator.isCurrentLoad(token) || !::binding.isInitialized) return
         chapterLoadingRunnable?.let(binding.novelLoading::removeCallbacks)
         chapterLoadingRunnable = null
         binding.novelLoading.animate().cancel()
@@ -2310,7 +2227,7 @@ class NovelReaderActivity : AppCompatActivity() {
      * 队列内部会先 cancel 旧 job，重复调用是安全的。
      */
     private fun restartQueueIfNeeded(force: Boolean = false) {
-        val b = book ?: return
+        val b = loadCoordinator.book ?: return
         val mode = NovelPanelStyle.translateMode(prefs)
         if (mode == NovelTranslateMode.MANUAL) {
             queue?.stop()
@@ -2320,7 +2237,11 @@ class NovelReaderActivity : AppCompatActivity() {
         }
         // 同一章的重复调用（译文到达 → 重排 → 又调一次）直接跳过：白重启一次队列会把
         // 防抖计时清零，正文越翻越慢
-        if (!force && queueRunning && queueChapter == chapterIndex && queueMode == mode && queue != null) return
+        if (!force && queueRunning && queueChapter == loadCoordinator.chapterIndex &&
+            queueMode == mode && queue != null
+        ) {
+            return
+        }
 
         val q = queueOrNull()
         if (q == null) {
@@ -2328,19 +2249,19 @@ class NovelReaderActivity : AppCompatActivity() {
             return
         }
 
-        queueChapter = chapterIndex
+        queueChapter = loadCoordinator.chapterIndex
         queueMode = mode
         q.start(
             book = b,
             mode = mode,
             quota = NovelQuota.of(NovelPanelStyle.aheadBatches(prefs)),
             // 每轮重新求值：切章不重启队列，锚点自动跟上
-            currentChapter = { chapterIndex },
+            currentChapter = { loadCoordinator.chapterIndex },
             onBatchSettled = { ch, result ->
                 // 无论成败都要刷新：失败也要让面板的「失败」状态与原因立刻出来
-                refreshChapterStats()
-                if (!result.isEmpty && ch == chapterIndex) {
-                    refreshTranslations()
+                loadCoordinator.refreshChapterStats()
+                if (!result.isEmpty && ch == loadCoordinator.chapterIndex) {
+                    loadCoordinator.refreshTranslations()
                 }
                 // ⚠️ **空批 + 没带原因 = 这一批里没有可翻译段**（例如整批都是图片段），
                 // 那是"没得翻"，不是失败 —— 弹红条只会让用户以为引擎坏了
@@ -2362,13 +2283,13 @@ class NovelReaderActivity : AppCompatActivity() {
      */
     private fun currentPageParaIndexes(): List<Int> {
         if (isScrollMode()) return visibleScrollParaIndexes()
-        val page = content?.pages?.getOrNull(currentPage()) ?: return emptyList()
+        val page = loadCoordinator.content?.pages?.getOrNull(currentPage()) ?: return emptyList()
         return page.segments.map { it.paraIndex }.distinct()
     }
 
     /** 滚动模式：当前可见的那几段（锚点用）。列表拿不到时退回首段。 */
     private fun visibleScrollParaIndexes(): List<Int> {
-        val c = content ?: return emptyList()
+        val c = loadCoordinator.content ?: return emptyList()
         val visible = NovelScrollMapping.visibleParagraphs(c)
         if (visible.isEmpty()) return emptyList()
         val lm = binding.novelScroll.layoutManager as? LinearLayoutManager
@@ -2399,7 +2320,7 @@ class NovelReaderActivity : AppCompatActivity() {
             // ⚠️ 这里**不能**用 translatableOnScreen()：本页一个可翻译段都没有时窗口会退化成章首
             currentPageSpanIndexes = { currentPageParaIndexes() },
             chapterParaIndexes = { book2, ch -> selectableInChapter(book2, ch) },
-            translatedIndexes = { _, _ -> translations.keys.toSet() },
+            translatedIndexes = { _, _ -> loadCoordinator.translations.keys.toSet() },
             // 图片段判据：队列靠它把插图段拆成"独占一批"并串行化（OCR 单例）
             isImagePara = { _, para -> isImagePara(para) },
             // ⚠️ 排除「翻译本章」任务已占住的段：那些段在翻完前库里还是 IDLE，
@@ -2438,15 +2359,12 @@ class NovelReaderActivity : AppCompatActivity() {
 
     /** 某段是不是**可用的插图段**（段落类型 + 真的解出了图）。 */
     private fun isImagePara(paraIndex: Int): Boolean =
-        imagesEnabled() && content?.images?.containsKey(paraIndex) == true
-
-    @Volatile
-    private var paragraphsByIndex: Map<Int, com.moe.starflow.novel.translate.NovelParagraph> = emptyMap()
+        imagesEnabled() && loadCoordinator.content?.images?.containsKey(paraIndex) == true
 
     /** 当前视野里要参与翻译的段（文本 + 开关开启时的插图）。 */
     private fun selectableOnScreen(): List<Int> {
-        val c = content ?: return emptyList()
-        val byIndex = paragraphsByIndex
+        val c = loadCoordinator.content ?: return emptyList()
+        val byIndex = loadCoordinator.paragraphsByIndex
         return currentPageParaIndexes().filter { pi ->
             val p = byIndex[pi] ?: return@filter false
             p.isTranslatable() || (imagesEnabled() && p.type == NovelParagraphType.IMAGE && c.images.containsKey(pi))
@@ -2469,6 +2387,7 @@ class NovelReaderActivity : AppCompatActivity() {
      */
     private fun refreshImageChrome() {
         val snapshot = highlightState.snapshot()
+        val imageTranslations = loadCoordinator.imageTranslations
         pageAdapter.setImageState(snapshot.imageVisuals, snapshot.focusedImagePara, imageTranslations)
         scrollAdapter.setImageState(snapshot.imageVisuals, snapshot.focusedImagePara, imageTranslations)
         // 查看器开着时也要跟上（在里面点翻译/切换三态/删除，画面上必须立刻变）
@@ -2476,13 +2395,11 @@ class NovelReaderActivity : AppCompatActivity() {
     }
 
     private fun onPaged(position: Int) {
-        val c = content ?: return
+        if (loadCoordinator.content == null) return
         // ⚠️ 带位重排（译文到达/改排版）期间**不许**把锚点重取成页首：页首比逻辑位置靠前，
-        // 每批退一点、逐批累积，用户看到的就是"位置一直往回跑"（见 [carryAnchor]）。
+        // 每批退一点、逐批累积，用户看到的就是"位置一直往回跑"（见 coordinator.carryAnchor）。
         // 用户自己翻开这一页时才重取（那时 carryAnchor 已经被清掉）。
-        if (!isScrollMode()) {
-            pendingAnchor = carryAnchor ?: NovelAnchors.ofPage(c.pages, c.displayTexts, position)
-        }
+        loadCoordinator.onPageSettled(position)
         refreshOverlay()
         // ⚠️ **翻页必须重算浮层**：判据是「当前页有没有译文」，翻到别的页当然会变。
         // 早先这里只刷进度条，于是翻译/三态按钮停在上一次 `loadChapter` 时的状态（用户报的
@@ -2499,14 +2416,14 @@ class NovelReaderActivity : AppCompatActivity() {
         if (first == RecyclerView.NO_POSITION) return
         val last = lm.findLastVisibleItemPosition().takeIf { it != RecyclerView.NO_POSITION }
             ?.coerceAtLeast(first) ?: first
-        val c = content ?: return
+        val c = loadCoordinator.content ?: return
         val para = NovelScrollMapping.paraIndexOf(c, first) ?: return
         // ⚠️ 锚点必须带**段内比例**（首可见项已经滚过多少）：段可以长到跨屏，
         // 只记段号的话重排后会回到段顶 —— 长段/整章一段的样本里就是"跳回章节开头"
         val v = lm.findViewByPosition(first)
         val scrolledPx = if (v != null) -v.top else 0
         val anchor = NovelAnchors.ofScroll(para, scrolledPx, v?.height ?: 0)
-        pendingAnchor = anchor
+        loadCoordinator.setPendingAnchor(anchor)
         refreshOverlay()
         // 可见范围的末尾也会变化：长段一直占着首位时，新的段仍会从屏幕底部进入/离开。
         // 三态与翻译按钮都按整段可见范围判断，因此只盯首段会让按钮状态过期。
@@ -2519,96 +2436,10 @@ class NovelReaderActivity : AppCompatActivity() {
     }
 
     /**
-     * 译文到达后：重新分页（译文比原文长）+ **回到同一个阅读位置**。
-     *
-     * ⚠️ 取锚点必须在**读译文之后**（而不是调用时捕获）：中间隔着一次 IO，几百毫秒里
-     * 用户/自动翻页都可能已经落位，用旧锚点会把读者**拽回上一处**（跳变的第二种机制）。
-     * ⚠️ 位置本身是 `(段号, 段内比例)` 而不是段号：段可以跨好几页，只按段号会落回段首
-     * （见 [NovelAnchor]）。
-     */
-    private fun refreshTranslations() {
-        val b = book ?: return
-        val ch = chapterIndex
-        // 单飞可取消：新请求取消旧请求，避免旧的 Room 快照晚于新快照回写覆盖。
-        refreshTranslationsJob?.cancel()
-        val job = lifecycleScope.launch {
-            val map = try {
-                chapterStore().loadTranslations(b, ch)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                emptyMap()
-            }
-            // 读译文期间可能已取消/换章：旧结果作废（新章进来时 loadChapter 会再取一次），
-            // 否则会把旧快照/上一章译文贴到新章上。
-            if (!isActive || ch != chapterIndex) return@launch
-            // ⚠️ `content == null` 时必须照样往下走：首次进入本章一句译文都没有时
-            // `map == translations`（都是空表）成立，早退就会让正文永远不加载。
-            if (map == translations && content != null) {
-                refreshTranslationChrome()
-                return@launch
-            }
-            translations = map
-            loadChapter(chapterIndex, anchor = pendingAnchor)
-        }
-        refreshTranslationsJob = job
-    }
-
-    private fun refreshChapterStats() {
-        val b = book ?: return
-        lifecycleScope.launch {
-            val store = chapterStore()
-            chapterStats = runCatching { store.chapterStats(b) }.getOrDefault(emptyMap())
-            chapterFailures = runCatching { store.failuresOf(b) }.getOrDefault(emptyMap())
-            // 失败明细变了 → 正文里那几段的「失败」红底跟着变
-            refreshFailedHighlight()
-            // 目录开着时也推一份：它和面板用的是同一套判据，不能只更新面板
-            tocHandle?.update(chapterStats, chapterTotals.toMap())
-            // 这一句里已经把章级状态推给面板了（见 updateChapterTocLabel）
-            updateChapterTocLabel()
-        }
-    }
-
-    /** 每章总段数（章行分母）缓存 + 在途去重：同一个章只解析一次。 */
-    private val chapterTotals = mutableMapOf<Int, Int>()
-
-    /** 每章可翻译正文字数（面板章行显示，用户拿它估翻译费用）。与 [chapterTotals] 一起懒解析。 */
-    private val chapterChars = mutableMapOf<Int, Int>()
-    private val pendingTotalFetches = mutableSetOf<Int>()
-
-    /**
      * 当前打开的目录弹窗。宿主解析出分母 / 章状态变化时回推给它 ——
      * 否则目录里的「已完成」会在打开那一刻被冻结，与面板对不上。
      */
     private var tocHandle: NovelTocDialog.Handle? = null
-
-    /**
-     * 章行要某章的段数：解析一次并回推（懒解析：章行一次只显示几行）。
-     *
-     * ⚠️ 未翻译的章在数据库里没有统计行，分母只能从**正文**解析 —— 这就是
-     * 「只有翻过的章显示段数」的修法。
-     */
-    private fun ensureChapterTotal(index: Int) {
-        val b = book ?: return
-        if (chapterTotals.containsKey(index) || !pendingTotalFetches.add(index)) return
-        lifecycleScope.launch {
-            // ⚠️ 分母要跟着「同时翻译图片」走：开着时插图段也算一个可翻单位（一张图 = 一段），
-            // 否则会出现「已翻 6/5」——库里那几行图片译文算了成功数，分母里却没有它们
-            val includeImages = imagesEnabled()
-            val n = runCatching { repository.paragraphCountOf(b, index, includeImages) }.getOrDefault(0)
-            // 字数与分母是同一份解析（段落缓存命中），顺手一起取 —— 章行要显示「本章多少字」
-            // ⚠️ 字数**不含**图片（图上多少字要 OCR 才知道）：分母含图片、字数不含，两者口径不同是刻意的
-            val chars = runCatching { repository.charCountOf(b, index) }.getOrDefault(0)
-            pendingTotalFetches.remove(index)
-            // ⚠️ **0 也要落账**：不落的话章行的「还不知道」判据永远为真，于是每次绑定都再问一次
-            // （空章 / 整章都是 SKIP 符号段时最明显 —— 同一章被反复解析）
-            chapterTotals[index] = n
-            chapterChars[index] = chars
-            // 目录与面板共用同一份分母：目录开着时也要跟着刷新，否则两处判据会分叉
-            tocHandle?.update(chapterStats, chapterTotals.toMap())
-            pushPanelState()
-        }
-    }
 
     /**
      * 宿主状态的**唯一构造出口**（面板就是它的纯函数渲染，见 [NovelPanelHostState]）。
@@ -2616,11 +2447,11 @@ class NovelReaderActivity : AppCompatActivity() {
      * ⚠️ 新增任何「宿主能改、面板要显示」的状态，都加到这里 —— 漏了就是那一处 UI 不同步。
      */
     private fun hostStateToPanel() = NovelPanelHostStateFactory.build(
-        chapterIndex = chapterIndex,
-        chapterStats = chapterStats,
-        chapterTotals = chapterTotals,
-        chapterChars = chapterChars,
-        chapterFailures = chapterFailures,
+        chapterIndex = loadCoordinator.chapterIndex,
+        chapterStats = loadCoordinator.chapterStats,
+        chapterTotals = loadCoordinator.chapterTotals,
+        chapterChars = loadCoordinator.chapterChars,
+        chapterFailures = loadCoordinator.chapterFailures,
         translateMode = NovelPanelStyle.translateMode(prefs),
         readerMode = NovelPanelStyle.readerMode(prefs),
         animation = animationMode,
@@ -2660,7 +2491,9 @@ class NovelReaderActivity : AppCompatActivity() {
     }
 
     private fun chapterTitle(index: Int): String = chapterDisplayTitle(
-        this, index, content?.takeIf { it.chapterIndex == index }?.title,
+        this,
+        index,
+        loadCoordinator.content?.takeIf { it.chapterIndex == index }?.title,
     )
 
     /** 章内页码/滚动进度相关的显示 + 推给面板。 */
@@ -2670,7 +2503,7 @@ class NovelReaderActivity : AppCompatActivity() {
         // ⚠️ **两个 TextView 分开写**（见布局注释）：章名可以很长（`第一回　宴桃园豪杰三结义
         // 斩黄巾英雄首立功` 这种回目、网文那种带前缀的长标题），合成一个字符串再省略的话
         // 页码会被一起吃掉 —— 而页码是这格存在的另一半理由。
-        val label = chapterTitle(chapterIndex)
+        val label = chapterTitle(loadCoordinator.chapterIndex)
         val counter = if (isScrollMode()) {
             val total = scrollAdapter.itemCount
             getString(
@@ -2678,7 +2511,7 @@ class NovelReaderActivity : AppCompatActivity() {
                 (firstVisibleScrollItem() + 1).coerceAtMost(total), total,
             )
         } else {
-            val pages = content?.pages
+            val pages = loadCoordinator.content?.pages
             if (pages.isNullOrEmpty()) getString(R.string.novel_page_counter, 0, 0)
             else getString(R.string.novel_page_counter, currentPage() + 1, pages.size)
         }
@@ -2729,15 +2562,15 @@ class NovelReaderActivity : AppCompatActivity() {
                 ),
                 NovelScrollProgress.STEPS,
             )
-            binding.novelProgress.setTranslatedPages(scrollTranslated)
+            binding.novelProgress.setTranslatedPages(loadCoordinator.scrollTranslated)
         } else {
-            val pages = content?.pages ?: return
+            val pages = loadCoordinator.content?.pages ?: return
             binding.novelProgress.setPage(currentPage(), pages.size)
             binding.novelProgress.setTranslatedPages(
                 translatedPagesOf(
                     pages,
-                    content?.let(::translatableIndexesOf).orEmpty(),
-                    translations.keys + imageTranslations.keys,
+                    loadCoordinator.content?.let(::translatableIndexesOf).orEmpty(),
+                    loadCoordinator.translations.keys + loadCoordinator.imageTranslations.keys,
                 ),
             )
         }
@@ -2764,18 +2597,6 @@ class NovelReaderActivity : AppCompatActivity() {
     private fun translatableIndexesOf(c: ChapterContent): Set<Int> =
         if (imagesEnabled()) c.translatableIndexes + c.images.keys
         else c.translatableIndexes - c.images.keys
-
-    private fun computeScrollTranslated(c: ChapterContent): Set<Int> {
-        val translatable = translatableIndexesOf(c)
-        val translated = translations.keys + imageTranslations.keys
-        val visible = c.visibleParas
-        val hits = mutableSetOf<Int>()
-        for (i in visible.indices) {
-            val pi = visible[i].index
-            if (pi !in translatable || pi in translated) hits += i
-        }
-        return NovelScrollProgress.stepsOfItems(hits, visible.size)
-    }
 
     private fun showStatus(message: String?) {
         binding.novelStatus.text = message ?: ""
@@ -2812,7 +2633,7 @@ class NovelReaderActivity : AppCompatActivity() {
             NovelTranslateChrome.actionFor(chromeUntranslated())
         }
         val showToggle = NovelTranslateChrome.showToggle(translated)
-        val showFail = hasFailedChapter(chapterIndex)
+        val showFail = hasFailedChapter(loadCoordinator.chapterIndex)
         val showRunningTranslate = NovelPanelStyle.translateMode(prefs) != NovelTranslateMode.MANUAL ||
             queueRunning || translationJob?.isActive == true || imageJob?.isActive == true
         val showTranslate = action != null || showRunningTranslate
@@ -2893,7 +2714,8 @@ class NovelReaderActivity : AppCompatActivity() {
 
     /** 这一段有没有译文 —— 文本看 `translations`，插图看**载荷**（另一张表）。 */
     private fun isUnitTranslated(paraIndex: Int): Boolean =
-        translations.containsKey(paraIndex) || imageTranslations.containsKey(paraIndex)
+        loadCoordinator.translations.containsKey(paraIndex) ||
+            loadCoordinator.imageTranslations.containsKey(paraIndex)
 
     /**
      * 当前视野里**可翻**的段号：翻页模式 = 本页各 segment 的段号，滚动模式 = 可见段。
@@ -2928,7 +2750,7 @@ class NovelReaderActivity : AppCompatActivity() {
      * "有感叹号但列表里没有失败的章"。
      */
     private fun hasFailedChapter(chapterIndex: Int): Boolean =
-        chapterFailures[chapterIndex].orEmpty().isNotEmpty()
+        loadCoordinator.chapterFailures[chapterIndex].orEmpty().isNotEmpty()
 
     /**
      * 右下角翻译按钮（使用相同的 300ms 双击窗口；文本侧保留自己的批次与选择规则）：
@@ -3086,7 +2908,9 @@ class NovelReaderActivity : AppCompatActivity() {
         if (mode != NovelTranslateMode.MANUAL) {
             if (!isDouble) {
                 showOverlayToast(
-                    if (queueRunning) getString(R.string.novel_translate_hint_running, chapterIndex + 1)
+                    if (queueRunning) {
+                        getString(R.string.novel_translate_hint_running, loadCoordinator.chapterIndex + 1)
+                    }
                     else getString(
                         if (mode == NovelTranslateMode.AUTO) R.string.reader_translate_hint_auto_idle
                         else R.string.reader_translate_hint_ahead_idle
@@ -3112,7 +2936,7 @@ class NovelReaderActivity : AppCompatActivity() {
 
     /** 手动：从当前页锚点翻**一批**（走队列的同一套规则）。 */
     private fun translateOneBatchNow() {
-        val b = book ?: return
+        val b = loadCoordinator.book ?: return
         val q = queueOrNull()
         if (q == null) {
             toast(R.string.novel_translate_need_config)
@@ -3124,7 +2948,7 @@ class NovelReaderActivity : AppCompatActivity() {
         val job = lifecycleScope.launch(start = CoroutineStart.LAZY) {
             try {
                 val result = try {
-                    q.translateOneBatch(b, chapterIndex)
+                    q.translateOneBatch(b, loadCoordinator.chapterIndex)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (e: Exception) {
@@ -3134,7 +2958,7 @@ class NovelReaderActivity : AppCompatActivity() {
                 if (!isActive) return@launch
                 if (result == null || result.isEmpty) {
                     // 失败也要刷面板：不然「失败」状态和原因要等下次开面板才看得到
-                    refreshChapterStats()
+                    loadCoordinator.refreshChapterStats()
                     showOverlayToast(
                         getString(
                             R.string.novel_translate_failed_reason,
@@ -3144,8 +2968,8 @@ class NovelReaderActivity : AppCompatActivity() {
                     )
                     return@launch
                 }
-                refreshChapterStats()
-                refreshTranslations()
+                loadCoordinator.refreshChapterStats()
+                loadCoordinator.refreshTranslations()
             } finally {
                 // 旧任务取消后可能晚于新任务收尾，不能清掉新任务的句柄和进度提示。
                 if (translationJob === coroutineContext[Job]) {
@@ -3169,7 +2993,7 @@ class NovelReaderActivity : AppCompatActivity() {
      * 刻意不经过规划器，规划器会把有译文的段当已完成跳过。
      */
     private fun translateSelectionNow() {
-        val b = book ?: return
+        val b = loadCoordinator.book ?: return
         val wanted = highlightState.selectedParas.sorted()
         if (wanted.isEmpty()) return
         val q = queueOrNull()
@@ -3187,7 +3011,7 @@ class NovelReaderActivity : AppCompatActivity() {
                 var done = 0
                 for (group in wanted.chunked(chunk)) {
                     val r = try {
-                        q.translateExact(b, chapterIndex, group)
+                        q.translateExact(b, loadCoordinator.chapterIndex, group)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (e: Exception) {
@@ -3201,9 +3025,9 @@ class NovelReaderActivity : AppCompatActivity() {
                     }
                     done += group.size
                     // 每批上屏一次：选十几段时要能看到逐批出译文，而不是最后一起蹦出来
-                    refreshTranslations()
+                    loadCoordinator.refreshTranslations()
                 }
-                refreshChapterStats()
+                loadCoordinator.refreshChapterStats()
                 if (failed != null) {
                     showOverlayToast(getString(R.string.novel_translate_failed_reason, failed), error = true)
                 } else {
@@ -3229,7 +3053,7 @@ class NovelReaderActivity : AppCompatActivity() {
      * `onPaged`，无条件调用等于和 ViewPager2 自己的定位互相打架。
      */
     private fun snapPagerToAnchor(anchor: NovelAnchor) {
-        val c = content ?: return
+        val c = loadCoordinator.content ?: return
         if (c.pages.isEmpty()) return
         val want = NovelAnchors.pageOf(c.pages, c.displayTexts, anchor)
         val cur = binding.novelPager.currentItem
@@ -3268,7 +3092,7 @@ class NovelReaderActivity : AppCompatActivity() {
         host.queueInFlightParas = { queue?.inflightParaIndexes() ?: emptySet() }
         host.startChapter(
             chapterIndex = index,
-            label = chapterDisplayTitle(this, index, chaptersCache[index]),
+            label = chapterDisplayTitle(this, index, loadCoordinator.chaptersCache[index]),
             onEmpty = {
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed) {
@@ -3291,15 +3115,8 @@ class NovelReaderActivity : AppCompatActivity() {
         val host = chapterHost ?: return
         host.cancel(index)
         showOverlayToast(getString(R.string.reader_translate_force_stopped), error = false)
-        book?.let { NovelTranslationHub.releaseIfIdle(it.id, it.translationKey) }
+        loadCoordinator.book?.let { NovelTranslationHub.releaseIfIdle(it.id, it.translationKey) }
         pushPanelState()
-    }
-
-    /** 章目录缓存（章任务要标题当通知栏文案）。 */
-    private val chaptersCache = mutableMapOf<Int, String?>()
-
-    private fun cacheChapterTitles(list: List<com.moe.starflow.novel.model.NovelChapterMeta>) {
-        list.forEachIndexed { i, meta -> chaptersCache[i] = meta.title }
     }
 
     /** 章任务有进展（一批落定 / 收尾）→ 把结果**实时刷上屏**。 */
@@ -3307,8 +3124,10 @@ class NovelReaderActivity : AppCompatActivity() {
         runOnUiThread {
             if (isFinishing || isDestroyed) return@runOnUiThread
             // 后台任务也可能在别的章上跑：只刷统计（章行/徽章），当前章的译文才重排
-            refreshChapterStats()
-            if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) refreshTranslations()
+            loadCoordinator.refreshChapterStats()
+            if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                loadCoordinator.refreshTranslations()
+            }
             pushPanelState()
             // ⚠️ **整章任务也要有 app 内的进度提示**（用户口径 2026-10-04：「整章翻译我还是没看到
             // 通知系统有任何提示……我说的是 app 的通知系统要有提示！！」）—— 这里说的"app 通知系统"
@@ -3395,10 +3214,10 @@ class NovelReaderActivity : AppCompatActivity() {
      */
     private fun cancelCurrentTranslation() {
         pauseToManual()
-        val ch = chapterIndex
+        val ch = loadCoordinator.chapterIndex
         if (chapterHost?.jobOf(ch)?.isActive == true) {
             chapterHost?.cancel(ch)
-            book?.let { NovelTranslationHub.releaseIfIdle(it.id, it.translationKey) }
+            loadCoordinator.book?.let { NovelTranslationHub.releaseIfIdle(it.id, it.translationKey) }
         }
         showOverlayToast(getString(R.string.novel_translate_oversize_cancelled), error = false)
         pushPanelState()
@@ -3535,7 +3354,7 @@ class NovelReaderActivity : AppCompatActivity() {
         // ⚠️ 停队列 = 在途批被 cancel：**那一批留在库里的「翻译中」没人清**（写成 SUCCESS/FAILED
         // 的代码在 cancel 之后不会执行）→ 面板会把那几张图永远显示成"翻译中"。
         // 这里顺手把它们复位成 IDLE（与进入阅读器时的 `resetStale` 同一件事，只是更及时）。
-        val b = book
+        val b = loadCoordinator.book
         val resetJob = if (hadPageTask && b != null) {
             lifecycleScope.launch {
                 runCatching { chapterStore().resetTranslating(b) }
@@ -3551,17 +3370,17 @@ class NovelReaderActivity : AppCompatActivity() {
     private fun cycleDisplayMode() {
         val next = NovelDisplayModeCodec.next(NovelPanelStyle.displayMode(prefs))
         NovelPanelStyle.setDisplayMode(prefs, next)
-        loadChapter(chapterIndex, anchor = pendingAnchor)
+        loadCoordinator.reloadCurrentChapter()
         showOverlayToast(NovelPanelStyle.displayModeLabel(this, next), error = false)
     }
 
     /** 失败章点感叹号：弹窗展示原始失败原因，并支持一键跳转查看日志或本章耗时甘特图。 */
     private fun showFailBubble() {
-        val rows = chapterFailures[chapterIndex].orEmpty()
+        val rows = loadCoordinator.chapterFailures[loadCoordinator.chapterIndex].orEmpty()
         val msg = rows.firstOrNull()?.failCode?.take(240)
             ?: getString(R.string.reader_translate_failed)
-        val chIdx = chapterIndex
-        val novelKey = book?.translationKey
+        val chIdx = loadCoordinator.chapterIndex
+        val novelKey = loadCoordinator.book?.translationKey
         ReaderDialogs.show(this, NovelPanelStyle.isDarkBackground(bgMode, prefs)) {
             setTitle(getString(R.string.reader_translate_failed_page_hint, chIdx + 1, "").trimEnd('：', ':'))
             setMessage(msg)
@@ -3659,7 +3478,7 @@ class NovelReaderActivity : AppCompatActivity() {
         val para = st.batchParaIndexes.firstOrNull()
         // 在飞批全都不在当前屏（用户已经翻走）时不再瞎报"第 1 段"，只说"翻译中…"
         if (para == null) return getString(R.string.reader_translate_in_progress)
-        val c = content
+        val c = loadCoordinator.content
         if (!isScrollMode() && c != null && c.pages.isNotEmpty()) {
             val page = NovelAnchors.pageOf(c.pages, c.displayTexts, NovelAnchor(para))
             return getString(R.string.novel_queue_translating_page, page + 1, c.pages.size)
@@ -3678,7 +3497,7 @@ class NovelReaderActivity : AppCompatActivity() {
      * 一条写着"正在翻译"却什么都没在跑的通知比没有通知更让人困惑。
      */
     private fun updateReaderTranslationNotify(st: NovelQueueState) {
-        val b = book
+        val b = loadCoordinator.book
         if (b == null ||
             (st.phase != NovelQueuePhase.TRANSLATING && st.phase != NovelQueuePhase.WAITING_LOCK)
         ) {
@@ -3687,8 +3506,8 @@ class NovelReaderActivity : AppCompatActivity() {
         }
         val para = st.batchParaIndexes.firstOrNull() ?: 0
         // 队列可能在**别的章**上跑（切章不重启队列）→ 通知要报它自己那一章
-        val ch = if (st.chapterIndex >= 0) st.chapterIndex else chapterIndex
-        val c = content
+        val ch = if (st.chapterIndex >= 0) st.chapterIndex else loadCoordinator.chapterIndex
+        val c = loadCoordinator.content
         val paged = !isScrollMode() && c != null && c.pages.isNotEmpty()
         val posText: String
         var done = 0
@@ -3707,7 +3526,7 @@ class NovelReaderActivity : AppCompatActivity() {
         ReaderTranslationNotify.show(
             context = this,
             bookTitle = b.title,
-            chapterLabel = chapterDisplayTitle(this, ch, chaptersCache[ch]),
+            chapterLabel = chapterDisplayTitle(this, ch, loadCoordinator.chaptersCache[ch]),
             line = getString(
                 R.string.novel_translate_notify_line,
                 stage ?: posText,
@@ -3767,13 +3586,13 @@ class NovelReaderActivity : AppCompatActivity() {
     // ===== 面板 =====
 
     private fun openToc() {
-        val b = book ?: return
+        val b = loadCoordinator.book ?: return
         lifecycleScope.launch {
             val stats = runCatching { chapterStore().chapterStats(b) }.getOrDefault(emptyMap())
-            chapterStats = stats
+            loadCoordinator.updateChapterStats(stats)
             val chapters = repository.chaptersOf(b)
             // 章标题缓存：章任务的通知栏文案要用（阅读器关掉后拿不到目录）
-            cacheChapterTitles(chapters)
+            loadCoordinator.cacheChapterTitles(chapters)
             tocHandle = NovelTocDialog.show(
                 context = this@NovelReaderActivity,
                 chapters = chapters,
@@ -3781,14 +3600,14 @@ class NovelReaderActivity : AppCompatActivity() {
                 // ⚠️ 目录的「已完成」必须与面板**同一个判据**（见 isChapterDone）：
                 // 早先它拿 st.total（库里的行数）当分母，于是同一章在目录里是「已完成」、
                 // 在面板里是「进行中」—— 用户报的「没翻完却显示全部完成」的另一半在这。
-                totals = chapterTotals.toMap(),
-                currentChapter = chapterIndex,
+                totals = loadCoordinator.chapterTotals.toMap(),
+                currentChapter = loadCoordinator.chapterIndex,
                 dark = NovelPanelStyle.isDarkBackground(bgMode, prefs),
                 onPick = { picked ->
                     tocHandle = null
                     gotoChapter(picked)
                 },
-                onNeedTotal = { ensureChapterTotal(it) },
+                onNeedTotal = { loadCoordinator.ensureChapterTotal(it) },
             )
         }
     }
@@ -3797,15 +3616,16 @@ class NovelReaderActivity : AppCompatActivity() {
         dismissTranslateModePopup()
         cancelPendingManualTranslateClick()
         lastTranslateClickMs = 0L
-        val b = book ?: return
+        val b = loadCoordinator.book ?: return
         if (supportFragmentManager.findFragmentByTag(NovelPanelSheet.TAG) != null) return
         // 章节目录要读文件（EPUB 读 OPF+NCX；TXT 跑一遍分章正则），不能在主线程取
         lifecycleScope.launch {
             val chapters = repository.chaptersOf(b)
             // 章标题缓存：章任务的通知栏文案要用（阅读器关掉后拿不到目录）
-            cacheChapterTitles(chapters)
-            val stats = runCatching { chapterStore().chapterStats(b) }.getOrDefault(chapterStats)
-            chapterStats = stats
+            loadCoordinator.cacheChapterTitles(chapters)
+            val stats = runCatching { chapterStore().chapterStats(b) }
+                .getOrDefault(loadCoordinator.chapterStats)
+            loadCoordinator.updateChapterStats(stats)
             showMenuNow(chapters, stats)
         }
     }
@@ -3846,7 +3666,7 @@ class NovelReaderActivity : AppCompatActivity() {
                 debounceMs = NovelPanelStyle.debounceMs(prefs),
                 aheadBatches = NovelPanelStyle.aheadBatches(prefs),
                 batchSize = NovelPanelStyle.batchSize(prefs),
-                currentChapter = chapterIndex,
+                currentChapter = loadCoordinator.chapterIndex,
                 chapters = chapters,
                 chapterStats = stats,
                 // 章任务状态一并给面板：卡片按钮的「暂停/继续/取消」与「等待」行要靠它
@@ -3865,7 +3685,7 @@ class NovelReaderActivity : AppCompatActivity() {
                     // ⚠️ 上下翻页 ↔ 左右翻页 用的是同一个分页表（尺寸没变），但仍要重走一遍
                     // loadChapter：滚动模式与翻页模式之间条目结构不同，必须重新提交
                     applyReaderMode()
-                    loadChapter(chapterIndex, anchor = pendingAnchor)
+                    loadCoordinator.reloadCurrentChapter()
                     updateAutoTurn()
                 },
                 onAnimation = { a -> NovelPanelStyle.setAnimation(prefs, a); animationMode = a; applyAnimation() },
@@ -3895,32 +3715,41 @@ class NovelReaderActivity : AppCompatActivity() {
                 onFontSize = { sp ->
                     NovelPanelStyle.setFontSizeSp(prefs, sp)
                     NovelPanelStyle.setFontSizeAuto(prefs, false)
-                    loadChapter(chapterIndex, anchor = pendingAnchor)
+                    loadCoordinator.reloadCurrentChapter()
                 },
                 onFontSizeAuto = { auto ->
                     NovelPanelStyle.setFontSizeAuto(prefs, auto)
-                    loadChapter(chapterIndex, anchor = pendingAnchor)
+                    loadCoordinator.reloadCurrentChapter()
                 },
                 onLineSpacing = { v ->
                     NovelPanelStyle.setLineSpacingStep(prefs, v)
-                    loadChapter(chapterIndex, anchor = pendingAnchor)
+                    loadCoordinator.reloadCurrentChapter()
                 },
                 onParagraphSpacing = { v ->
                     NovelPanelStyle.setParagraphSpacingDp(prefs, v)
-                    loadChapter(chapterIndex, anchor = pendingAnchor)
+                    loadCoordinator.reloadCurrentChapter()
                 },
-                onPadding = { v -> NovelPanelStyle.setPaddingDp(prefs, v); loadChapter(chapterIndex, anchor = pendingAnchor) },
+                onPadding = { v ->
+                    NovelPanelStyle.setPaddingDp(prefs, v)
+                    loadCoordinator.reloadCurrentChapter()
+                },
                 onResetTypography = {
                     NovelPanelStyle.resetTypography(prefs)
-                    loadChapter(chapterIndex, anchor = pendingAnchor)
+                    loadCoordinator.reloadCurrentChapter()
                 },
                 onKeepParagraphsWhole = { v ->
                     NovelPanelStyle.setKeepParagraphsWhole(prefs, v)
                     // 改的是分页规则 → 必须重排（页表变了）
-                    loadChapter(chapterIndex, anchor = pendingAnchor)
+                    loadCoordinator.reloadCurrentChapter()
                 },
-                onTopPadding = { v -> NovelPanelStyle.setTopPaddingDp(prefs, v); loadChapter(chapterIndex, anchor = pendingAnchor) },
-                onBottomPadding = { v -> NovelPanelStyle.setBottomPaddingDp(prefs, v); loadChapter(chapterIndex, anchor = pendingAnchor) },
+                onTopPadding = { v ->
+                    NovelPanelStyle.setTopPaddingDp(prefs, v)
+                    loadCoordinator.reloadCurrentChapter()
+                },
+                onBottomPadding = { v ->
+                    NovelPanelStyle.setBottomPaddingDp(prefs, v)
+                    loadCoordinator.reloadCurrentChapter()
+                },
                 onAutoTurn = { enabled, interval ->
                     prefs.edit().putBoolean(KEY_AUTO_TURN, enabled).putInt(KEY_INTERVAL, interval).apply()
                     autoTurnEnabled = enabled
@@ -3928,9 +3757,18 @@ class NovelReaderActivity : AppCompatActivity() {
                     updateAutoTurn()
                 },
                 onRotate = { updateRotateMode((rotateMode + 1) % 3, persist = true) },
-                onBookData = { com.moe.starflow.library.BookDataActivity.open(this,
-                    com.moe.starflow.library.BookRef(book!!.libraryLocationId, "novel", book!!.bookUuid),
-                    runtimePages = if (isScrollMode()) null else content?.pages?.size) },
+                onBookData = {
+                    val currentBook = loadCoordinator.book!!
+                    com.moe.starflow.library.BookDataActivity.open(
+                        this,
+                        com.moe.starflow.library.BookRef(
+                            currentBook.libraryLocationId,
+                            "novel",
+                            currentBook.bookUuid,
+                        ),
+                        runtimePages = if (isScrollMode()) null else loadCoordinator.content?.pages?.size,
+                    )
+                },
                 onSettings = { openPersonalization() },
                 onTranslateMode = { m ->
                     cancelPendingManualTranslateClick()
@@ -3964,7 +3802,7 @@ class NovelReaderActivity : AppCompatActivity() {
                         highlightState.clearFocusedImage()
                         refreshImageChrome()
                     }
-                    content?.let { scrollTranslated = computeScrollTranslated(it) }
+                    loadCoordinator.refreshScrollTranslated()
                     refreshOverlay()
                     refreshTranslationChrome()
                 },
@@ -3976,7 +3814,7 @@ class NovelReaderActivity : AppCompatActivity() {
                 onChapterClear = { index -> clearChapterTranslations(index) },
                 onDownload = { which -> exportNovel(which) },
                 onChapterJump = { ch -> gotoChapter(ch) },
-                onNeedChapterTotal = { ch -> ensureChapterTotal(ch) },
+                onNeedChapterTotal = { ch -> loadCoordinator.ensureChapterTotal(ch) },
                 onPanelOpened = {
                     translateModeChangeId += 1
                     dismissTranslateModePopup()
@@ -3990,7 +3828,7 @@ class NovelReaderActivity : AppCompatActivity() {
                     showOverlay(null)
                     // 面板一开就退出选择模式：那套浮层被面板挡住，留着只会让状态对不上
                     exitSelection()
-                    refreshChapterStats()
+                    loadCoordinator.refreshChapterStats()
                     if (hadForegroundTask) {
                         pauseToManual(getString(R.string.reader_translate_force_stopped_to_manual))
                     }
@@ -4016,22 +3854,22 @@ class NovelReaderActivity : AppCompatActivity() {
      *
      * @param index 要清的章；默认当前章
      */
-    private fun clearChapterTranslations(index: Int = chapterIndex) {
-        val b = book ?: return
+    private fun clearChapterTranslations(index: Int = loadCoordinator.chapterIndex) {
+        val b = loadCoordinator.book ?: return
         lifecycleScope.launch {
             runCatching { chapterStore().clearChapter(b, index) }
             cachedTranslator?.forgetChapter(b, index)
             chapterHost?.forgetChapterCache(b, index)
             // 只清当前章时才动屏幕上的这份译文（清别的章不该把读者这一章的内容抽掉）
-            if (index == chapterIndex) {
-                translations = emptyMap()
+            if (index == loadCoordinator.chapterIndex) {
+                loadCoordinator.clearTranslations()
                 // 译文都没了，"刚翻的是哪几段"也就无从谈起
                 highlightState.clearActiveBatch()
                 highlightState.clearFailedBatch()
                 highlightState.clearRecent()
-                loadChapter(index, anchor = pendingAnchor)
+                loadCoordinator.reloadCurrentChapter()
             }
-            refreshChapterStats()
+            loadCoordinator.refreshChapterStats()
             showOverlayToast(getString(R.string.novel_translate_cleared_chapter), error = false)
         }
     }
@@ -4040,7 +3878,7 @@ class NovelReaderActivity : AppCompatActivity() {
      * 右下角「清除译文」（长按多选后用）：**先弹窗报清多少段**，确认才动手（用户明确要求）。
      */
     private fun confirmClearSelectedTranslations() {
-        val n = highlightState.selectedParas.count { translations.containsKey(it) }
+        val n = highlightState.selectedParas.count { loadCoordinator.translations.containsKey(it) }
         if (n <= 0) return
         // 共享实现：弹窗用对应 night 模式的上下文建，底与字同源（见 ReaderDialogs）
         ReaderDialogs.show(this, NovelPanelStyle.isDarkBackground(bgMode, prefs)) {
@@ -4060,9 +3898,10 @@ class NovelReaderActivity : AppCompatActivity() {
      *   （翻译/三态按钮按当前页重算）、底部进度条绿块、面板统计
      */
     private fun clearSelectedTranslations() {
-        val b = book ?: return
-        val chapter = chapterIndex
-        val target = highlightState.selectedParas.filter { translations.containsKey(it) }.sorted()
+        val b = loadCoordinator.book ?: return
+        val chapter = loadCoordinator.chapterIndex
+        val target = highlightState.selectedParas
+            .filter { loadCoordinator.translations.containsKey(it) }.sorted()
         if (target.isEmpty()) return
         // ⚠️ **清译文 = 用户的一次显式编辑 → 当场停掉前台的自动/增量队列并回退手动**（用户口径 2026-10-04）。
         //
@@ -4083,13 +3922,13 @@ class NovelReaderActivity : AppCompatActivity() {
                     )
                     return@launch
                 }
-            refreshChapterStats()
+            loadCoordinator.refreshChapterStats()
             // 期间用户可能已经翻到别的章：那就别把他拽回来
-            if (chapter == chapterIndex) {
+            if (chapter == loadCoordinator.chapterIndex) {
                 // 清掉的段不该再亮"刚翻完"（那已经不是"刚翻完"了）
                 highlightState.removeRecentParas(target.toSet())
                 refreshRecentHighlight()
-                loadChapter(chapter, anchor = pendingAnchor)
+                loadCoordinator.reloadCurrentChapter()
             }
             showOverlayToast(getString(R.string.novel_clear_translation_done, target.size), error = false)
         }
@@ -4097,7 +3936,7 @@ class NovelReaderActivity : AppCompatActivity() {
 
     /** 导出译文 / 原文 / 双语（0 译文 1 原文 2 双语）。 */
     private fun exportNovel(which: Int) {
-        val b = book ?: return
+        val b = loadCoordinator.book ?: return
         val kind = when (which) {
             1 -> NovelExport.Kind.ORIGINAL
             2 -> NovelExport.Kind.BILINGUAL
@@ -4126,7 +3965,7 @@ class NovelReaderActivity : AppCompatActivity() {
     private fun updateAutoTurn() {
         autoTurnJob?.cancel()
         autoTurnJob = null
-        if (!autoTurnEnabled || isScrollMode() || chapterCount < 1) return
+        if (!autoTurnEnabled || isScrollMode() || loadCoordinator.chapterCount < 1) return
         autoTurnJob = lifecycleScope.launch {
             val intervalMs = autoTurnIntervalSec.toLong() * 1000
             while (isActive) {
@@ -4169,14 +4008,14 @@ class NovelReaderActivity : AppCompatActivity() {
     private val libraryReadLease by lazy { com.moe.starflow.library.LibrarySessions.use() }
 
     private fun persistProgress(immediate: Boolean = false) {
-        val b = book ?: return
+        val b = loadCoordinator.book ?: return
         val updated = b.copy(
-            lastReadChapter = chapterIndex,
-            lastReadParaIndex = pendingAnchor.paraIndex,
+            lastReadChapter = loadCoordinator.chapterIndex,
+            lastReadParaIndex = loadCoordinator.pendingAnchor.paraIndex,
             lastReadPage = if (isScrollMode()) 0 else currentPage(),
             lastReadAt = System.currentTimeMillis(),
         )
-        book = updated
+        loadCoordinator.setBook(updated)
         scheduleProgressWrite(updated, immediate)
     }
 
