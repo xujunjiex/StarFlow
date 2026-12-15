@@ -1,5 +1,6 @@
 package com.moe.starflow.novel.translate
 
+import com.moe.starflow.novel.parser.NovelFontSizeSpan
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -158,5 +159,75 @@ class NovelParagraphSplitterTest {
     fun `归一化空文本得到空串`() {
         assertEquals("", NovelParagraphSplitter.linesToParagraphs(""))
         assertEquals("", NovelParagraphSplitter.linesToParagraphs("   \n\n  "))
+    }
+
+    // ===== 字号范围与线性切分 =====
+
+    @Test
+    fun `normalizeWithSpans 与 normalize 文本逐字节等价`() {
+        val samples = listOf(
+            "第一段\n\n第二段",
+            "  甲  \r\n\r\n\t乙\t\r\n\n丙",
+            "行一   \n行二   \n\n次段",
+            "a \t \n \n\n\n b  ",
+            "\r\r\n\n",
+            "\n \n",
+            "   ",
+            "",
+            "正文\n\n📷 [图片]\n\n尾段",
+            "  开头空格\n\n中间 两空格\n\n结尾空格   ",
+        )
+        val spans = listOf(
+            NovelFontSizeSpan(0, 1, 1.5f),
+            NovelFontSizeSpan(2, 4, 2f),
+        )
+        for (content in samples) {
+            val expected = NovelParagraphSplitter.normalize(content)
+            val actual = NovelParagraphSplitter.normalizeWithSpans(content, spans).text
+            assertEquals("content=<$content>", expected, actual)
+        }
+    }
+
+    @Test
+    fun `字号范围裁剪到段落局部坐标`() {
+        val content = "  第一段  \r\n\r\n第二段"
+        val spans = listOf(
+            NovelFontSizeSpan(2, 5, 1.5f),
+            NovelFontSizeSpan(11, 14, 2f),
+        )
+        val paragraphs = NovelParagraphSplitter.split(content, spans)
+        assertEquals(listOf("第一段", "第二段"), paragraphs.map { it.originalText })
+        assertEquals(listOf(0, 1), paragraphs.map { it.index })
+        assertEquals(listOf(NovelFontSizeSpan(0, 3, 1.5f)), paragraphs[0].fontSizeSpans)
+        assertEquals(listOf(NovelFontSizeSpan(0, 3, 2f)), paragraphs[1].fontSizeSpans)
+    }
+
+    @Test
+    fun `跨越段落的字号范围在两段各自裁剪`() {
+        val content = "第一段\n\n第二段"
+        val paragraphs = NovelParagraphSplitter.split(content, listOf(NovelFontSizeSpan(0, 8, 1.5f)))
+        assertEquals(listOf("第一段", "第二段"), paragraphs.map { it.originalText })
+        assertEquals(listOf(NovelFontSizeSpan(0, 3, 1.5f)), paragraphs[0].fontSizeSpans)
+        assertEquals(listOf(NovelFontSizeSpan(0, 3, 1.5f)), paragraphs[1].fontSizeSpans)
+    }
+
+    /** 段落与字号范围都很大时，逐段全量扫描 spans 会退化成 O(P×S)；线性双指针必须很快完成。 */
+    @Test(timeout = 2_000)
+    fun `大量段落与字号范围在线性时间内切分`() {
+        val count = 60_000
+        val text = StringBuilder(count * 5)
+        val spans = ArrayList<NovelFontSizeSpan>(count)
+        for (i in 0 until count) {
+            if (i > 0) text.append("\n\n")
+            val start = text.length
+            text.append("段").append(i % 10).append('文')
+            spans.add(NovelFontSizeSpan(start, start + 1, 1.5f))
+        }
+        val paragraphs = NovelParagraphSplitter.split(text.toString(), spans)
+        assertEquals(count, paragraphs.size)
+        assertEquals(0, paragraphs.first().index)
+        assertEquals(count - 1, paragraphs.last().index)
+        assertEquals(listOf(NovelFontSizeSpan(0, 1, 1.5f)), paragraphs.first().fontSizeSpans)
+        assertEquals(listOf(NovelFontSizeSpan(0, 1, 1.5f)), paragraphs.last().fontSizeSpans)
     }
 }

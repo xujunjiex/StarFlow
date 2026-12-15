@@ -72,24 +72,24 @@ object NovelParagraphSplitter {
 
     fun split(content: String): List<NovelParagraph> = split(content, emptyList())
 
+    private val TRAILING_SPACE = Regex("""[ \t]+\n""")
+    private val LEADING_SPACE = Regex("""\n[ \t]+""")
+    private val EXCESS_NEWLINES = Regex("""\n{3,}""")
+
     /** Split the text and carry its CSS font-size ranges into paragraph-local coordinates. */
     fun split(content: String, fontSizeSpans: List<NovelFontSizeSpan>): List<NovelParagraph> {
         if (content.isBlank()) return emptyList()
-        val normalized = normalize(content)
-        if (fontSizeSpans.isEmpty()) return splitNormalized(normalized)
+        if (fontSizeSpans.isEmpty()) return splitNormalized(normalize(content))
         val mapped = normalizeWithSpans(content, fontSizeSpans)
-        // Keep the established paragraph text byte-for-byte stable. If an unusual input takes a
-        // different normalization path, it remains readable and simply falls back to fixed size.
-        if (mapped.text != normalized) return splitNormalized(normalized)
         return splitNormalizedWithSpans(mapped.text, mapped.spans)
     }
 
-    private fun normalize(content: String): String = content
+    internal fun normalize(content: String): String = content
             .replace("\r\n", "\n")
             .replace('\r', '\n')
-            .replace(Regex("""[ \t]+\n"""), "\n")
-            .replace(Regex("""\n[ \t]+"""), "\n")
-            .replace(Regex("""\n{3,}"""), "\n\n")
+            .replace(TRAILING_SPACE, "\n")
+            .replace(LEADING_SPACE, "\n")
+            .replace(EXCESS_NEWLINES, "\n\n")
 
     private fun splitNormalized(normalized: String): List<NovelParagraph> {
         val out = mutableListOf<NovelParagraph>()
@@ -113,6 +113,7 @@ object NovelParagraphSplitter {
         val out = mutableListOf<NovelParagraph>()
         var index = 0
         var start = 0
+        var spanCursor = 0
         while (start <= normalized.length) {
             val separator = normalized.indexOf("\n\n", start).let { if (it < 0) normalized.length else it }
             var textStart = start
@@ -121,11 +122,20 @@ object NovelParagraphSplitter {
             while (textEnd > textStart && normalized[textEnd - 1].isWhitespace()) textEnd--
             if (textStart < textEnd) {
                 val text = normalized.substring(textStart, textEnd)
-                val localSpans = spans.mapNotNull { span ->
+                while (spanCursor < spans.size && spans[spanCursor].end <= textStart) spanCursor++
+                val localSpans = mutableListOf<NovelFontSizeSpan>()
+                var i = spanCursor
+                while (i < spans.size && spans[i].start < textEnd) {
+                    val span = spans[i]
                     val from = maxOf(span.start, textStart)
                     val to = minOf(span.end, textEnd)
-                    if (from >= to) null else NovelFontSizeSpan(from - textStart, to - textStart, span.scale)
+                    if (from < to) {
+                        localSpans.add(NovelFontSizeSpan(from - textStart, to - textStart, span.scale))
+                    }
+                    // A span crossing the paragraph boundary must stay available to the next block.
+                    if (span.end <= textEnd) i++ else break
                 }
+                spanCursor = i
                 out.add(NovelParagraph(index, typeOf(text), text, localSpans))
                 index++
             }
@@ -155,10 +165,10 @@ object NovelParagraphSplitter {
         return false
     }
 
-    private data class MappedText(val text: String, val spans: List<NovelFontSizeSpan>)
+    internal data class MappedText(val text: String, val spans: List<NovelFontSizeSpan>)
 
     /** Mirrors the existing normalization while preserving only non-default style runs. */
-    private fun normalizeWithSpans(content: String, sourceSpans: List<NovelFontSizeSpan>): MappedText {
+    internal fun normalizeWithSpans(content: String, sourceSpans: List<NovelFontSizeSpan>): MappedText {
         val spans = sourceSpans.sortedBy { it.start }
         var spanIndex = 0
         fun scaleAt(offset: Int): Float {

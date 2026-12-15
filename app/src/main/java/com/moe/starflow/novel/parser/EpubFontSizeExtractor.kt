@@ -12,34 +12,94 @@ internal object EpubFontSizeExtractor {
         val imageSources: List<String>,
     )
 
-    private val blockTags = setOf("p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "tr", "blockquote", "section", "article", "dd", "dt", "pre")
     private val blockMarkup = Regex(
         """</?(p|div|h[1-6]|li|tr|blockquote|section|article|dd|dt|pre)\b[^>]*>""",
         RegexOption.IGNORE_CASE,
     )
-    private val brMarkup = Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE)
     private val imageMarkup = Regex("""<(?:img|image)\b[^>]*>""", RegexOption.IGNORE_CASE)
     private val linkMarkup = Regex("""<link\b[^>]*>""", RegexOption.IGNORE_CASE)
-    private val styleBlock = Regex("""<style\b[^>]*>(.*?)</style\s*>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    private val styleBlock = Regex(
+        """<style\b[^>]*>(.*?)</style\s*>""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+    )
     private val attribute = Regex("""([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""")
     private val rule = Regex("""([^{}]+)\{([^{}]*)\}""")
     private val declaration = Regex("""([\w-]+)\s*:\s*([^;]+)""")
+    private val cssComment = Regex("/\\*.*?\\*/", RegexOption.DOT_MATCHES_ALL)
+    private val whitespace = Regex("""\s+""")
+    private val importantSuffix = Regex("""\s*!important\s*$""", RegexOption.IGNORE_CASE)
+    private val simpleTag = Regex("""^[a-zA-Z][\w-]*""")
+    private val simpleId = Regex("""#([\w-]+)""")
+    private val simpleClass = Regex("""\.([\w-]+)""")
+    private val specificityId = Regex("""#[\w-]+""")
+    private val specificityClass = Regex("""\.[\w-]+|\[[^]]+]""")
+    private val sizeValue = Regex("""^([0-9]*\.?[0-9]+)(px|pt|pc|em|rem|%)?$""")
 
-    private data class Element(val name: String, val attrs: Map<String, String>, val scale: Float)
-    private data class ParsedTag(val name: String, val closing: Boolean, val selfClosing: Boolean, val attrs: Map<String, String>)
-    private data class SelectorPart(val simple: String, val directParent: Boolean)
+    private const val RULE_CACHE_CAPACITY = 16
+
+    private data class SimpleSelector(
+        val tag: String?,
+        val ids: List<String>,
+        val classes: List<String>,
+        val unsupported: Boolean,
+    )
+
+    private data class SelectorPart(val simple: SimpleSelector, val directParent: Boolean)
+
     private data class FontDeclaration(
         val value: String,
         val important: Boolean,
+    )
+
+    private data class RuleTemplate(
+        val selector: List<SelectorPart>,
+        val specificity: Int,
+        val declaration: FontDeclaration,
+    )
+
+    private data class CssRule(
+        val selector: List<SelectorPart>,
         val specificity: Int,
         val order: Int,
+        val declaration: FontDeclaration,
     )
-    private data class CssRule(val selector: List<SelectorPart>, val specificity: Int, val order: Int, val declaration: FontDeclaration)
+
+    private class Element(
+        val name: String,
+        val attrs: Map<String, String>,
+        val classes: Set<String>,
+        val id: String?,
+        val scale: Float,
+    )
+
+    private class RuleIndex(
+        val hasRules: Boolean,
+        val byTag: Map<String, List<CssRule>>,
+        val byId: Map<String, List<CssRule>>,
+        val byClass: Map<String, List<CssRule>>,
+        val universal: List<CssRule>,
+    )
+
+    private data class ParsedTag(
+        val name: String,
+        val closing: Boolean,
+        val selfClosing: Boolean,
+        val attrs: Map<String, String>,
+    )
+
+    private val EMPTY_RULE_INDEX = RuleIndex(false, emptyMap(), emptyMap(), emptyMap(), emptyList())
+
+    /** Bounded, access-ordered LRU; synchronized to keep concurrent chapter loads safe. */
+    private val ruleCache = object : LinkedHashMap<String, List<RuleTemplate>>(RULE_CACHE_CAPACITY, 0.75f, true) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<String, List<RuleTemplate>>?,
+        ): Boolean = size > RULE_CACHE_CAPACITY
+    }
 
     /** Stylesheet hrefs in document order. The caller resolves them relative to the XHTML entry. */
     fun stylesheetHrefs(html: String): List<String> = linkMarkup.findAll(html).mapNotNull { match ->
         val attrs = attrsOf(match.value)
-        val rel = attrs["rel"].orEmpty().split(Regex("\\s+")).any { it.equals("stylesheet", true) }
+        val rel = attrs["rel"].orEmpty().split(whitespace).any { it.equals("stylesheet", true) }
         val href = attrs["href"]?.trim()?.takeIf(String::isNotEmpty)
         href?.takeIf { rel }
     }.toList()
@@ -48,12 +108,11 @@ internal object EpubFontSizeExtractor {
         extractChapter(html, stylesheets).let { ChapterText(it.text, it.fontSizeSpans) }
 
     fun extractChapter(html: String, stylesheets: List<String>): ExtractedChapter {
-        val rules = parseRules(stylesheets + styleBlock.findAll(html).map { it.groupValues[1] }.toList())
-        val source = HtmlTextExtractor.stripClosedBlock(
-            HtmlTextExtractor.stripClosedBlock(
-                HtmlTextExtractor.stripClosedBlock(html, "script"), "style",
-            ), "head",
-        )
+        val cleaned = HtmlTextExtractor.stripCommentsAndCdata(html)
+        val inlineStyles = styleBlock.findAll(cleaned).map { it.groupValues[1] }.toList()
+        val rules = parseRules(stylesheets + inlineStyles)
+        val index = indexRules(rules)
+        val source = HtmlTextExtractor.preprocessStripped(cleaned)
         val output = StyledTextBuilder()
         val imageSources = mutableListOf<String>()
         val stack = mutableListOf<Element>()
@@ -68,28 +127,26 @@ internal object EpubFontSizeExtractor {
             }
             val end = source.indexOf('>', cursor + 1)
             if (end < 0) {
-                output.append("<", stack.lastOrNull()?.scale ?: 1f)
-                cursor++
-                continue
+                output.append(source.substring(cursor), stack.lastOrNull()?.scale ?: 1f)
+                break
             }
             val markup = source.substring(cursor, end + 1)
             val tag = parseTag(markup)
             cursor = end + 1
-            if (tag == null) continue
+            if (tag == null) {
+                if (markup == "<>") output.append("<>", stack.lastOrNull()?.scale ?: 1f)
+                continue
+            }
             val name = tag.name
             val closing = tag.closing
             val selfClosing = tag.selfClosing
             val attrs = tag.attrs
-            if (name == "br" && brMarkup.matches(markup)) {
-                output.append("\n", 1f)
-                continue
-            }
-            if ((name == "img" || name == "image") && imageMarkup.matches(markup)) {
+            if (imageMarkup.matches(markup)) {
                 imageSources.add(HtmlTextExtractor.firstImageSource(markup).orEmpty())
                 output.append("\n\n${HtmlTextExtractor.IMAGE_MARK}\n\n", 1f)
                 continue
             }
-            if (name in blockTags && blockMarkup.matches(markup)) {
+            if (blockMarkup.matches(markup)) {
                 output.append("\n\n", 1f)
                 continue
             }
@@ -99,19 +156,15 @@ internal object EpubFontSizeExtractor {
                 continue
             }
             val parentScale = stack.lastOrNull()?.scale ?: 1f
-            val element = Element(name, attrs, computedScale(name, attrs, stack, rules, parentScale))
-            if (!selfClosing && name !in VOID_TAGS) stack.add(element)
+            val classes = parseClasses(attrs["class"])
+            val id = attrs["id"]
+            val scale = computedScale(name, attrs, id, classes, stack, index, parentScale)
+            if (!selfClosing && name !in VOID_TAGS) {
+                stack.add(Element(name, attrs, classes, id, scale))
+            }
         }
         val chapter = output.finish()
-        // Keep extraction resilient to malformed XHTML: if our style-aware scan ever differs from
-        // the established text extractor, retain the known-good text and simply omit styling.
-        val plain = HtmlTextExtractor.extract(html)
-        return if (chapter.text == plain) {
-            ExtractedChapter(chapter.text, chapter.fontSizeSpans, imageSources)
-        } else {
-            val extracted = HtmlTextExtractor.extractWithImages(html)
-            ExtractedChapter(extracted.text, emptyList(), extracted.imageSources)
-        }
+        return ExtractedChapter(chapter.text, chapter.fontSizeSpans, imageSources)
     }
 
     private fun parseTag(markup: String): ParsedTag? {
@@ -132,22 +185,49 @@ internal object EpubFontSizeExtractor {
         it.groupValues[1].lowercase(Locale.ROOT) to it.groupValues.drop(2).firstOrNull(String::isNotEmpty).orEmpty()
     }
 
+    private fun parseClasses(raw: String?): Set<String> {
+        if (raw.isNullOrEmpty()) return emptySet()
+        return raw.split(whitespace).filter(String::isNotEmpty).toSet()
+    }
+
     private fun parseRules(stylesheets: List<String>): List<CssRule> {
         val out = mutableListOf<CssRule>()
         var order = 0
         for (css in stylesheets) {
-            val clean = css.replace(Regex("/\\*.*?\\*/", RegexOption.DOT_MATCHES_ALL), "")
-            for (match in rule.findAll(clean)) {
-                val selectors = match.groupValues[1].split(',')
-                val font = declaration.findAll(match.groupValues[2]).firstNotNullOfOrNull { d ->
-                    if (d.groupValues[1].equals("font-size", true)) d.groupValues[2].trim() else null
-                } ?: continue
-                val important = font.endsWith("!important", true)
-                val value = font.replace(Regex("\\s*!important\\s*$", RegexOption.IGNORE_CASE), "").trim()
-                for (selectorText in selectors) {
-                    val parsed = parseSelector(selectorText.trim()) ?: continue
-                    out.add(CssRule(parsed.first, parsed.second, order++, FontDeclaration(value, important, parsed.second, order)))
-                }
+            for (template in cachedRules(css)) {
+                out.add(CssRule(template.selector, template.specificity, order++, template.declaration))
+            }
+        }
+        return out
+    }
+
+    private fun cachedRules(css: String): List<RuleTemplate> {
+        synchronized(ruleCache) {
+            val cached = ruleCache[css]
+            if (cached != null) return cached
+        }
+        val parsed = parseStylesheet(css)
+        synchronized(ruleCache) {
+            val existing = ruleCache[css]
+            if (existing != null) return existing
+            ruleCache[css] = parsed
+            return parsed
+        }
+    }
+
+    private fun parseStylesheet(css: String): List<RuleTemplate> {
+        val out = mutableListOf<RuleTemplate>()
+        val clean = cssComment.replace(css, "")
+        for (match in rule.findAll(clean)) {
+            val selectors = match.groupValues[1].split(',')
+            val font = declaration.findAll(match.groupValues[2]).firstNotNullOfOrNull { d ->
+                if (d.groupValues[1].equals("font-size", true)) d.groupValues[2].trim() else null
+            } ?: continue
+            val important = font.endsWith("!important", true)
+            val value = importantSuffix.replace(font, "").trim()
+            for (selectorText in selectors) {
+                val parsed = parseSelector(selectorText.trim()) ?: continue
+                out.add(RuleTemplate(parsed.first, parsed.second, FontDeclaration(value, important)))
             }
         }
         return out
@@ -160,10 +240,12 @@ internal object EpubFontSizeExtractor {
         var pendingDirect = false
         var quote: Char? = null
         var bracketDepth = 0
+        var specificity = 0
         fun flush() {
             val simple = token.toString().trim()
             if (simple.isNotEmpty()) {
-                parts.add(SelectorPart(simple, if (parts.isEmpty()) false else pendingDirect))
+                parts.add(SelectorPart(parseSimpleSelector(simple), if (parts.isEmpty()) false else pendingDirect))
+                specificity += specificityOf(simple)
                 token.setLength(0)
                 pendingDirect = false
             }
@@ -186,40 +268,104 @@ internal object EpubFontSizeExtractor {
         }
         flush()
         if (parts.isEmpty()) return null
-        val specificity = parts.sumOf { part ->
-            val s = part.simple
-            val ids = Regex("#[\\w-]+").findAll(s).count()
-            val classes = Regex("\\.[\\w-]+|\\[[^]]+]").findAll(s).count()
-            val tag = Regex("^[a-zA-Z][\\w-]*").containsMatchIn(s)
-            ids * 100 + classes * 10 + if (tag) 1 else 0
-        }
         return parts to specificity
+    }
+
+    private fun parseSimpleSelector(selector: String): SimpleSelector {
+        val unsupported = selector.contains(':') || selector.contains('[')
+        val tag = simpleTag.find(selector)?.value?.lowercase(Locale.ROOT)
+        val ids = simpleId.findAll(selector).map { it.groupValues[1] }.toList()
+        val classes = simpleClass.findAll(selector).map { it.groupValues[1] }.toList()
+        return SimpleSelector(tag, ids, classes, unsupported)
+    }
+
+    private fun specificityOf(simple: String): Int {
+        val ids = specificityId.findAll(simple).count()
+        val classes = specificityClass.findAll(simple).count()
+        val tag = simpleTag.containsMatchIn(simple)
+        return ids * 100 + classes * 10 + if (tag) 1 else 0
+    }
+
+    private fun indexRules(rules: List<CssRule>): RuleIndex {
+        if (rules.isEmpty()) return EMPTY_RULE_INDEX
+        val byTag = HashMap<String, MutableList<CssRule>>()
+        val byId = HashMap<String, MutableList<CssRule>>()
+        val byClass = HashMap<String, MutableList<CssRule>>()
+        val universal = mutableListOf<CssRule>()
+        for (rule in rules) {
+            val simple = rule.selector.last().simple
+            if (simple.unsupported) continue
+            when {
+                simple.ids.isNotEmpty() -> byId.getOrPut(simple.ids.first()) { mutableListOf() }.add(rule)
+                simple.classes.isNotEmpty() -> byClass.getOrPut(simple.classes.first()) { mutableListOf() }.add(rule)
+                simple.tag != null -> byTag.getOrPut(simple.tag) { mutableListOf() }.add(rule)
+                else -> universal.add(rule)
+            }
+        }
+        return RuleIndex(true, byTag, byId, byClass, universal)
     }
 
     private fun computedScale(
         name: String,
         attrs: Map<String, String>,
+        id: String?,
+        classes: Set<String>,
         ancestors: List<Element>,
-        rules: List<CssRule>,
+        index: RuleIndex,
         parentScale: Float,
     ): Float {
-        val current = Element(name, attrs, parentScale)
-        val all = ancestors + current
-        val winner = rules.asSequence()
-            .filter { matches(it.selector, all) }
-            .map { it.declaration }
-            .maxWithOrNull(compareBy<FontDeclaration> { it.important }.thenBy { it.specificity }.thenBy { it.order })
         val inline = attrs["style"]?.let { inlineFontDeclaration(it) }
+        if (!index.hasRules && inline == null) return parentScale
+        val winner = if (index.hasRules) bestRule(index, ancestors, name, id, classes) else null
         val selected = when {
-            inline == null -> winner
+            inline == null -> winner?.declaration
             winner == null -> inline
-            inline.important && !winner.important -> inline
-            winner.important && !inline.important -> winner
+            inline.important && !winner.declaration.important -> inline
+            winner.declaration.important && !inline.important -> winner.declaration
             else -> inline
         } ?: return parentScale
-        val rootScale = all.firstOrNull { it.name == "html" }?.scale ?: 1f
+        var ancestorRoot = 0f
+        for (element in ancestors) {
+            if (element.name == "html") {
+                ancestorRoot = element.scale
+                break
+            }
+        }
+        val rootScale = when {
+            ancestorRoot > 0f -> ancestorRoot
+            name == "html" -> parentScale
+            else -> 1f
+        }
         val scale = parseSize(selected.value, parentScale, rootScale) ?: return parentScale
         return scale.coerceIn(MIN_SCALE, MAX_SCALE)
+    }
+
+    private fun bestRule(
+        index: RuleIndex,
+        ancestors: List<Element>,
+        name: String,
+        id: String?,
+        classes: Set<String>,
+    ): CssRule? {
+        var best: CssRule? = null
+        fun consider(rule: CssRule) {
+            if (!matches(rule.selector, ancestors, name, id, classes)) return
+            val current = best
+            if (current == null || compareRules(rule, current) > 0) best = rule
+        }
+        for (rule in index.universal) consider(rule)
+        index.byTag[name]?.forEach(::consider)
+        if (id != null) index.byId[id]?.forEach(::consider)
+        for (className in classes) index.byClass[className]?.forEach(::consider)
+        return best
+    }
+
+    private fun compareRules(a: CssRule, b: CssRule): Int {
+        if (a.declaration.important != b.declaration.important) {
+            return if (a.declaration.important) 1 else -1
+        }
+        if (a.specificity != b.specificity) return a.specificity.compareTo(b.specificity)
+        return a.order.compareTo(b.order)
     }
 
     private fun inlineFontDeclaration(style: String): FontDeclaration? = declaration.findAll(style)
@@ -227,8 +373,8 @@ internal object EpubFontSizeExtractor {
             if (!d.groupValues[1].equals("font-size", true)) return@firstNotNullOfOrNull null
             val raw = d.groupValues[2].trim()
             FontDeclaration(
-                raw.replace(Regex("\\s*!important\\s*$", RegexOption.IGNORE_CASE), "").trim(),
-                raw.endsWith("!important", true), 1000, Int.MAX_VALUE,
+                importantSuffix.replace(raw, "").trim(),
+                raw.endsWith("!important", true),
             )
         }
 
@@ -246,7 +392,7 @@ internal object EpubFontSizeExtractor {
             "smaller" -> parentScale * 0.8f
             "larger" -> parentScale * 1.2f
             else -> {
-                val m = Regex("^([0-9]*\\.?[0-9]+)(px|pt|pc|em|rem|%)?$").matchEntire(v) ?: return null
+                val m = sizeValue.matchEntire(v) ?: return null
                 val n = m.groupValues[1].toFloatOrNull()?.takeIf { it > 0f } ?: return null
                 when (m.groupValues[2]) {
                     "px" -> n / 16f
@@ -261,18 +407,31 @@ internal object EpubFontSizeExtractor {
         }
     }
 
-    private fun matches(selector: List<SelectorPart>, elements: List<Element>): Boolean {
-        var elementIndex = elements.lastIndex
-        if (elementIndex < 0 || !matchesSimple(selector.last().simple, elements[elementIndex])) return false
+    private fun matches(
+        selector: List<SelectorPart>,
+        ancestors: List<Element>,
+        name: String,
+        id: String?,
+        classes: Set<String>,
+    ): Boolean {
+        val last = selector.last()
+        if (!matchesSimple(last.simple, name, id, classes)) return false
+        var elementIndex = ancestors.size
         for (partIndex in selector.lastIndex - 1 downTo 0) {
             val part = selector[partIndex + 1]
             if (part.directParent) {
                 elementIndex--
-                if (elementIndex < 0 || !matchesSimple(selector[partIndex].simple, elements[elementIndex])) return false
+                if (elementIndex < 0 || elementIndex >= ancestors.size) return false
+                val parent = ancestors[elementIndex]
+                if (!matchesSimple(selector[partIndex].simple, parent.name, parent.id, parent.classes)) return false
             } else {
                 var found = -1
                 for (i in elementIndex - 1 downTo 0) {
-                    if (matchesSimple(selector[partIndex].simple, elements[i])) { found = i; break }
+                    val candidate = ancestors[i]
+                    if (matchesSimple(selector[partIndex].simple, candidate.name, candidate.id, candidate.classes)) {
+                        found = i
+                        break
+                    }
                 }
                 if (found < 0) return false
                 elementIndex = found
@@ -281,13 +440,19 @@ internal object EpubFontSizeExtractor {
         return true
     }
 
-    private fun matchesSimple(selector: String, element: Element): Boolean {
-        if (selector.isEmpty() || selector.contains(':') || selector.contains('[')) return false
-        val tag = Regex("^[a-zA-Z][\\w-]*").find(selector)?.value
-        if (tag != null && !tag.equals(element.name, true)) return false
-        for (id in Regex("#([\\w-]+)").findAll(selector)) if (element.attrs["id"] != id.groupValues[1]) return false
-        val classes = element.attrs["class"].orEmpty().split(Regex("\\s+")).filter(String::isNotEmpty).toSet()
-        for (className in Regex("\\.([\\w-]+)").findAll(selector)) if (className.groupValues[1] !in classes) return false
+    private fun matchesSimple(
+        selector: SimpleSelector,
+        name: String,
+        id: String?,
+        classes: Set<String>,
+    ): Boolean {
+        if (selector.unsupported) return false
+        if (selector.tag != null && selector.tag != name) return false
+        if (selector.ids.isNotEmpty()) {
+            if (id == null) return false
+            for (selectedId in selector.ids) if (selectedId != id) return false
+        }
+        for (selectedClass in selector.classes) if (selectedClass !in classes) return false
         return true
     }
 

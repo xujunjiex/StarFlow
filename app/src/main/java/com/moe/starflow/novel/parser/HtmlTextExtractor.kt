@@ -21,7 +21,12 @@ object HtmlTextExtractor {
         """</?(p|div|h[1-6]|li|tr|blockquote|section|article|dd|dt|pre)\b[^>]*>""",
         RegexOption.IGNORE_CASE,
     )
-    private val BR = Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE)
+    private val BR = Regex("""<br\b[^>]*>""", RegexOption.IGNORE_CASE)
+
+    private const val COMMENT_START = "<!--"
+    private const val COMMENT_END = "-->"
+    private const val CDATA_START = "<![CDATA["
+    private const val CDATA_END = "]]>"
 
     /**
      * 图片标签。
@@ -64,16 +69,7 @@ object HtmlTextExtractor {
      */
     fun extractWithImages(html: String): Extracted {
         if (html.isBlank()) return Extracted("", emptyList())
-        var s = html
-        // 顺序与旧的正则版一致：先 script/style，再 head
-        s = stripClosedBlock(s, "script")
-        s = stripClosedBlock(s, "style")
-        // ⚠️ head 必须整段剥掉：里面的 `<title>` 是**元数据**，不剥就会当成正文的第一个段落 ——
-        // EPUB 每章 XHTML 的 head 都有 title，后果是**每一章开头都多出一行书名/章名**，而那一行
-        // 还会被当成正文送去翻译。只剥闭合的 `<head>…</head>`：畸形文档（没闭合）时宁可不剥，
-        // 也好过把整个正文吃掉。
-        s = stripClosedBlock(s, "head")
-        s = BR.replace(s, "\n")
+        var s = preprocess(html)
         val sources = ArrayList<String>()
         s = IMG.replace(s) { m ->
             // 没写地址的图也占一格（空串）：下标对齐比"少一项"重要得多
@@ -87,6 +83,77 @@ object HtmlTextExtractor {
         s = LINE_PADDING.replace(s, "\n")
         s = BLANK_LINES.replace(s, "\n\n")
         return Extracted(s.trim(), sources)
+    }
+
+    /**
+     * 抽取前的统一预处理（两个抽取器共用，保证正文口径一致）。
+     *
+     * - 注释整段剥离：注释里的 `>` 不再漏出正文，注释里的 `<img>` 也不会进入图片表；
+     *   不闭合的 `<!--` 原样保留（安全停止，不吞掉后面的正文）。
+     * - `<![CDATA[ … ]]>` 解包成内部文本。
+     * - `script` / `style` / `head` / `rt` / `rp` 闭合块整段剥离（注音不重复进正文）。
+     * - `<br>`（含带属性写法）统一成单个换行。
+     */
+    internal fun preprocess(html: String): String = preprocessStripped(stripCommentsAndCdata(html))
+
+    /** 已经过 [stripCommentsAndCdata] 的文本，继续做块剥离与 `<br>` 归一化。 */
+    internal fun preprocessStripped(html: String): String {
+        var s = html
+        // 顺序与旧的正则版一致：先 script/style，再 head；注音块只剥闭合的 rt/rp。
+        s = stripClosedBlock(s, "script")
+        s = stripClosedBlock(s, "style")
+        // ⚠️ head 必须整段剥掉：里面的 `<title>` 是**元数据**，不剥就会当成正文的第一个段落 ——
+        // EPUB 每章 XHTML 的 head 都有 title，后果是**每一章开头都多出一行书名/章名**，而那一行
+        // 还会被当成正文送去翻译。只剥闭合的 `<head>…</head>`：畸形文档（没闭合）时宁可不剥，
+        // 也好过把整个正文吃掉。
+        s = stripClosedBlock(s, "head")
+        s = stripClosedBlock(s, "rt")
+        s = stripClosedBlock(s, "rp")
+        s = BR.replace(s, "\n")
+        return s
+    }
+
+    /**
+     * 线性扫描剥离 HTML 注释并解包 CDATA。
+     *
+     * 只处理真正的 `<!--` 与 `<![CDATA[` 标记；找不到闭合标记时安全停止：只去掉开标记，
+     * 后面的文本原样保留，避免把畸形文档后面的正文整段吃掉。
+     */
+    internal fun stripCommentsAndCdata(html: String): String {
+        var scan = 0
+        var from = 0
+        var out: StringBuilder? = null
+        while (scan < html.length) {
+            val lt = html.indexOf('<', scan)
+            if (lt < 0) break
+            if (html.startsWith(COMMENT_START, lt)) {
+                val end = html.indexOf(COMMENT_END, lt + COMMENT_START.length)
+                val sb = out ?: StringBuilder(html.length).also { out = it }
+                sb.append(html, from, lt)
+                if (end < 0) {
+                    sb.append(html, lt + COMMENT_START.length, html.length)
+                    return sb.toString()
+                }
+                from = end + COMMENT_END.length
+                scan = from
+            } else if (html.startsWith(CDATA_START, lt)) {
+                val end = html.indexOf(CDATA_END, lt + CDATA_START.length)
+                val sb = out ?: StringBuilder(html.length).also { out = it }
+                sb.append(html, from, lt)
+                if (end < 0) {
+                    sb.append(html, lt + CDATA_START.length, html.length)
+                    return sb.toString()
+                }
+                sb.append(html, lt + CDATA_START.length, end)
+                from = end + CDATA_END.length
+                scan = from
+            } else {
+                scan = lt + 1
+            }
+        }
+        val sb = out ?: return html
+        sb.append(html, from, html.length)
+        return sb.toString()
     }
 
     /**

@@ -248,7 +248,7 @@ class NovelImageExtractionTest {
         File(dir, "ch0.txt").writeText("根目录的正文")
 
         val book = FolderNovelParser.parse(dir)
-        assertEquals(listOf("ch0", "text · ch1"), book.chapters.map { it.title })
+        assertEquals(listOf("ch0", "ch1"), book.chapters.map { it.title })
         assertEquals(listOf("ch0.txt", "text/ch1.html"), book.chapters.map { it.locator })
         assertTrue(FolderNovelParser.loadChapter(dir, book.chapters[1].locator).contains("藏在子目录里"))
     }
