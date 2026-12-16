@@ -289,6 +289,13 @@ class NovelTranslationController(
     /** 创建/绑定应用级章任务宿主：只挂 UI 回调与收尾监听，任务状态留在宿主。 */
     fun bindChapterHost(host: NovelChapterHostHandle?) {
         attachEngineConfigListener()
+        val previous = chapterHost
+        if (previous !== host) {
+            previous?.onImageStage = null
+            previous?.onUnitSettled = null
+            jobFinishedListener?.let { previous?.removeJobFinishedListener(it) }
+            jobFinishedListener = null
+        }
         chapterHost = host
         chapterJobsObserverJob?.cancel()
         chapterJobsObserverJob = null
@@ -321,6 +328,7 @@ class NovelTranslationController(
 
     /** 回到前台：接回整章任务 UI 回调、补齐芯片并按当前模式重启/续上队列。 */
     fun onStartBind() {
+        pausedToManualNotified = false
         attachEngineConfigListener()
         chapterHost?.let { chHost ->
             chHost.onImageStage = { ch, i, n -> onImageStage(ch, i, n) }
@@ -538,7 +546,12 @@ class NovelTranslationController(
         val b = host.book()
         val resetJob = if (hadPageTask && b != null) {
             scope.launch {
-                runCatching { host.resetTranslating(b) }
+                try {
+                    host.resetTranslating(b)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                }
             }
         } else null
         message?.let { host.showOverlayToast(it, error = false) }
@@ -788,14 +801,18 @@ class NovelTranslationController(
         // 与清文本译文同一口径：显式编辑 → 当场停掉前台队列并回退手动
         pauseToManual()
         scope.launch {
-            runCatching { host.clearParagraphs(b, chapter, listOf(paraIndex)) }
-                .onFailure {
-                    host.showOverlayToast(
-                        host.string(R.string.novel_translate_failed_reason, it.message.orEmpty()),
-                        error = true,
-                    )
-                    return@launch
-                }
+            try {
+                host.clearParagraphs(b, chapter, listOf(paraIndex))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (e: Exception) {
+                host.showOverlayToast(
+                    host.string(R.string.novel_translate_failed_reason, e.message.orEmpty()),
+                    error = true,
+                )
+                return@launch
+            }
+            if (!isActive) return@launch
             if (chapter == host.chapterIndex()) {
                 host.onImageTranslationDeleted(paraIndex)
             }

@@ -418,6 +418,16 @@ class HtmlTextExtractorTest {
     }
 
     @Test
+    fun `尾部未闭合尖括号后的实体在两套抽取器结果一致`() {
+        val html = "<p>条件 a < b &amp; c</p"
+        val plain = HtmlTextExtractor.extract(html)
+        val styled = EpubFontSizeExtractor.extractChapter(html, listOf("p:hover { font-size: 2em; }"))
+        assertEquals(plain, styled.text)
+        assertTrue(styled.text.contains("a < b & c"))
+        assertTrue(styled.fontSizeSpans.isEmpty())
+    }
+
+    @Test
     fun `缺失条目返回空串而不是抛异常`() = runBlocking {
         val f = zip("n5.zip", "ch1.html" to "<p>一</p>")
         assertEquals("", ZipHtmlParser.loadChapter(f, "does/not/exist.html"))

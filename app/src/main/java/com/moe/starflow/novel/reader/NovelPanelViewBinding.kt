@@ -79,18 +79,20 @@ internal object NovelPanelViewBinding {
         view: View,
         containerId: Int,
         segments: List<Pair<Int, Boolean>>,
-        dark: Boolean,
+        isDark: () -> Boolean,
         shouldSelect: (Int) -> Boolean = { true },
         onPick: (Int) -> Unit,
     ) {
         val container = view.findViewById<ViewGroup>(containerId)
+        val initialDark = isDark()
         segments.forEach { (id, selected) ->
             val cell = container.findViewById<View>(id)
-            setSegStyle(cell, id, selected, dark)
+            setSegStyle(cell, id, selected, initialDark)
             cell.setOnClickListener {
                 if (shouldSelect(id)) {
+                    val nowDark = isDark()
                     segments.forEach { (oid, _) ->
-                        setSegStyle(container.findViewById(oid), oid, oid == id, dark)
+                        setSegStyle(container.findViewById(oid), oid, oid == id, nowDark)
                     }
                 }
                 onPick(id)
@@ -104,11 +106,11 @@ internal object NovelPanelViewBinding {
         containerId: Int,
         ids: List<Int>,
         checkedId: Int,
-        dark: Boolean,
+        isDark: () -> Boolean,
         shouldSelect: (Int) -> Boolean = { true },
         onPick: (Int) -> Unit,
     ) {
-        setupSeg(view, containerId, ids.map { it to (it == checkedId) }, dark, shouldSelect, onPick)
+        setupSeg(view, containerId, ids.map { it to (it == checkedId) }, isDark, shouldSelect, onPick)
     }
 
     /** 主题变了就按视图里现有的 sel 可见性重放所有分段样式（含当前选中项）。 */

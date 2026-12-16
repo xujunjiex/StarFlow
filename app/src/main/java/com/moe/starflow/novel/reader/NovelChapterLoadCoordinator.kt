@@ -257,6 +257,12 @@ class NovelChapterLoadCoordinator(
         translations = emptyMap()
     }
 
+    /** 「同时翻译图片」开关变化后失效章分母缓存，让章行按新口径重新拉取。 */
+    fun invalidateChapterTotals() {
+        chapterTotalsCache.clear()
+        pendingTotalFetches.clear()
+    }
+
     fun replaceImageTranslations(map: Map<Int, NovelImageTranslation>) {
         imageTranslations = map
     }
@@ -322,7 +328,7 @@ class NovelChapterLoadCoordinator(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                translations
+                if (index == chapterIndex) translations else emptyMap()
             }
             // 图片段的译文载荷与文本译文分开读，缺了它插图就画不出覆盖层
             val imageMap = try {
@@ -517,8 +523,20 @@ class NovelChapterLoadCoordinator(
         if (destroyed) return
         val b = book ?: return
         val job = scope.launch {
-            val stats = runCatching { host.loadChapterStats(b) }.getOrDefault(emptyMap())
-            val failures = runCatching { host.loadChapterFailures(b) }.getOrDefault(emptyMap())
+            val stats = try {
+                host.loadChapterStats(b)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                emptyMap()
+            }
+            val failures = try {
+                host.loadChapterFailures(b)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                emptyMap()
+            }
             if (!isActive) return@launch
             chapterStats = stats
             chapterFailures = failures
@@ -537,16 +555,31 @@ class NovelChapterLoadCoordinator(
         val b = book ?: return
         if (chapterTotalsCache.containsKey(index) || !pendingTotalFetches.add(index)) return
         val job = scope.launch {
-            // 分母跟着「同时翻译图片」走：开着时插图段也算一个可翻单位。
-            val includeImages = host.imagesEnabled()
-            val n = runCatching { host.loadChapterTotal(b, index, includeImages) }.getOrDefault(0)
-            // 字数与分母同一份解析（段落缓存命中），顺手一起取；字数不含图片是刻意口径。
-            val chars = runCatching { host.loadChapterChars(b, index) }.getOrDefault(0)
-            pendingTotalFetches.remove(index)
-            if (!isActive) return@launch
-            chapterTotalsCache[index] = n
-            chapterCharsCache[index] = chars
-            host.onChapterTotalResolved(index, n, chars)
+            try {
+                // 分母跟着「同时翻译图片」走：开着时插图段也算一个可翻单位。
+                val includeImages = host.imagesEnabled()
+                val n = try {
+                    host.loadChapterTotal(b, index, includeImages)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    0
+                }
+                // 字数与分母同一份解析（段落缓存命中），顺手一起取；字数不含图片是刻意口径。
+                val chars = try {
+                    host.loadChapterChars(b, index)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    0
+                }
+                if (!isActive) return@launch
+                chapterTotalsCache[index] = n
+                chapterCharsCache[index] = chars
+                host.onChapterTotalResolved(index, n, chars)
+            } finally {
+                pendingTotalFetches.remove(index)
+            }
         }
         trackAuxiliary(job)
     }

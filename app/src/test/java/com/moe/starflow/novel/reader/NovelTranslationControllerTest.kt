@@ -291,6 +291,25 @@ class NovelTranslationControllerTest {
         assertEquals(0, host.pauseNotifications)
     }
 
+    @Test
+    fun `bindChapterHost 切换宿主时摘掉旧监听并挂到新宿主`() = runControllerTest { scope ->
+        val host = FakeHost(scope).apply { bookValue = bookOf() }
+        val firstHost = FakeChapterHost()
+        val secondHost = FakeChapterHost()
+        val controller = NovelTranslationController(backgroundScope, host)
+
+        controller.bindChapterHost(firstHost)
+        assertEquals(1, firstHost.addedListeners.size)
+        assertEquals(0, firstHost.removedListeners.size)
+
+        controller.bindChapterHost(secondHost)
+        assertEquals("旧宿主监听必须先摘除", 1, firstHost.removedListeners.size)
+        assertEquals("新宿主必须挂上监听", 1, secondHost.addedListeners.size)
+
+        controller.onDestroyRelease()
+        assertEquals(1, secondHost.removedListeners.size)
+    }
+
     private fun runControllerTest(block: suspend TestScope.(CoroutineScope) -> Unit) = runTest {
         val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
         try {

@@ -168,8 +168,10 @@ class NovelChapterImageTest {
 
         // 覆盖成缺少 img.png 的包：images 表为空，该图片段不应再占可翻名额
         val missingFile = epub()
-        val missing = NovelChapterRepository(imagesRoot = root).load(
-            bookOf(missingFile), 0, emptyMap(), NovelDisplayMode.TRANSLATED, style, 600, 900,
+        val missingRepo = NovelChapterRepository(imagesRoot = root)
+        val missingBook = bookOf(missingFile)
+        val missing = missingRepo.load(
+            missingBook, 0, emptyMap(), NovelDisplayMode.TRANSLATED, style, 600, 900,
             includeImages = true,
         )
         val missingPara = missing.paragraphs.first { it.type == NovelParagraphType.IMAGE }
@@ -177,6 +179,11 @@ class NovelChapterImageTest {
         assertFalse(
             "缺失插图不能算可翻",
             missingPara.index in missing.translatableIndexes,
+        )
+        assertEquals(
+            "paragraphCountOf(includeImages=true) 同样排除缺失/损坏图片",
+            missing.translatableIndexes.size,
+            missingRepo.paragraphCountOf(missingBook, 0, includeImages = true),
         )
     }
 

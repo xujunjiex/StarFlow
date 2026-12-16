@@ -182,8 +182,19 @@ class NovelChapterRepository(
     ): Int {
         val key = chapterKey(book, chapterIndex) + if (includeImages) ":img" else ""
         paraCounts[key]?.let { return it }
-        val n = paragraphsOf(book, chapterIndex)
-            .count { it.isTranslatable() || (includeImages && it.type == NovelParagraphType.IMAGE) }
+        val paras = paragraphsOf(book, chapterIndex)
+        val availableImages = if (includeImages && imagesRoot != null &&
+            paras.any { it.type == NovelParagraphType.IMAGE }
+        ) {
+            imagesOf(book, chapterIndex).keys
+        } else {
+            null
+        }
+        val n = paras.count {
+            it.isTranslatable() ||
+                (includeImages && it.type == NovelParagraphType.IMAGE &&
+                    (availableImages == null || it.index in availableImages))
+        }
         paraCounts[key] = n
         return n
     }

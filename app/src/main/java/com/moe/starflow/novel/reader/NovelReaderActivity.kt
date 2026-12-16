@@ -742,7 +742,7 @@ class NovelReaderActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         if (loadCoordinator.book != null) persistProgress(immediate = true)
-        closeProgressWriter()
+        val progressDrainJob = closeProgressWriter()
         cancelPendingManualTranslateClick()
         lastTranslateClickMs = 0L
         val closingLease = librarySourceLease
@@ -752,6 +752,7 @@ class NovelReaderActivity : AppCompatActivity() {
         loadCoordinator.destroy()
         com.moe.starflow.library.LibrarySessions.release {
             finishingLifecycle?.join()
+            progressDrainJob?.join()
             try { closingLease?.close() } finally { libraryReadLease.close() }
         }
         // ⚠️ 章任务**不取消**（应用级宿主继续跑）：controller 只解绑 UI + 撤监听，
@@ -3184,9 +3185,11 @@ class NovelReaderActivity : AppCompatActivity() {
                         highlightState.clearFocusedImage()
                         refreshImageChrome()
                     }
+                    loadCoordinator.invalidateChapterTotals()
                     loadCoordinator.refreshScrollTranslated()
                     refreshOverlay()
                     refreshTranslationChrome()
+                    pushPanelState()
                 },
                 currentTranslateMode = { NovelPanelStyle.translateMode(prefs) },
                 // ⚠️ 章卡片的主按钮（用户口径）：没任务 = 翻译本章；跑着 = 暂停；暂停了 = 继续。
@@ -3432,14 +3435,14 @@ class NovelReaderActivity : AppCompatActivity() {
         }
     }
 
-    /** 关闭进度队列前先确保最后一次 immediate 写入已入队；消费协程会把队列排空后自然退出。 */
-    private fun closeProgressWriter() {
+    /** 关闭进度队列前先确保最后一次 immediate 写入已入队；返回消费协程供退出时排空等待。 */
+    private fun closeProgressWriter(): Job? =
         synchronized(progressWriteLock) {
             progressDebounceJob?.cancel()
             progressDebounceJob = null
             progressWrites.close()
+            progressWriterJob
         }
-    }
 
     // ===== 沉浸 =====
     private fun enterImmersive() {

@@ -101,13 +101,12 @@ internal object NovelPanelAppearanceSection {
         onBackgroundPicked: (Int) -> Unit,
         onReaderModePicked: (Int) -> Unit,
     ) {
-        val dark = isDark()
         val modeId = when (readerMode) {
             NovelPanelStyle.READER_VERTICAL -> R.id.seg_mode_vertical
             NovelPanelStyle.READER_SCROLL -> R.id.seg_mode_scroll
             else -> R.id.seg_mode_paged
         }
-        NovelPanelViewBinding.applySeg(view, R.id.seg_mode, modeIds, modeId, dark) { id ->
+        NovelPanelViewBinding.applySeg(view, R.id.seg_mode, modeIds, modeId, isDark) { id ->
             onReaderModePicked(
                 when (id) {
                     R.id.seg_mode_vertical -> NovelPanelStyle.READER_VERTICAL
@@ -123,7 +122,7 @@ internal object NovelPanelAppearanceSection {
             NovelPanelStyle.ANIM_SIMULATION -> R.id.seg_anim_simulation
             else -> R.id.seg_anim_default
         }
-        NovelPanelViewBinding.applySeg(view, R.id.seg_animation, animationIds, animationId, dark) { id ->
+        NovelPanelViewBinding.applySeg(view, R.id.seg_animation, animationIds, animationId, isDark) { id ->
             cb.onAnimation(
                 when (id) {
                     R.id.seg_anim_none -> NovelPanelStyle.ANIM_NONE
@@ -139,7 +138,7 @@ internal object NovelPanelAppearanceSection {
             containerId = R.id.seg_background,
             ids = backgroundIds,
             checkedId = backgroundSegment(background),
-            dark = dark,
+            isDark = isDark,
             // 打开配色编辑器不算选中：取消时必须保留原背景选中项。
             shouldSelect = { it != R.id.seg_bg_custom },
         ) { id ->
@@ -283,6 +282,7 @@ internal object NovelPanelAppearanceSection {
         onReaderModePicked: (Int) -> Unit,
     ) {
         renderPaging(view, state, isDark, cb, onBackgroundPicked, onReaderModePicked)
+        applyModeDependence(view, state.readerMode)
         renderAppearance(
             view = view,
             colors = state.statusColors,

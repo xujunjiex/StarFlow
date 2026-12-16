@@ -127,7 +127,10 @@ internal object EpubFontSizeExtractor {
             }
             val end = source.indexOf('>', cursor + 1)
             if (end < 0) {
-                output.append(source.substring(cursor), stack.lastOrNull()?.scale ?: 1f)
+                output.append(
+                    HtmlTextExtractor.decodeEntities(source.substring(cursor)),
+                    stack.lastOrNull()?.scale ?: 1f,
+                )
                 break
             }
             val markup = source.substring(cursor, end + 1)
@@ -302,7 +305,8 @@ internal object EpubFontSizeExtractor {
                 else -> universal.add(rule)
             }
         }
-        return RuleIndex(true, byTag, byId, byClass, universal)
+        val hasRules = byTag.isNotEmpty() || byId.isNotEmpty() || byClass.isNotEmpty() || universal.isNotEmpty()
+        return RuleIndex(hasRules, byTag, byId, byClass, universal)
     }
 
     private fun computedScale(

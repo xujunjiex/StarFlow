@@ -385,4 +385,45 @@ class NovelChapterLoadCoordinatorTest {
             totalResolved += Triple(index, total, chars)
         }
     }
+
+    @Test
+    fun `invalidateChapterTotals 清空分母缓存并按新图片开关重算`() = runTest {
+        val host = RecordingHost().apply {
+            images = false
+            totalLoader = { _, _, includeImages -> if (includeImages) 12 else 10 }
+        }
+        val coord = NovelChapterLoadCoordinator(this, host)
+        coord.setBook(bookOf())
+
+        coord.ensureChapterTotal(0)
+        advanceUntilIdle()
+        assertEquals(10, coord.chapterTotals[0])
+        assertEquals(1, host.totalCalls)
+
+        host.images = true
+        coord.invalidateChapterTotals()
+        coord.ensureChapterTotal(0)
+        advanceUntilIdle()
+        assertEquals(12, coord.chapterTotals[0])
+        assertEquals(2, host.totalCalls)
+    }
+
+    @Test
+    fun `切到新章读译文失败不沿用上一章译文`() = runTest {
+        val host = RecordingHost().apply {
+            translationsLoader = { _, ch ->
+                if (ch == 0) mapOf(0 to "第0章译文") else error("boom")
+            }
+        }
+        val coord = NovelChapterLoadCoordinator(this, host)
+        coord.setBook(bookOf())
+
+        coord.loadChapter(0)
+        advanceUntilIdle()
+        assertEquals(mapOf(0 to "第0章译文"), coord.translations)
+
+        coord.loadChapter(1)
+        advanceUntilIdle()
+        assertTrue("跨章读译文异常不能残留上一章译文", coord.translations.isEmpty())
+    }
 }
