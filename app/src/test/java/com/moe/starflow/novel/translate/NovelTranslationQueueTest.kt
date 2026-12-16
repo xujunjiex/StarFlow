@@ -349,9 +349,9 @@ class NovelTranslationQueueTest {
         q.stop()
     }
 
-    /** 面板打开即暂停；关掉之后按同一套参数接着走。 */
+    /** 面板打开不再暂停队列；关闭也不会打断正在运行的队列。 */
     @Test
-    fun `面板打开暂停关闭后继续`() = runTest {
+    fun `面板打开不阻塞队列调度关闭也不打断`() = runTest {
         val t = FakeTranslator()
         val translated = mutableSetOf<Int>()
         val q = queue(backgroundScope, t, translated, page = { listOf(0, 1) }, chapterSize = 6, batchSize = 2)
@@ -359,11 +359,11 @@ class NovelTranslationQueueTest {
         q.setPanelOpen(true)
         q.start(book(), NovelTranslateMode.AUTO, currentChapter = { 0 }) { _, r -> translated += r.translations.keys }
         advanceTimeBy(5_000)
-        assertTrue("面板开着时不该翻", t.batches.isEmpty())
+        assertEquals("面板开着时自动队列应正常推进", listOf(listOf(0, 1)), t.batches)
 
         q.setPanelOpen(false)
         advanceTimeBy(5_000)
-        assertEquals(listOf(listOf(0, 1)), t.batches)
+        assertEquals("关闭面板不应重复提交已完成批次", listOf(listOf(0, 1)), t.batches)
         q.stop()
     }
 

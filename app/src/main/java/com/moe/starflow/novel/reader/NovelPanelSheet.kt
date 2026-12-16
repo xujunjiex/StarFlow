@@ -105,11 +105,14 @@ class NovelPanelCallbacks(
     /**
      * 宿主**此刻**的真实模式。
      *
-     * ⚠️ 不能用 `state.translateMode`：那是构造面板那一刻的快照，而宿主在打开面板时会
-     * `pauseToManual()` 把模式回退成手动 —— 不回读的话面板会一直显示「自动」选中，
-     * 用户以为自动还在跑（漫画那份同样处理，见 `cb.currentTranslateMode()`）。
+     * ⚠️ 不能用 `state.translateMode`：那是构造面板那一刻的快照，宿主可能已因参数变更、
+     * 清除译文或离开阅读器把模式回退成手动 —— 不回读的话面板会停在旧选中项
+     * （漫画那份同样处理，见 `cb.currentTranslateMode()`）。
      */
     val currentTranslateMode: () -> NovelTranslateMode = { NovelTranslateMode.MANUAL },
+
+    /** 翻译相关参数（语言 / 批参数 / 并发 / 同时翻译图片）被用户改动：宿主决定是否中断并回退手动。 */
+    val onTranslationParamChanged: () -> Unit = {},
 
     /** 某章有多少段（章行的分母）：宿主懒解析后回推。 */
     val onNeedChapterTotal: (Int) -> Unit = {},

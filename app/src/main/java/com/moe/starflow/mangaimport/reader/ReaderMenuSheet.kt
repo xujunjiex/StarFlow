@@ -129,10 +129,12 @@ class ReaderMenuCallbacks(
     val onDebounceMs: (Int) -> Unit = {},
     val onAheadPages: (Int) -> Unit = {},
     val onTranslatePageJump: (Int) -> Unit = {},
-    /** 面板打开：宿主应暂停翻译队列。 */
+    /** 面板打开：不再暂停翻译队列（由宿主清理临时点击态）。 */
     val onPanelOpened: () -> Unit = {},
-    /** 面板关闭：宿主可恢复队列。 */
+    /** 面板关闭：不再强制取消并重启活跃队列；仅空闲且非手动时由宿主按需拉起。 */
     val onPanelClosed: () -> Unit = {},
+    /** 翻译相关参数（语言 / 防抖 / 增量页数 / 请求策略 / 流式 / 合并页数 / 回退 / 并发）被用户改动。 */
+    val onTranslationParamChanged: () -> Unit = {},
     val onOpenModelManagement: () -> Unit = {},
     val onOpenApiConfig: () -> Unit = {},
     /** 点调色面板的「超分模型」行：跳模型管理页的**超分 Tab**。 */
@@ -360,10 +362,8 @@ class ReaderMenuSheet(
 
     override fun onStart() {
         super.onStart()
-        // 面板打开 → 暂停翻译队列（用户在调设置，不该后台继续翻）。
+        // 面板打开：不再暂停翻译队列，只同步宿主真实状态。
         cb.onPanelOpened()
-        // ⚠️ 顺序不能反：onPanelOpened 里宿主会把模式回退到手动，随后必须回读覆盖面板选中态，
-        // 否则面板显示「自动」而实际是手动，用户点那个已选中的条目不会有任何反应。
         setTranslateMode(cb.currentTranslateMode())
         // 章节状态同样回读：面板的 onCreateView 是异步的，这中间宿主完全可能已经翻页换章，
         // 不覆盖的话章标题行会停在上一次打开时的章号
@@ -412,7 +412,7 @@ class ReaderMenuSheet(
             PreferenceManager.getDefaultSharedPreferences(requireContext()).unregisterOnSharedPreferenceChangeListener(it)
         }
         appPrefsListener = null
-        // 面板关闭 → 恢复队列：这就是"选了自动/增量也要等退出面板才开始翻"
+        // 面板关闭：不打断已在运行的自动队列，仅在模式非手动且队列空闲时由宿主按需拉起
         cb.onPanelClosed()
         super.onStop()
     }
@@ -839,6 +839,7 @@ class ReaderMenuSheet(
             prefs.setString("Source_Language", t)
             prefs.setString("Target_Language", s)
             refreshLangRow(view)
+            if (s != t) cb.onTranslationParamChanged()
         }
 
         // Webtoon 滚动模式下翻页动画/自动翻页不生效：禁用并置灰（切回分页模式自动恢复；此处初始化，切模式时 applyModeDependence 即时同步）
@@ -1472,9 +1473,17 @@ class ReaderMenuSheet(
                 else -> null
             },
             onLanguageSelected = { locale ->
-                if (type == 1) customPrefs.setString("Source_Language", locale.getOriCode())
-                else customPrefs.setString("Target_Language", locale.getOriCode())
-                refreshLangRow(requireView())
+                val key = if (type == 1) "Source_Language" else "Target_Language"
+                val fallback = if (type == 1) "ja" else "zh"
+                val previous = customPrefs.getString(key, fallback)
+                val next = locale.getOriCode()
+                if (previous != next) {
+                    customPrefs.setString(key, next)
+                    refreshLangRow(requireView())
+                    cb.onTranslationParamChanged()
+                } else {
+                    refreshLangRow(requireView())
+                }
             }
         ).show()
     }
@@ -1637,6 +1646,7 @@ class ReaderMenuSheet(
         swStream.setOnCheckedChangeListener { _, isChecked ->
             if (com.moe.starflow.manga.config.MangaRequestPolicy.isStreamOutputEnabled(sp) != isChecked) {
                 com.moe.starflow.manga.config.MangaRequestPolicy.setStreamOutputEnabled(sp, isChecked)
+                cb.onTranslationParamChanged()
             }
         }
 
@@ -1648,6 +1658,7 @@ class ReaderMenuSheet(
             }
             if (com.moe.starflow.manga.config.MangaRequestPolicy.pageRequestMode(sp) != mode) {
                 com.moe.starflow.manga.config.MangaRequestPolicy.setPageRequestMode(sp, mode)
+                cb.onTranslationParamChanged()
             }
             view.findViewById<TextView>(R.id.tv_page_request_mode_hint).text = pageRequestModeSummary(mode)
         }
@@ -1658,8 +1669,10 @@ class ReaderMenuSheet(
                 com.moe.starflow.manga.config.MangaRequestPolicy.MAX_BATCH_PAGES,
             )
             tvBatchValue.text = getString(R.string.manga_batch_pages_value, n)
+            val prev = com.moe.starflow.manga.config.MangaRequestPolicy.batchPages(sp)
             com.moe.starflow.manga.config.MangaRequestPolicy.setBatchPages(sp, n)
             refreshRequestPolicyRows(view)
+            if (prev != n) cb.onTranslationParamChanged()
         })
 
         rgFallback.setOnCheckedChangeListener { _, checkedId ->
@@ -1670,6 +1683,7 @@ class ReaderMenuSheet(
             }
             if (com.moe.starflow.manga.config.MangaRequestPolicy.batchFallbackMode(sp) != mode) {
                 com.moe.starflow.manga.config.MangaRequestPolicy.setBatchFallbackMode(sp, mode)
+                cb.onTranslationParamChanged()
             }
             val configurable = com.moe.starflow.manga.config.MangaRequestPolicy.isBatchFallbackConfigurableFromPrefs(sp, requireContext())
             view.findViewById<TextView>(R.id.tv_batch_fallback_hint).text =
@@ -1786,6 +1800,7 @@ class ReaderMenuSheet(
      * 现在只留「回读」一条，参数入口退化成"请刷新"，不会再出现两个状态源悄悄分叉。
      */
     fun notifyTranslateChanged() {
+        setTranslateMode(cb.currentTranslateMode())
         refreshChapterState()
     }
 

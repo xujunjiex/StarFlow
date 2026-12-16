@@ -527,7 +527,9 @@ class MangaReaderActivity : AppCompatActivity() {
                 ?.setTranslateMode(ReaderTranslationController.MODE_MANUAL)
             if (wasBatch || pausedChapters > 0) notifyUser(getString(R.string.manga_debug_requires_off))
         }
-        translationController?.resumeFromBackground()
+        pausedToManualNotified = false
+        translationController?.resumeQueueIfIdle()
+        pushPanelNow()
         if (TranslationJobService.hasActiveJobs()) TranslationJobService.start(applicationContext)
 
     }
@@ -545,18 +547,22 @@ class MangaReaderActivity : AppCompatActivity() {
         lastTranslateClickMs = 0L
         autoTurnJob?.cancel()
         autoTurnJob = null
-        // ⚠️ 用户口径：「退出阅读器自动暂停回退手动，但**没有 app 的提示信息**」——
-        // 原来这条提示写在 `onDestroy` 里，而 Activity 正在销毁时弹的 Toast 经常被系统直接吞掉
-        // （Activity 一销毁 Toast 就跟着没了）。所以**在 onStop 里先判 isFinishing**（真的要关掉了），
-        // 那一刻窗口还在，提示看得见；onDestroy 里保留一个兜底（正常路径不会再弹第二次）。
-        if (isFinishing && translationController?.translateMode?.value != ReaderTranslationController.MODE_MANUAL) {
-            pausedToManualNotified = true
-            showPausedToManualNotice()
+        // 任何离开阅读器（退出 / 切后台 / 跳设置页等非配置变更的 onStop）均中断前台自动翻译并回退手动；
+        // 配置变更（屏幕旋转等）保留当前模式与状态，由重建后的阅读器续跑。
+        // ⚠️ 先 dismiss() 再发提示：先发会被浮层清掉；窗口此刻还在，提示不会被系统吞掉。
+        if (!isChangingConfigurations) {
+            val wasAuto = translationController?.translateMode?.value != ReaderTranslationController.MODE_MANUAL
+            val interrupted = translationController?.onReaderStopped(changingConfigurations = false) == true
+            TranslationStatusOverlay.getInstance(this@MangaReaderActivity).dismiss()
+            if (interrupted) {
+                pausedToManualNotified = true
+                showForceStoppedNotice(toManual = wasAuto)
+            }
+            refreshTranslationChrome()
+            pushPanelNow()
+        } else {
+            TranslationStatusOverlay.getInstance(this@MangaReaderActivity).dismiss()
         }
-        // 切后台必须暂停队列：lifecycleScope 不会因 onStop 取消，否则 OCR + 翻译 + HyMT2 推理
-        // 会在后台整段跑，且常驻状态芯片（系统窗口）会一直盖在别的应用上
-        translationController?.pauseForBackground()
-        TranslationStatusOverlay.getInstance(this@MangaReaderActivity).dismiss()
         // ⚠️ **不复位顶距**（用户口径 2026-10-03：「整个提示系统顶部就固定在当前计算过尺寸的位置，
         //    不管是阅读器还是截屏位置固定在这个位置」）——复位就等于回到"两条链路两个位置"。
         //    顶距留在单例里，下一屏（游戏/截屏）的提示也落在同一条线上。
@@ -757,7 +763,11 @@ class MangaReaderActivity : AppCompatActivity() {
         if (::manga.isInitialized) outState.putString("source_revision", manga.sourceIndexPath)
         outState.putInt(STATE_CURRENT_PAGE, currentPage)
         outState.putBoolean(STATE_FROM_SETTINGS, returnedFromSettings)
-        outState.putInt(STATE_TRANSLATE_MODE, restoredTranslateMode)
+        // 仅配置变更（旋转等）保留当前翻译模式；跳设置页返回或退出均已回退手动，不再静默恢复。
+        outState.putInt(
+            STATE_TRANSLATE_MODE,
+            if (isChangingConfigurations) (translationController?.translateMode?.value ?: -1) else -1,
+        )
     }
 
     private fun realignPagerAfterResize() {
@@ -838,8 +848,8 @@ class MangaReaderActivity : AppCompatActivity() {
         // 但**不会**动我们这张表 —— 留着过期 id 没害处（id 永不复用），但没必要攒着。
         clearAllSrRunningChips()
         TranslationStatusOverlay.getInstance(this@MangaReaderActivity).dismiss()
-        // 兜底：onStop 没发过（进程被杀/未走 onStop 的路径）而当时确实在自动翻 → 补一次
-        if (wasActive && !pausedToManualNotified) {
+        // 兜底：onStop 没发过（进程被杀/未走 onStop 的路径）而当时确实在自动翻 → 补一次（旋转重建不弹）
+        if (wasActive && !pausedToManualNotified && !isChangingConfigurations) {
             showForceStoppedNotice(toManual = true)
         }
         // ⚠️ 释放本 Activity 自持的页数据源：PDF 的 `PdfRenderer` 占着 FD（有限资源）。
@@ -2567,14 +2577,20 @@ class MangaReaderActivity : AppCompatActivity() {
             )
             return
         }
+        val wasAuto = controller.translateMode.value != ReaderTranslationController.MODE_MANUAL
         if (controller.startChaptersBatch(
                 targets = targets,
                 forceReOcr = forceReOcr,
                 onlyFailedBubblesForPartial = onlyFailedBubblesForPartial,
             )
         ) {
+            if (wasAuto) {
+                TranslationStatusOverlay.getInstance(this).dismiss()
+                showPausedToManualNotice()
+            }
             TranslationJobService.start(applicationContext)
             chapterNotificationAccess.ensureForTask()
+            refreshTranslationChrome()
             refreshProgressTranslation()
             pushPanelNow()
         }
@@ -2736,6 +2752,7 @@ class MangaReaderActivity : AppCompatActivity() {
             return
         }
         // 章标题一起带过去：后台任务要靠它显示通知栏文案（阅读器关掉后拿不到 chapters）
+        val wasAuto = controller.translateMode.value != ReaderTranslationController.MODE_MANUAL
         controller.startChapterJob(
             chapterIndex = chapterIndex,
             pages = pages,
@@ -2744,10 +2761,16 @@ class MangaReaderActivity : AppCompatActivity() {
             forceReOcr = forceReOcr,
             onlyFailedBubblesForPartial = onlyFailedBubblesForPartial,
         )
+        if (wasAuto) {
+            TranslationStatusOverlay.getInstance(this).dismiss()
+            showPausedToManualNotice()
+        }
         // 任务在应用级后台跑：把前台服务拉起来（通知栏进度 + 暂停/取消按钮）
         TranslationJobService.start(applicationContext)
         chapterNotificationAccess.ensureForTask()
+        refreshTranslationChrome()
         refreshProgressTranslation()
+        pushPanelNow()
     }
 
     /**
@@ -3567,12 +3590,7 @@ class MangaReaderActivity : AppCompatActivity() {
                 null
             }
 
-            // ⚠️ **顺序敏感**：面板一打开，控制器就会回退到手动模式（setPanelOpen → pauseToManual），
-            // 所以必须在这里、回退发生**之前**记下模式：
-            //   · 提示用 —— 从自动/增量退下来要告知用户，否则用户以为设置被清掉了
-            //   · 面板初值用 —— 否则面板会直接显示"手动"，连"退回过"都看不出来
-            // 控制器侧没有对应回调可用：它只能看到"原本有没有任务在跑"，队列空闲时不会提示，
-            // 而那种情况恰恰最需要提示。
+            // 面板打开时不再回退手动；这里取当前模式作为初始快照，后续一切变化仍经 currentTranslateMode 单源回读。
             val modeBeforeOpen = translationController?.translateMode?.value
                 ?: ReaderTranslationController.MODE_MANUAL
             val sheet = ReaderMenuSheet(
@@ -3657,10 +3675,9 @@ class MangaReaderActivity : AppCompatActivity() {
                     currentPage = currentPage) },
                 onSettings = {
                     // 从个性化设置返回后重建阅读器（配置项要重新读取才生效，见 onStart）。
-                    // 顺带记下翻译模式：控制器随 Activity 一起重建，不恢复的话自动/增量会退回手动。
+                    // 离开阅读器时 onStop 已将自动翻译回退手动，返回后不自动恢复旧模式。
                     returnedFromSettings = true
-                    restoredTranslateMode =
-                        translationController?.translateMode?.value ?: ReaderTranslationController.MODE_MANUAL
+                    restoredTranslateMode = -1
                     startActivity(Intent(this@MangaReaderActivity, SettingPageActivity::class.java)
                         .putExtra(SettingPageActivity.EXTRA_FRAGMENT_TYPE, SettingPageActivity.TYPE_FRAGMENT_PERSONALIZATION))
                 },
@@ -3691,20 +3708,27 @@ class MangaReaderActivity : AppCompatActivity() {
                     }
                     refreshTranslationChrome()
                 },
-                onDebounceMs = { ms -> translationController?.debounceMs?.value = ms },
-                onAheadPages = { n -> translationController?.aheadPages?.value = n },
+                onDebounceMs = { ms ->
+                    val controller = translationController
+                    if (controller != null && controller.debounceMs.value != ms) {
+                        controller.debounceMs.value = ms
+                        onTranslationParamChangedFromPanel()
+                    }
+                },
+                onAheadPages = { n ->
+                    val controller = translationController
+                    if (controller != null && controller.aheadPages.value != n) {
+                        controller.aheadPages.value = n
+                        onTranslationParamChangedFromPanel()
+                    }
+                },
+                onTranslationParamChanged = { onTranslationParamChangedFromPanel() },
                 onTranslatePageJump = { page -> goToPage(page) },
-                // 翻译面板开合：打开时暂停队列（用户在调设置），关闭后才恢复 ——
-                // 即"选了自动/增量也要等退出面板才开始翻"
+                // 底部面板开合不再中断/回退自动翻译，也不隐藏顶部进度浮层；关闭时不打断已在运行的队列
                 onPanelOpened = {
                     cancelPendingManualTranslateClick()
                     lastTranslateClickMs = 0L
                     translationController?.setPanelOpen(true)
-                    TranslationStatusOverlay.getInstance(this@MangaReaderActivity).dismiss()
-                    // 回退到手动必须告知（modeBeforeOpen 是回退前的模式，见上方说明）
-                    if (modeBeforeOpen != ReaderTranslationController.MODE_MANUAL) {
-                        showPausedToManualNotice()
-                    }
                 },
                 onPanelClosed = {
                     if (activeDebugEngine() != null) translationController?.setMode(ReaderTranslationController.MODE_MANUAL)
@@ -3766,8 +3790,10 @@ class MangaReaderActivity : AppCompatActivity() {
                     // `TranslationConcurrency.mangaConcurrency` 都读 `getDefaultSharedPreferences`。
                     // 写到阅读器自己的 `manga_reader` 文件里，滑块看着能调、值也存下来了，
                     // 但批量翻译永远用默认值 —— 静默失效（典型的"两个 prefs 文件"坑）。
-                    PreferenceManager.getDefaultSharedPreferences(applicationContext)
-                        .edit().putInt(TranslationConcurrency.KEY_MANGA, n).apply()
+                    val sp = PreferenceManager.getDefaultSharedPreferences(applicationContext)
+                    val prev = TranslationConcurrency.mangaConcurrency(applicationContext, sp)
+                    sp.edit().putInt(TranslationConcurrency.KEY_MANGA, n).apply()
+                    if (prev != n) onTranslationParamChangedFromPanel()
                 },
                 // 面板里拖字号滑块 / 切「自动」：作废已渲染译图并重渲染当前页
                 onFontSizeChanged = { onFontSizeChangedFromPanel() },
@@ -3777,6 +3803,22 @@ class MangaReaderActivity : AppCompatActivity() {
         )
         sheet.show(supportFragmentManager, ReaderMenuSheet.TAG)
         }
+    }
+
+    /**
+     * 面板里改了翻译相关参数：若自动/增量开启或前台有在途任务，统一中断并回退手动并提示；
+     * 手动空闲时静默生效。随后同步宿主状态到面板（单源回读）。
+     */
+    private fun onTranslationParamChangedFromPanel() {
+        val controller = translationController ?: return
+        val wasAuto = controller.translateMode.value != ReaderTranslationController.MODE_MANUAL
+        val interrupted = controller.pauseForTranslationParamChange()
+        if (interrupted) {
+            TranslationStatusOverlay.getInstance(this).dismiss()
+            showForceStoppedNotice(toManual = wasAuto)
+        }
+        refreshTranslationChrome()
+        pushPanelNow()
     }
 
     // ===== 背景（含面板配色来源判断） =====

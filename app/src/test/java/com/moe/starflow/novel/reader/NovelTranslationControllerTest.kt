@@ -310,6 +310,114 @@ class NovelTranslationControllerTest {
         assertEquals(1, secondHost.removedListeners.size)
     }
 
+    @Test
+    fun `setPanelOpen 打开和关闭不中断自动翻译且不强制重启活跃队列`() = runControllerTest { scope ->
+        val host = FakeHost(scope).apply {
+            started = true
+            mode = NovelTranslateMode.AUTO
+            bookValue = bookOf()
+        }
+        val translator = FakeTranslator()
+        host.nextTranslator = { translator }
+        val controller = NovelTranslationController(backgroundScope, host)
+        controller.onStartBind()
+        assertTrue(controller.queueRunning)
+        val abortsBefore = translator.abortCount
+        val createsBefore = host.queueCreateCalls
+
+        controller.setPanelOpen(true)
+        assertEquals(NovelTranslateMode.AUTO, host.mode)
+        assertTrue("打开面板不得停掉自动队列", controller.queueRunning)
+        assertEquals("打开面板不得 abort 在途请求", abortsBefore, translator.abortCount)
+        assertEquals(0, host.pauseNotifications)
+
+        controller.setPanelOpen(false)
+        assertEquals(NovelTranslateMode.AUTO, host.mode)
+        assertTrue("关闭面板不得取消已在运行的队列", controller.queueRunning)
+        assertEquals("关闭面板不得强制重建队列", createsBefore, host.queueCreateCalls)
+        assertEquals("关闭面板不得 abort 活跃队列", abortsBefore, translator.abortCount)
+        controller.onDestroyRelease()
+    }
+
+    @Test
+    fun `pauseForTranslationParamChange 自动模式回退手动而手动空闲静默`() = runControllerTest { scope ->
+        val host = FakeHost(scope).apply {
+            started = true
+            mode = NovelTranslateMode.MANUAL
+            bookValue = bookOf()
+        }
+        val translator = FakeTranslator()
+        host.nextTranslator = { translator }
+        val controller = NovelTranslationController(backgroundScope, host)
+
+        assertFalse("手动且空闲修改参数应静默不回退", controller.pauseForTranslationParamChange())
+        assertEquals(NovelTranslateMode.MANUAL, host.mode)
+
+        host.mode = NovelTranslateMode.AUTO
+        controller.restartQueueIfNeeded(force = true)
+        assertTrue(controller.queueRunning)
+
+        assertTrue("自动模式修改参数必须中断并回退手动", controller.pauseForTranslationParamChange())
+        assertEquals(NovelTranslateMode.MANUAL, host.mode)
+        assertFalse(controller.queueRunning)
+        assertTrue("中断应调用 abortAll", translator.abortCount >= 1)
+        controller.onDestroyRelease()
+    }
+
+    @Test
+    fun `onReaderStopped 配置变更保留模式而离开阅读器回退手动`() = runControllerTest { scope ->
+        val host = FakeHost(scope).apply {
+            started = true
+            mode = NovelTranslateMode.AHEAD
+            bookValue = bookOf()
+        }
+        val translator = FakeTranslator()
+        host.nextTranslator = { translator }
+        val controller = NovelTranslationController(backgroundScope, host)
+        controller.onStartBind()
+        assertTrue(controller.queueRunning)
+
+        // 旋转屏幕（配置变更）：保留模式且不发回退提示
+        controller.onReaderStopped(changingConfigurations = true)
+        assertEquals(NovelTranslateMode.AHEAD, host.mode)
+        assertEquals(0, host.pauseNotifications)
+        controller.onDestroyRelease(recreating = true)
+        assertEquals("配置变更重建不得把模式重置为手动", NovelTranslateMode.AHEAD, host.mode)
+        assertEquals("配置变更重建不得弹回退提示", 0, host.pauseNotifications)
+
+        // 正常离开阅读器（非配置变更）：中断并回退手动且只提示一次
+        val controller2 = NovelTranslationController(backgroundScope, host)
+        controller2.onStartBind()
+        assertTrue(controller2.queueRunning)
+        controller2.onReaderStopped(changingConfigurations = false)
+        assertEquals(NovelTranslateMode.MANUAL, host.mode)
+        assertFalse(controller2.queueRunning)
+        assertEquals(1, host.pauseNotifications)
+        controller2.onDestroyRelease(recreating = false)
+        assertEquals(1, host.pauseNotifications)
+    }
+
+    @Test
+    fun `switchMode 切自动立即启动且切手动回退停止`() = runControllerTest { scope ->
+        val host = FakeHost(scope).apply {
+            started = true
+            mode = NovelTranslateMode.MANUAL
+            bookValue = bookOf()
+        }
+        val translator = FakeTranslator()
+        host.nextTranslator = { translator }
+        val controller = NovelTranslationController(backgroundScope, host)
+
+        assertTrue(controller.switchMode(NovelTranslateMode.AUTO))
+        assertEquals(NovelTranslateMode.AUTO, host.mode)
+        assertTrue("面板选自动应立即启动队列", controller.queueRunning)
+
+        assertTrue(controller.switchMode(NovelTranslateMode.MANUAL))
+        assertEquals(NovelTranslateMode.MANUAL, host.mode)
+        assertFalse("面板选手动应立刻停队列", controller.queueRunning)
+        controller.onDestroyRelease()
+    }
+
     private fun runControllerTest(block: suspend TestScope.(CoroutineScope) -> Unit) = runTest {
         val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
         try {

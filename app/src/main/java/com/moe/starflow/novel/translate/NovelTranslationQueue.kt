@@ -17,7 +17,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 /** 队列阶段。 */
 enum class NovelQueuePhase {
-    /** 未启用 / 面板打开中 / 手动模式闲着。 */
+    /** 未启用 / 手动模式闲着。 */
     IDLE,
     /** 抢翻译锁中（漫画/悬浮窗翻译在跑时会出现）。 */
     WAITING_LOCK,
@@ -66,7 +66,8 @@ data class NovelQueueState(
  * ⚠️ 三条纪律别改回去（都是踩过的坑）：
  * 1. 文本推理不持 OCR/SR 锁；本地引擎由请求工作线程统一串行，插图独立申请 OCR 锁
  * 2. **失败的批要记进 [failedAnchors] 跳过**，否则每轮重挑同一批 → 无限重试、额度烧光
- * 3. **面板打开时状态置空**（`NovelQueueState()`），否则用户看到一条永远不动的假进度
+ * 3. **底部面板开合不影响队列调度**：面板只是设置界面，不再暂停/隐藏进度；需要停翻只能由宿主
+ *    显式切回手动或离开阅读器
  *
  * ### 并发（2026-10 加，用户口径；2026-10-03 收紧）
  * 「最多 N 个批同时在飞、错峰启动（默认 500ms 一个），第 1 个结束后立刻补第 N+1 个」——
@@ -148,8 +149,8 @@ class NovelTranslationQueue(
      */
     private val isImagePara: (chapterIndex: Int, paraIndex: Int) -> Boolean = { _, _ -> false },
     /**
-     * 事件驱动空闲挂起：为 true 时，队列在 `DRAINED` 或 `panelOpen` 状态下不再周期性轮询，
-     * 而是挂起等待宿主调用 [notifyStateChanged] / [setPanelOpen] 唤醒，实现空闲 0 唤醒。
+     * 事件驱动空闲挂起：为 true 时，队列在 `DRAINED` 状态下不再周期性轮询，
+     * 而是挂起等待宿主调用 [notifyStateChanged] 唤醒，实现空闲 0 唤醒。
      */
     private val eventDrivenIdle: Boolean = false,
 ) {
@@ -176,8 +177,6 @@ class NovelTranslationQueue(
     private var job: Job? = null
     /** 队列运行代次：旧 job 的 finally 不得清掉新 job 刚占用的 [imageBusy]。 */
     private val runGeneration = java.util.concurrent.atomic.AtomicLong(0)
-    @Volatile
-    private var panelOpen = false
     private val wakeSignal = Channel<Unit>(Channel.CONFLATED)
 
     /** 通知队列视野/章节/配置/译文发生变化，立即唤醒空闲挂起的调度循环。 */
@@ -304,12 +303,6 @@ class NovelTranslationQueue(
             val spanChanged = java.util.concurrent.atomic.AtomicBoolean(false)
             val settled = java.util.concurrent.atomic.AtomicBoolean(false)
             while (isActive) {
-                if (panelOpen) {
-                    // 面板打开：状态置空 + 不动。用户在看面板时翻下去既浪费额度也可能翻错
-                    _state.value = NovelQueueState()
-                    awaitWake(if (eventDrivenIdle) -1L else LOCK_POLL_MS)
-                    continue
-                }
                 val inflightNow = synchronized(lock) { inflight.size }
                 if (inflightNow >= slots) {
                     // 并发占满：等一个批结束（下一轮**立刻**补位，不再等错峰/防抖）
@@ -650,28 +643,33 @@ class NovelTranslationQueue(
         }
     }
 
-    fun stop() {
+    /**
+     * 停止队列并返回被取消的调度 Job（调用方可 join 等待在途批真正退出）。
+     *
+     * ⚠️ 光取消协程**不会中止已经发出的 HTTP 请求**：那些请求会继续跑到服务端返回，
+     * 白烧额度、退出也被拖慢。用户口径 2026-10-03「退出阅读器要**立刻终止**自动/增量翻译」
+     * → 连在途请求一起中止。引擎侧语义是「取消该实例上所有在飞请求」，
+     * 这里要的正是全停（不存在误伤同实例其它批的问题：整章任务用的是**另一个**引擎实例）。
+     */
+    fun stop(): Job? {
         runGeneration.incrementAndGet()
-        job?.cancel()
+        val oldJob = job
         job = null
+        oldJob?.cancel()
         imageBusy.set(false)
-        // ⚠️ 光取消协程**不会中止已经发出的 HTTP 请求**：那些请求会继续跑到服务端返回，
-        // 白烧额度、退出也被拖慢。用户口径 2026-10-03「退出阅读器要**立刻终止**自动/增量翻译」
-        // → 连在途请求一起中止。引擎侧语义是「取消该实例上所有在飞请求」，
-        // 这里要的正是全停（不存在误伤同实例其它批的问题：整章任务用的是**另一个**引擎实例）。
         runCatching { translator.abortAll() }
         inflightParasView = emptySet()
         _state.value = NovelQueueState()
+        return oldJob
     }
 
     /**
-     * 翻译面板开合：**打开即暂停**（与漫画 `pauseToManual` 同义，「回退手动」由宿主做）。
+     * 底部面板开合**不再暂停或阻塞队列调度**（面板是设置界面，进度浮层继续可见）。
      *
-     * 用户打开面板多半是要改设置，此时继续按旧设置翻下去既浪费额度也可能翻错；
-     * 关闭面板后由调用方按新参数重启队列。
+     * 保留入口仅兼容既有宿主调用；需要停止自动翻译时由宿主显式调用 `pauseToManual()`。
      */
+    @Suppress("UNUSED_PARAMETER")
     fun setPanelOpen(open: Boolean) {
-        panelOpen = open
-        if (!open) notifyStateChanged()
+        // 面板开合不再是翻译生命周期的一部分。
     }
 }

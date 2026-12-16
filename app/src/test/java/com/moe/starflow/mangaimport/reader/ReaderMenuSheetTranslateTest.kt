@@ -485,4 +485,72 @@ class ReaderMenuSheetTranslateTest {
             sp.edit().clear().commit()
         }
     }
+
+    @Test
+    fun notifyTranslateChanged_syncsModeFromHostWithoutEchoing() {
+        var hostMode = 1
+        var echoCalls = 0
+        val s = ReaderMenuSheet(
+            ReaderMenuState(translateMode = 1, pageTranslations = emptyList(), isDarkPanel = false),
+            ReaderMenuCallbacks(
+                onMode = {}, onAnimation = {}, onBackground = {}, onAutoTurn = { _, _ -> },
+                onColorFilterChanged = {}, onResetColor = {}, onRotate = {}, onDownload = {},
+                onSettings = {},
+                onTranslateMode = { echoCalls++ },
+                currentTranslateMode = { hostMode },
+            ),
+        ).apply { languagesList = { _, _ -> emptyList() } }
+
+        val view = buildPanel(s)
+        assertTrue(view.findViewById<RadioButton>(R.id.translate_mode_auto).isChecked)
+
+        hostMode = 0
+        s.notifyTranslateChanged()
+        assertTrue("宿主回退手动后 notifyTranslateChanged 必须同步单选按钮", view.findViewById<RadioButton>(R.id.translate_mode_manual).isChecked)
+        assertEquals("单向同步不得回弹 onTranslateMode", 0, echoCalls)
+    }
+
+    @Test
+    fun translationParamsTriggerCallback_whileDisplayFontSizeDoesNot() {
+        val sp = com.moe.starflow.utils.CustomPreference.getInstance(ctx).getSharedPreferences()
+        val defaultSp = androidx.preference.PreferenceManager.getDefaultSharedPreferences(ctx)
+        sp.edit().clear().commit()
+        defaultSp.edit().clear().commit()
+        try {
+            sp.edit().putString("Source_Language", "ja").putString("Target_Language", "zh").commit()
+            var paramChanges = 0
+            val s = ReaderMenuSheet(
+                ReaderMenuState(translateMode = 1, pageTranslations = emptyList(), isDarkPanel = false),
+                ReaderMenuCallbacks(
+                    onMode = {}, onAnimation = {}, onBackground = {}, onAutoTurn = { _, _ -> },
+                    onColorFilterChanged = {}, onResetColor = {}, onRotate = {}, onDownload = {},
+                    onSettings = {},
+                    onTranslationParamChanged = { paramChanges++ },
+                    currentTranslateMode = { 1 },
+                ),
+            ).apply { languagesList = { _, _ -> emptyList() } }
+
+            val controller = Robolectric.buildActivity(androidx.fragment.app.FragmentActivity::class.java).create().start().resume()
+            controller.get().supportFragmentManager.beginTransaction().add(s, "param-change-test").commitNow()
+            val view = s.requireView()
+
+            // 纯展示参数（字号自动开关）不得触发翻译参数变更回调
+            view.findViewById<View>(R.id.btn_font_auto).performClick()
+            assertEquals("改译文字号不应触发翻译参数中断", 0, paramChanges)
+
+            // 翻译参数（互换语言 / 流式输出 / 单页请求方式）必须触发回调
+            view.findViewById<View>(R.id.btn_swap_lang).performClick()
+            assertEquals("互换语言应触发 onTranslationParamChanged", 1, paramChanges)
+
+            val swStream = view.findViewById<android.widget.Switch>(R.id.sw_stream_output)
+            swStream.isChecked = !swStream.isChecked
+            assertEquals("切换流式输出应触发 onTranslationParamChanged", 2, paramChanges)
+
+            view.findViewById<RadioButton>(R.id.rb_req_whole_page).isChecked = true
+            assertEquals("切换单页请求方式应触发 onTranslationParamChanged", 3, paramChanges)
+        } finally {
+            sp.edit().clear().commit()
+            defaultSp.edit().clear().commit()
+        }
+    }
 }

@@ -153,6 +153,10 @@ class NovelTranslationController(
     var queueRunning: Boolean = false
         private set
 
+    /** 模式切换代次：旧模式切换的异步收尾不得覆盖用户刚选的新模式。 */
+    private var modeSwitchGeneration = 0L
+    private var pendingSwitchJob: Job? = null
+
     /** 队列最近一次的模式（与 [queueChapter] 一起做「重复调用短路」）。 */
     private var queueMode: NovelTranslateMode? = null
     private var queueChapter: Int = -1
@@ -271,6 +275,8 @@ class NovelTranslationController(
      * 就地重启会让翻译在后台跑起来；回到前台由 `onStartBind → restartQueueIfNeeded()` 接上。
      */
     fun onEngineConfigChanged() {
+        pendingSwitchJob?.cancel()
+        pendingSwitchJob = null
         queue?.stop()
         queue = null
         releaseCachedTranslator()
@@ -349,9 +355,12 @@ class NovelTranslationController(
         imageStageChapter = -1
         wasQueueRunning = queueRunning
         val wasTranslating = host.translateMode() != NovelTranslateMode.MANUAL ||
-            translationJob?.isActive == true || imageJob?.isActive == true
+            queueRunning || translationJob?.isActive == true || imageJob?.isActive == true
         val notifyPause = wasTranslating
         if (notifyPause) pausedToManualNotified = true
+        modeSwitchGeneration += 1
+        pendingSwitchJob?.cancel()
+        pendingSwitchJob = null
         translationJob?.cancel()
         translationJob = null
         imageJob?.cancel()
@@ -368,8 +377,18 @@ class NovelTranslationController(
         if (notifyPause) host.showPausedNotice()
     }
 
+    /**
+     * 离开前台（`onStop`）：配置变更重建时保留模式与状态；其余任何离开一律中断前台自动翻译并回退手动。
+     */
+    fun onReaderStopped(changingConfigurations: Boolean) {
+        if (changingConfigurations) return
+        onStopPause()
+    }
+
     /** 退出：释放所有前台资源；章任务宿主只解绑 UI/监听，不取消应用级任务。 */
-    fun onDestroyRelease() {
+    fun onDestroyRelease(recreating: Boolean = false) {
+        pendingSwitchJob?.cancel()
+        pendingSwitchJob = null
         queue?.stop()
         queue = null
         releaseCachedTranslator()
@@ -394,7 +413,8 @@ class NovelTranslationController(
         chapterHost?.unbindUi()
         chapterHost = null
         chapterJobChips.clear()
-        if (!pausedToManualNotified &&
+        if (!recreating &&
+            !pausedToManualNotified &&
             host.translateMode() != NovelTranslateMode.MANUAL &&
             wasQueueRunning
         ) {
@@ -510,8 +530,22 @@ class NovelTranslationController(
         queue?.notifyStateChanged()
     }
 
+    /**
+     * 底部面板开合**不再中断或隐藏自动翻译**。
+     *
+     * - 打开：仅通知队列（当前实现为空操作），进度浮层保持可见，不切手动。
+     * - 关闭：不再强制取消并重启活跃队列；仅在模式非手动且队列未活跃时按需拉起。
+     */
     fun setPanelOpen(open: Boolean) {
         queue?.setPanelOpen(open)
+        if (!open) resumeQueueIfIdle()
+    }
+
+    /** 仅当模式非手动且队列当前未活跃时按需拉起（面板关闭 / 配置重建后用）。 */
+    fun resumeQueueIfIdle() {
+        if (host.translateMode() == NovelTranslateMode.MANUAL) return
+        if (queueRunning || pendingSwitchJob?.isActive == true) return
+        restartQueueIfNeeded(force = true)
     }
 
     fun stopQueue() {
@@ -520,44 +554,140 @@ class NovelTranslationController(
 
     fun queueInFlightParaIndexes(): Set<Int> = queue?.inflightParaIndexes() ?: emptySet()
 
+    private class StoppedForeground(
+        val hadPageTask: Boolean,
+        val queueJob: Job?,
+        val translationJob: Job?,
+        val imageJob: Job?,
+    )
+
     /**
-     * 停止在途翻译并**回退手动**：面板打开 / 双击走这里。
-     *
-     * ⚠️ 不动章批量任务（应用级后台任务，面板上有暂停/取消按钮）。
+     * 取消阅读器前台在途任务（队列 / 手动批次 / 单张插图）并清掉提示态。
+     * 不提前释放 OcrLock：原调用的 finally 负责释放；也不碰应用级整章任务。
      */
-    fun pauseToManual(message: String? = null): Job? {
-        host.bumpTranslateModeChangeId()
-        val hadPageTask = queueRunning || translationJob?.isActive == true
+    private fun cancelForeground(): StoppedForeground {
+        val oldTranslation = translationJob
+        val oldImage = imageJob
+        val hadQueueTask = queueRunning
         // 取消 Job 让挂起请求立刻退栈；stop() 同时 abort 该队列引擎的 HTTP 请求。
         // 不等待 native OCR 退出，也不提前释放 OcrLock：原调用的 finally 负责释放。
-        translationJob?.cancel()
+        val oldQueueJob = queue?.stop()
+        val hadPageTask = hadQueueTask ||
+            oldTranslation?.isActive == true ||
+            oldImage?.isActive == true
+        oldTranslation?.cancel()
         translationJob = null
-        imageJob?.cancel()
+        oldImage?.cancel()
         imageJob = null
         manualImagePara = null
         manualImageChapter = -1
-        queue?.stop()
         queueRunning = false
-        host.setTranslateMode(NovelTranslateMode.MANUAL)
-        host.showOverlay(null, autoDismiss = true)
         imageStageText = null
         imageStageChapter = -1
-        // ⚠️ 停队列 = 在途批被 cancel：那一批留在库里的「翻译中」没人清，这里顺手复位成 IDLE
+        return StoppedForeground(hadPageTask, oldQueueJob, oldTranslation, oldImage)
+    }
+
+    private fun scheduleCleanup(stop: StoppedForeground): Job? {
+        if (!stop.hadPageTask) return null
         val b = host.book()
-        val resetJob = if (hadPageTask && b != null) {
-            scope.launch {
+        return scope.launch {
+            stop.queueJob?.join()
+            stop.translationJob?.join()
+            stop.imageJob?.join()
+            if (b != null) {
                 try {
+                    // ⚠️ 停队列 = 在途批被 cancel：那一批留在库里的「翻译中」没人清，这里顺手复位成 IDLE
                     host.resetTranslating(b)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
                 }
             }
-        } else null
+        }
+    }
+
+    /**
+     * 停止在途翻译并**回退手动**：双击 / 面板显式切手动 / 翻译参数变更 / 清除译文走这里。
+     *
+     * ⚠️ 不动章批量任务（应用级后台任务，面板上有暂停/取消按钮）。
+     * @return 一个可 join 的清理 Job（等待旧前台任务真正退出并复位「翻译中」状态）；
+     *         没有前台任务时为 null。
+     */
+    fun pauseToManual(message: String? = null): Job? {
+        host.bumpTranslateModeChangeId()
+        modeSwitchGeneration += 1
+        pendingSwitchJob?.cancel()
+        pendingSwitchJob = null
+        val stop = cancelForeground()
+        host.setTranslateMode(NovelTranslateMode.MANUAL)
+        host.showOverlay(null, autoDismiss = true)
+        val cleanupJob = scheduleCleanup(stop)
         message?.let { host.showOverlayToast(it, error = false) }
         host.refreshTranslationChrome()
         host.pushPanelState()
-        return resetJob
+        return cleanupJob
+    }
+
+    /**
+     * 面板里修改了翻译相关参数：若自动/增量开启或前台有在途任务，统一中断并回退手动。
+     *
+     * @return true 表示发生了强制回退（调用方通过 AppNotice 提示用户）；手动空闲时静默返回 false。
+     */
+    fun pauseForTranslationParamChange(): Boolean {
+        val active = host.translateMode() != NovelTranslateMode.MANUAL ||
+            isForegroundBusy || hasActiveJobs
+        if (!active) return false
+        pauseToManual()
+        return true
+    }
+
+    /**
+     * 切换翻译模式并立即生效（面板单选项 / 快捷模式弹窗共用）。
+     *
+     * - 手动：走完整的 [pauseToManual]（取消在途、复位状态、回退手动）。
+     * - 自动/增量：停掉旧前台在途任务并等待落定后按新模式重启队列。
+     * @return false 表示缺少可用的翻译配置，模式保持不变。
+     */
+    fun switchMode(mode: NovelTranslateMode): Boolean {
+        if (mode == NovelTranslateMode.MANUAL) {
+            pauseToManual()
+            return true
+        }
+        if (host.translateMode() == mode && queueRunning) {
+            modeSwitchGeneration += 1
+            pendingSwitchJob?.cancel()
+            pendingSwitchJob = null
+            host.refreshTranslationChrome()
+            host.pushPanelState()
+            return true
+        }
+        if (queueOrNull() == null) {
+            host.showToast(R.string.novel_translate_need_config)
+            return false
+        }
+        host.bumpTranslateModeChangeId()
+        modeSwitchGeneration += 1
+        val generation = modeSwitchGeneration
+        pendingSwitchJob?.cancel()
+        pendingSwitchJob = null
+        val stop = cancelForeground()
+        host.setTranslateMode(mode)
+        host.showOverlay(null, autoDismiss = true)
+        val cleanupJob = scheduleCleanup(stop)
+        if (cleanupJob == null) {
+            restartQueueIfNeeded(force = true)
+        } else {
+            pendingSwitchJob = scope.launch {
+                cleanupJob.join()
+                if (generation != modeSwitchGeneration || host.translateMode() != mode) return@launch
+                restartQueueIfNeeded(force = true)
+                host.refreshTranslationChrome()
+                host.pushPanelState()
+            }
+        }
+        host.refreshTranslationChrome()
+        host.pushPanelState()
+        return true
     }
 
     // ===== 手动 / 选段 / 插图翻译调度 =====
@@ -793,14 +923,16 @@ class NovelTranslationController(
         val b = host.book() ?: return
         val chapter = host.chapterIndex()
         if (!host.hasImageTranslation(paraIndex)) return
-        // ⚠️ 这张图正在翻 → 先别删：删了之后那一批落库会把它写回来
-        if (imageInFlightElsewhere(paraIndex)) {
+        // 与清文本译文同一口径：显式编辑 → 当场停掉前台队列并回退手动；
+        // 等待在途任务落定后再删，避免取消中的批把这张图又写回来。
+        val cleanupJob = pauseToManual()
+        // 后台整章任务不属于前台，pauseToManual 不会停它；它若正占着这张图仍拦下，避免迟到写回。
+        if (chapterHost?.inFlightAndWaitingParas(chapter)?.contains(paraIndex) == true) {
             host.showOverlayToast(host.string(R.string.novel_image_already_translating), error = false)
             return
         }
-        // 与清文本译文同一口径：显式编辑 → 当场停掉前台队列并回退手动
-        pauseToManual()
         scope.launch {
+            cleanupJob?.join()
             try {
                 host.clearParagraphs(b, chapter, listOf(paraIndex))
             } catch (cancelled: CancellationException) {
@@ -817,6 +949,7 @@ class NovelTranslationController(
                 host.onImageTranslationDeleted(paraIndex)
             }
             host.refreshChapterStats()
+            host.pushPanelState()
             host.showOverlayToast(host.string(R.string.novel_image_deleted), error = false)
         }
     }

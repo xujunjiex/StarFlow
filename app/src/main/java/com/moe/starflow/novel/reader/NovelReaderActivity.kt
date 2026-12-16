@@ -67,6 +67,7 @@ import com.moe.starflow.translate.batch.ChapterJobState
 import com.moe.starflow.translate.batch.ReaderTranslationNotify
 import com.moe.starflow.translate.batch.TranslationJobService
 import com.moe.starflow.translate.ImageTranslatorFactory
+import com.moe.starflow.utils.AppNotice
 import com.moe.starflow.utils.CustomPreference
 import com.moe.starflow.utils.TranslationExecutionMode
 import com.moe.starflow.utils.LogCollector
@@ -681,8 +682,9 @@ class NovelReaderActivity : AppCompatActivity() {
         imageViewer = null
         highlightState.clearFocusedImage()
         // E 组：停前台队列/取消在途页面任务/回退手动并发一次提示；**绝不取消应用级整章任务**。
+        // 配置变更（旋转/重建）不打断自动翻译、不误回退手动；其余离开阅读器一律回退。
         // 提示在 controller 里放在 `dismiss()` 之后发（先发会被浮层清掉）。
-        translationController.onStopPause()
+        translationController.onReaderStopped(isChangingConfigurations)
         // 离开阅读器清掉选择集：它是「长按多选」的临时状态，回到阅读器时不该还亮着
         exitSelection()
     }
@@ -757,7 +759,7 @@ class NovelReaderActivity : AppCompatActivity() {
         }
         // ⚠️ 章任务**不取消**（应用级宿主继续跑）：controller 只解绑 UI + 撤监听，
         // 让宿主能在"没有 UI 且没有任务"时被回收。译文已经写库，回到阅读器直接读得到。
-        translationController.onDestroyRelease()
+        translationController.onDestroyRelease(recreating = isChangingConfigurations)
         // 兜底：`onStop` 没走到时（进程被杀之类）也别把查看器窗口留在系统里
         imageViewer?.dismiss()
         imageViewer = null
@@ -2484,24 +2486,30 @@ class NovelReaderActivity : AppCompatActivity() {
                 }
             )
         } else {
-            // 旧批次的 TRANSLATING 复位必须先落库，再让新队列标记在途段。
-            // 只异步等待数据库清理，不在主线程等 native OCR 或持有 OcrLock。
-            val resetJob = translationController.pauseToManual()
-            val changeId = translateModeChangeId
+            // 只异步等待旧前台任务退出（不在主线程等 native OCR / 持有 OcrLock），随后立即按新模式重启。
             exitSelection()
-            if (translationController.queueOrNull() == null) {
-                toast(R.string.novel_translate_need_config)
-                refreshTranslationChrome()
-                return
-            }
-            lifecycleScope.launch {
-                resetJob?.join()
-                if (!isActive || changeId != translateModeChangeId) return@launch
-                NovelPanelStyle.setTranslateMode(prefs, mode)
-                translationController.restartQueueIfNeeded(force = true)
+            if (!translationController.switchMode(mode)) {
                 refreshTranslationChrome()
                 pushPanelState()
+                return
             }
+        }
+        refreshTranslationChrome()
+        pushPanelState()
+    }
+
+    /**
+     * 面板里改了翻译相关参数：若自动/增量开启或前台有在途任务，统一中断并回退手动，
+     * 通过 AppNotice 明确提示；手动空闲时静默生效。宿主状态立即回推面板单源回读。
+     */
+    private fun onTranslationParamChanged() {
+        val interrupted = translationController.pauseForTranslationParamChange()
+        if (interrupted) {
+            AppNotice.show(
+                this,
+                getString(R.string.reader_translate_force_stopped_to_manual),
+                AppNotice.Style.INFO,
+            )
         }
         refreshTranslationChrome()
         pushPanelState()
@@ -3156,29 +3164,54 @@ class NovelReaderActivity : AppCompatActivity() {
                 onTranslateMode = { m ->
                     cancelPendingManualTranslateClick()
                     lastTranslateClickMs = 0L
-                    NovelPanelStyle.setTranslateMode(prefs, m)
+                    translateModeChangeId += 1
                     if (m == NovelTranslateMode.MANUAL) {
-                        translationController.stopQueue()
-                        showOverlay(null)
+                        // 显式切回手动：完整取消在途并复位状态
+                        translationController.pauseToManual()
+                    } else {
+                        val current = NovelPanelStyle.translateMode(prefs)
+                        if (current != m || !translationController.queueRunning) {
+                            // 立即按新模式生效（缺少引擎配置时 switchMode 提示并保持旧模式）
+                            translationController.switchMode(m)
+                        }
                     }
                     refreshTranslationChrome()
+                    pushPanelState()
                 },
-                onDebounceMs = { ms -> NovelPanelStyle.setDebounceMs(prefs, ms) },
-                onAheadBatches = { n -> NovelPanelStyle.setAheadBatches(prefs, n) },
-                onBatchSize = { n -> NovelPanelStyle.setBatchSize(prefs, n) },
+                onTranslationParamChanged = { onTranslationParamChanged() },
+                onDebounceMs = { ms ->
+                    val prev = NovelPanelStyle.debounceMs(prefs)
+                    NovelPanelStyle.setDebounceMs(prefs, ms)
+                    if (prev != ms) onTranslationParamChanged()
+                },
+                onAheadBatches = { n ->
+                    val prev = NovelPanelStyle.aheadBatches(prefs)
+                    NovelPanelStyle.setAheadBatches(prefs, n)
+                    if (prev != n) onTranslationParamChanged()
+                },
+                onBatchSize = { n ->
+                    val prev = NovelPanelStyle.batchSize(prefs)
+                    NovelPanelStyle.setBatchSize(prefs, n)
+                    if (prev != n) onTranslationParamChanged()
+                },
                 // 「同时 API 请求数」：写的是**用户设的值**（本地引擎实际仍恒 1，判据在
-                // TranslationConcurrency）。队列每轮现读 → 改完立刻对下一批生效。
+                // TranslationConcurrency）。自动/增量或前台在途时修改会回退手动。
                 onConcurrency = { v ->
-                    NovelPanelStyle.setConcurrency(PreferenceManager.getDefaultSharedPreferences(this), v)
+                    val sp = PreferenceManager.getDefaultSharedPreferences(this)
+                    val prev = TranslationConcurrency.novelConcurrency(this, sp)
+                    NovelPanelStyle.setConcurrency(sp, v)
+                    if (prev != v) onTranslationParamChanged()
                 },
                 // 「单批预警阈值」：面板给的是**档位下标**，落地成 token 值（判据用这个值）
                 onBatchWarn = { index ->
-                    NovelPanelStyle.setBatchWarnThreshold(prefs, NovelBatchWarning.thresholdAt(index))
+                    val next = NovelBatchWarning.thresholdAt(index)
+                    val prev = NovelPanelStyle.batchWarnThreshold(prefs)
+                    NovelPanelStyle.setBatchWarnThreshold(prefs, next)
+                    if (prev != next) onTranslationParamChanged()
                 },
-                // 「同时翻译图片」：写 prefs 就够了 —— 队列每轮的段号表与图片判据都现读它
-                // （见 ensureQueue 的 chapterParaIndexes / isImagePara），下一批立刻生效。
-                // ⚠️ 不用重启队列：在飞的那批照常跑完，改的是"后面还挑不挑图片"。
+                // 「同时翻译图片」：改的是翻译参数；自动/增量或前台在途时统一回退手动，手动空闲静默生效。
                 onTranslateImages = { on ->
+                    val prev = NovelPanelStyle.translateImages(prefs)
                     NovelPanelStyle.setTranslateImages(prefs, on)
                     if (!on) {
                         // 关掉时把"这张图还等着翻"的焦点与浮层收掉，免得停在一张永远不动的图上
@@ -3188,8 +3221,11 @@ class NovelReaderActivity : AppCompatActivity() {
                     loadCoordinator.invalidateChapterTotals()
                     loadCoordinator.refreshScrollTranslated()
                     refreshOverlay()
-                    refreshTranslationChrome()
-                    pushPanelState()
+                    if (prev != on) onTranslationParamChanged()
+                    else {
+                        refreshTranslationChrome()
+                        pushPanelState()
+                    }
                 },
                 currentTranslateMode = { NovelPanelStyle.translateMode(prefs) },
                 // ⚠️ 章卡片的主按钮（用户口径）：没任务 = 翻译本章；跑着 = 暂停；暂停了 = 继续。
@@ -3205,25 +3241,13 @@ class NovelReaderActivity : AppCompatActivity() {
                     dismissTranslateModePopup()
                     cancelPendingManualTranslateClick()
                     lastTranslateClickMs = 0L
-                    // 与漫画一致：面板一打开就**暂停并回退手动** —— 用户在看面板时若按旧设置继续翻，
-                    // 既浪费额度也可能翻错；要重新选模式才会继续
-                    val hadForegroundTask = NovelPanelStyle.translateMode(prefs) != NovelTranslateMode.MANUAL ||
-                        translationController.hasActiveJobs
+                    // 面板打开不再暂停自动/增量、不回退手动、不隐藏进度浮层：只同步当前统计与控制选择态
                     translationController.setPanelOpen(true)
-                    showOverlay(null)
-                    // 面板一开就退出选择模式：那套浮层被面板挡住，留着只会让状态对不上
                     exitSelection()
                     loadCoordinator.refreshChapterStats()
-                    if (hadForegroundTask) {
-                        translationController.pauseToManual(
-                            getString(R.string.reader_translate_force_stopped_to_manual),
-                        )
-                    }
                 },
                 onPanelClosed = {
                     translationController.setPanelOpen(false)
-                    // 模式可能刚被面板改过（面板里选的是宿主真实模式），强制按新参数重启
-                    translationController.restartQueueIfNeeded(force = true)
                 },
                 onOpenApiConfig = {
                     startActivity(
@@ -3243,7 +3267,10 @@ class NovelReaderActivity : AppCompatActivity() {
      */
     private fun clearChapterTranslations(index: Int = loadCoordinator.chapterIndex) {
         val b = loadCoordinator.book ?: return
+        // 清除本章 = 显式编辑：先停前台自动并回退手动，等待在途任务落定后再清，避免刚清完又被写回。
+        val cleanupJob = translationController.pauseToManual()
         lifecycleScope.launch {
+            cleanupJob?.join()
             runCatching { chapterStore().clearChapter(b, index) }
             translationController.forgetChapterCache(b, index)
             // 只清当前章时才动屏幕上的这份译文（清别的章不该把读者这一章的内容抽掉）
@@ -3256,6 +3283,7 @@ class NovelReaderActivity : AppCompatActivity() {
                 loadCoordinator.reloadCurrentChapter()
             }
             loadCoordinator.refreshChapterStats()
+            pushPanelState()
             showOverlayToast(getString(R.string.novel_translate_cleared_chapter), error = false)
         }
     }
@@ -3297,9 +3325,10 @@ class NovelReaderActivity : AppCompatActivity() {
         // ② 判断"本屏/跨屏"还得跟着翻页维护，越写越绕。
         // 现在：清完就停队列 + 回退手动（**此刻不会**立刻翻回来 = 不会"清了个寂寞"），
         // 用户之后**再开启**自动/增量时，那几段就是普通"没译文的段"，照常被翻。
-        // ⚠️ 只停**前台队列**，不动整章任务（那是应用级后台任务）。
-        translationController.pauseToManual()
+        // ⚠️ 只停**前台队列**，不动整章任务（那是应用级后台任务）；等待在途落定后再清，避免写回。
+        val cleanupJob = translationController.pauseToManual()
         lifecycleScope.launch {
+            cleanupJob?.join()
             runCatching { chapterStore().clearParagraphs(b, chapter, target) }
                 .onFailure {
                     showOverlayToast(
@@ -3316,6 +3345,7 @@ class NovelReaderActivity : AppCompatActivity() {
                 refreshRecentHighlight()
                 loadCoordinator.reloadCurrentChapter()
             }
+            pushPanelState()
             showOverlayToast(getString(R.string.novel_clear_translation_done, target.size), error = false)
         }
     }

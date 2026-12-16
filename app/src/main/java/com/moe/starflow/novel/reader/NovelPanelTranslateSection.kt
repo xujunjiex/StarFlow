@@ -126,7 +126,7 @@ internal object NovelPanelTranslateSection {
         refreshModelRow(view)
         view.findViewById<View>(R.id.btn_model_translate).setOnClickListener { cb.onOpenApiConfig() }
 
-        bindLanguage(view, isDark, languagesList)
+        bindLanguage(view, isDark, languagesList, cb)
         bindChapters(view, state, adapter, isDark, cb)
     }
 
@@ -259,13 +259,14 @@ internal object NovelPanelTranslateSection {
         view: View,
         isDark: () -> Boolean,
         languagesList: (Int, OcrEngineGroup?) -> List<CustomLocale>,
+        cb: NovelPanelCallbacks,
     ) {
         refreshLangRow(view)
         view.findViewById<View>(R.id.btn_source_lang).setOnClickListener {
-            showLangDialog(view, 1, isDark(), languagesList)
+            showLangDialog(view, 1, isDark(), languagesList, cb)
         }
         view.findViewById<View>(R.id.btn_target_lang).setOnClickListener {
-            showLangDialog(view, 2, isDark(), languagesList)
+            showLangDialog(view, 2, isDark(), languagesList, cb)
         }
         view.findViewById<View>(R.id.btn_swap_lang).setOnClickListener {
             val prefs = CustomPreference.getInstance(view.context)
@@ -274,6 +275,7 @@ internal object NovelPanelTranslateSection {
             prefs.setString("Source_Language", t)
             prefs.setString("Target_Language", s)
             refreshLangRow(view)
+            if (s != t) cb.onTranslationParamChanged()
         }
     }
 
@@ -282,6 +284,7 @@ internal object NovelPanelTranslateSection {
         type: Int,
         dark: Boolean,
         languagesList: (Int, OcrEngineGroup?) -> List<CustomLocale>,
+        cb: NovelPanelCallbacks,
     ) {
         val ctx = view.context
         val appPrefs = androidx.preference.PreferenceManager.getDefaultSharedPreferences(ctx)
@@ -322,9 +325,17 @@ internal object NovelPanelTranslateSection {
                 else -> null
             },
             onLanguageSelected = { locale ->
-                if (type == 1) customPrefs.setString("Source_Language", locale.getOriCode())
-                else customPrefs.setString("Target_Language", locale.getOriCode())
-                refreshLangRow(view)
+                val key = if (type == 1) "Source_Language" else "Target_Language"
+                val fallback = if (type == 1) "auto" else "zh"
+                val previous = customPrefs.getString(key, fallback)
+                val next = locale.getOriCode()
+                if (previous != next) {
+                    customPrefs.setString(key, next)
+                    refreshLangRow(view)
+                    cb.onTranslationParamChanged()
+                } else {
+                    refreshLangRow(view)
+                }
             }
         ).show()
     }

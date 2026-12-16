@@ -611,33 +611,6 @@ class ReaderTranslationController(
      */
     private val readerCancel = ReaderCancelSignals()
 
-    /** 翻译面板是否打开：打开时暂停队列（用户在调设置，不该后台继续翻），关闭时恢复。 */
-    private var panelOpen = false
-
-    /** 已切到后台（onStop）：暂停队列但**保留模式**，回前台自动恢复。 */
-    private var backgroundPaused = false
-
-    /**
-     * 切到后台：暂停队列与在途翻译，**保留翻译模式**。
-     *
-     * ⚠️ 必须做：队列挂在 `lifecycleScope` 上，`onStop` 并不会取消它 ——
-     * 按 Home / 息屏后 OCR + 翻译 + HyMT2 推理会整段在后台跑，
-     * 而且常驻状态芯片（`TYPE_APPLICATION_OVERLAY` 系统窗口）会一直盖在别的应用上。
-     */
-    fun pauseForBackground() {
-        if (backgroundPaused) return
-        backgroundPaused = true
-        cancelEverything()
-    }
-
-    /** 回到前台：恢复队列（模式不变）。 */
-    fun resumeFromBackground() {
-        if (!backgroundPaused) return
-        backgroundPaused = false
-        setPageModeBusy(translateMode.value != MODE_MANUAL)
-        restartQueue()
-    }
-
     private var manualJob: Job? = null
     @Volatile private var pageModeBusyHeld = false
 
@@ -665,27 +638,46 @@ class ReaderTranslationController(
 
     /**
      * 翻译面板开合。
-     * - 打开：**暂停并回退到手动模式**（用户要调设置，后台不该继续烧）
-     * - 关闭：恢复队列（模式已是手动则不动）—— 即"翻译要等退出面板后才开始"
-     *
-     * ⚠️ 本方法**不负责提示**：「回退到手动」的提示由宿主按回退前的模式判断
-     * （见阅读器 `onPanelOpened`）。放在这里的话，判据会是"原本有没有任务在跑"，
-     * 而最需要提示的那种情况（面板打开前本来就是手动、队列空闲）恰好不满足。
+     * - 打开：**不再暂停/回退/隐藏进度**（面板只是设置界面，自动/增量继续跑）
+     * - 关闭：不再强制取消并重启活跃队列；仅在模式非手动且队列未活跃时按需拉起
      */
     fun setPanelOpen(open: Boolean) {
-        if (panelOpen == open) return
-        panelOpen = open
-        if (open) {
-            pauseToManual()
-        } else {
-            restartQueue()
-        }
+        if (!open) resumeQueueIfIdle()
+    }
+
+    /** 仅在模式非手动且队列当前未活跃时按需拉起（面板关闭 / 回到前台 / 配置重建后用）。 */
+    fun resumeQueueIfIdle() {
+        if (closed) return
+        if (translateMode.value == MODE_MANUAL) return
+        if (queueJob?.isActive == true) return
+        setPageModeBusy(true)
+        restartQueue()
     }
 
     /**
-     * 阅读器关闭时调用：停掉自动/增量队列与在途手动翻译、回退手动、解除 UI 绑定
+     * 离开前台（`onStop`）：非配置变更一律中断前台自动翻译并回退手动；配置变更重建时保留模式与状态。
+     *
+     * @return true 表示确实中断了自动/增量模式或前台在途任务；配置变更或手动空闲时返回 false。
+     */
+    fun onReaderStopped(changingConfigurations: Boolean): Boolean {
+        if (changingConfigurations) return false
+        return pauseToManual()
+    }
+
+    /** @deprecated 使用 [onReaderStopped] / [pauseToManual]；保留兼容旧调用方。 */
+    @Deprecated("Use onReaderStopped(changingConfigurations)")
+    fun pauseForBackground() = onReaderStopped(changingConfigurations = false)
+
+    /** @deprecated 使用 [resumeQueueIfIdle]；保留兼容旧调用方。 */
+    @Deprecated("Use resumeQueueIfIdle")
+    fun resumeFromBackground() = resumeQueueIfIdle()
+
+    /**
+     * 阅读器关闭时调用：停掉自动/增量队列与在途手动翻译、解除 UI 绑定
      * —— 但**保留章节批量任务**（那是应用级后台任务，用户明确要求它继续跑）。
      *
+     * @param recreating 配置变更（旋转/重建）时为 true：停止前台在途任务但不回退手动模式，
+     *   由重建后的阅读器继续当前模式。
      * 不弹提示，提示由调用方决定（见阅读器 `onDestroy`）。
      */
     @Volatile var awaitingUiRecreation: Boolean = false
@@ -702,7 +694,7 @@ class ReaderTranslationController(
         superResolution.cancelPageTasks()
         cancelEverything()
         // 章节翻译和超分均由应用级宿主持有；关闭阅读器只解除 UI，通知栏继续提供控制。
-        translateMode.value = MODE_MANUAL
+        if (!recreating) translateMode.value = MODE_MANUAL
         setPageModeBusy(false)
         version.value += 1
         unbindUi()
@@ -742,28 +734,54 @@ class ReaderTranslationController(
         if (ownSourceCreated) com.moe.starflow.library.LibrarySessions.release { ownSource.close() }
     }
 
-    /**
-     * 停止一切在途翻译并回退到手动模式。
-     *
-     * ⚠️ **曾经**这里靠 `wasActive`（原本有没有在跑）决定要不要回调 `onPaused` 弹提示，结果
-     * 最需要提示的那种情况——面板打开前本来就是手动、队列空闲——恰好**不**触发提示。
-     * 现在统一由宿主按「回退前的模式」自己判断（见阅读器 `onPanelOpened`），
-     * 判据少了一层间接，也不会再出现"该提示却没提示"。
-     */
-    private fun pauseToManual() {
-        cancelEverything()
+    private fun isPageModeActive(): Boolean =
+        translateMode.value != MODE_MANUAL ||
+            queueJob?.isActive == true ||
+            manualJob?.isActive == true
+
+    /** 取消前台页面任务并回退手动；返回被取消的前台 Job（调用方可等待落定）。 */
+    private fun cancelForegroundToManual(): List<Job> {
+        val jobs = cancelEverything()
         setPageModeBusy(false)
         if (translateMode.value != MODE_MANUAL) {
             translateMode.value = MODE_MANUAL
             version.value += 1
         }
+        return jobs
+    }
+
+    /**
+     * 停止一切前台在途翻译并回退到手动模式。
+     *
+     * @return true 表示确实中断了自动/增量模式或前台在途任务；手动且空闲时返回 false。
+     */
+    fun pauseToManual(): Boolean {
+        val wasActive = isPageModeActive()
+        cancelForegroundToManual()
+        return wasActive
+    }
+
+    /** 停止前台并等待旧任务真正退出（清除/删除译文前用，避免刚删又被在途写回）。 */
+    private suspend fun pauseToManualAndAwait() {
+        val jobs = cancelForegroundToManual()
+        for (job in jobs) job.join()
+    }
+
+    /**
+     * 面板里修改了翻译相关参数：若自动/增量开启或前台有在途任务，统一中断并回退手动。
+     *
+     * @return true 表示发生了强制回退（调用方通过 AppNotice 提示用户）；手动空闲时静默返回 false。
+     */
+    fun pauseForTranslationParamChange(): Boolean {
+        if (!isPageModeActive()) return false
+        return pauseToManual()
     }
 
     /**
      * 翻页落定后调用。
      *
      * **若队列已跑完（窗口没活了）而模式仍是自动/增量，则重新启动** —— 窗口是跟着当前页滑动的，
-     * 翻页后就有了新工作，不重启的话用户翻到新页会一直不翻。（面板打开期间不启动，等退出面板。）
+     * 翻页后就有了新工作，不重启的话用户翻到新页会一直不翻。底部面板打开不影响它。
      *
      * ⚠️ **这里刻意不做任何超分动作**：翻页不等于要超分（见类注释里 2026-10-05 的用户口径），
      * 超分只跟「翻译时自动超分」开关 + 翻译模式 / 手动按钮 / 超分本章走。
@@ -779,8 +797,6 @@ class ReaderTranslationController(
         queueJob = null
         queuePage.value = -1
         if (translateMode.value == MODE_MANUAL) return
-        // 面板打开 / 已切后台时都不启动
-        if (panelOpen || backgroundPaused) return
 
         queueJob = scope.launch(Dispatchers.IO) {
             LogCollector.d(TAG, "queue start mode=${translateMode.value}")
@@ -1521,7 +1537,7 @@ class ReaderTranslationController(
             AppNotice.show(context, context.getString(R.string.manga_debug_requires_off))
             return
         }
-        cancelEverything()
+        pauseToManual()
         if (forceReOcr || !onlyFailedBubblesForPartial) {
             readerTextCache.clear()
         }
@@ -1531,7 +1547,7 @@ class ReaderTranslationController(
         )
         targets.forEach { pageRetryPolicies[it] = policy }
         // ⚠️⚠️ **必须把 cancelFlag 复位**（2026-09-28 定位到的致命 bug）：
-        // `cancelEverything()` 会把队列取消标志置 true，而这个标志是**手动/增量队列**的取消信号；
+        // `pauseToManual()` 内部的 `cancelEverything()` 会把队列取消标志置 true，而这个标志是**手动/增量队列**的取消信号；
         // 章节批量任务以前**没人复位它**（只有 `runTranslate` 开头会复位），于是：
         //   启动 → cancelFlag=true → `translatePhase` → 管线第一句
         //   `if (host.isCancelled()) throw TranslationCancelledException()` 立刻抛出
@@ -1555,7 +1571,7 @@ class ReaderTranslationController(
     )
 
     /**
-     * 一次提交多章（整部漫画）批量翻译：只调用一次 [cancelEverything]，随后按章节顺序逐章入队至
+     * 一次提交多章（整部漫画）批量翻译：只调用一次 [pauseToManual]（停前台自动并回退手动），随后按章节顺序逐章入队至
      * [chapterRunner]（支持后台通知栏进度、按章隔离上下文、随时整体暂停/继续/取消）。
      */
     fun startChaptersBatch(
@@ -1573,7 +1589,7 @@ class ReaderTranslationController(
             AppNotice.show(context, context.getString(R.string.manga_debug_requires_off))
             return false
         }
-        cancelEverything()
+        pauseToManual()
         if (forceReOcr || !onlyFailedBubblesForPartial) {
             readerTextCache.clear()
         }
@@ -1711,6 +1727,7 @@ class ReaderTranslationController(
      * 半成品 `PARTIAL`、Webtoon `webtoonLru`，以及内存里的三态记录。
      */
     suspend fun deletePage(pageIndex: Int): Boolean = withContext(Dispatchers.IO) {
+        pauseToManualAndAwait()
         try {
             dao.deletePage(manga.id, mangaKey, pageIndex)
         } catch (e: Exception) {
@@ -1732,6 +1749,7 @@ class ReaderTranslationController(
      */
     suspend fun clearPageRange(from: Int, to: Int): Int = withContext(Dispatchers.IO) {
         if (to < from) return@withContext 0
+        pauseToManualAndAwait()
         val affected = rows.value.filterKeys { it in from..to }
         try {
             dao.deletePageRange(manga.id, mangaKey, from, to)
@@ -1930,13 +1948,15 @@ class ReaderTranslationController(
      * ⚠️ **不碰章节批量任务**：那是应用级后台任务（用户要求关掉阅读器也继续翻），
      * 只有显式 [cancelChapterJob] / [cancelAllChapterJobs] 才停。
      */
-    private fun cancelEverything() {
+    private fun cancelEverything(): List<Job> {
         // 只取消**阅读器前台**在途任务（手动/自动/增量）。章节批量任务有各自的标志，不受影响 ——
         // 以前这里是唯一把"共用取消标志"置 true 的地方，而章节页读的是同一个标志，
         // 于是"启动章节任务前先停队列"这一步会把整章打成"已取消"（见 ReaderCancelSignals）。
         readerCancel.cancelAll()
         setPageModeBusy(false)
         superResolution.cancelPageTasks()
+        val oldQueueJob = queueJob
+        val oldManualJob = manualJob
         queueJob?.cancel()
         queueJob = null
         manualJob?.cancel()
@@ -1949,7 +1969,8 @@ class ReaderTranslationController(
         }
         // ⚠️ 这里**不**调 OcrLock.release()：在途的 runTranslate 会在 finally 里释放。
         // 若此处提前释放，新翻译可能在旧协程仍处于 native 调用中时抢到锁 → 引擎单例并发崩溃。
-        resetTranslatingRowsAsync()
+        val resetJob = resetTranslatingRowsAsync()
+        return listOfNotNull(oldQueueJob, oldManualJob, resetJob)
     }
 
     /**
@@ -1959,8 +1980,9 @@ class ReaderTranslationController(
      * 那样会读到一个更晚的快照 —— 例如本章批量翻译刚开始、第一页已置 TRANSLATING，
      * 清理协程才执行，就会把**正在翻的那一页**打回未翻译（完成时又变 SUCCESS，
      * 但中途取消就会留下一条状态错乱的行）。
+     * @return 清理协程（无残留行时为 null），供删除/清空前等待落定。
      */
-    private fun resetTranslatingRowsAsync() {
+    private fun resetTranslatingRowsAsync(): Job? {
         // ⚠️ **排除章节任务在途的那几页**：`cancelEverything()` 在本章批量翻译开始时就会跑一次，
         // 而别的章此刻可能正翻着某一页 —— 不排除就会把人家在途的页打回「未翻译」
         // （面板闪一下、取消时还会留下状态错乱的行）。收尾事件发下来时 runner 已清空在途，
@@ -1969,8 +1991,8 @@ class ReaderTranslationController(
         val stale = rows.value
             .filterValues { it.state == ImportedPageTranslation.STATE_TRANSLATING && it.pageIndex !in busy }
             .keys.toList()
-        if (stale.isEmpty()) return
-        scope.launch(Dispatchers.IO) {
+        if (stale.isEmpty()) return null
+        return scope.launch(Dispatchers.IO) {
             // 取消 = 不存库、不算失败：把开始翻译时预写的 TRANSLATING 退回 IDLE，
             // 否则该页会永久卡在「翻译中」而再也翻不了。
             stale.forEach { page ->
