@@ -2578,8 +2578,8 @@ class FloatingBallService : LifecycleService() {
                         isTranslating.set(false)
                         return
                     }
-                    // 检查数据库缓存（使用 normalize 后的文本，不区分大小写）
-                    val normalizedTxt = TextSimilarity.normalize(txt)
+                    // 检查数据库缓存（使用 normalize 后的文本，不区分大小写；保留换行以维持原文纵向行布局）
+                    val normalizedTxt = TextSimilarity.normalizePreservingLines(txt)
                     if (TranslationExecutionMode.isOcrOnly(this)) {
                         statusOverlay.showImmediate(getString(R.string.execution_ocr_only_done))
                         ballStateManager?.setState(BallStateManager.State.Completed)

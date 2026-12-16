@@ -138,36 +138,6 @@ class GameOcrEngine(
         return result.toReadOrderText(verticalDirection)
     }
 
-    /**
-     * `OcrResult` → 按**阅读顺序**拼接的文本。
-     *
-     * ⚠️ 不能再用 `texts.joinToString("")`：PP 引擎的 `texts` 是 det 候选序
-     * （历史实现里是栅格扫描序），**完全没有排序** —— 横屏时帧整体转了 90°，
-     * 同一段竖排文字从「左右并排的列」变成「上下堆叠的行」，
-     * 按坐标取出的顺序就整段翻过来（用户实测：同一段文本横竖屏识别顺序不同）。
-     *
-     * 这里按框的几何重排一次：竖排按 [verticalDirection] 取列序、同列上→下；
-     * 横排恒上→下、行内左→右（不受设置影响，避免把横排句子倒过来）。
-     * 无框结果（`useDet=false` 的全图识别）原样返回。
-     */
-    private fun OcrResult.toReadOrderText(verticalDirection: TextDirection): String {
-        val boxes = this.boxes
-        if (boxes.isEmpty()) return texts.joinToString("")
-        val ordered = PPOcrDetGeometry.sortDetCandidates(
-            boxes, scores, verticalDirection == TextDirection.VERTICAL_LR
-        )
-        val reordered = ordered.reorder(texts)
-        if (PPOcrDetGeometry.enableDebugLogging) {
-            // 最终送进翻译的拼接顺序（按气泡/列逐条列出，便于与 det 逐框日志对照）
-            LogCollector.d(
-                TAG,
-                "toReadOrderText: dir=$verticalDirection, n=${reordered.size}, " +
-                    "顺序=${reordered.mapIndexed { i, t -> "$i:'${t.take(8)}'" }}"
-            )
-        }
-        return reordered.joinToString("")
-    }
-
     private fun initPPOcrV6IfNeeded() {
         LogCollector.d(TAG, "initPPOcrV6IfNeeded: isInitialized=${PPOcrV6Engine.isInitialized}, needsReload=${PPOcrV6Engine.needsTierReload(context)}")
         if (PPOcrV6Engine.isInitialized && !PPOcrV6Engine.needsTierReload(context)) return
@@ -182,4 +152,35 @@ class GameOcrEngine(
         }
     }
 
+}
+
+/**
+ * `OcrResult` → 按**阅读顺序**拼接的文本。
+ *
+ * ⚠️ 不能再用 `texts.joinToString("")`：PP 引擎的 `texts` 是 det 候选序
+ * （历史实现里是栅格扫描序），**完全没有排序** —— 横屏时帧整体转了 90°，
+ * 同一段竖排文字从「左右并排的列」变成「上下堆叠的行」，
+ * 按坐标取出的顺序就整段翻过来（用户实测：同一段文本横竖屏识别顺序不同）。
+ *
+ * 这里按框的几何重排一次：竖排按 [verticalDirection] 取列序、同列上→下；
+ * 横排恒上→下、行内左→右（不受设置影响，避免把横排句子倒过来）。
+ * 各框之间用换行分隔，译文保持与原文一致的纵向行布局。
+ * 无框结果（`useDet=false` 的全图识别）原样返回。
+ */
+internal fun OcrResult.toReadOrderText(verticalDirection: TextDirection): String {
+    val boxes = this.boxes
+    if (boxes.isEmpty()) return texts.joinToString("\n")
+    val ordered = PPOcrDetGeometry.sortDetCandidates(
+        boxes, scores, verticalDirection == TextDirection.VERTICAL_LR
+    )
+    val reordered = ordered.reorder(texts)
+    if (PPOcrDetGeometry.enableDebugLogging) {
+        // 最终送进翻译的拼接顺序（按气泡/列逐条列出，便于与 det 逐框日志对照）
+        LogCollector.d(
+            "GameOcrEngine",
+            "toReadOrderText: dir=$verticalDirection, n=${reordered.size}, " +
+                "顺序=${reordered.mapIndexed { i, t -> "$i:'${t.take(8)}'" }}"
+        )
+    }
+    return reordered.joinToString("\n")
 }

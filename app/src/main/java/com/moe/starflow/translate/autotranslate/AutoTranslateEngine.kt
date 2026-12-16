@@ -264,7 +264,7 @@ class AutoTranslateEngine(
 
         LogCollector.d(TAG, "【触发OCR】正在识别...")
         val ocrText = ocrEngine.recognize(bitmap, getVerticalDirection())
-        val normalizedText = TextSimilarity.normalize(ocrText)
+        val normalizedText = TextSimilarity.normalizePreservingLines(ocrText)
 
         if (normalizedText.isBlank()) {
             LogCollector.d(TAG, "【跳过】OCR 结果为空，进入IDLE等待页面变化")
@@ -290,14 +290,14 @@ class AutoTranslateEngine(
     }
 
     fun onTranslationSuccess(sourceText: String, translatedText: String) {
-        val normalized = TextSimilarity.normalize(sourceText)
+        val normalized = TextSimilarity.normalizePreservingLines(sourceText)
         translationCache.put(normalized, translatedText)
         LogCollector.d(TAG, "翻译成功，写入LRU缓存: ${sourceText.take(20)}...")
     }
 
     fun forceTranslate(ocrText: String): Decision.Translate {
         isManualForceTranslate = false
-        return Decision.Translate(TextSimilarity.normalize(ocrText))
+        return Decision.Translate(TextSimilarity.normalizePreservingLines(ocrText))
     }
 
     /**

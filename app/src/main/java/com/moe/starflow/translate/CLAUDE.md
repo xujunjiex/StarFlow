@@ -175,7 +175,7 @@ IDLE（跳过OCR）──像素变化──→ CHANGED ──稳定1帧──→
 **OCR 引擎（游戏模式）：**
 - ML Kit、PP-OCRv5、PP-OCRv6；选中共享组 RT-MANGA 时，游戏/视频路径固定解析为纯 ML Kit
 - 悬浮切换顺序：v5 → v6 → ML Kit（`FloatingBallService.engineCycle` + `engineLabel()`）；旧引擎编号 `2` 迁移到 ML Kit
-- ML Kit 和 PP-OCRv5 固定使用直接合并（不保留换行）
+- **行布局**：游戏 OCR 按行/块保留换行（ML Kit 块间 `\n`、块内行按语言习惯拼接；PP-OCRv5/v6 每个识别框一行），手动/自动路径用 `TextSimilarity.normalizePreservingLines` 规范化原文与缓存/LRU 键，译文与「同时显示原文」按原文的纵向行布局显示。`TextSimilarity.normalize` 仍用于比较与模糊匹配（会把换行压成空格）
 
 **竖排读取方向（`Game_Text_Direction`）** —— 与漫画的 `Manga_Text_Direction` 是**独立两项**：
 - 个性化页「翻译结果设置」；`FloatingBallService.readVerticalDirection()` 每次识别**现读**
