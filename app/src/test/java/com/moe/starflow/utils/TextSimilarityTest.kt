@@ -22,6 +22,20 @@ class TextSimilarityTest {
     }
 
     @Test
+    fun normalizePreservingLinesKeepsLineBreaks() {
+        assertEquals(
+            "hello world\nfoo bar",
+            TextSimilarity.normalizePreservingLines("  HELLO   WORLD  \n\n  Foo\tBar ")
+        )
+        assertEquals("a\nb", TextSimilarity.normalizePreservingLines("a\r\nb"))
+        assertEquals(
+            "hello,world!\n你好,世界!",
+            TextSimilarity.normalizePreservingLines("hello，world！\n你好，世界！")
+        )
+        assertEquals("", TextSimilarity.normalizePreservingLines("  \n\n "))
+    }
+
+    @Test
     fun normalizeLowercase() {
         assertEquals("hello", TextSimilarity.normalize("HELLO"))
     }
