@@ -3,7 +3,9 @@ package com.moe.starflow.translate.autotranslate
 import com.moe.starflow.manga.engine.mergeBlockLines
 import com.moe.starflow.manga.types.OcrResult
 import com.moe.starflow.manga.types.TextDirection
+import com.moe.starflow.translate.GameLineBreaks
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Test
 
 class GameOcrLineLayoutTest {
@@ -21,7 +23,8 @@ class GameOcrLineLayoutTest {
             scores = listOf(1f, 1f),
             elapseList = emptyList()
         )
-        assertEquals("first\nsecond", result.toReadOrderText(TextDirection.VERTICAL_RL))
+        assertEquals("first\nsecond", result.toReadOrderText(TextDirection.VERTICAL_RL, true))
+        assertEquals("firstsecond", result.toReadOrderText(TextDirection.VERTICAL_RL, false))
     }
 
     @Test
@@ -32,7 +35,8 @@ class GameOcrLineLayoutTest {
             scores = emptyList(),
             elapseList = emptyList()
         )
-        assertEquals("line1\nline2", result.toReadOrderText(TextDirection.VERTICAL_RL))
+        assertEquals("line1\nline2", result.toReadOrderText(TextDirection.VERTICAL_RL, true))
+        assertEquals("line1line2", result.toReadOrderText(TextDirection.VERTICAL_RL, false))
     }
 
     @Test
@@ -44,11 +48,32 @@ class GameOcrLineLayoutTest {
         )
         assertEquals(
             "U CAN SAY CHINESE, THAT'S OK.\nIDK IT'S TURE OR NOT.",
-            mergeBlockLines(blocks, "en")
+            mergeBlockLines(blocks, "en", true)
+        )
+        assertEquals(
+            "U CAN SAY CHINESE, THAT'S OK. IDK IT'S TURE OR NOT.",
+            mergeBlockLines(blocks, "en", false)
         )
         assertEquals(
             "你好\n世界",
-            mergeBlockLines(listOf(listOf("你", "好"), listOf("世", "界")), "ja")
+            mergeBlockLines(listOf(listOf("你", "好"), listOf("世", "界")), "ja", true)
         )
+        assertEquals(
+            "你好世界",
+            mergeBlockLines(listOf(listOf("你", "好"), listOf("世", "界")), "ja", false)
+        )
+    }
+
+    @Test
+    fun lineBreakSettingDefaultsOff() {
+        assertFalse(GameLineBreaks.DEFAULT_ENABLED)
+        assertEquals("game_preserve_line_breaks", GameLineBreaks.KEY_ENABLED)
+    }
+
+    @Test
+    fun normalizeSourceFollowsLineBreakSetting() {
+        val raw = "  Hello   world  \n\n  Second line "
+        assertEquals("hello world\nsecond line", GameLineBreaks.normalizeSource(raw, true))
+        assertEquals("hello world second line", GameLineBreaks.normalizeSource(raw, false))
     }
 }

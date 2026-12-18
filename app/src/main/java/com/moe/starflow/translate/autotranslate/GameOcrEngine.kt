@@ -78,23 +78,29 @@ class GameOcrEngine(
             prefs.getSharedPreferences()
         ).gameEngine
         val language = prefs.getString("Source_Language", "ja")
+        val preserveLineBreaks = GameLineBreaks.isEnabled(prefs)
 
         return when (engine) {
-            1 -> recognizeWithPPOcrV5(bitmap, language, verticalDirection)
-            3 -> recognizeWithPPOcrV6(bitmap, language, verticalDirection)
-            else -> recognizeWithMLKit(bitmap, language)
+            1 -> recognizeWithPPOcrV5(bitmap, language, verticalDirection, preserveLineBreaks)
+            3 -> recognizeWithPPOcrV6(bitmap, language, verticalDirection, preserveLineBreaks)
+            else -> recognizeWithMLKit(bitmap, language, preserveLineBreaks)
         }
     }
 
     /** ML Kit 路径：**不接方向设置** —— 理由见 [recognize] 的说明。 */
-    private suspend fun recognizeWithMLKit(bitmap: Bitmap, language: String): String {
-        return OCRTextRecognizer.getPicText(language, bitmap)
+    private suspend fun recognizeWithMLKit(
+        bitmap: Bitmap,
+        language: String,
+        preserveLineBreaks: Boolean
+    ): String {
+        return OCRTextRecognizer.getPicText(language, bitmap, preserveLineBreaks)
     }
 
     private suspend fun recognizeWithPPOcrV5(
         bitmap: Bitmap,
         language: String,
-        verticalDirection: TextDirection
+        verticalDirection: TextDirection,
+        preserveLineBreaks: Boolean
     ): String {
         initPPOcrV5IfNeeded()
         val (recLang, hint) = PPOcrV5Engine.resolveRecLang(context, language)
@@ -105,10 +111,10 @@ class GameOcrEngine(
             val result = withContext(Dispatchers.IO) {
                 PPOcrV5Engine.runOCR(context, bitmap, recLang, useDet = true)
             }
-            result.toReadOrderText(verticalDirection)
+            result.toReadOrderText(verticalDirection, preserveLineBreaks)
         } else {
             LogCollector.w(TAG, "PP-OCRv5 不支持语言: $language, 回退 ML Kit")
-            recognizeWithMLKit(bitmap, language)
+            recognizeWithMLKit(bitmap, language, preserveLineBreaks)
         }
     }
 
@@ -129,13 +135,14 @@ class GameOcrEngine(
     private suspend fun recognizeWithPPOcrV6(
         bitmap: Bitmap,
         language: String,
-        verticalDirection: TextDirection
+        verticalDirection: TextDirection,
+        preserveLineBreaks: Boolean
     ): String {
         initPPOcrV6IfNeeded()
         val result = withContext(Dispatchers.IO) {
             PPOcrV6Engine.runOCR(context, bitmap, useDet = true)
         }
-        return result.toReadOrderText(verticalDirection)
+        return result.toReadOrderText(verticalDirection, preserveLineBreaks)
     }
 
     private fun initPPOcrV6IfNeeded() {
@@ -164,12 +171,17 @@ class GameOcrEngine(
  *
  * 这里按框的几何重排一次：竖排按 [verticalDirection] 取列序、同列上→下；
  * 横排恒上→下、行内左→右（不受设置影响，避免把横排句子倒过来）。
- * 各框之间用换行分隔，译文保持与原文一致的纵向行布局。
+ * [preserveLineBreaks] 开启时各框之间用换行分隔，译文保持与原文一致的纵向行布局；
+ * 关闭时沿用旧行为（直接拼接）。
  * 无框结果（`useDet=false` 的全图识别）原样返回。
  */
-internal fun OcrResult.toReadOrderText(verticalDirection: TextDirection): String {
+internal fun OcrResult.toReadOrderText(
+    verticalDirection: TextDirection,
+    preserveLineBreaks: Boolean = false
+): String {
+    val separator = if (preserveLineBreaks) "\n" else ""
     val boxes = this.boxes
-    if (boxes.isEmpty()) return texts.joinToString("\n")
+    if (boxes.isEmpty()) return texts.joinToString(separator)
     val ordered = PPOcrDetGeometry.sortDetCandidates(
         boxes, scores, verticalDirection == TextDirection.VERTICAL_LR
     )
@@ -182,5 +194,5 @@ internal fun OcrResult.toReadOrderText(verticalDirection: TextDirection): String
                 "顺序=${reordered.mapIndexed { i, t -> "$i:'${t.take(8)}'" }}"
         )
     }
-    return reordered.joinToString("\n")
+    return reordered.joinToString(separator)
 }

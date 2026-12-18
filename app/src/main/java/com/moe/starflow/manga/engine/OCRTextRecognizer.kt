@@ -47,9 +47,13 @@ import kotlin.coroutines.resumeWithException
 
 object OCRTextRecognizer {
     private const val TAG = "OCRTextRecognizer"
-    suspend fun getPicText(language: String, bitmap: Bitmap): String =
+    suspend fun getPicText(
+        language: String,
+        bitmap: Bitmap,
+        preserveLineBreaks: Boolean = false
+    ): String =
         withContext(Dispatchers.Default) {
-            mergeText(MlKitRecognition.recognize(bitmap, language), language)
+            mergeText(MlKitRecognition.recognize(bitmap, language), language, preserveLineBreaks)
         }
 
     /**
@@ -68,13 +72,14 @@ object OCRTextRecognizer {
     /**
      * 拼接：完全沿用 ML Kit 自己的块序/行序 —— **刻意不做任何重排**。
      * 见上方说明：Kit 的读序是它版式分析的一部分，重排只会破坏它。
-     * 块与块之间保留换行，游戏翻译结果才能按原文的纵向分段显示。
+     * [preserveLineBreaks] 开启时块与块之间保留换行，游戏翻译结果才能按原文的纵向分段显示。
      */
-    private fun mergeText(visionText: Text, language: String): String {
+    private fun mergeText(visionText: Text, language: String, preserveLineBreaks: Boolean): String {
         if (visionText.textBlocks.isEmpty()) return ""
         return mergeBlockLines(
             visionText.textBlocks.map { block -> block.lines.map { it.text } },
-            language
+            language,
+            preserveLineBreaks
         )
     }
 
@@ -85,13 +90,17 @@ object OCRTextRecognizer {
 private fun sep(language: String) = if (language == "en") " " else ""
 
 /**
- * 块内行按语言习惯合并（英文补空格），块与块之间用换行分隔，
- * 译文才会按原文的纵向分段排列。
+ * 块内行按语言习惯合并（英文补空格）；[preserveLineBreaks] 开启时块与块之间用换行分隔，
+ * 关闭时沿用旧行为（块间也按语言分隔符合并）。
  */
-internal fun mergeBlockLines(blocks: List<List<String>>, language: String): String {
+internal fun mergeBlockLines(
+    blocks: List<List<String>>,
+    language: String,
+    preserveLineBreaks: Boolean = false
+): String {
     return blocks.mapNotNull { lines ->
         lines.mapNotNull { line -> line.trim().takeIf { it.isNotEmpty() } }
             .joinToString(separator = sep(language))
             .takeIf { it.isNotEmpty() }
-    }.joinToString(separator = "\n")
+    }.joinToString(separator = if (preserveLineBreaks) "\n" else sep(language))
 }

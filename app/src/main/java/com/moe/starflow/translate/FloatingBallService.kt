@@ -43,7 +43,6 @@ import com.moe.starflow.data.CacheEntry
 import com.moe.starflow.data.TranslationCacheManager
 import com.moe.starflow.utils.LogCollector
 import com.moe.starflow.utils.OcrEngineManager
-import com.moe.starflow.utils.TextSimilarity
 import com.moe.starflow.utils.TranslationExecutionMode
 import com.moe.starflow.utils.TranslationBusyRegistry
 import com.moe.starflow.utils.LocalTranslationCoordinator
@@ -2578,8 +2577,8 @@ class FloatingBallService : LifecycleService() {
                         isTranslating.set(false)
                         return
                     }
-                    // 检查数据库缓存（使用 normalize 后的文本，不区分大小写；保留换行以维持原文纵向行布局）
-                    val normalizedTxt = TextSimilarity.normalizePreservingLines(txt)
+                    // 检查数据库缓存（使用 normalize 后的文本，不区分大小写；「保留换行」开启时保持原文纵向行布局）
+                    val normalizedTxt = GameLineBreaks.normalizeSource(txt, GameLineBreaks.isEnabled(prefs))
                     if (TranslationExecutionMode.isOcrOnly(this)) {
                         statusOverlay.showImmediate(getString(R.string.execution_ocr_only_done))
                         ballStateManager?.setState(BallStateManager.State.Completed)

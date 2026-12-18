@@ -334,6 +334,8 @@
     <string name="show_source_text_title">同时显示原文</string>
     <string name="show_source_text_summary">当前模式：%s\n在显示翻译结果的同时，也显示原文</string>
     <string name="show_source_text_disabled_summary">已开启「同时显示最近多条翻译」：多条时只显示译文，本项暂不生效。关闭该选项后恢复。</string>
+    <string name="game_preserve_line_breaks_title">保留换行</string>
+    <string name="game_preserve_line_breaks_summary">按 OCR 识别行/块保留换行，原文与译文逐行纵向显示。默认关闭；关闭时合并为一整段。</string>
     <string name="game_recent_results_title">同时显示最近多条翻译</string>
     <string name="game_recent_results_summary">悬浮窗一次显示最近的若干条译文。默认关闭，关闭时仍只显示最新一条。</string>
     <string name="game_recent_results_count_title">显示条数</string>

@@ -15,7 +15,6 @@ import com.moe.starflow.data.TranslationCacheManager
 import com.moe.starflow.utils.CustomPreference
 import com.moe.starflow.utils.LogCollector
 import com.moe.starflow.utils.PixelCompare
-import com.moe.starflow.utils.TextSimilarity
 
 /**
  * 游戏自动翻译引擎（像素驱动版）。
@@ -264,7 +263,8 @@ class AutoTranslateEngine(
 
         LogCollector.d(TAG, "【触发OCR】正在识别...")
         val ocrText = ocrEngine.recognize(bitmap, getVerticalDirection())
-        val normalizedText = TextSimilarity.normalizePreservingLines(ocrText)
+        val preserveLineBreaks = GameLineBreaks.isEnabled(CustomPreference.getInstance(context))
+        val normalizedText = GameLineBreaks.normalizeSource(ocrText, preserveLineBreaks)
 
         if (normalizedText.isBlank()) {
             LogCollector.d(TAG, "【跳过】OCR 结果为空，进入IDLE等待页面变化")
@@ -290,14 +290,16 @@ class AutoTranslateEngine(
     }
 
     fun onTranslationSuccess(sourceText: String, translatedText: String) {
-        val normalized = TextSimilarity.normalizePreservingLines(sourceText)
+        val preserveLineBreaks = GameLineBreaks.isEnabled(CustomPreference.getInstance(context))
+        val normalized = GameLineBreaks.normalizeSource(sourceText, preserveLineBreaks)
         translationCache.put(normalized, translatedText)
         LogCollector.d(TAG, "翻译成功，写入LRU缓存: ${sourceText.take(20)}...")
     }
 
     fun forceTranslate(ocrText: String): Decision.Translate {
         isManualForceTranslate = false
-        return Decision.Translate(TextSimilarity.normalizePreservingLines(ocrText))
+        val preserveLineBreaks = GameLineBreaks.isEnabled(CustomPreference.getInstance(context))
+        return Decision.Translate(GameLineBreaks.normalizeSource(ocrText, preserveLineBreaks))
     }
 
     /**
