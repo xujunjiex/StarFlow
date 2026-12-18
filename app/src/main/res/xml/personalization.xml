@@ -109,6 +109,13 @@
             android:entries="@array/show_source_text_entries"
             android:entryValues="@array/show_source_text_values"/>
 
+        <SwitchPreference
+            android:key="game_preserve_line_breaks"
+            app:iconSpaceReserved="false"
+            android:defaultValue="false"
+            android:title="@string/game_preserve_line_breaks_title"
+            android:summary="@string/game_preserve_line_breaks_summary"/>
+
         <!-- 一次显示最近 N 条译文（默认关闭；开启后默认 3 条，条数可调）。
              多条显示时浮窗只画译文，不再拼接原文，避免条数多时浮窗过高。 -->
         <SwitchPreference

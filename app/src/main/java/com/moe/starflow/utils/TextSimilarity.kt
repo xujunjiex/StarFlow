@@ -151,6 +151,24 @@ object TextSimilarity {
     }
 
     /**
+     * 按行规范化：每行沿用 [normalize] 的规则，保留换行并去掉空行。
+     * 游戏模式 OCR 按行/块输出，[normalize] 会把换行压成空格导致译文变成一整段横排；
+     * 游戏路径用这一份作为原文与缓存键，译文才能按原文的纵向行布局显示。
+     */
+    fun normalizePreservingLines(s: String): String {
+        return s.lines()
+            .map { line ->
+                line.trim()
+                    .replace(Regex("\\s+"), " ")
+                    .map { FULLWIDTH_MAP[it] ?: it }
+                    .joinToString("")
+                    .lowercase()
+            }
+            .filter { it.isNotEmpty() }
+            .joinToString("\n")
+    }
+
+    /**
      * Check if two characters are "confusable" (belong to the same confusion group).
      */
     private fun areConfusable(a: Char, b: Char): Boolean {
