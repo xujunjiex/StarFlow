@@ -538,9 +538,14 @@ class ReaderMenuSheetTranslateTest {
             view.findViewById<View>(R.id.btn_font_auto).performClick()
             assertEquals("改译文字号不应触发翻译参数中断", 0, paramChanges)
 
-            // 翻译参数（互换语言 / 流式输出 / 单页请求方式）必须触发回调
+            // 翻译参数（互换语言 / 流式输出 / 单页请求方式 / 失败回退）必须触发回调
             view.findViewById<View>(R.id.btn_swap_lang).performClick()
             assertEquals("互换语言应触发 onTranslationParamChanged", 1, paramChanges)
+
+            // 相同语言互换（no-op）不得误触发
+            sp.edit().putString("Source_Language", "zh").putString("Target_Language", "zh").commit()
+            view.findViewById<View>(R.id.btn_swap_lang).performClick()
+            assertEquals("源语言与目标语言相同时互换不得误触发回调", 1, paramChanges)
 
             val swStream = view.findViewById<android.widget.Switch>(R.id.sw_stream_output)
             swStream.isChecked = !swStream.isChecked
@@ -548,6 +553,9 @@ class ReaderMenuSheetTranslateTest {
 
             view.findViewById<RadioButton>(R.id.rb_req_whole_page).isChecked = true
             assertEquals("切换单页请求方式应触发 onTranslationParamChanged", 3, paramChanges)
+
+            view.findViewById<RadioButton>(R.id.rb_fallback_single).isChecked = true
+            assertEquals("切换批量失败回退应触发 onTranslationParamChanged", 4, paramChanges)
         } finally {
             sp.edit().clear().commit()
             defaultSp.edit().clear().commit()

@@ -79,6 +79,12 @@ data class NovelChapterStat(
     val success: Int,
 )
 
+/** 一条「翻译中」行的定位信息（按章分组复位用）。 */
+data class NovelTranslatingRef(
+    val chapterIndex: Int,
+    val paraIndex: Int,
+)
+
 @Dao
 interface NovelParagraphTranslationDao {
 
@@ -256,6 +262,26 @@ interface NovelParagraphTranslationDao {
             "WHERE novelId = :novelId AND novelKey = :novelKey AND state = 1"
     )
     suspend fun resetTranslating(novelId: Long, novelKey: String)
+
+    /** 当前仍处于「翻译中」的行定位；按排除集复位时用来找出需要保留的段。 */
+    @Query(
+        "SELECT chapterIndex, paraIndex FROM novel_paragraph_translation " +
+            "WHERE novelId = :novelId AND novelKey = :novelKey AND state = 1"
+    )
+    suspend fun findTranslatingRefs(novelId: Long, novelKey: String): List<NovelTranslatingRef>
+
+    /** 按章与段号列表把「翻译中」复位成「未翻译」。 */
+    @Query(
+        "UPDATE novel_paragraph_translation SET state = 0 " +
+            "WHERE novelId = :novelId AND novelKey = :novelKey AND chapterIndex = :chapterIndex " +
+            "AND paraIndex IN (:paraIndexes) AND state = 1"
+    )
+    suspend fun resetTranslatingRows(
+        novelId: Long,
+        novelKey: String,
+        chapterIndex: Int,
+        paraIndexes: List<Int>,
+    )
 
     /**
      * 删除「某 id + 某指纹」的全部记录（顺带清同 id 下 key 为 NULL 的升级前残留）。

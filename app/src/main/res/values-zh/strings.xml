@@ -1356,6 +1356,7 @@
     <string name="reader_ocr_chapter_finished">本章识别完成 %1$d/%2$d</string>
     <string name="reader_translate_chapter_nothing">本章没有待翻译的页面</string>
     <string name="reader_ocr_chapter_nothing">本章没有待识别的页面</string>
+    <string name="reader_clear_blocked_by_chapter_task">本章后台翻译任务正在进行中，请先暂停或取消本章任务后再清除。</string>
     <string name="reader_translate_chapter_confirm_title">翻译本章</string>
     <string name="reader_translate_chapter_confirm_msg">本章共 %1$d 页：未翻译 %2$d 页、失败 %3$d 页、已成功 %4$d 页。</string>
     <string name="reader_translate_chapter_only_pending">只翻未完成</string>

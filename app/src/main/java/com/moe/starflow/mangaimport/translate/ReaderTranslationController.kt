@@ -76,12 +76,15 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 import translationapi.TranslatorFactory
 import java.util.LinkedList
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
 /** 翻译阶段（供状态浮层显示进度：检测/翻译/成功/失败/队列耗尽）。 */
@@ -599,6 +602,13 @@ class ReaderTranslationController(
 
     // ========== 队列引擎 ==========
 
+    /** 前台状态锁：保护 queueJob / manualJob / activeResetJob / pendingModeStartJob 与 translateMode 转换。 */
+    private val foregroundLock = Any()
+    private val foregroundGen = AtomicLong(0)
+    private var activeResetJob: Job? = null
+    private var pendingModeStartJob: Job? = null
+    private val editMutex = Mutex()
+
     /** 队列引擎是否在跑（用于状态浮层/按钮文案）。 */
     private var queueJob: Job? = null
 
@@ -626,14 +636,29 @@ class ReaderTranslationController(
 
     /** 切换模式。离开手动模式会启动队列；回到手动模式会停止队列。 */
     fun setMode(mode: Int) {
-        if (translateMode.value == mode) return
-        // 切模式时先让旧页面任务退出。只 cancel Job 会留下仍在执行的请求和旧页状态；
-        // cancelEverything 同时置取消标志，锁由原任务的 finally 在 native 真正返回后释放。
-        cancelEverything()
-        setPageModeBusy(mode != MODE_MANUAL)
-        translateMode.value = mode
-        restartQueue()
-        version.value += 1
+        synchronized(foregroundLock) {
+            if (translateMode.value == mode) return
+            // 切模式时先让旧页面任务退出。只 cancel Job 会留下仍在执行的请求和旧页状态；
+            // cancelEverything 同时置取消标志，锁由原任务的 finally 在 native 真正返回后释放。
+            cancelEverything()
+            val gen = foregroundGen.get()
+            setPageModeBusy(mode != MODE_MANUAL)
+            translateMode.value = mode
+            version.update { it + 1 }
+            if (mode == MODE_MANUAL) return
+            val resetJob = activeResetJob
+            if (resetJob == null) {
+                restartQueue()
+            } else {
+                pendingModeStartJob = scope.launch {
+                    resetJob.join()
+                    synchronized(foregroundLock) {
+                        if (foregroundGen.get() != gen || translateMode.value != mode) return@launch
+                        restartQueue()
+                    }
+                }
+            }
+        }
     }
 
     /**
@@ -647,11 +672,14 @@ class ReaderTranslationController(
 
     /** 仅在模式非手动且队列当前未活跃时按需拉起（面板关闭 / 回到前台 / 配置重建后用）。 */
     fun resumeQueueIfIdle() {
-        if (closed) return
-        if (translateMode.value == MODE_MANUAL) return
-        if (queueJob?.isActive == true) return
-        setPageModeBusy(true)
-        restartQueue()
+        synchronized(foregroundLock) {
+            if (closed) return
+            if (translateMode.value == MODE_MANUAL) return
+            if (queueJob?.isActive == true) return
+            if (pendingModeStartJob?.isActive == true) return
+            setPageModeBusy(true)
+            restartQueue()
+        }
     }
 
     /**
@@ -692,18 +720,22 @@ class ReaderTranslationController(
         awaitingUiRecreation = recreating
         if (!recreating) eraseSession.clear()
         superResolution.cancelPageTasks()
-        cancelEverything()
-        // 章节翻译和超分均由应用级宿主持有；关闭阅读器只解除 UI，通知栏继续提供控制。
-        if (!recreating) translateMode.value = MODE_MANUAL
-        setPageModeBusy(false)
-        version.value += 1
+        synchronized(foregroundLock) {
+            cancelEverything()
+            // 章节翻译和超分均由应用级宿主持有；关闭阅读器只解除 UI，通知栏继续提供控制。
+            if (!recreating) translateMode.value = MODE_MANUAL
+            setPageModeBusy(false)
+            version.update { it + 1 }
+        }
         unbindUi()
     }
 
     /** 彻底停掉（连章节批量任务一起）—— 换书 / 控制器被回收时用。 */
     suspend fun shutdownAndJoin() {
         closed = true
-        val running = listOfNotNull(queueJob, manualJob) + renderPipeline.inFlightJobs() + superResolution.cancelPageTasks()
+        val running = synchronized(foregroundLock) {
+            listOfNotNull(queueJob, manualJob, pendingModeStartJob, activeResetJob)
+        } + renderPipeline.inFlightJobs() + superResolution.cancelPageTasks()
         running.forEach { it.cancel() }
         superResolution.cancelChaptersAndJoin()
         chapterRunner.shutdownAndJoin()
@@ -717,14 +749,16 @@ class ReaderTranslationController(
         closed = true
         picTranslator?.release()
         picTranslator = null
-        cancelEverything()
-        renderPipeline.clearAllPageState()
-        chapterContextHistories.clear()
-        cancelSrChapterJob()
-        chapterRunner.shutdown()
-        translateMode.value = MODE_MANUAL
-        setPageModeBusy(false)
-        version.value += 1
+        synchronized(foregroundLock) {
+            cancelEverything()
+            renderPipeline.clearAllPageState()
+            chapterContextHistories.clear()
+            cancelSrChapterJob()
+            chapterRunner.shutdown()
+            translateMode.value = MODE_MANUAL
+            setPageModeBusy(false)
+            version.update { it + 1 }
+        }
         unbindUi()
         // ⚠️ 数据源自持的文件句柄要一起释放：PDF 的 `PdfRenderer` 占着一个 FD（有限资源），
         //    而控制器是**应用级缓存**（`ReaderTranslationHub`），不关就会随"开过的书"一路累积。
@@ -734,20 +768,21 @@ class ReaderTranslationController(
         if (ownSourceCreated) com.moe.starflow.library.LibrarySessions.release { ownSource.close() }
     }
 
-    private fun isPageModeActive(): Boolean =
+    private fun isPageModeActive(): Boolean = synchronized(foregroundLock) {
         translateMode.value != MODE_MANUAL ||
             queueJob?.isActive == true ||
             manualJob?.isActive == true
+    }
 
     /** 取消前台页面任务并回退手动；返回被取消的前台 Job（调用方可等待落定）。 */
-    private fun cancelForegroundToManual(): List<Job> {
+    private fun cancelForegroundToManual(): List<Job> = synchronized(foregroundLock) {
         val jobs = cancelEverything()
         setPageModeBusy(false)
         if (translateMode.value != MODE_MANUAL) {
             translateMode.value = MODE_MANUAL
-            version.value += 1
+            version.update { it + 1 }
         }
-        return jobs
+        jobs
     }
 
     /**
@@ -755,16 +790,26 @@ class ReaderTranslationController(
      *
      * @return true 表示确实中断了自动/增量模式或前台在途任务；手动且空闲时返回 false。
      */
-    fun pauseToManual(): Boolean {
+    fun pauseToManual(): Boolean = synchronized(foregroundLock) {
         val wasActive = isPageModeActive()
         cancelForegroundToManual()
-        return wasActive
+        wasActive
     }
 
     /** 停止前台并等待旧任务真正退出（清除/删除译文前用，避免刚删又被在途写回）。 */
     private suspend fun pauseToManualAndAwait() {
-        val jobs = cancelForegroundToManual()
-        for (job in jobs) job.join()
+        while (true) {
+            val jobs = synchronized(foregroundLock) { cancelForegroundToManual() }
+            for (job in jobs) job.join()
+            val idle = synchronized(foregroundLock) {
+                translateMode.value == MODE_MANUAL &&
+                    queueJob?.isActive != true &&
+                    manualJob?.isActive != true &&
+                    pendingModeStartJob?.isActive != true &&
+                    activeResetJob?.isActive != true
+            }
+            if (idle) return
+        }
     }
 
     /**
@@ -772,9 +817,10 @@ class ReaderTranslationController(
      *
      * @return true 表示发生了强制回退（调用方通过 AppNotice 提示用户）；手动空闲时静默返回 false。
      */
-    fun pauseForTranslationParamChange(): Boolean {
-        if (!isPageModeActive()) return false
-        return pauseToManual()
+    fun pauseForTranslationParamChange(): Boolean = synchronized(foregroundLock) {
+        if (!isPageModeActive()) return@synchronized false
+        cancelForegroundToManual()
+        true
     }
 
     /**
@@ -787,18 +833,23 @@ class ReaderTranslationController(
      * 超分只跟「翻译时自动超分」开关 + 翻译模式 / 手动按钮 / 超分本章走。
      */
     fun onCurrentPageChanged() {
-        if (translateMode.value != MODE_MANUAL && queueJob?.isActive != true) {
-            restartQueue()
+        synchronized(foregroundLock) {
+            if (translateMode.value != MODE_MANUAL &&
+                queueJob?.isActive != true &&
+                pendingModeStartJob?.isActive != true
+            ) {
+                restartQueue()
+            }
         }
     }
 
     private fun restartQueue() {
-        queueJob?.cancel()
-        queueJob = null
-        queuePage.value = -1
-        if (translateMode.value == MODE_MANUAL) return
-
-        queueJob = scope.launch(Dispatchers.IO) {
+        synchronized(foregroundLock) {
+            queueJob?.cancel()
+            queueJob = null
+            queuePage.value = -1
+            if (translateMode.value == MODE_MANUAL) return
+            queueJob = scope.launch(Dispatchers.IO) {
             LogCollector.d(TAG, "queue start mode=${translateMode.value}")
             // 窗口跑完（而非被取消/切模式）→ 收官时提示"队列已耗尽，翻页后继续"
             var drained = false
@@ -891,6 +942,7 @@ class ReaderTranslationController(
                 queuePage.value = -1
                 LogCollector.d(TAG, "queue end")
                 if (drained) onPhase(ReaderTranslatePhase.QUEUE_DRAINED, null)
+            }
             }
         }
     }
@@ -1164,7 +1216,9 @@ class ReaderTranslationController(
     fun busySource(): BusySource = when {
         srChapterJob.value != null -> BusySource.CHAPTER_SR
         isChapterBatchRunning() -> BusySource.CHAPTER_TRANSLATE
-        translateMode.value != MODE_MANUAL || manualJob?.isActive == true -> BusySource.PAGE_MODE
+        synchronized(foregroundLock) {
+            translateMode.value != MODE_MANUAL || manualJob?.isActive == true
+        } -> BusySource.PAGE_MODE
         else -> BusySource.NONE
     }
 
@@ -1195,10 +1249,12 @@ class ReaderTranslationController(
     fun cancelBusy(source: BusySource): String = when (source) {
         // 页面模式 = 翻译按钮的老语义：强制退出 + 回退手动
         BusySource.PAGE_MODE -> {
-            cancelEverything()
-            setPageModeBusy(false)
-            translateMode.value = MODE_MANUAL
-            version.value += 1
+            synchronized(foregroundLock) {
+                cancelEverything()
+                setPageModeBusy(false)
+                translateMode.value = MODE_MANUAL
+                version.update { it + 1 }
+            }
             context.getString(
                 if (isOcrOnlyMode()) R.string.reader_ocr_force_stopped_to_manual
                 else R.string.reader_translate_force_stopped_to_manual
@@ -1374,7 +1430,7 @@ class ReaderTranslationController(
                 forcedStatus = if (cancelled) com.moe.starflow.telemetry.TraceStatus.CANCELLED else null,
             )
             // 取消时把残留的「翻译中」退回未翻译（正常跑完每页已各自落库）
-            if (cancelled) resetTranslatingRowsAsync()
+            if (cancelled) resetTranslatingRowsAsync(foregroundGen.get())
             jobFinishedListeners.forEach { runCatching { it(chapterIndex, ok, total, cancelled) } }
         },
         // ⚠️ 被退回/丢弃的预取页不会进翻译阶段 → 它那张全尺寸页图必须在这里回收
@@ -1433,6 +1489,18 @@ class ReaderTranslationController(
     fun isChapterBatchRunning(): Boolean = chapterRunner.isBusy()
 
     fun chapterJob(chapterIndex: Int): ChapterJob? = chapterRunner.jobOf(chapterIndex)
+
+    /** 该页是否正被章节批量任务占用（排队 / 在途）；占用期间禁止删除或清空该页。 */
+    fun isPageOwnedByChapterJob(pageIndex: Int): Boolean =
+        pageIndex in chapterRunner.runningOwnedPages() ||
+            pageIndex in chapterRunner.inFlightPages()
+
+    /** [from]..[to] 是否与任一活跃章节任务占用的页有交集。 */
+    fun hasChapterJobOverlap(from: Int, to: Int): Boolean {
+        if (from > to) return false
+        val owned = chapterRunner.runningOwnedPages() + chapterRunner.inFlightPages()
+        return owned.any { it in from..to }
+    }
 
 
     /**
@@ -1726,44 +1794,52 @@ class ReaderTranslationController(
      * ⚠️ 三个缓存都要一起作废，否则删完页面上还挂着旧译图：分页 `renderLru`（三态各一份）、
      * 半成品 `PARTIAL`、Webtoon `webtoonLru`，以及内存里的三态记录。
      */
-    suspend fun deletePage(pageIndex: Int): Boolean = withContext(Dispatchers.IO) {
-        pauseToManualAndAwait()
-        try {
-            dao.deletePage(manga.id, mangaKey, pageIndex)
-        } catch (e: Exception) {
-            LogCollector.e(TAG, "删除单页译文失败 page=$pageIndex", e)
-            return@withContext false
+    suspend fun deletePage(pageIndex: Int): Boolean = editMutex.withLock {
+        withContext(Dispatchers.IO) {
+            if (isPageOwnedByChapterJob(pageIndex)) return@withContext false
+            pauseToManualAndAwait()
+            if (isPageOwnedByChapterJob(pageIndex)) return@withContext false
+            try {
+                dao.deletePage(manga.id, mangaKey, pageIndex)
+            } catch (e: Exception) {
+                LogCollector.e(TAG, "删除单页译文失败 page=$pageIndex", e)
+                return@withContext false
+            }
+            pageRetryPolicies.remove(pageIndex)
+            rows.update { it - pageIndex }
+            eraseSession.invalidate(pageIndex)
+            evictPageCaches(pageIndex)
+            version.update { it + 1 }
+            withContext(Dispatchers.Main) { onPageVisual(pageIndex) }
+            true
         }
-        pageRetryPolicies.remove(pageIndex)
-        rows.update { it - pageIndex }
-        eraseSession.invalidate(pageIndex)
-        evictPageCaches(pageIndex)
-        version.value += 1
-        withContext(Dispatchers.Main) { onPageVisual(pageIndex) }
-        true
     }
 
     /**
      * 清除一段页号的翻译数据（**清除本章译文**；`from`/`to` 都是全书页号，含两端）。
      * 返回真正删掉的行数。
      */
-    suspend fun clearPageRange(from: Int, to: Int): Int = withContext(Dispatchers.IO) {
-        if (to < from) return@withContext 0
-        pauseToManualAndAwait()
-        val affected = rows.value.filterKeys { it in from..to }
-        try {
-            dao.deletePageRange(manga.id, mangaKey, from, to)
-        } catch (e: Exception) {
-            LogCollector.e(TAG, "清除译文失败 range=$from..$to", e)
-            return@withContext 0
+    suspend fun clearPageRange(from: Int, to: Int): Int = editMutex.withLock {
+        withContext(Dispatchers.IO) {
+            if (to < from) return@withContext 0
+            if (hasChapterJobOverlap(from, to)) return@withContext 0
+            pauseToManualAndAwait()
+            if (hasChapterJobOverlap(from, to)) return@withContext 0
+            val affected = rows.value.filterKeys { it in from..to }
+            try {
+                dao.deletePageRange(manga.id, mangaKey, from, to)
+            } catch (e: Exception) {
+                LogCollector.e(TAG, "清除译文失败 range=$from..$to", e)
+                return@withContext 0
+            }
+            for (p in from..to) pageRetryPolicies.remove(p)
+            readerTextCache.clear()
+            rows.update { it.filterKeys { page -> page !in from..to } }
+            affected.keys.forEach { eraseSession.invalidate(it);evictPageCaches(it) }
+            version.update { it + 1 }
+            withContext(Dispatchers.Main) { onVisual() }
+            affected.size
         }
-        for (p in from..to) pageRetryPolicies.remove(p)
-        readerTextCache.clear()
-        rows.update { it.filterKeys { page -> page !in from..to } }
-        affected.keys.forEach { eraseSession.invalidate(it);evictPageCaches(it) }
-        version.value += 1
-        withContext(Dispatchers.Main) { onVisual() }
-        affected.size
     }
 
     private fun evictPageCaches(pageIndex: Int) = renderPipeline.evictPageCaches(pageIndex)
@@ -1845,15 +1921,19 @@ class ReaderTranslationController(
         }
 
         val page = currentPageProvider()
-        queuePage.value = page
-        val job = scope.launch(Dispatchers.IO) {
-            runTranslate(page, fromQueue = false)
-        }
-        manualJob = job
-        job.invokeOnCompletion {
-            if (manualJob === job) {
-                manualJob = null
-                if (queuePage.value == page) queuePage.value = -1
+        synchronized(foregroundLock) {
+            queuePage.value = page
+            val job = scope.launch(Dispatchers.IO) {
+                runTranslate(page, fromQueue = false)
+            }
+            manualJob = job
+            job.invokeOnCompletion {
+                synchronized(foregroundLock) {
+                    if (manualJob === job) {
+                        manualJob = null
+                        if (queuePage.value == page) queuePage.value = -1
+                    }
+                }
             }
         }
         return TranslateClick.StartedManual
@@ -1887,14 +1967,18 @@ class ReaderTranslationController(
             onlyFailedBubbles = onlyFailedBubbles,
         )
         queuePage.value = page
-        val job = scope.launch(Dispatchers.IO) {
-            runTranslate(page, fromQueue = false)
-        }
-        manualJob = job
-        job.invokeOnCompletion {
-            if (manualJob === job) {
-                manualJob = null
-                if (queuePage.value == page) queuePage.value = -1
+        synchronized(foregroundLock) {
+            val job = scope.launch(Dispatchers.IO) {
+                runTranslate(page, fromQueue = false)
+            }
+            manualJob = job
+            job.invokeOnCompletion {
+                synchronized(foregroundLock) {
+                    if (manualJob === job) {
+                        manualJob = null
+                        if (queuePage.value == page) queuePage.value = -1
+                    }
+                }
             }
         }
         return TranslateClick.StartedManual
@@ -1949,28 +2033,36 @@ class ReaderTranslationController(
      * 只有显式 [cancelChapterJob] / [cancelAllChapterJobs] 才停。
      */
     private fun cancelEverything(): List<Job> {
-        // 只取消**阅读器前台**在途任务（手动/自动/增量）。章节批量任务有各自的标志，不受影响 ——
-        // 以前这里是唯一把"共用取消标志"置 true 的地方，而章节页读的是同一个标志，
-        // 于是"启动章节任务前先停队列"这一步会把整章打成"已取消"（见 ReaderCancelSignals）。
-        readerCancel.cancelAll()
-        setPageModeBusy(false)
-        superResolution.cancelPageTasks()
-        val oldQueueJob = queueJob
-        val oldManualJob = manualJob
-        queueJob?.cancel()
-        queueJob = null
-        manualJob?.cancel()
-        manualJob = null
-        queuePage.value = -1
-        // 清理非章节任务持有的单页重试策略，防止被后续队列错消费
-        val chapterOwned = chapterRunner.runningOwnedPages()
-        pageRetryPolicies.keys.toList().forEach { p ->
-            if (p !in chapterOwned) pageRetryPolicies.remove(p)
+        synchronized(foregroundLock) {
+            val gen = foregroundGen.incrementAndGet()
+            pendingModeStartJob?.cancel()
+            pendingModeStartJob = null
+            activeResetJob?.cancel()
+            activeResetJob = null
+            // 只取消**阅读器前台**在途任务（手动/自动/增量）。章节批量任务有各自的标志，不受影响 ——
+            // 以前这里是唯一把"共用取消标志"置 true 的地方，而章节页读的是同一个标志，
+            // 于是"启动章节任务前先停队列"这一步会把整章打成"已取消"（见 ReaderCancelSignals）。
+            readerCancel.cancelAll()
+            setPageModeBusy(false)
+            superResolution.cancelPageTasks()
+            val oldQueueJob = queueJob
+            val oldManualJob = manualJob
+            queueJob?.cancel()
+            queueJob = null
+            manualJob?.cancel()
+            manualJob = null
+            queuePage.value = -1
+            // 清理非章节任务持有的单页重试策略，防止被后续队列错消费
+            val chapterOwned = chapterRunner.runningOwnedPages()
+            pageRetryPolicies.keys.toList().forEach { p ->
+                if (p !in chapterOwned) pageRetryPolicies.remove(p)
+            }
+            // ⚠️ 这里**不**调 OcrLock.release()：在途的 runTranslate 会在 finally 里释放。
+            // 若此处提前释放，新翻译可能在旧协程仍处于 native 调用中时抢到锁 → 引擎单例并发崩溃。
+            val resetJob = resetTranslatingRowsAsync(gen)
+            activeResetJob = resetJob
+            return listOfNotNull(oldQueueJob, oldManualJob, resetJob)
         }
-        // ⚠️ 这里**不**调 OcrLock.release()：在途的 runTranslate 会在 finally 里释放。
-        // 若此处提前释放，新翻译可能在旧协程仍处于 native 调用中时抢到锁 → 引擎单例并发崩溃。
-        val resetJob = resetTranslatingRowsAsync()
-        return listOfNotNull(oldQueueJob, oldManualJob, resetJob)
     }
 
     /**
@@ -1982,7 +2074,7 @@ class ReaderTranslationController(
      * 但中途取消就会留下一条状态错乱的行）。
      * @return 清理协程（无残留行时为 null），供删除/清空前等待落定。
      */
-    private fun resetTranslatingRowsAsync(): Job? {
+    private fun resetTranslatingRowsAsync(gen: Long): Job? {
         // ⚠️ **排除章节任务在途的那几页**：`cancelEverything()` 在本章批量翻译开始时就会跑一次，
         // 而别的章此刻可能正翻着某一页 —— 不排除就会把人家在途的页打回「未翻译」
         // （面板闪一下、取消时还会留下状态错乱的行）。收尾事件发下来时 runner 已清空在途，
@@ -1996,6 +2088,7 @@ class ReaderTranslationController(
             // 取消 = 不存库、不算失败：把开始翻译时预写的 TRANSLATING 退回 IDLE，
             // 否则该页会永久卡在「翻译中」而再也翻不了。
             stale.forEach { page ->
+                if (foregroundGen.get() != gen) return@launch
                 try {
                     // 按已有载荷恢复最合适的状态：有部分译文回 STATE_PARTIAL，有完整译文回 STATE_SUCCESS，有 OCR 回 STATE_OCR，否则回 IDLE。
                     upsertState(page, restoredStateOnCancel(page))
@@ -2024,7 +2117,7 @@ class ReaderTranslationController(
         }
         rows.value = dao.forManga(manga.id, mangaKey).associateBy { it.pageIndex }
         superResolution.load()
-        version.value += 1
+        version.update { it + 1 }
     }
 
     fun stateOf(pageIndex: Int): Int =
@@ -2574,7 +2667,7 @@ class ReaderTranslationController(
                 )
                 rows.update { it + (page to row) }
                 dao.upsert(row)
-                version.value += 1
+                version.update { it + 1 }
                 if (isWebtoonActive()) {
                     renderWebtoonInto(
                         pageIndex = page,
@@ -3244,7 +3337,7 @@ class ReaderTranslationController(
         }
 
         override fun bumpVersion() {
-            version.value += 1
+            version.update { it + 1 }
         }
     })
 
@@ -3285,7 +3378,7 @@ class ReaderTranslationController(
         override fun stateOf(page: Int) = this@ReaderTranslationController.stateOf(page)
 
         override fun bumpVersion() {
-            version.value += 1
+            version.update { it + 1 }
         }
 
         override fun notifySlowApiIfNeeded(label: String, msg: String) =
@@ -3513,7 +3606,7 @@ class ReaderTranslationController(
         // 后者是「读-改-写」，与取消清理协程并发时会丢更新。
         rows.update { it + (pageIndex to row) }
         dao.upsert(row)
-        version.value += 1
+        version.update { it + 1 }
     }
 
     private suspend fun fail(
@@ -3546,7 +3639,7 @@ class ReaderTranslationController(
         // 并发写入下 rows.value 可能已被别的协程换成不含本页的新 map → NoSuchElementException 崩溃。
         rows.update { it + (pageIndex to row) }
         dao.upsert(row)
-        version.value += 1
+        version.update { it + 1 }
     }
 
     private fun buildPartialFailMessage(okCount: Int, totalCount: Int, sampleError: String?): String {
@@ -3648,7 +3741,7 @@ class ReaderTranslationController(
         )
         rows.update { it + (pageIndex to row) }
         dao.upsert(row)
-        version.value += 1
+        version.update { it + 1 }
     }
 
     /**
@@ -3690,7 +3783,7 @@ class ReaderTranslationController(
         )
         rows.update { it + (pageIndex to row) }
         dao.upsert(row)
-        version.value += 1
+        version.update { it + 1 }
         onPageVisual(pageIndex)
     }
 }

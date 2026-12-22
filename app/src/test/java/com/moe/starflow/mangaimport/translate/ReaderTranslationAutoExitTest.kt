@@ -2,10 +2,12 @@ package com.moe.starflow.mangaimport.translate
 
 import android.content.Context
 import com.moe.starflow.mangaimport.data.ImportedManga
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.test.StandardTestDispatcher
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -26,8 +28,11 @@ class ReaderTranslationAutoExitTest {
 
     private val ctx: Context get() = RuntimeEnvironment.getApplication()
 
-    private fun withController(block: (ReaderTranslationController) -> Unit) {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+    private fun withController(
+        dispatcher: CoroutineDispatcher = Dispatchers.Unconfined,
+        block: (ReaderTranslationController) -> Unit,
+    ) {
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
         val controller = ReaderTranslationController(
             ctx,
             ImportedManga(
@@ -53,12 +58,15 @@ class ReaderTranslationAutoExitTest {
     fun setPanelOpen_keepsAutoModeRunningOnOpenAndClose() = withController { c ->
         c.setMode(ReaderTranslationController.MODE_AUTO)
         assertEquals(ReaderTranslationController.MODE_AUTO, c.translateMode.value)
+        val versionBefore = c.version.value
 
         c.setPanelOpen(true)
         assertEquals("打开面板不得回退手动", ReaderTranslationController.MODE_AUTO, c.translateMode.value)
+        assertEquals("打开面板不得触发额外状态版本号变动", versionBefore, c.version.value)
 
         c.setPanelOpen(false)
         assertEquals("关闭面板应保持自动模式", ReaderTranslationController.MODE_AUTO, c.translateMode.value)
+        assertEquals("关闭面板不得打断已在运行的自动队列", versionBefore, c.version.value)
     }
 
     @Test
@@ -86,7 +94,7 @@ class ReaderTranslationAutoExitTest {
     }
 
     @Test
-    fun startChapterJob_revertsAutoModeToManualBeforeQueueingChapter() = withController { c ->
+    fun startChapterJob_revertsAutoModeToManualBeforeQueueingChapter() = withController(StandardTestDispatcher()) { c ->
         c.setMode(ReaderTranslationController.MODE_AUTO)
         c.startChapterJob(chapterIndex = 0, pages = listOf(0, 1), label = "Ch1", startPage = 0)
         assertEquals(
@@ -94,5 +102,22 @@ class ReaderTranslationAutoExitTest {
             ReaderTranslationController.MODE_MANUAL,
             c.translateMode.value,
         )
+        assertTrue(
+            "启动章节任务后应保留章节归属，不受前台取消信号误伤",
+            c.isPageOwnedByChapterJob(0) && c.hasChapterJobOverlap(0, 1),
+        )
+    }
+
+    @Test
+    fun deletePageAndClearRange_areBlockedWhenOverlappingActiveChapterJob() = withController(StandardTestDispatcher()) { c ->
+        c.startChapterJob(chapterIndex = 0, pages = listOf(0, 1), label = "Ch1", startPage = 0)
+        assertTrue("前提：第 0/1 页应归属活跃章节任务", c.isPageOwnedByChapterJob(0))
+        assertTrue("前提：范围 0..1 应与活跃章节任务重叠", c.hasChapterJobOverlap(0, 1))
+
+        val deleted = kotlinx.coroutines.runBlocking { c.deletePage(0) }
+        val cleared = kotlinx.coroutines.runBlocking { c.clearPageRange(0, 1) }
+
+        assertFalse("章节任务进行中不得删除重叠页，避免迟到写回", deleted)
+        assertEquals("章节任务进行中不得清空重叠章节范围，避免迟到写回", 0, cleared)
     }
 }

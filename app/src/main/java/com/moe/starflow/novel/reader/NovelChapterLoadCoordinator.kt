@@ -8,6 +8,7 @@ import com.moe.starflow.novel.translate.NovelImageTranslation
 import com.moe.starflow.novel.translate.NovelParagraph
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -196,6 +197,8 @@ class NovelChapterLoadCoordinator(
     /** 每章可翻译正文字数。与 [chapterTotalsCache] 一起懒解析。 */
     private val chapterCharsCache = mutableMapOf<Int, Int>()
     private val pendingTotalFetches = mutableSetOf<Int>()
+    private var totalsGeneration = 0L
+    private val totalFetchJobs = mutableMapOf<Int, Job>()
 
     val chapterTotals: Map<Int, Int> get() = chapterTotalsCache
     val chapterChars: Map<Int, Int> get() = chapterCharsCache
@@ -259,6 +262,10 @@ class NovelChapterLoadCoordinator(
 
     /** 「同时翻译图片」开关变化后失效章分母缓存，让章行按新口径重新拉取。 */
     fun invalidateChapterTotals() {
+        totalsGeneration += 1
+        val pending = totalFetchJobs.values.toList()
+        totalFetchJobs.clear()
+        pending.forEach { it.cancel() }
         chapterTotalsCache.clear()
         pendingTotalFetches.clear()
     }
@@ -554,7 +561,8 @@ class NovelChapterLoadCoordinator(
         if (destroyed) return
         val b = book ?: return
         if (chapterTotalsCache.containsKey(index) || !pendingTotalFetches.add(index)) return
-        val job = scope.launch {
+        val gen = totalsGeneration
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 // 分母跟着「同时翻译图片」走：开着时插图段也算一个可翻单位。
                 val includeImages = host.imagesEnabled()
@@ -573,15 +581,20 @@ class NovelChapterLoadCoordinator(
                 } catch (_: Exception) {
                     0
                 }
-                if (!isActive) return@launch
+                if (!isActive || gen != totalsGeneration) return@launch
                 chapterTotalsCache[index] = n
                 chapterCharsCache[index] = chars
                 host.onChapterTotalResolved(index, n, chars)
             } finally {
-                pendingTotalFetches.remove(index)
+                if (gen == totalsGeneration) {
+                    pendingTotalFetches.remove(index)
+                    totalFetchJobs.remove(index)
+                }
             }
         }
+        totalFetchJobs[index] = job
         trackAuxiliary(job)
+        job.start()
     }
 
     // ===== 所有权与取消边界 =====

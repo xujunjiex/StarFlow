@@ -317,26 +317,147 @@ class NovelTranslationControllerTest {
             mode = NovelTranslateMode.AUTO
             bookValue = bookOf()
         }
+        val translator = FakeTranslator().apply { gate = CompletableDeferred() }
+        host.nextTranslator = { translator }
+        host.queueFactory = { t ->
+            host.buildQueue(
+                t,
+                chapterParas = listOf(0),
+                paragraphs = listOf(NovelParagraph(0, NovelParagraphType.TEXT, "测试正文段落")),
+            )
+        }
+        val controller = NovelTranslationController(backgroundScope, host)
+        controller.onStartBind()
+        runCurrent()
+        assertTrue(controller.queueRunning)
+        assertEquals("前提：队列首批次已在途", 1, translator.translateCalls)
+        val abortsBefore = translator.abortCount
+        val createsBefore = host.queueCreateCalls
+
+        controller.setPanelOpen(true)
+        runCurrent()
+        assertEquals(NovelTranslateMode.AUTO, host.mode)
+        assertTrue("打开面板不得停掉自动队列", controller.queueRunning)
+        assertEquals("打开面板不得取消在途请求", 0, translator.cancelledCalls)
+        assertEquals("打开面板不得 abort 在途请求", abortsBefore, translator.abortCount)
+        assertEquals(0, host.pauseNotifications)
+
+        controller.setPanelOpen(false)
+        runCurrent()
+        assertEquals(NovelTranslateMode.AUTO, host.mode)
+        assertTrue("关闭面板不得取消已在运行的队列", controller.queueRunning)
+        assertEquals("关闭面板不得取消并重启活跃队列", 0, translator.cancelledCalls)
+        assertEquals("关闭面板不得重复发起请求", 1, translator.translateCalls)
+        assertEquals("关闭面板不得强制重建队列", createsBefore, host.queueCreateCalls)
+        assertEquals("关闭面板不得 abort 活跃队列", abortsBefore, translator.abortCount)
+        controller.onDestroyRelease()
+    }
+
+    @Test
+    fun `switchMode 连续快速切模式会串联上一轮 cleanup 避免旧清理覆盖新队列`() = runControllerTest { scope ->
+        val resetGate = CompletableDeferred<Unit>()
+        val host = FakeHost(scope).apply {
+            started = true
+            mode = NovelTranslateMode.AUTO
+            bookValue = bookOf()
+            resetTranslatingGate = resetGate
+        }
         val translator = FakeTranslator()
         host.nextTranslator = { translator }
         val controller = NovelTranslationController(backgroundScope, host)
         controller.onStartBind()
         assertTrue(controller.queueRunning)
-        val abortsBefore = translator.abortCount
-        val createsBefore = host.queueCreateCalls
 
-        controller.setPanelOpen(true)
-        assertEquals(NovelTranslateMode.AUTO, host.mode)
-        assertTrue("打开面板不得停掉自动队列", controller.queueRunning)
-        assertEquals("打开面板不得 abort 在途请求", abortsBefore, translator.abortCount)
-        assertEquals(0, host.pauseNotifications)
+        // 第一次切模式：触发 cleanup（阻塞在 resetGate）
+        assertTrue(controller.switchMode(NovelTranslateMode.AHEAD))
+        runCurrent()
+        assertFalse("上一轮 cleanup 未落定前不得启动新队列", controller.queueRunning)
 
-        controller.setPanelOpen(false)
+        // 在 cleanup 尚未结束前立刻再切回 AUTO：必须串联等待上一轮 cleanup，绝不能抢跑启动新队列
+        assertTrue(controller.switchMode(NovelTranslateMode.AUTO))
+        runCurrent()
+        assertFalse("连续切模式期间旧 cleanup 未完成前不得提前启动新队列", controller.queueRunning)
+
+        // 放行 cleanup：落定后按最终模式 AUTO 启动新队列
+        resetGate.complete(Unit)
+        advanceUntilIdle()
         assertEquals(NovelTranslateMode.AUTO, host.mode)
-        assertTrue("关闭面板不得取消已在运行的队列", controller.queueRunning)
-        assertEquals("关闭面板不得强制重建队列", createsBefore, host.queueCreateCalls)
-        assertEquals("关闭面板不得 abort 活跃队列", abortsBefore, translator.abortCount)
+        assertTrue("cleanup 落定后应按最终模式启动队列", controller.queueRunning)
+        assertEquals("整轮快速切换只执行一次实际复位", 1, host.resetTranslatingCalls)
         controller.onDestroyRelease()
+    }
+
+    @Test
+    fun `pauseToManual 与 onStopPause 复位前台 TRANSLATING 且排除并行章节任务段落`() = runControllerTest { scope ->
+        val host = FakeHost(scope).apply {
+            started = true
+            mode = NovelTranslateMode.AUTO
+            bookValue = bookOf()
+        }
+        val translator = FakeTranslator()
+        host.nextTranslator = { translator }
+        val chapterHost = FakeChapterHost().apply {
+            inFlightByChapter[0] = setOf(5, 6)
+            activeJobs = listOf(
+                ChapterJob(
+                    chapterIndex = 0,
+                    label = "第一章",
+                    state = com.moe.starflow.translate.batch.ChapterJobState.RUNNING,
+                    done = 1,
+                    total = 10,
+                ),
+            )
+        }
+        val controller = NovelTranslationController(backgroundScope, host)
+        controller.bindChapterHost(chapterHost)
+        controller.onStartBind()
+        assertTrue(controller.queueRunning)
+
+        val cleanup1 = controller.pauseToManual()
+        cleanup1?.join()
+        advanceUntilIdle()
+        assertEquals(1, host.resetTranslatingCalls)
+        assertEquals(
+            "pauseToManual 清理必须排除后台章节任务在途段落",
+            setOf(5, 6),
+            host.lastResetExcluded[0],
+        )
+
+        // 重新开启自动并走 onStopPause：也必须复位前台残留 TRANSLATING 且排除章节在途段落
+        host.mode = NovelTranslateMode.AUTO
+        controller.restartQueueIfNeeded(force = true)
+        assertTrue(controller.queueRunning)
+        controller.onStopPause()
+        advanceUntilIdle()
+        assertEquals("onStopPause 取消在途队列后必须复位前台 TRANSLATING 行", 2, host.resetTranslatingCalls)
+        assertEquals(
+            "onStopPause 清理必须排除后台章节任务在途段落",
+            setOf(5, 6),
+            host.lastResetExcluded[0],
+        )
+        assertTrue("章节任务活跃时应可查询该章占用状态", controller.isChapterBusyByBackgroundJob(0))
+        assertEquals(setOf(5, 6), controller.chapterJobBusyParas(0))
+        controller.onDestroyRelease()
+    }
+
+    @Test
+    fun `onDestroyRelease 未经 onStop 直接销毁时仍回退手动并发出兜底提示`() = runControllerTest { scope ->
+        val host = FakeHost(scope).apply {
+            started = true
+            mode = NovelTranslateMode.AUTO
+            bookValue = bookOf()
+        }
+        val translator = FakeTranslator()
+        host.nextTranslator = { translator }
+        val controller = NovelTranslationController(backgroundScope, host)
+        controller.onStartBind()
+        assertTrue(controller.queueRunning)
+
+        // 不调用 onStopPause，直接进入 onDestroyRelease(recreating = false)
+        controller.onDestroyRelease(recreating = false)
+
+        assertEquals("未经 onStop 直接销毁也必须回退手动", NovelTranslateMode.MANUAL, host.mode)
+        assertEquals("未经 onStop 直接销毁也必须发出一次兜底提示", 1, host.pauseNotifications)
     }
 
     @Test
@@ -527,10 +648,19 @@ class NovelTranslationControllerTest {
         override fun invalidateTranslator() { invalidateCalls++ }
         override fun forgetChapterCache(book: ImportedNovel, chapterIndex: Int) = Unit
         override fun imageStageTextOf(chapterIndex: Int): String? = null
-        override fun inFlightAndWaitingParas(chapterIndex: Int): Set<Int> = emptySet()
+        val inFlightByChapter = mutableMapOf<Int, Set<Int>>()
+        var activeJobs: List<ChapterJob> = emptyList()
+            set(value) {
+                field = value
+                chapterJobs.value = value
+            }
+
+        override fun inFlightAndWaitingParas(chapterIndex: Int): Set<Int> =
+            inFlightByChapter[chapterIndex] ?: emptySet()
         override fun waitingByChapter(): Map<Int, List<NovelWaitingBatch>> = emptyMap()
         override fun activeByChapter(): Map<Int, List<NovelWaitingBatch>> = emptyMap()
-        override fun jobOf(chapterIndex: Int): ChapterJob? = null
+        override fun jobOf(chapterIndex: Int): ChapterJob? =
+            activeJobs.firstOrNull { it.chapterIndex == chapterIndex }
         override fun cancel(chapterIndex: Int) { cancelCalls++ }
         override fun pause(chapterIndex: Int) = Unit
         override fun resume(chapterIndex: Int) = Unit
@@ -568,6 +698,8 @@ class NovelTranslationControllerTest {
         var queueCreateCalls = 0
         var pipelineCreateCalls = 0
         var resetTranslatingCalls = 0
+        var resetTranslatingGate: CompletableDeferred<Unit>? = null
+        var lastResetExcluded: Map<Int, Set<Int>> = emptyMap()
         var clearParagraphCalls = 0
         var saveImageCalls = 0
         var clearNotifyCalls = 0
@@ -660,7 +792,12 @@ class NovelTranslationControllerTest {
             clearParagraphCalls++
         }
 
-        override suspend fun resetTranslating(book: ImportedNovel) {
+        override suspend fun resetTranslating(
+            book: ImportedNovel,
+            excludedByChapter: Map<Int, Set<Int>>,
+        ) {
+            resetTranslatingGate?.await()
+            lastResetExcluded = excludedByChapter
             resetTranslatingCalls++
         }
 

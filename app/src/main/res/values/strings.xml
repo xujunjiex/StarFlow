@@ -1420,6 +1420,7 @@
     <string name="reader_ocr_chapter_finished">Chapter OCR finished: %1$d/%2$d recognized</string>
     <string name="reader_translate_chapter_nothing">Nothing to translate in this chapter</string>
     <string name="reader_ocr_chapter_nothing">No pages need OCR in this chapter</string>
+    <string name="reader_clear_blocked_by_chapter_task">A chapter task is in progress. Pause or cancel the chapter task before clearing.</string>
     <!-- 一键翻译整章的确认弹窗：默认「只翻未完成」，可强行「全部重翻」（覆盖已成功的页） -->
     <string name="reader_translate_chapter_confirm_title">Translate this chapter</string>
     <string name="reader_translate_chapter_confirm_msg">This chapter has %1$d pages: %2$d untranslated, %3$d failed, %4$d done.</string>

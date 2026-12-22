@@ -367,6 +367,27 @@ class NovelTranslationQueueTest {
         q.stop()
     }
 
+    /** 已有在途批次时打开并关闭底部面板：不得 abort 在途请求，也不得重复起飞同批次。 */
+    @Test
+    fun `已有在途批次时打开与关闭面板不中止也不重发`() = runTest {
+        val t = FakeTranslator().apply { holdMs = 5_000 }
+        val translated = mutableSetOf<Int>()
+        val q = queue(backgroundScope, t, translated, page = { listOf(0, 1) }, chapterSize = 6, batchSize = 2)
+
+        q.start(book(), NovelTranslateMode.AUTO, currentChapter = { 0 }) { _, r -> translated += r.translations.keys }
+        advanceTimeBy(10)
+        assertEquals("前提：首批次已在途", listOf(listOf(0, 1)), t.batches)
+
+        q.setPanelOpen(true)
+        advanceTimeBy(100)
+        q.setPanelOpen(false)
+        advanceTimeBy(10_000)
+
+        assertEquals("面板开合期间不得重发在途批次", listOf(listOf(0, 1)), t.batches)
+        assertEquals("在途批次应顺利完成", setOf(0, 1), translated)
+        q.stop()
+    }
+
     /**
      * 一批彻底失败（模型回空）不能变成无限重试：失败的锚点要记账跳过，
      * 否则每轮重挑同一批 —— 额度烧光、进度条永远不动。

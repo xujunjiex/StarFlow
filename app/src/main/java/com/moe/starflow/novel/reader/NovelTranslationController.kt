@@ -21,6 +21,7 @@ import com.moe.starflow.translate.batch.ChapterJobState
 import com.moe.starflow.utils.LogCollector
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.StateFlow
@@ -116,7 +117,10 @@ class NovelTranslationController(
             targetLang: String,
         )
         suspend fun clearParagraphs(book: ImportedNovel, chapterIndex: Int, paraIndexes: List<Int>)
-        suspend fun resetTranslating(book: ImportedNovel)
+        suspend fun resetTranslating(
+            book: ImportedNovel,
+            excludedByChapter: Map<Int, Set<Int>> = emptyMap(),
+        )
         fun hasImageTranslation(paraIndex: Int): Boolean
 
         fun registerEnginePrefsListener(listener: SharedPreferences.OnSharedPreferenceChangeListener)
@@ -156,6 +160,9 @@ class NovelTranslationController(
     /** 模式切换代次：旧模式切换的异步收尾不得覆盖用户刚选的新模式。 */
     private var modeSwitchGeneration = 0L
     private var pendingSwitchJob: Job? = null
+
+    /** 上一轮前台清理（复位 TRANSLATING）的 Job；连续切模式时新清理要串联等待它。 */
+    private var activeCleanupJob: Job? = null
 
     /** 队列最近一次的模式（与 [queueChapter] 一起做「重复调用短路」）。 */
     private var queueMode: NovelTranslateMode? = null
@@ -361,12 +368,7 @@ class NovelTranslationController(
         modeSwitchGeneration += 1
         pendingSwitchJob?.cancel()
         pendingSwitchJob = null
-        translationJob?.cancel()
-        translationJob = null
-        imageJob?.cancel()
-        imageJob = null
-        queue?.stop()
-        queueRunning = false
+        val stop = cancelForeground()
         host.clearTranslationNotify()
         if (wasTranslating) {
             host.setTranslateMode(NovelTranslateMode.MANUAL)
@@ -374,6 +376,7 @@ class NovelTranslationController(
         // 同时收掉整章任务芯片（dismiss 已清掉全部浮层消息）与「已暂停」提示顺序不变
         host.dismissStatusOverlay()
         chapterJobChips.clear()
+        scheduleCleanup(stop)
         if (notifyPause) host.showPausedNotice()
     }
 
@@ -387,6 +390,8 @@ class NovelTranslationController(
 
     /** 退出：释放所有前台资源；章任务宿主只解绑 UI/监听，不取消应用级任务。 */
     fun onDestroyRelease(recreating: Boolean = false) {
+        val hadActiveForeground = host.translateMode() != NovelTranslateMode.MANUAL ||
+            queueRunning || translationJob?.isActive == true || imageJob?.isActive == true
         pendingSwitchJob?.cancel()
         pendingSwitchJob = null
         queue?.stop()
@@ -415,8 +420,8 @@ class NovelTranslationController(
         chapterJobChips.clear()
         if (!recreating &&
             !pausedToManualNotified &&
-            host.translateMode() != NovelTranslateMode.MANUAL &&
-            wasQueueRunning
+            (hadActiveForeground ||
+                (host.translateMode() != NovelTranslateMode.MANUAL && wasQueueRunning))
         ) {
             host.setTranslateMode(NovelTranslateMode.MANUAL)
             host.showForceStoppedToast()
@@ -554,6 +559,26 @@ class NovelTranslationController(
 
     fun queueInFlightParaIndexes(): Set<Int> = queue?.inflightParaIndexes() ?: emptySet()
 
+    /** 该章是否仍有后台章节任务占用（活动任务或仍有在途/等待段）。 */
+    fun isChapterBusyByBackgroundJob(chapterIndex: Int): Boolean =
+        chapterHost?.jobOf(chapterIndex)?.isActive == true ||
+            chapterJobBusyParas(chapterIndex).isNotEmpty()
+
+    /** 该章后台章节任务正在占用/等待的段号集合。 */
+    fun chapterJobBusyParas(chapterIndex: Int): Set<Int> =
+        chapterHost?.inFlightAndWaitingParas(chapterIndex).orEmpty()
+
+    /** 收集当前所有活跃章节任务占用的段（复位前台 TRANSLATING 时排除，避免打回章节在途段）。 */
+    private fun collectChapterExcludedParas(): Map<Int, Set<Int>> {
+        val host = chapterHost ?: return emptyMap()
+        val result = linkedMapOf<Int, Set<Int>>()
+        host.chapterJobs.value.orEmpty().forEach { job ->
+            val busy = host.inFlightAndWaitingParas(job.chapterIndex)
+            if (busy.isNotEmpty()) result[job.chapterIndex] = busy
+        }
+        return result
+    }
+
     private class StoppedForeground(
         val hadPageTask: Boolean,
         val queueJob: Job?,
@@ -588,22 +613,29 @@ class NovelTranslationController(
     }
 
     private fun scheduleCleanup(stop: StoppedForeground): Job? {
-        if (!stop.hadPageTask) return null
+        val prevCleanup = activeCleanupJob
+        if (!stop.hadPageTask && prevCleanup?.isActive != true) return null
         val b = host.book()
-        return scope.launch {
+        val job = scope.launch(Dispatchers.Unconfined) {
+            // 清理链只需等待旧任务退出并复位 DB，一旦前序 Job 落定就应立即推进，
+            // 不能被调度器排在其它后台任务之后（否则切模式/退出后新队列迟迟不启动）。
+            prevCleanup?.join()
             stop.queueJob?.join()
             stop.translationJob?.join()
             stop.imageJob?.join()
-            if (b != null) {
+            if (stop.hadPageTask && b != null) {
                 try {
-                    // ⚠️ 停队列 = 在途批被 cancel：那一批留在库里的「翻译中」没人清，这里顺手复位成 IDLE
-                    host.resetTranslating(b)
+                    // ⚠️ 停队列 = 在途批被 cancel：那一批留在库里的「翻译中」没人清，这里顺手复位成 IDLE；
+                    // 并行章节任务正在翻的段必须排除，不能把人家在途的段打回未翻译。
+                    host.resetTranslating(b, collectChapterExcludedParas())
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
                 }
             }
         }
+        activeCleanupJob = job
+        return job
     }
 
     /**
@@ -677,12 +709,16 @@ class NovelTranslationController(
         if (cleanupJob == null) {
             restartQueueIfNeeded(force = true)
         } else {
-            pendingSwitchJob = scope.launch {
+            pendingSwitchJob = scope.launch(Dispatchers.Unconfined) {
+                // 与清理链同理：等待落定后立即校验代次并启动新队列；宿主回调统一回主线程。
                 cleanupJob.join()
                 if (generation != modeSwitchGeneration || host.translateMode() != mode) return@launch
-                restartQueueIfNeeded(force = true)
-                host.refreshTranslationChrome()
-                host.pushPanelState()
+                host.runOnUiThread {
+                    if (generation != modeSwitchGeneration || host.translateMode() != mode) return@runOnUiThread
+                    restartQueueIfNeeded(force = true)
+                    host.refreshTranslationChrome()
+                    host.pushPanelState()
+                }
             }
         }
         host.refreshTranslationChrome()

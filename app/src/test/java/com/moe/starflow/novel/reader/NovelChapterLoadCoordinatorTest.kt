@@ -426,4 +426,35 @@ class NovelChapterLoadCoordinatorTest {
         advanceUntilIdle()
         assertTrue("跨章读译文异常不能残留上一章译文", coord.translations.isEmpty())
     }
+
+    @Test
+    fun `invalidateChapterTotals 取消或作废在途旧分母拉取不回填旧值`() = runTest {
+        val oldGate = kotlinx.coroutines.CompletableDeferred<Int>()
+        val host = RecordingHost().apply {
+            images = false
+            totalLoader = { _, _, includeImages ->
+                if (!includeImages) oldGate.await() else 12
+            }
+        }
+        val coord = NovelChapterLoadCoordinator(this, host)
+        coord.setBook(bookOf())
+
+        // 发起旧口径（不含图片）的分母拉取并挂起在途
+        coord.ensureChapterTotal(0)
+        runCurrent()
+        assertEquals(1, host.totalCalls)
+
+        // 切换「同时翻译图片」并失效分母缓存，立即发起新口径拉取
+        host.images = true
+        coord.invalidateChapterTotals()
+        coord.ensureChapterTotal(0)
+        advanceUntilIdle()
+        assertEquals("新口径应先落账为 12", 12, coord.chapterTotals[0])
+
+        // 若旧请求晚到完成，不得覆盖新分母，也不得再回调旧结果
+        oldGate.complete(10)
+        advanceUntilIdle()
+        assertEquals("迟到旧分母不得覆盖新口径", 12, coord.chapterTotals[0])
+        assertEquals(12, host.totalResolved.last().second)
+    }
 }

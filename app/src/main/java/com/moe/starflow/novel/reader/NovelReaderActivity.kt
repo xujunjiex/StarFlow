@@ -314,8 +314,11 @@ class NovelReaderActivity : AppCompatActivity() {
             chapterStore().clearParagraphs(book, chapterIndex, paraIndexes)
         }
 
-        override suspend fun resetTranslating(book: ImportedNovel) {
-            chapterStore().resetTranslating(book)
+        override suspend fun resetTranslating(
+            book: ImportedNovel,
+            excludedByChapter: Map<Int, Set<Int>>,
+        ) {
+            chapterStore().resetTranslating(book, excludedByChapter)
         }
 
         override fun hasImageTranslation(paraIndex: Int): Boolean =
@@ -3267,6 +3270,10 @@ class NovelReaderActivity : AppCompatActivity() {
      */
     private fun clearChapterTranslations(index: Int = loadCoordinator.chapterIndex) {
         val b = loadCoordinator.book ?: return
+        if (translationController.isChapterBusyByBackgroundJob(index)) {
+            showOverlayToast(getString(R.string.reader_clear_blocked_by_chapter_task), error = false)
+            return
+        }
         // 清除本章 = 显式编辑：先停前台自动并回退手动，等待在途任务落定后再清，避免刚清完又被写回。
         val cleanupJob = translationController.pauseToManual()
         lifecycleScope.launch {
@@ -3317,6 +3324,11 @@ class NovelReaderActivity : AppCompatActivity() {
         val target = highlightState.selectedParas
             .filter { loadCoordinator.translations.containsKey(it) }.sorted()
         if (target.isEmpty()) return
+        val busy = translationController.chapterJobBusyParas(chapter)
+        if (target.any { it in busy }) {
+            showOverlayToast(getString(R.string.reader_clear_blocked_by_chapter_task), error = false)
+            return
+        }
         // ⚠️ **清译文 = 用户的一次显式编辑 → 当场停掉前台的自动/增量队列并回退手动**（用户口径 2026-10-04）。
         //
         // 老写法是"把清掉的段记进账、本会话别再自动翻回来"。那份账带来两个更糟的后果：

@@ -556,7 +556,7 @@ class MangaReaderActivity : AppCompatActivity() {
             TranslationStatusOverlay.getInstance(this@MangaReaderActivity).dismiss()
             if (interrupted) {
                 pausedToManualNotified = true
-                showForceStoppedNotice(toManual = wasAuto)
+                showForceStoppedNotice(toManual = wasAuto, sticky = true)
             }
             refreshTranslationChrome()
             pushPanelNow()
@@ -578,7 +578,7 @@ class MangaReaderActivity : AppCompatActivity() {
      * 状态浮层开着时优先用它（**系统窗口，阅读器正在关闭也看得见**），
      * 画不出来时由 [notifyUser] 统一退回 Toast。
      */
-    private fun showForceStoppedNotice(toManual: Boolean) {
+    private fun showForceStoppedNotice(toManual: Boolean, sticky: Boolean = false) {
         notifyUser(
             getString(
                 when {
@@ -587,7 +587,8 @@ class MangaReaderActivity : AppCompatActivity() {
                     toManual -> R.string.reader_translate_force_stopped_to_manual
                     else -> R.string.reader_translate_force_stopped
                 }
-            )
+            ),
+            sticky = sticky,
         )
     }
 
@@ -2578,16 +2579,17 @@ class MangaReaderActivity : AppCompatActivity() {
             return
         }
         val wasAuto = controller.translateMode.value != ReaderTranslationController.MODE_MANUAL
+        val interrupted = controller.pauseToManual()
+        if (interrupted) {
+            TranslationStatusOverlay.getInstance(this).dismiss()
+            showForceStoppedNotice(toManual = wasAuto, sticky = true)
+        }
         if (controller.startChaptersBatch(
                 targets = targets,
                 forceReOcr = forceReOcr,
                 onlyFailedBubblesForPartial = onlyFailedBubblesForPartial,
             )
         ) {
-            if (wasAuto) {
-                TranslationStatusOverlay.getInstance(this).dismiss()
-                showPausedToManualNotice()
-            }
             TranslationJobService.start(applicationContext)
             chapterNotificationAccess.ensureForTask()
             refreshTranslationChrome()
@@ -2753,6 +2755,11 @@ class MangaReaderActivity : AppCompatActivity() {
         }
         // 章标题一起带过去：后台任务要靠它显示通知栏文案（阅读器关掉后拿不到 chapters）
         val wasAuto = controller.translateMode.value != ReaderTranslationController.MODE_MANUAL
+        val interrupted = controller.pauseToManual()
+        if (interrupted) {
+            TranslationStatusOverlay.getInstance(this).dismiss()
+            showForceStoppedNotice(toManual = wasAuto, sticky = true)
+        }
         controller.startChapterJob(
             chapterIndex = chapterIndex,
             pages = pages,
@@ -2761,10 +2768,6 @@ class MangaReaderActivity : AppCompatActivity() {
             forceReOcr = forceReOcr,
             onlyFailedBubblesForPartial = onlyFailedBubblesForPartial,
         )
-        if (wasAuto) {
-            TranslationStatusOverlay.getInstance(this).dismiss()
-            showPausedToManualNotice()
-        }
         // 任务在应用级后台跑：把前台服务拉起来（通知栏进度 + 暂停/取消按钮）
         TranslationJobService.start(applicationContext)
         chapterNotificationAccess.ensureForTask()
@@ -2823,6 +2826,10 @@ class MangaReaderActivity : AppCompatActivity() {
     private fun confirmClearChapter(chapterIndex: Int = currentChapterIndex()) {
         val controller = translationController ?: return
         val chapter = chapters.getOrNull(chapterIndex) ?: return
+        if (controller.hasChapterJobOverlap(chapter.startPage, chapter.endPage)) {
+            notifyUser(getString(R.string.reader_clear_blocked_by_chapter_task))
+            return
+        }
         val ocrOnly = controller.isOcrOnlyMode()
         val affected = (chapter.startPage..chapter.endPage).count {
             controller.stateOf(it) != ImportedPageTranslation.STATE_IDLE || (ocrOnly && controller.hasOcr(it))
@@ -2860,7 +2867,11 @@ class MangaReaderActivity : AppCompatActivity() {
      * ⚠️ **所有删除/清空操作都要二次确认**（用户口径）——以前这两个入口都是点了立刻删。
      */
     private fun confirmClearPage(page: Int) {
-        if (translationController == null) return
+        val controller = translationController ?: return
+        if (controller.isPageOwnedByChapterJob(page)) {
+            notifyUser(getString(R.string.reader_clear_blocked_by_chapter_task))
+            return
+        }
         // ⚠️ 走 ReaderDialogs.show（= 跟随**阅读背景**深浅）：裸 AlertDialog 跟系统主题走，
         // 深色阅读背景 + 浅色系统下就是一块突兀的白底（用户报的"弹窗没适配主题配色"）
         ReaderDialogs.show(this, isDarkBackground()) {
@@ -2875,6 +2886,10 @@ class MangaReaderActivity : AppCompatActivity() {
     /** 删除某一页的翻译数据（确认之后才调）。删完该页回落原图、进度条绿条同步缩短。 */
     private fun deletePageTranslation(page: Int) {
         val controller = translationController ?: return
+        if (controller.isPageOwnedByChapterJob(page)) {
+            notifyUser(getString(R.string.reader_clear_blocked_by_chapter_task))
+            return
+        }
         lifecycleScope.launch {
             val deleted = controller.deletePage(page)
             refreshProgressTranslation()
@@ -2914,7 +2929,8 @@ class MangaReaderActivity : AppCompatActivity() {
         text: String,
         style: AppNotice.Style = AppNotice.Style.INFO,
         autoDismiss: Boolean = true,
-    ) = AppNotice.show(this, text, style, autoDismiss = autoDismiss)
+        sticky: Boolean = false,
+    ) = AppNotice.show(this, text, style, autoDismiss = autoDismiss, sticky = sticky)
 
     /**
      * **超分结果提示的统一出口**（用户口径：超分也要用 app 的「系统提示」，不要用手机底部 Toast）。

@@ -339,8 +339,29 @@ class NovelChapterTranslator(
      * 写 SUCCESS/FAILED 的代码根本不会执行 → 库里留下 TRANSLATING，面板会把它永远显示成
      * "翻译中"（用户看到的是"卡住了"）。这里当场复位，不等下次进阅读器的 [resetStale]。
      */
-    suspend fun resetTranslating(book: ImportedNovel) {
-        dao.resetTranslating(book.id, book.translationKey)
+    suspend fun resetTranslating(
+        book: ImportedNovel,
+        excludedByChapter: Map<Int, Set<Int>> = emptyMap(),
+    ) {
+        if (excludedByChapter.isEmpty()) {
+            dao.resetTranslating(book.id, book.translationKey)
+            return
+        }
+        val refs = dao.findTranslatingRefs(book.id, book.translationKey)
+        if (refs.isEmpty()) return
+        val pending = LinkedHashMap<Int, MutableList<Int>>()
+        for (ref in refs) {
+            val excluded = excludedByChapter[ref.chapterIndex]
+            if (excluded != null && ref.paraIndex in excluded) continue
+            pending.getOrPut(ref.chapterIndex) { mutableListOf() }.add(ref.paraIndex)
+        }
+        for ((chapterIndex, paraIndexes) in pending) {
+            val unique = paraIndexes.distinct()
+            // SQLite 绑定参数上限 999：分批复位避免 IN 列表过长。
+            for (chunk in unique.chunked(900)) {
+                dao.resetTranslatingRows(book.id, book.translationKey, chapterIndex, chunk)
+            }
+        }
     }
 
     /** 见 [NovelBatchTranslator.abortAll]：整批任务/阅读器退出时把在途请求真的掐掉。 */

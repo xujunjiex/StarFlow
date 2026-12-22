@@ -69,6 +69,8 @@ object AppNotice {
      * @param clearFirst 先清空已有芯片再显示。`show()` 是**追加**一条、不替换顶部，
      *   所以「结果/报错要顶掉常驻的『正在…』芯片」时必须传 true（否则两条一起挂着）。
      * @param autoDismiss 只有 [Style.PROGRESS] 用得上：false = 常驻到被替换。
+     * @param sticky 仅 [Style.INFO] 生效：走 `showSticky`，能扛住 `dismiss()` 与
+     *   `showImmediate()` 覆盖且到点自动消失。
      */
     fun show(
         context: Context,
@@ -76,6 +78,7 @@ object AppNotice {
         style: Style = Style.INFO,
         autoDismiss: Boolean = true,
         clearFirst: Boolean = false,
+        sticky: Boolean = false,
     ) {
         val app = context.applicationContext
         if (!canUseOverlay(app)) {
@@ -86,7 +89,7 @@ object AppNotice {
         if (clearFirst) overlay.dismiss()
         when (style) {
             Style.PROGRESS -> overlay.showImmediate(text, autoDismiss = autoDismiss)
-            Style.INFO -> overlay.show(text)
+            Style.INFO -> if (sticky) overlay.showSticky(text) else overlay.show(text)
             Style.ERROR -> overlay.showError(text)
             Style.BRIEF_ERROR -> overlay.showError(text, autoDismissMs = BRIEF_ERROR_MS, sticky = true)
         }
