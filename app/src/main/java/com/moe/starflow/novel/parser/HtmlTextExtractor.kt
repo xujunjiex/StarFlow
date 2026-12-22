@@ -28,6 +28,11 @@ object HtmlTextExtractor {
     private const val CDATA_START = "<![CDATA["
     private const val CDATA_END = "]]>"
 
+    /** CDATA 占位符边界：私有区字符，不参与标签扫描，也不会被实体解码命中。 */
+    private const val CDATA_PLACEHOLDER_START = '\uE000'
+    private const val CDATA_PLACEHOLDER_END = '\uE001'
+    private val CDATA_PLACEHOLDER = Regex("\uE000([A-Za-z0-9+/=]*)\uE001")
+
     /**
      * 图片标签。
      *
@@ -78,6 +83,7 @@ object HtmlTextExtractor {
         }
         s = BLOCK_TAGS.replace(s, "\n\n")
         s = stripTags(s)
+        s = restoreCdata(s)
         s = decodeEntities(s)
         s = INLINE_SPACE.replace(s, " ")
         s = LINE_PADDING.replace(s, "\n")
@@ -119,7 +125,7 @@ object HtmlTextExtractor {
      * 只处理真正的 `<!--` 与 `<![CDATA[` 标记；找不到闭合标记时安全停止：只去掉开标记，
      * 后面的文本原样保留，避免把畸形文档后面的正文整段吃掉。
      */
-    internal fun stripCommentsAndCdata(html: String): String {
+    internal fun stripCommentsAndCdata(html: String, protectCdata: Boolean = true): String {
         var scan = 0
         var from = 0
         var out: StringBuilder? = null
@@ -144,7 +150,15 @@ object HtmlTextExtractor {
                     sb.append(html, lt + CDATA_START.length, html.length)
                     return sb.toString()
                 }
-                sb.append(html, lt + CDATA_START.length, end)
+                val content = html.substring(lt + CDATA_START.length, end)
+                if (protectCdata) {
+                    // CDATA 内是字面文本（可含 `<`/`>`）：先编码暂存，标签扫描完成后再还原。
+                    sb.append(CDATA_PLACEHOLDER_START)
+                    sb.append(java.util.Base64.getEncoder().encodeToString(content.toByteArray(Charsets.UTF_8)))
+                    sb.append(CDATA_PLACEHOLDER_END)
+                } else {
+                    sb.append(content)
+                }
                 from = end + CDATA_END.length
                 scan = from
             } else {
@@ -154,6 +168,21 @@ object HtmlTextExtractor {
         val sb = out ?: return html
         sb.append(html, from, html.length)
         return sb.toString()
+    }
+
+    /** 还原 [stripCommentsAndCdata] 暂存的 CDATA 文本（标签扫描结束后调用）。 */
+    internal fun restoreCdata(text: String): String {
+        if (text.indexOf(CDATA_PLACEHOLDER_START) < 0) return text
+        return CDATA_PLACEHOLDER.replace(text) { m ->
+            try {
+                String(
+                    java.util.Base64.getDecoder().decode(m.groupValues[1]),
+                    Charsets.UTF_8,
+                )
+            } catch (_: Exception) {
+                m.value
+            }
+        }
     }
 
     /**

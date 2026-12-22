@@ -81,7 +81,19 @@ object NovelStore {
         val session = com.moe.starflow.library.LibrarySessions.forLocation(context, value.libraryLocationId)
         val pinned = session.context()
         val latest = load(pinned).firstOrNull { it.id == value.id && (value.bookUuid.isEmpty() || it.bookUuid == value.bookUuid) } ?: return
-        persist(pinned, change(latest))
+        val next = change(latest)
+        // 阅读进度单调保护：旧 Activity 迟到的 drain 写入（更早的 lastReadAt）不得把新进度写回去。
+        val guarded = if (next.lastReadAt < latest.lastReadAt) {
+            next.copy(
+                lastReadChapter = latest.lastReadChapter,
+                lastReadParaIndex = latest.lastReadParaIndex,
+                lastReadPage = latest.lastReadPage,
+                lastReadAt = latest.lastReadAt,
+            )
+        } else {
+            next
+        }
+        persist(pinned, guarded)
     }
 
     @Synchronized

@@ -106,6 +106,16 @@ class NovelChapterLoadCoordinator(
         /** 读到新章译文后同步插图显示态（保留/聚焦由宿主 D 组状态负责）。 */
         fun onImageTranslationsReplaced(imageTranslations: Map<Int, NovelImageTranslation>)
 
+        /**
+         * 章节内容与插图译文已在同一提交点落定：
+         * 跨章切换由宿主整表清空插图显示态并退出聚焦，同章重载只按新键集保留。
+         */
+        fun onChapterImagesCommitted(
+            chapterChanged: Boolean,
+            imageTranslations: Map<Int, NovelImageTranslation>,
+        ) {
+        }
+
         /** 内容/锚点已就绪，请宿主更新适配器、落位、刷新浮层与进度。 */
         fun onChapterRendered(render: ChapterRender)
 
@@ -211,6 +221,10 @@ class NovelChapterLoadCoordinator(
 
     /** 在途的防抖重排（尺寸变化用）。 */
     private var repaginateJob: Job? = null
+
+    /** 统计刷新代次：乱序完成的旧查询不得覆盖新统计。 */
+    private val statsGeneration = java.util.concurrent.atomic.AtomicLong(0)
+    private var refreshStatsJob: Job? = null
 
     /** 统计/总段数等辅助任务，退出阅读器时一并取消。 */
     private val auxiliaryJobs = mutableSetOf<Job>()
@@ -346,10 +360,6 @@ class NovelChapterLoadCoordinator(
                 emptyMap()
             }
             if (!isActive || token != loadToken) return@launch
-            translations = map
-            imageTranslations = imageMap
-            // 换章后段号对不上：宿主把本章不存在的显示态清掉、清除聚焦
-            host.onImageTranslationsReplaced(imageMap)
 
             // 同章加载期间用户若已主动导航（读库/排版都可能耗时几百毫秒），不能再用请求时
             // 捕获的旧锚点强制分页或落位 —— 取最新 pendingAnchor（H4）。
@@ -366,7 +376,7 @@ class NovelChapterLoadCoordinator(
                 ChapterLoadRequest(
                     book = b,
                     chapterIndex = index,
-                    translations = translations,
+                    translations = map,
                     displayMode = host.displayMode(),
                     style = style,
                     widthPx = w,
@@ -385,12 +395,19 @@ class NovelChapterLoadCoordinator(
                 anchor
             }
             val navigationAtLanding = userNavigationGeneration
+            // 原子提交：读取期间（loadContent 挂起/异常）绝不提前改写旧章状态；
+            // 换章判定与译文/图片译文/内容/锚点在同一提交点一起落定。
+            val chapterChanged = index != chapterIndex
             pagedWidth = w
             pagedHeight = h
             chapterIndex = index
             content = loaded
             paragraphsByIndex = loaded.paragraphs.associateBy { it.index }
+            translations = map
+            imageTranslations = imageMap
             scrollTranslated = computeScrollTranslated(loaded)
+            host.onImageTranslationsReplaced(imageMap)
+            host.onChapterImagesCommitted(chapterChanged, imageMap)
 
             if (host.isScrollMode()) {
                 val pos = if (atLastPage) {
@@ -529,6 +546,8 @@ class NovelChapterLoadCoordinator(
     fun refreshChapterStats() {
         if (destroyed) return
         val b = book ?: return
+        val generation = statsGeneration.incrementAndGet()
+        refreshStatsJob?.cancel()
         val job = scope.launch {
             val stats = try {
                 host.loadChapterStats(b)
@@ -544,11 +563,13 @@ class NovelChapterLoadCoordinator(
             } catch (_: Exception) {
                 emptyMap()
             }
-            if (!isActive) return@launch
+            // 旧查询（乱序完成/被取消）不得回填新统计。
+            if (!isActive || destroyed || generation != statsGeneration.get()) return@launch
             chapterStats = stats
             chapterFailures = failures
             host.onChapterStatsRefreshed()
         }
+        refreshStatsJob = job
         trackAuxiliary(job)
     }
 
@@ -613,6 +634,9 @@ class NovelChapterLoadCoordinator(
 
     fun destroy() {
         destroyed = true
+        statsGeneration.incrementAndGet()
+        refreshStatsJob?.cancel()
+        refreshStatsJob = null
         cancelRepaginate()
         cancelLoads()
         val pending = synchronized(auxiliaryLock) {

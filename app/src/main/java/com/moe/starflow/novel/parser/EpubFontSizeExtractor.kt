@@ -108,11 +108,14 @@ internal object EpubFontSizeExtractor {
         extractChapter(html, stylesheets).let { ChapterText(it.text, it.fontSizeSpans) }
 
     fun extractChapter(html: String, stylesheets: List<String>): ExtractedChapter {
-        val cleaned = HtmlTextExtractor.stripCommentsAndCdata(html)
-        val inlineStyles = styleBlock.findAll(cleaned).map { it.groupValues[1] }.toList()
+        // 样式表要看到 CDATA 里的 CSS 原文；正文交给带占位保护的预处理，标签扫描后再还原。
+        val styleCleaned = HtmlTextExtractor.stripCommentsAndCdata(html, protectCdata = false)
+        val inlineStyles = styleBlock.findAll(styleCleaned).map { it.groupValues[1] }.toList()
         val rules = parseRules(stylesheets + inlineStyles)
         val index = indexRules(rules)
-        val source = HtmlTextExtractor.preprocessStripped(cleaned)
+        val source = HtmlTextExtractor.preprocessStripped(
+            HtmlTextExtractor.stripCommentsAndCdata(html, protectCdata = true),
+        )
         val output = StyledTextBuilder()
         val imageSources = mutableListOf<String>()
         val stack = mutableListOf<Element>()
@@ -121,14 +124,19 @@ internal object EpubFontSizeExtractor {
             if (source[cursor] != '<') {
                 val end = source.indexOf('<', cursor).let { if (it < 0) source.length else it }
                 val raw = source.substring(cursor, end)
-                output.append(HtmlTextExtractor.decodeEntities(raw), stack.lastOrNull()?.scale ?: 1f)
+                output.append(
+                    HtmlTextExtractor.decodeEntities(HtmlTextExtractor.restoreCdata(raw)),
+                    stack.lastOrNull()?.scale ?: 1f,
+                )
                 cursor = end
                 continue
             }
             val end = source.indexOf('>', cursor + 1)
             if (end < 0) {
                 output.append(
-                    HtmlTextExtractor.decodeEntities(source.substring(cursor)),
+                    HtmlTextExtractor.decodeEntities(
+                        HtmlTextExtractor.restoreCdata(source.substring(cursor)),
+                    ),
                     stack.lastOrNull()?.scale ?: 1f,
                 )
                 break

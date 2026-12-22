@@ -155,6 +155,13 @@ class HtmlTextExtractorTest {
     }
 
     @Test
+    fun `CDATA 内字面尖括号不被误当 HTML 标签剥离且与 Epub 抽取一致`() {
+        val html = "<p><![CDATA[if (a < b && c > d)]]></p>"
+        assertEquals("if (a < b && c > d)", HtmlTextExtractor.extract(html))
+        assertEquals("if (a < b && c > d)", EpubFontSizeExtractor.extractChapter(html, emptyList()).text)
+    }
+
+    @Test
     fun `认不出的实体原样保留而不是吞掉`() {
         assertEquals("&foo; bar", HtmlTextExtractor.extract("<p>&foo; bar</p>"))
     }

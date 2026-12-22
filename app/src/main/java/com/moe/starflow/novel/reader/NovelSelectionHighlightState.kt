@@ -204,4 +204,12 @@ class NovelSelectionHighlightState {
     @Synchronized
     fun retainImageVisuals(keys: Set<Int>): Boolean =
         visuals.keys.retainAll(keys)
+
+    /** 跨章切换时整表清空插图显示态，避免同段号把上一章的三态带到新章；返回是否清掉了内容。 */
+    @Synchronized
+    fun clearImageVisuals(): Boolean {
+        if (visuals.isEmpty()) return false
+        visuals.clear()
+        return true
+    }
 }

@@ -9,6 +9,7 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -729,6 +730,135 @@ class NovelTranslationQueueTest {
         advanceTimeBy(1_000)
         assertEquals(listOf(listOf(0, 1), listOf(2, 3)), t.batches)
         assertEquals(NovelQueuePhase.DRAINED, q.state.value.phase)
+        q.stop()
+    }
+
+    @Test
+    fun `重启队列后旧代次迟到失败回调不污染新代次 failedAnchors 也不回调宿主`() = runTest {
+        val gen1Gate = kotlinx.coroutines.CompletableDeferred<NovelBatchResult>()
+        var callIndex = 0
+        val settledErrors = mutableListOf<String?>()
+        val translated = mutableSetOf<Int>()
+        val translator = object : NovelBatchTranslator {
+            override suspend fun translateBatch(
+                book: ImportedNovel,
+                chapterIndex: Int,
+                paragraphs: List<NovelParagraph>,
+                batchIndexes: List<Int>,
+                sourceLang: String,
+                targetLang: String,
+                translatorName: String,
+                confirmOversize: (suspend (Int, Int) -> Boolean)?,
+                onImageProgress: ((Int, Int, Int) -> Unit)?,
+            ): NovelBatchResult {
+                val n = ++callIndex
+                return if (n == 1) {
+                    // 模拟旧代次在取消检查前同步返回失败（NonCancellable 窗口）
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                        gen1Gate.await()
+                    }
+                } else {
+                    NovelBatchResult(batchIndexes.associateWith { "新译$it" }, null)
+                }
+            }
+        }
+        val q = NovelTranslationQueue(
+            scope = backgroundScope,
+            translator = translator,
+            paragraphsOf = { _, _ -> (0 until 4).map { NovelParagraph(it, NovelParagraphType.TEXT, "p$it") } },
+            sourceLang = { "en" },
+            targetLang = { "zh" },
+            translatorName = { "fake" },
+            batchSize = { 2 },
+            debounceMs = { 0 },
+            currentPageParaIndexes = { listOf(0, 1) },
+            chapterParaIndexes = { _, _ -> listOf(0, 1, 2, 3) },
+            translatedIndexes = { _, _ -> translated.toSet() },
+            eventDrivenIdle = true,
+        )
+
+        q.start(book(), NovelTranslateMode.AUTO, currentChapter = { 0 }) { _, r ->
+            settledErrors += r.error
+            translated += r.translations.keys
+        }
+        runCurrent()
+        assertEquals("第 1 代批应已在飞", 1, callIndex)
+
+        // 重启队列进入第 2 代
+        q.stop()
+        q.start(book(), NovelTranslateMode.AUTO, currentChapter = { 0 }) { _, r ->
+            settledErrors += r.error
+            translated += r.translations.keys
+        }
+        // 在第 2 代启动后，放行第 1 代迟到的失败结果
+        gen1Gate.complete(NovelBatchResult(emptyMap(), "OLD_GEN_FAIL"))
+        advanceTimeBy(2_000)
+
+        assertFalse("旧代次失败绝不能通过 onBatchSettled 泄露给宿主", "OLD_GEN_FAIL" in settledErrors)
+        assertTrue("新代次应正常翻完第 0、1 段，不受旧代次 failedAnchors 污染", setOf(0, 1).all { it in translated })
+        q.stop()
+    }
+
+    @Test
+    fun `在飞视图按章隔离且重启后旧代次 finally 不覆盖新代次在飞视图`() = runTest {
+        val gen1Gate = kotlinx.coroutines.CompletableDeferred<NovelBatchResult>()
+        val gen2Gate = kotlinx.coroutines.CompletableDeferred<NovelBatchResult>()
+        var callIndex = 0
+        var activeChapter = 1
+        val translator = object : NovelBatchTranslator {
+            override suspend fun translateBatch(
+                book: ImportedNovel,
+                chapterIndex: Int,
+                paragraphs: List<NovelParagraph>,
+                batchIndexes: List<Int>,
+                sourceLang: String,
+                targetLang: String,
+                translatorName: String,
+                confirmOversize: (suspend (Int, Int) -> Boolean)?,
+                onImageProgress: ((Int, Int, Int) -> Unit)?,
+            ): NovelBatchResult {
+                return if (++callIndex == 1) {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                        gen1Gate.await()
+                    }
+                } else {
+                    gen2Gate.await()
+                }
+            }
+        }
+        val q = NovelTranslationQueue(
+            scope = backgroundScope,
+            translator = translator,
+            paragraphsOf = { _, _ -> (0 until 8).map { NovelParagraph(it, NovelParagraphType.TEXT, "p$it") } },
+            sourceLang = { "en" },
+            targetLang = { "zh" },
+            translatorName = { "fake" },
+            batchSize = { 2 },
+            debounceMs = { 0 },
+            currentPageParaIndexes = { if (activeChapter == 1) listOf(5, 6) else listOf(0, 1) },
+            chapterParaIndexes = { _, _ -> (0 until 8).toList() },
+            translatedIndexes = { _, _ -> emptySet() },
+            eventDrivenIdle = true,
+        )
+
+        q.start(book(), NovelTranslateMode.AUTO, currentChapter = { activeChapter }) { _, _ -> }
+        runCurrent()
+        assertEquals("第 1 章在飞段应为 5,6", setOf(5, 6), q.inflightParaIndexes(1))
+        assertTrue("第 2 章不得看到第 1 章在飞段", q.inflightParaIndexes(2).isEmpty())
+
+        // 切章重启进入第 2 代：先校验旧视图已被清空，再让第 2 代认领第 2 章的 0,1
+        activeChapter = 2
+        q.start(book(), NovelTranslateMode.AUTO, currentChapter = { activeChapter }) { _, _ -> }
+        runCurrent()
+        assertTrue("重启后第 1 章旧在飞段必须已清空", q.inflightParaIndexes(1).isEmpty())
+        assertEquals("第 2 代应登记第 2 章的 0,1", setOf(0, 1), q.inflightParaIndexes(2))
+
+        // 旧代次 worker 迟到完成进入 finally，绝不能覆盖新代次的在飞视图
+        gen1Gate.complete(NovelBatchResult(emptyMap(), "OLD"))
+        runCurrent()
+        assertEquals("旧代次 finally 绝不能抹掉新代次第 2 章在飞视图", setOf(0, 1), q.inflightParaIndexes(2))
+
+        gen2Gate.complete(NovelBatchResult(mapOf(0 to "t0", 1 to "t1"), null))
         q.stop()
     }
 }

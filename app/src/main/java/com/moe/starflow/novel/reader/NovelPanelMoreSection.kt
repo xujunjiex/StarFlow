@@ -20,6 +20,8 @@ internal object NovelPanelMoreSection {
         isDark: () -> Boolean,
         cb: NovelPanelCallbacks,
         dismiss: () -> Unit,
+        /** render 回填状态期间为 true：程序化切换开关不得触发用户回调。 */
+        isSyncing: () -> Boolean = { false },
     ) {
         view.findViewById<TextView>(R.id.tv_rotate_value).text = state.rotateLabel
         view.findViewById<View>(R.id.btn_rotate).setOnClickListener {
@@ -33,7 +35,7 @@ internal object NovelPanelMoreSection {
         swAutoTurn.isChecked = state.autoTurn
         tvInterval.text = "${state.intervalSec} s"
         swAutoTurn.setOnCheckedChangeListener { _, checked ->
-            cb.onAutoTurn(checked, intervalOf(view))
+            if (!isSyncing()) cb.onAutoTurn(checked, intervalOf(view))
         }
         tvInterval.setOnClickListener {
             val next = when (intervalOf(view)) {

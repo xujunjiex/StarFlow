@@ -177,6 +177,7 @@ class NovelChapterJobHost(
             onUnitSettled = { ch, paras -> onUnitSettled?.invoke(ch, paras) },
             traceContext = app,
             traceModeLabel = "NOVEL_CHAPTER",
+            availableImageIndexes = { b, ch -> imagesRepository.imagesOf(b, ch).keys },
         ).also { translatorCache = it }
     }
 
@@ -208,6 +209,7 @@ class NovelChapterJobHost(
      * ⚠️ 每次现读 prefs：开关随时会变，而这份 translator 是按值缓存的。
      * 整章任务在**阅读器已关**时也能跑，所以这里不能依赖任何 UI。
      */
+    @Synchronized
     private fun imageHostOrNull(): NovelImageHost? {
         if (!NovelPanelStyle.translateImages(readerPrefs)) return null
         val pipeline = imagePipeline ?: NovelImagePipeline(app) {
@@ -221,7 +223,14 @@ class NovelChapterJobHost(
 
     /** 某段插图落盘后的文件（整章任务自己一份仓库：它可能在阅读器关掉之后跑）。 */
     private suspend fun imageFileOf(book: ImportedNovel, chapterIndex: Int, paraIndex: Int): java.io.File? =
-        runCatching { imagesRepository.imagesOf(book, chapterIndex)[paraIndex]?.file }.getOrNull()
+        try {
+            imagesRepository.imagesOf(book, chapterIndex)[paraIndex]?.file
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (e: Exception) {
+            LogCollector.w(TAG, "读取插图文件失败 ch=$chapterIndex para=$paraIndex", e)
+            null
+        }
 
     /**
      * 插图仓库（**带 `imagesRoot`**：没有它 `imagesOf` 恒返回空表，整章任务就翻不了图）。
@@ -301,6 +310,7 @@ class NovelChapterJobHost(
     override fun unbindUi() {
         uiConfirmOversize = null
         uiChanged = null
+        queueInFlightParas = { emptySet() }
     }
 
     override fun addJobFinishedListener(listener: (Int, Int, Int, Boolean) -> Unit) {
@@ -344,11 +354,31 @@ class NovelChapterJobHost(
                 ensureActive()
                 // 「同时翻译图片」开着时，插图段也算一个可翻单位（一张图 = 一个段 = 一次 OCR + 一次请求）
                 val includeImages = NovelPanelStyle.translateImages(readerPrefs)
+                // 与 `paragraphCountOf` 同口径：只纳入真实可用的插图，损坏/缺失插图不占部门/排批次。
+                val availableImages = if (includeImages && paragraphs.any { it.type == NovelParagraphType.IMAGE }) {
+                    try {
+                        imagesRepository.imagesOf(b, chapterIndex).keys
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (e: Exception) {
+                        LogCollector.w(TAG, "读取本章可用插图失败 ch=$chapterIndex", e)
+                        emptySet()
+                    }
+                } else {
+                    null
+                }
                 val paras = paragraphs
-                    .filter { it.isTranslatable() || (includeImages && it.type == NovelParagraphType.IMAGE) }
+                    .filter {
+                        it.isTranslatable() ||
+                            (includeImages && it.type == NovelParagraphType.IMAGE &&
+                                (availableImages == null || it.index in availableImages))
+                    }
                     .map { it.index }
                 val imageParas = if (includeImages) {
-                    paragraphs.filter { it.type == NovelParagraphType.IMAGE }.map { it.index }.toSet()
+                    paragraphs.filter {
+                        it.type == NovelParagraphType.IMAGE &&
+                            (availableImages == null || it.index in availableImages)
+                    }.map { it.index }.toSet()
                 } else {
                     emptySet()
                 }

@@ -177,6 +177,11 @@ class NovelTranslationController(
     @Volatile
     private var imageJob: Job? = null
 
+    /** 前台手动批/选段批/单图任务在飞段（按章隔离，供章任务反向去重）。 */
+    private val foregroundInFlightLock = Any()
+    private val foregroundInFlight = mutableMapOf<Long, Pair<Int, Set<Int>>>()
+    private val foregroundInFlightToken = java.util.concurrent.atomic.AtomicLong(0)
+
     /** 章批量翻译的应用级宿主；只持有引用与 UI 绑定，任务状态不复制。 */
     var chapterHost: NovelChapterHostHandle? = null
         private set
@@ -187,6 +192,7 @@ class NovelTranslationController(
     private var cachedTranslator: NovelCachedTranslator? = null
     private var cachedTranslatorFingerprint: String? = null
     private var imagePipeline: NovelImagePipelineHandle? = null
+    private val pipelineLock = Any()
 
     /** 「正在识别插图 第 i/N 张」的浮层文案；null = 没有插图在跑。 */
     @Volatile
@@ -258,8 +264,19 @@ class NovelTranslationController(
         return created
     }
 
-    fun ensureImagePipeline(): NovelImagePipelineHandle =
+    fun ensureImagePipeline(): NovelImagePipelineHandle = synchronized(pipelineLock) {
         imagePipeline ?: host.createImagePipeline().also { imagePipeline = it }
+    }
+
+    /** 原子取出并释放图片管线（并发调用/重复调用只释放一次）。 */
+    private fun releaseImagePipeline() {
+        val old = synchronized(pipelineLock) {
+            val current = imagePipeline
+            imagePipeline = null
+            current
+        }
+        old?.release()
+    }
 
     /**
      * 图片翻译宿主（阅读器侧）：把"图在哪"与"怎么 OCR + 翻译"接给 [NovelChapterTranslator]。
@@ -286,9 +303,15 @@ class NovelTranslationController(
         pendingSwitchJob = null
         queue?.stop()
         queue = null
+        // 先取消在飞的手动/选段/单图任务，再释放它们持有的引擎与图片管线。
+        translationJob?.cancel()
+        translationJob = null
+        imageJob?.cancel()
+        imageJob = null
+        manualImagePara = null
+        manualImageChapter = -1
         releaseCachedTranslator()
-        imagePipeline?.release()
-        imagePipeline = null
+        releaseImagePipeline()
         queueRunning = false
         queueChapter = -1
         queueMode = null
@@ -306,8 +329,11 @@ class NovelTranslationController(
         if (previous !== host) {
             previous?.onImageStage = null
             previous?.onUnitSettled = null
+            previous?.queueInFlightParas = { emptySet() }
             jobFinishedListener?.let { previous?.removeJobFinishedListener(it) }
             jobFinishedListener = null
+            // 旧宿主必须完整解绑 UI（含在飞去重回调），否则切换/置空后仍会反向查询已失效的前台状态。
+            previous?.unbindUi()
         }
         chapterHost = host
         chapterJobsObserverJob?.cancel()
@@ -396,7 +422,6 @@ class NovelTranslationController(
         pendingSwitchJob = null
         queue?.stop()
         queue = null
-        releaseCachedTranslator()
         queueObserverJob?.cancel()
         queueObserverJob = null
         enginePrefsListener?.let { host.unregisterEnginePrefsListener(it) }
@@ -407,14 +432,15 @@ class NovelTranslationController(
         imageJob = null
         manualImagePara = null
         manualImageChapter = -1
-        imagePipeline?.release()
-        imagePipeline = null
+        releaseCachedTranslator()
+        releaseImagePipeline()
         chapterJobsObserverJob?.cancel()
         chapterJobsObserverJob = null
         chapterHost?.onImageStage = null
         chapterHost?.onUnitSettled = null
         jobFinishedListener?.let { chapterHost?.removeJobFinishedListener(it) }
         jobFinishedListener = null
+        chapterHost?.queueInFlightParas = { emptySet() }
         chapterHost?.unbindUi()
         chapterHost = null
         chapterJobChips.clear()
@@ -557,7 +583,38 @@ class NovelTranslationController(
         queue?.stop()
     }
 
-    fun queueInFlightParaIndexes(): Set<Int> = queue?.inflightParaIndexes() ?: emptySet()
+    /**
+     * 指定章当前前台在飞的段（自动/增量队列 + 手动批/选段批 + 单图），供章任务反向去重。
+     * 按章隔离：别章的在飞段绝不污染本章查询。
+     */
+    fun queueInFlightParaIndexes(chapterIndex: Int): Set<Int> {
+        val result = mutableSetOf<Int>()
+        result += queue?.inflightParaIndexes(chapterIndex).orEmpty()
+        result += foregroundInFlightSnapshot(chapterIndex)
+        result += manualImageInFlight(chapterIndex)
+        return result
+    }
+
+    private fun markForegroundInFlight(chapterIndex: Int, paras: Collection<Int>): Long {
+        val token = foregroundInFlightToken.incrementAndGet()
+        synchronized(foregroundInFlightLock) {
+            foregroundInFlight[token] = chapterIndex to paras.toSet()
+        }
+        return token
+    }
+
+    private fun clearForegroundInFlight(token: Long) {
+        synchronized(foregroundInFlightLock) { foregroundInFlight.remove(token) }
+    }
+
+    private fun foregroundInFlightSnapshot(chapterIndex: Int): Set<Int> =
+        synchronized(foregroundInFlightLock) {
+            val out = mutableSetOf<Int>()
+            foregroundInFlight.values.forEach { (chapter, paras) ->
+                if (chapter == chapterIndex) out += paras
+            }
+            out
+        }
 
     /** 该章是否仍有后台章节任务占用（活动任务或仍有在途/等待段）。 */
     fun isChapterBusyByBackgroundJob(chapterIndex: Int): Boolean =
@@ -739,10 +796,14 @@ class NovelTranslationController(
         // 显式操作 = 新一轮：超长预警重新允许弹窗
         oversizeConfirmer.reset()
         translationJob?.cancel()
+        val chapter = host.chapterIndex()
         val job = scope.launch(start = CoroutineStart.LAZY) {
+            var inFlightToken: Long? = null
             try {
                 val result = try {
-                    q.translateOneBatch(b, host.chapterIndex())
+                    q.translateOneBatch(b, chapter) { batch ->
+                        inFlightToken = markForegroundInFlight(chapter, batch)
+                    }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (e: Exception) {
@@ -765,6 +826,7 @@ class NovelTranslationController(
                 host.refreshChapterStats()
                 host.refreshTranslations()
             } finally {
+                inFlightToken?.let { clearForegroundInFlight(it) }
                 // 旧任务取消后可能晚于新任务收尾，不能清掉新任务的句柄和进度提示。
                 if (translationJob === coroutineContext[Job]) {
                     translationJob = null
@@ -793,16 +855,18 @@ class NovelTranslationController(
             return
         }
         val chunk = host.batchSize().coerceAtLeast(1)
+        val chapter = host.chapterIndex()
         // 显式操作 = 新一轮：超长预警重新允许弹窗
         oversizeConfirmer.reset()
         translationJob?.cancel()
         val job = scope.launch(start = CoroutineStart.LAZY) {
+            val inFlightToken = markForegroundInFlight(chapter, wanted)
             try {
                 var failed: String? = null
                 var done = 0
                 for (group in wanted.chunked(chunk)) {
                     val r = try {
-                        q.translateExact(b, host.chapterIndex(), group)
+                        q.translateExact(b, chapter, group)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (e: Exception) {
@@ -825,6 +889,7 @@ class NovelTranslationController(
                     host.showOverlayToast(host.string(R.string.novel_translate_selected_done, done), error = false)
                 }
             } finally {
+                clearForegroundInFlight(inFlightToken)
                 if (translationJob === coroutineContext[Job]) {
                     translationJob = null
                     host.showOverlay(null, autoDismiss = true)
@@ -867,7 +932,6 @@ class NovelTranslationController(
     fun translateImageNow(paraIndex: Int) {
         val b = host.book() ?: return
         val chapter = host.chapterIndex()
-        val file = host.content()?.images?.get(paraIndex)?.file ?: return
         // ⚠️ 同一张图已经在别处翻（整章/队列/手动上一张）→ 不重复发
         if (imageInFlightElsewhere(paraIndex)) {
             host.showOverlayToast(host.string(R.string.novel_image_already_translating), error = false)
@@ -887,9 +951,23 @@ class NovelTranslationController(
         imageJob?.cancel()
         manualImagePara = paraIndex
         manualImageChapter = chapter
+        val contentFile = host.content()?.images?.get(paraIndex)?.file
         val chip = host.showRunningChip(host.string(R.string.novel_image_translating))
         val job = scope.launch(start = CoroutineStart.LAZY) {
+            val inFlightToken = markForegroundInFlight(chapter, listOf(paraIndex))
             try {
+                val file = contentFile ?: try {
+                    host.imageFileOf(b, chapter, paraIndex)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (e: Exception) {
+                    LogCollector.e(TAG, "读取插图文件失败", e)
+                    null
+                }
+                if (file == null) {
+                    LogCollector.w(TAG, "插图文件缺失 ch=$chapter para=$paraIndex")
+                    return@launch
+                }
                 val outcome = try {
                     pipeline.translate(file, ocrLanguageOf(host.sourceLang()), host.targetLang()) { false }
                 } catch (cancelled: CancellationException) {
@@ -941,6 +1019,7 @@ class NovelTranslationController(
                     )
                 }
             } finally {
+                clearForegroundInFlight(inFlightToken)
                 if (imageJob === coroutineContext[Job]) {
                     imageJob = null
                     manualImagePara = null
@@ -953,6 +1032,9 @@ class NovelTranslationController(
         imageJob = job
         job.start()
     }
+
+    /** 单图翻译入口（与 [translateImageNow] 同义；用例/外部按此名调用）。 */
+    fun translateSingleImage(paraIndex: Int) = translateImageNow(paraIndex)
 
     /** 删除这一张图的译文（回落原图；与文本段的"清除译文"同一语义）。 */
     fun deleteImageTranslation(paraIndex: Int) {

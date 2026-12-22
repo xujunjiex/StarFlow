@@ -234,10 +234,14 @@ class NovelTranslationQueue(
      * 章任务排批时读它（[NovelChapterJobHost.queueInFlightParas]），读到的必须是同一份账。
      */
     @Volatile
-    private var inflightParasView: Set<Int> = emptySet()
+    private var inflightParasByChapter: Map<Int, Set<Int>> = emptyMap()
 
     /** 在飞批的段（空 = 当前没有在飞的批）。 */
-    fun inflightParaIndexes(): Set<Int> = inflightParasView
+    fun inflightParaIndexes(): Set<Int> = inflightParasByChapter.values.flatten().toSet()
+
+    /** 按章隔离的在飞批段集合（跨章切走后不泄漏上一章段号）。 */
+    fun inflightParaIndexes(chapterIndex: Int): Set<Int> =
+        inflightParasByChapter[chapterIndex].orEmpty()
 
     /** 自动/增量每轮并进 `done` 的"别再挑"账（只有失败的锚点，避免无限重试同一批）。 */
     /**
@@ -271,6 +275,7 @@ class NovelTranslationQueue(
         val generation = runGeneration.incrementAndGet()
         imageBusy.set(false)
         failedAnchors.clear()
+        synchronized(lock) { inflightParasByChapter = emptyMap() }
         if (mode == NovelTranslateMode.MANUAL) {
             _state.value = NovelQueueState()
             return
@@ -278,6 +283,13 @@ class NovelTranslationQueue(
         job = scope.launch {
           try {
             var batchesDone = 0
+            val inflightByChapter = mutableMapOf<Int, MutableSet<Int>>()
+            fun publishInflightLocked() {
+                if (runGeneration.get() != generation) return
+                inflightParasByChapter = inflightByChapter
+                    .mapValues { (_, paras) -> paras.toSet() }
+                    .filterValues { it.isNotEmpty() }
+            }
             // 在飞批的账本（锚点 → 占位）：**纯内存**，随 job 消失。并发调度的唯一依据就是它。
             //
             // ⚠️ **这两份账本的一切读写都必须进 [lock]，且用并发集合**：写它的是 N 个工人协程
@@ -436,7 +448,8 @@ class NovelTranslationQueue(
                 val claimedParas = synchronized(lock) {
                     inflight[anchor] = Unit
                     inflightParas += batch
-                    inflightParasView = inflightParas.toSet()
+                    inflightByChapter.getOrPut(chapter) { mutableSetOf() } += batch
+                    publishInflightLocked()
                     inflightParas.toList().sorted()
                 }
                 if (batchHasImage) imageBusy.set(true)
@@ -450,6 +463,8 @@ class NovelTranslationQueue(
                     launch {
                         try {
                             runInFlight(book, chapter, batch) { result ->
+                                // 旧代次 worker 的迟到结算不得污染新代次的失败账/批计数，也不得回调宿主。
+                                if (runGeneration.get() != generation) return@runInFlight
                                 synchronized(lock) {
                                     if (result.isEmpty) {
                                         // 内容性失败（空响应 / 解析不出编号 / 锁超时）：记账跳过，别死循环重试
@@ -466,7 +481,11 @@ class NovelTranslationQueue(
                             val idle = synchronized(lock) {
                                 inflight.remove(anchor)
                                 inflightParas.removeAll(batch)
-                                inflightParasView = inflightParas.toSet()
+                                inflightByChapter[chapter]?.let { set ->
+                                    set.removeAll(batch)
+                                    if (set.isEmpty()) inflightByChapter.remove(chapter)
+                                }
+                                publishInflightLocked()
                                 // ⚠️ **一批一落定就把它从高亮里摘掉**（"出结果立刻擦"，别让它黄到下一批起飞）：
                                 // 状态里的段号换成"还剩下的在飞段"，全空就整块黄底消失。
                                 val remaining = inflightParas.toList().sorted()
@@ -495,7 +514,11 @@ class NovelTranslationQueue(
                     synchronized(lock) {
                         inflight.remove(anchor)
                         inflightParas.removeAll(batch)
-                        inflightParasView = inflightParas.toSet()
+                        inflightByChapter[chapter]?.let { set ->
+                            set.removeAll(batch)
+                            if (set.isEmpty()) inflightByChapter.remove(chapter)
+                        }
+                        publishInflightLocked()
                     }
                     throw t
                 }
@@ -548,7 +571,12 @@ class NovelTranslationQueue(
      *
      * 与队列共用同一套锚点/成批规则（[NovelBatchPlanner]）—— 两条路各写一套迟早会不一致。
      */
-    suspend fun translateOneBatch(book: ImportedNovel, chapterIndex: Int): NovelBatchResult {
+    suspend fun translateOneBatch(
+        book: ImportedNovel,
+        chapterIndex: Int,
+        /** 认领到具体批次时回调（宿主据此登记前台在飞段，供反向去重）。 */
+        onBatchSelected: (List<Int>) -> Unit = {},
+    ): NovelBatchResult {
         val chapterParas = chapterParaIndexes(book, chapterIndex)
         val done = translatedIndexes(book, chapterIndex)
         val anchor = NovelBatchPlanner.anchorOnPage(currentPageParaIndexes(), done)
@@ -557,6 +585,7 @@ class NovelTranslationQueue(
         // ⚠️ 与队列同一条成批规则：**插图不拆批**（一张图 = 一个段，批内串行 OCR）
         val batch = NovelBatchPlanner.nextBatch(chapterParas, anchor, done, batchSize())
         if (batch.isEmpty()) return NovelBatchResult(emptyMap(), "没有待翻译的段落了")
+        onBatchSelected(batch)
         return runBatch(book, chapterIndex, batch)
     }
 
@@ -658,7 +687,7 @@ class NovelTranslationQueue(
         oldJob?.cancel()
         imageBusy.set(false)
         runCatching { translator.abortAll() }
-        inflightParasView = emptySet()
+        synchronized(lock) { inflightParasByChapter = emptyMap() }
         _state.value = NovelQueueState()
         return oldJob
     }

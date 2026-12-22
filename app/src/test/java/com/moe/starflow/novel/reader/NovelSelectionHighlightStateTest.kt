@@ -121,12 +121,24 @@ class NovelSelectionHighlightStateTest {
         assertTrue(state.failedBatch.isEmpty())
         assertTrue(state.recentParas.isEmpty())
 
-        // 新章只有 6 号图：5 号的显示态丢弃、6 号保留
+        // 新章只有 6 号图：5 号的显示态丢弃、6 号保留（同章重排使用 retainImageVisuals）
         assertTrue(state.retainImageVisuals(setOf(6)))
         assertEquals(mapOf(6 to NovelImageVisual.PLAIN), state.imageVisuals)
         assertFalse(state.retainImageVisuals(setOf(6)))
         assertTrue(state.retainImageVisuals(emptySet()))
         assertTrue(state.imageVisuals.isEmpty())
+    }
+
+    @Test
+    fun `clearImageVisuals 在跨章时整表清空防止同段号串章`() {
+        val state = NovelSelectionHighlightState()
+        state.setImageVisual(2, NovelImageVisual.ORIGINAL)
+        state.setImageVisual(6, NovelImageVisual.PLAIN)
+
+        assertTrue(state.clearImageVisuals())
+        assertTrue(state.imageVisuals.isEmpty())
+        assertEquals(NovelImageVisual.TRANSLATED, state.visualOf(2))
+        assertFalse(state.clearImageVisuals())
     }
 
     @Test

@@ -158,16 +158,31 @@ class NovelReaderActivity : AppCompatActivity() {
                 putExtra("library_book_uuid", session.database.catalog().book("novel", novelId)?.uuid)
             }
 
+        /** 进程级单调阅读器会话号：旋转/秒重开同一本书时，旧 Activity 迟到的 onDestroy 写入绝不覆盖新实例进度。 */
+        private val progressSessionSeq = java.util.concurrent.atomic.AtomicLong(0L)
+        private val activeProgressSessionByBook = java.util.concurrent.ConcurrentHashMap<Long, Long>()
+
+        private fun claimProgressSession(bookId: Long): Long {
+            val id = progressSessionSeq.incrementAndGet()
+            activeProgressSessionByBook[bookId] = id
+            return id
+        }
+
         /** 串行 IO 队列里执行的真实写库；只持应用 context，避免 Activity 生命周期取消导致丢进度。 */
-        private fun writeProgressToStore(context: Context, value: ImportedNovel) {
+        private fun writeProgressToStore(context: Context, value: ImportedNovel, sessionId: Long) {
+            if (sessionId > 0L && activeProgressSessionByBook[value.id] != sessionId) return
             try {
                 NovelStore.patch(context, value) {
-                    it.copy(
-                        lastReadChapter = value.lastReadChapter,
-                        lastReadParaIndex = value.lastReadParaIndex,
-                        lastReadPage = value.lastReadPage,
-                        lastReadAt = value.lastReadAt,
-                    )
+                    if (sessionId > 0L && activeProgressSessionByBook[value.id] != sessionId) {
+                        it
+                    } else {
+                        it.copy(
+                            lastReadChapter = value.lastReadChapter,
+                            lastReadParaIndex = value.lastReadParaIndex,
+                            lastReadPage = value.lastReadPage,
+                            lastReadAt = value.lastReadAt,
+                        )
+                    }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -247,6 +262,7 @@ class NovelReaderActivity : AppCompatActivity() {
                 onUnitSettled = { ch, paras -> handleUnitSettled(ch, paras) },
                 traceContext = applicationContext,
                 traceModeLabel = "NOVEL_QUEUE",
+                availableImageIndexes = { b, ch -> repository.imagesOf(b, ch).keys },
             )
         }
 
@@ -263,7 +279,10 @@ class NovelReaderActivity : AppCompatActivity() {
                 currentPageParaIndexes = { selectableOnScreen() },
                 currentPageSpanIndexes = { currentPageParaIndexes() },
                 chapterParaIndexes = { book2, ch -> selectableInChapter(book2, ch) },
-                translatedIndexes = { _, _ -> loadCoordinator.translations.keys.toSet() },
+                translatedIndexes = { _, ch ->
+                    if (ch == loadCoordinator.chapterIndex) loadCoordinator.translations.keys.toSet()
+                    else emptySet()
+                },
                 isImagePara = { _, para -> isImagePara(para) },
                 excludedParas = { ch ->
                     (translationController.chapterHost?.inFlightAndWaitingParas(ch) ?: emptySet()) +
@@ -447,6 +466,7 @@ class NovelReaderActivity : AppCompatActivity() {
     private val progressWriteLock = Any()
     private var progressWriterJob: Job? = null
     private var progressDebounceJob: Job? = null
+    private var readerProgressSessionId: Long = 0L
 
     /** 仿真/覆盖动画共享状态（与漫画同一份实现）。 */
     private val animState = ReaderAnimationState()
@@ -557,6 +577,7 @@ class NovelReaderActivity : AppCompatActivity() {
         } else {
             loadCoordinator.setChapterCount(loaded.chapterCount)
         }
+        readerProgressSessionId = claimProgressSession(loaded.id)
         pageAdapter = NovelPageAdapter()
         scrollAdapter = NovelScrollAdapter()
         binding.novelPager.adapter = pageAdapter
@@ -824,8 +845,13 @@ class NovelReaderActivity : AppCompatActivity() {
     private suspend fun applyUnitResult(chapter: Int, paras: List<Int>) {
         val b = loadCoordinator.book ?: return
         if (paras.all { onImageParagraph(it) }) {
-            val map = runCatching { chapterStore().loadImageTranslations(b, chapter) }
-                .getOrDefault(emptyMap())
+            val map = try {
+                chapterStore().loadImageTranslations(b, chapter)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                emptyMap()
+            }
             // 读库期间用户可能已经换章：那次结果作废（新章进来时 loadChapter 自己会再取一次）
             if (chapter != loadCoordinator.chapterIndex) return
             loadCoordinator.replaceImageTranslations(map)
@@ -1607,7 +1633,11 @@ class NovelReaderActivity : AppCompatActivity() {
         loadCoordinator.clearCarryAnchor()
         highlightState.clearActiveBatch()
         highlightState.clearFailedBatch()
-        refreshActiveHighlight()
+        // 只清视图高亮，不在此刻按旧 chapterIndex 重读失败明细（那会把旧章红底回填到新章）。
+        pageAdapter.setActiveBatch(emptySet())
+        pageAdapter.setFailedBatch(emptySet())
+        scrollAdapter.setActiveBatch(emptySet())
+        scrollAdapter.setFailedBatch(emptySet())
         persistProgress(immediate = true)
         loadCoordinator.loadChapter(index, atLastPage = atLastPage)
     }
@@ -1812,9 +1842,21 @@ class NovelReaderActivity : AppCompatActivity() {
         override fun onImageTranslationsReplaced(
             imageTranslations: Map<Int, NovelImageTranslation>,
         ) {
-            // 换章后段号对不上：把本章不存在的显示态清掉（否则下章的同一段号会继承上一章的三态）
-            highlightState.retainImageVisuals(imageTranslations.keys)
-            highlightState.clearFocusedImage()
+            // 实际显示态清理由章节提交回调 onChapterImagesCommitted 统一处理。
+        }
+
+        override fun onChapterImagesCommitted(
+            chapterChanged: Boolean,
+            imageTranslations: Map<Int, NovelImageTranslation>,
+        ) {
+            if (chapterChanged) {
+                // 跨章：段号会撞上新章，整表清空并退出聚焦，避免同段号串章。
+                highlightState.clearImageVisuals()
+                highlightState.clearFocusedImage()
+            } else {
+                // 同章重载：只按新图纸保留仍存在的显示态，不动聚焦。
+                highlightState.retainImageVisuals(imageTranslations.keys)
+            }
         }
 
         override fun onChapterRendered(render: NovelChapterLoadCoordinator.ChapterRender) {
@@ -1887,6 +1929,8 @@ class NovelReaderActivity : AppCompatActivity() {
             refreshOverlay()
             refreshTranslationChrome()
             refreshImageChrome()
+            refreshActiveHighlight()
+            refreshRecentHighlight()
             updateChapterTocLabel()
             persistProgress(immediate = true)
             translationController.restartQueueIfNeeded()
@@ -1996,11 +2040,22 @@ class NovelReaderActivity : AppCompatActivity() {
         }
     }
 
-    /** 整章要参与翻译的段（文本 + 开关开启时的插图）。 */
+    /** 整章要参与翻译的段（文本 + 开关开启时真实可用的插图）。 */
     private suspend fun selectableInChapter(book: ImportedNovel, chapterIndex: Int): List<Int> {
         val include = imagesEnabled()
-        return repository.paragraphsOf(book, chapterIndex)
-            .filter { it.isTranslatable() || (include && it.type == NovelParagraphType.IMAGE) }
+        val paragraphs = repository.paragraphsOf(book, chapterIndex)
+        // 与 `paragraphCountOf(includeImages = true)` 同口径：损坏/缺失插图不参与排队。
+        val availableImages = if (include && paragraphs.any { it.type == NovelParagraphType.IMAGE }) {
+            repository.imagesOf(book, chapterIndex).keys
+        } else {
+            null
+        }
+        return paragraphs
+            .filter {
+                it.isTranslatable() ||
+                    (include && it.type == NovelParagraphType.IMAGE &&
+                        (availableImages == null || it.index in availableImages))
+            }
             .map { it.index }
     }
 
@@ -2609,7 +2664,7 @@ class NovelReaderActivity : AppCompatActivity() {
         // 没任务 → 「翻译本章」：只翻**没翻成**的段（重翻走长按多选，语义不混）
         translationController.resetOversizeConfirmation()
         // 反向去重：章任务排批时避开**前台队列正在翻**的段（见 NovelChapterJobHost.queueInFlightParas）
-        host.queueInFlightParas = { translationController.queueInFlightParaIndexes() }
+        host.queueInFlightParas = { ch -> translationController.queueInFlightParaIndexes(ch) }
         host.startChapterJob(
             chapterIndex = index,
             label = chapterDisplayTitle(this, index, loadCoordinator.chaptersCache[index]),
@@ -3278,7 +3333,17 @@ class NovelReaderActivity : AppCompatActivity() {
         val cleanupJob = translationController.pauseToManual()
         lifecycleScope.launch {
             cleanupJob?.join()
-            runCatching { chapterStore().clearChapter(b, index) }
+            try {
+                chapterStore().clearChapter(b, index)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (e: Exception) {
+                showOverlayToast(
+                    getString(R.string.novel_translate_failed_reason, e.message.orEmpty()),
+                    error = true,
+                )
+                return@launch
+            }
             translationController.forgetChapterCache(b, index)
             // 只清当前章时才动屏幕上的这份译文（清别的章不该把读者这一章的内容抽掉）
             if (index == loadCoordinator.chapterIndex) {
@@ -3341,14 +3406,17 @@ class NovelReaderActivity : AppCompatActivity() {
         val cleanupJob = translationController.pauseToManual()
         lifecycleScope.launch {
             cleanupJob?.join()
-            runCatching { chapterStore().clearParagraphs(b, chapter, target) }
-                .onFailure {
-                    showOverlayToast(
-                        getString(R.string.novel_translate_failed_reason, it.message.orEmpty()),
-                        error = true,
-                    )
-                    return@launch
-                }
+            try {
+                chapterStore().clearParagraphs(b, chapter, target)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (e: Exception) {
+                showOverlayToast(
+                    getString(R.string.novel_translate_failed_reason, e.message.orEmpty()),
+                    error = true,
+                )
+                return@launch
+            }
             loadCoordinator.refreshChapterStats()
             // 期间用户可能已经翻到别的章：那就别把他拽回来
             if (chapter == loadCoordinator.chapterIndex) {
@@ -3455,8 +3523,9 @@ class NovelReaderActivity : AppCompatActivity() {
         synchronized(progressWriteLock) {
             if (progressWriterJob == null) {
                 val appContext = applicationContext
+                val sessionId = readerProgressSessionId
                 progressWriterJob = progressWriteScope.launch {
-                    for (pending in progressWrites) writeProgressToStore(appContext, pending)
+                    for (pending in progressWrites) writeProgressToStore(appContext, pending, sessionId)
                 }
             }
             progressDebounceJob?.cancel()

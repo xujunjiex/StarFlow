@@ -365,9 +365,13 @@ class NovelChapterLoadCoordinatorTest {
 
         override fun onChapterLoadingFinished(token: Int) = Unit
 
+        val imageReplacedCalls = mutableListOf<Map<Int, NovelImageTranslation>>()
+
         override fun onImageTranslationsReplaced(
             imageTranslations: Map<Int, NovelImageTranslation>,
-        ) = Unit
+        ) {
+            imageReplacedCalls += imageTranslations
+        }
 
         override fun onChapterRendered(render: NovelChapterLoadCoordinator.ChapterRender) {
             renders += render
@@ -456,5 +460,122 @@ class NovelChapterLoadCoordinatorTest {
         advanceUntilIdle()
         assertEquals("迟到旧分母不得覆盖新口径", 12, coord.chapterTotals[0])
         assertEquals(12, host.totalResolved.last().second)
+    }
+
+    @Test
+    fun `切章加载 loadContent 挂起期间不提前发布新章译文与图片状态`() = runTest {
+        val ch1ContentGate = kotlinx.coroutines.CompletableDeferred<ChapterContent>()
+        val ch0Img = NovelImageTranslation(
+            sourceLang = "ja",
+            targetLang = "zh",
+            ocrEngine = "test",
+            blocks = emptyList(),
+        )
+        val ch1Img = NovelImageTranslation(
+            sourceLang = "ja",
+            targetLang = "zh",
+            ocrEngine = "test-ch1",
+            blocks = emptyList(),
+        )
+        val host = RecordingHost().apply {
+            translationsLoader = { _, ch -> mapOf(0 to "第${ch}章译文") }
+            imageTranslationsLoader = { _, ch -> if (ch == 0) mapOf(1 to ch0Img) else mapOf(1 to ch1Img) }
+            contentLoader = { req ->
+                if (req.chapterIndex == 1) ch1ContentGate.await()
+                else pageContent(req.chapterIndex)
+            }
+        }
+        val coord = NovelChapterLoadCoordinator(this, host)
+        coord.setBook(bookOf())
+
+        coord.loadChapter(0)
+        advanceUntilIdle()
+        assertEquals(0, coord.chapterIndex)
+        assertEquals(mapOf(0 to "第0章译文"), coord.translations)
+        assertEquals(mapOf(1 to ch0Img), coord.imageTranslations)
+        val replacedAfterCh0 = host.imageReplacedCalls.size
+
+        // 发起切章到第 1 章，在 loadContent 挂起期间必须仍保持第 0 章的译文与图片状态
+        coord.loadChapter(1)
+        runCurrent()
+        assertEquals("loadContent 未完成前 chapterIndex 仍为旧章", 0, coord.chapterIndex)
+        assertEquals("loadContent 未完成前不得提前发布新章译文", mapOf(0 to "第0章译文"), coord.translations)
+        assertEquals("loadContent 未完成前不得提前发布新章图片译文", mapOf(1 to ch0Img), coord.imageTranslations)
+        assertEquals("loadContent 未完成前不得提前回调 onImageTranslationsReplaced", replacedAfterCh0, host.imageReplacedCalls.size)
+
+        // loadContent 完成后同一提交点发布新章状态并通知宿主
+        ch1ContentGate.complete(pageContent(1))
+        advanceUntilIdle()
+        assertEquals(1, coord.chapterIndex)
+        assertEquals(mapOf(0 to "第1章译文"), coord.translations)
+        assertEquals(mapOf(1 to ch1Img), coord.imageTranslations)
+        assertEquals(replacedAfterCh0 + 1, host.imageReplacedCalls.size)
+        assertEquals(mapOf(1 to ch1Img), host.imageReplacedCalls.last())
+    }
+
+    @Test
+    fun `切章 loadContent 抛非取消异常时不污染旧章译文与图片状态`() = runTest {
+        val ch0Img = NovelImageTranslation(sourceLang = "ja", targetLang = "zh", ocrEngine = "test", blocks = emptyList())
+        val ch1Img = NovelImageTranslation(sourceLang = "ja", targetLang = "zh", ocrEngine = "test-ch1", blocks = emptyList())
+        val host = RecordingHost().apply {
+            translationsLoader = { _, ch -> mapOf(0 to "第${ch}章译文") }
+            imageTranslationsLoader = { _, ch -> if (ch == 0) mapOf(1 to ch0Img) else mapOf(1 to ch1Img) }
+            contentLoader = { req ->
+                if (req.chapterIndex == 1) throw IllegalStateException("parse failed")
+                else pageContent(req.chapterIndex)
+            }
+        }
+        val caught = mutableListOf<Throwable>()
+        val supervisedScope = kotlinx.coroutines.CoroutineScope(
+            coroutineContext + kotlinx.coroutines.SupervisorJob() +
+                kotlinx.coroutines.CoroutineExceptionHandler { _, e -> caught += e }
+        )
+        val coord = NovelChapterLoadCoordinator(supervisedScope, host)
+        coord.setBook(bookOf())
+
+        coord.loadChapter(0)
+        advanceUntilIdle()
+        val replacedAfterCh0 = host.imageReplacedCalls.size
+
+        coord.loadChapter(1)
+        advanceUntilIdle()
+        assertEquals("应捕获 loadContent 抛出的非取消异常", 1, caught.size)
+        assertEquals(0, coord.chapterIndex)
+        assertEquals("加载失败后旧章译文必须保持完好", mapOf(0 to "第0章译文"), coord.translations)
+        assertEquals("加载失败后旧章图片译文必须保持完好", mapOf(1 to ch0Img), coord.imageTranslations)
+        assertEquals(replacedAfterCh0, host.imageReplacedCalls.size)
+        coord.destroy()
+    }
+
+    @Test
+    fun `refreshChapterStats 乱序完成时旧统计不得覆盖新统计`() = runTest {
+        val oldStatsGate = kotlinx.coroutines.CompletableDeferred<Map<Int, NovelChapterStat>>()
+        var callCount = 0
+        val staleStat = NovelChapterStat(chapterIndex = 0, total = 5, success = 1)
+        val freshStat = NovelChapterStat(chapterIndex = 0, total = 5, success = 5)
+        val staleFailure = NovelFailureRow(chapterIndex = 0, paraIndex = 1, failCode = "OLD_ERR", sourceText = "src")
+        val host = RecordingHost().apply {
+            statsLoader = { _ ->
+                if (++callCount == 1) oldStatsGate.await() else mapOf(0 to freshStat)
+            }
+            failuresLoader = { _ ->
+                if (callCount == 1) mapOf(0 to listOf(staleFailure)) else emptyMap()
+            }
+        }
+        val coord = NovelChapterLoadCoordinator(this, host)
+        coord.setBook(bookOf())
+
+        coord.refreshChapterStats()
+        runCurrent()
+        coord.refreshChapterStats()
+        advanceUntilIdle()
+        assertEquals(mapOf(0 to freshStat), coord.chapterStats)
+        assertTrue(coord.chapterFailures.isEmpty())
+
+        // 旧查询迟到完成，绝不能把新统计覆盖回旧值
+        oldStatsGate.complete(mapOf(0 to staleStat))
+        advanceUntilIdle()
+        assertEquals("迟到旧统计不得覆盖新统计", mapOf(0 to freshStat), coord.chapterStats)
+        assertTrue("迟到旧失败列表不得覆盖新状态", coord.chapterFailures.isEmpty())
     }
 }

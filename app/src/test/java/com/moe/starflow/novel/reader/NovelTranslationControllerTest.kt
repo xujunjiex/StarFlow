@@ -839,4 +839,146 @@ class NovelTranslationControllerTest {
         override fun onImageTranslationDeleted(paraIndex: Int) = Unit
         override fun showImageTextDialog(text: String) = Unit
     }
+
+    @Test
+    fun `queueInFlightParaIndexes 按章节隔离并包含单图在飞段`() = runTest {
+        val pipeline = FakeImagePipeline().apply { gate = CompletableDeferred() }
+        val host = FakeHost(this).apply {
+            bookValue = bookOf()
+            chapterIndexValue = 1
+            started = true
+            imagesEnabled = true
+            nextPipeline = { pipeline }
+        }
+        val ctrl = NovelTranslationController(this, host)
+        val tmpImg = File.createTempFile("starflow-img-", ".png").apply { deleteOnExit() }
+        // 覆盖 imageFileOf 返回临时图以便启动单图在飞任务
+        val imgHost = object : NovelTranslationController.Host by host {
+            override suspend fun imageFileOf(book: ImportedNovel, chapterIndex: Int, paraIndex: Int): File? = tmpImg
+        }
+        val imgCtrl = NovelTranslationController(this, imgHost)
+        imgCtrl.translateSingleImage(5)
+        runCurrent()
+
+        assertTrue("同章单图在飞段应纳入去重集合", 5 in imgCtrl.queueInFlightParaIndexes(1))
+        assertTrue("其他章节不得被本章单图在飞段污染", imgCtrl.queueInFlightParaIndexes(0).isEmpty())
+
+        pipeline.gate!!.complete(NovelImageOutcome(null, "done"))
+        advanceUntilIdle()
+        assertTrue("单图任务结束后在飞集合应清空", imgCtrl.queueInFlightParaIndexes(1).isEmpty())
+        assertTrue("空闲控制器跨章查询为空", ctrl.queueInFlightParaIndexes(0).isEmpty())
+    }
+
+    @Test
+    fun `并发调用 ensureImagePipeline 只创建一个实例不泄漏`() = runTest {
+        val host = FakeHost(this).apply {
+            nextPipeline = {
+                Thread.sleep(20)
+                FakeImagePipeline()
+            }
+        }
+        val ctrl = NovelTranslationController(this, host)
+        val results = java.util.Collections.synchronizedList(mutableListOf<NovelImagePipelineHandle>())
+        val threads = (1..8).map {
+            Thread { results += ctrl.ensureImagePipeline() }.apply { start() }
+        }
+        threads.forEach { it.join() }
+
+        assertEquals("并发初始化只能创建一个图片管线", 1, host.pipelineCreateCalls)
+        assertEquals("所有线程必须拿到同一个实例", 1, results.distinct().size)
+    }
+
+    @Test
+    fun `onEngineConfigChanged 取消在飞单图任务后再释放图片管线`() = runTest {
+        val pipeline = FakeImagePipeline().apply { gate = CompletableDeferred() }
+        val tmpImg = File.createTempFile("starflow-cfg-", ".png").apply { deleteOnExit() }
+        val baseHost = FakeHost(this).apply {
+            bookValue = bookOf()
+            chapterIndexValue = 0
+            started = true
+            imagesEnabled = true
+            nextPipeline = { pipeline }
+        }
+        val host = object : NovelTranslationController.Host by baseHost {
+            override suspend fun imageFileOf(book: ImportedNovel, chapterIndex: Int, paraIndex: Int): File? = tmpImg
+        }
+        val ctrl = NovelTranslationController(this, host)
+        ctrl.translateSingleImage(2)
+        runCurrent()
+
+        ctrl.onEngineConfigChanged()
+        advanceUntilIdle()
+
+        assertTrue("配置变更必须先取消在飞单图任务", pipeline.cancelled)
+        assertEquals("图片管线应恰好释放一次", 1, pipeline.releaseCount)
+    }
+
+    @Test
+    fun `bindChapterHost 切换或置空时完整解绑旧宿主并清空 queueInFlightParas`() = runTest {
+        val host = FakeHost(this)
+        val ctrl = NovelTranslationController(this, host)
+        val chHost1 = FakeChapterHost().apply {
+            onImageStage = { _, _, _ -> }
+            onUnitSettled = { _, _ -> }
+            queueInFlightParas = { setOf(7, 8) }
+        }
+        val chHost2 = FakeChapterHost()
+
+        ctrl.bindChapterHost(chHost1)
+        chHost1.queueInFlightParas = { setOf(7, 8) }
+        ctrl.bindChapterHost(chHost2)
+
+        assertEquals("切换到新宿主时必须对旧宿主调 unbindUi", 1, chHost1.unbindUiCalls)
+        assertNull("旧宿主 onImageStage 必须清空", chHost1.onImageStage)
+        assertNull("旧宿主 onUnitSettled 必须清空", chHost1.onUnitSettled)
+        assertTrue("旧宿主 queueInFlightParas 闭包必须清空", chHost1.queueInFlightParas(0).isEmpty())
+
+        ctrl.bindChapterHost(null)
+        assertEquals("置空宿主时也必须对旧宿主调 unbindUi", 1, chHost2.unbindUiCalls)
+    }
+
+    @Test
+    fun `onDestroyRelease 先取消在飞单图任务再释放图片管线`() = runTest {
+        val events = mutableListOf<String>()
+        val gate = CompletableDeferred<NovelImageOutcome>()
+        val pipeline = object : NovelImagePipelineHandle {
+            override fun release() {
+                events += "release"
+            }
+
+            override suspend fun translate(
+                file: File,
+                sourceLang: String,
+                targetLang: String,
+                isCancelled: () -> Boolean,
+            ): NovelImageOutcome {
+                return try {
+                    gate.await()
+                } catch (e: CancellationException) {
+                    events += "cancel"
+                    throw e
+                }
+            }
+        }
+        val tmpImg = File.createTempFile("starflow-destroy-", ".png").apply { deleteOnExit() }
+        val baseHost = FakeHost(this).apply {
+            bookValue = bookOf()
+            chapterIndexValue = 0
+            started = true
+            imagesEnabled = true
+        }
+        val host = object : NovelTranslationController.Host by baseHost {
+            override fun createImagePipeline(): NovelImagePipelineHandle = pipeline
+            override suspend fun imageFileOf(book: ImportedNovel, chapterIndex: Int, paraIndex: Int): File? = tmpImg
+        }
+        val ctrl = NovelTranslationController(this, host)
+        ctrl.translateSingleImage(3)
+        runCurrent()
+
+        ctrl.onDestroyRelease()
+        advanceUntilIdle()
+
+        assertTrue("onDestroyRelease 必须取消在飞单图任务", "cancel" in events)
+        assertTrue("onDestroyRelease 必须释放图片管线", "release" in events)
+    }
 }

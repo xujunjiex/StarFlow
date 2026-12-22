@@ -327,6 +327,7 @@ class NovelPanelSheet(
             isDark = { darkPanel },
             cb = cb,
             dismiss = { dismiss() },
+            isSyncing = { syncing },
         )
 
         // 连续滚动下没有「翻页动画」这个概念（滚动即翻页）：置灰

@@ -23,7 +23,29 @@ interface NovelBatchTranslator {
         sourceLang: String,
         targetLang: String,
         translatorName: String,
-    ): NovelBatchResult
+    ): NovelBatchResult = translateBatch(
+        book, chapterIndex, paragraphs, paraIndexes,
+        sourceLang, targetLang, translatorName, null, null,
+    )
+
+    /**
+     * 带可选超长确认/插图进度回调的兼容入口：既有实现只需覆盖七参版本，
+     * 需要回调的实现可覆盖本重载（两者互不强制）。
+     */
+    suspend fun translateBatch(
+        book: ImportedNovel,
+        chapterIndex: Int,
+        paragraphs: List<NovelParagraph>,
+        paraIndexes: List<Int>,
+        sourceLang: String,
+        targetLang: String,
+        translatorName: String,
+        confirmOversize: (suspend (Int, Int) -> Boolean)?,
+        onImageProgress: ((Int, Int, Int) -> Unit)?,
+    ): NovelBatchResult = translateBatch(
+        book, chapterIndex, paragraphs, paraIndexes,
+        sourceLang, targetLang, translatorName,
+    )
 
     /**
      * **中止该引擎实例上所有在飞请求**（阅读器退出 / 打开面板 / 强制退出时用）。
@@ -118,6 +140,11 @@ class NovelChapterTranslator(
     private val onUnitSettled: ((Int, List<Int>) -> Unit)? = null,
     private val traceContext: android.content.Context? = null,
     private val traceModeLabel: String = "NOVEL_BATCH",
+    /**
+     * 本章**真实可用的插图**（`repository.imagesOf(...).keys`）。null = 不按可用性过滤（旧行为）。
+     * 损坏/缺失插图不建 IDLE 行，避免分母与「已翻」判据被无法翻译的图卡住。
+     */
+    private val availableImageIndexes: (suspend (ImportedNovel, Int) -> Set<Int>?)? = null,
 ) : NovelCachedTranslator {
 
     companion object {
@@ -158,12 +185,15 @@ class NovelChapterTranslator(
          * 算进分母会让"已翻 x/y"永远差着那几张图（用户会以为漏翻了）。
          */
         includeImages: Boolean = false,
+        /** 非 null 时只把真实可用的插图段建成行（损坏/缺失插图不占分母）。 */
+        availableImageIndexes: Set<Int>? = null,
     ): List<NovelParagraphTranslation> {
         val now = System.currentTimeMillis()
         return paragraphs
             .filter {
                 (it.type == NovelParagraphType.TEXT && it.originalText.isNotBlank()) ||
-                    (includeImages && it.type == NovelParagraphType.IMAGE)
+                    (includeImages && it.type == NovelParagraphType.IMAGE &&
+                        (availableImageIndexes == null || it.index in availableImageIndexes))
             }
             .map { p ->
                 NovelParagraphTranslation(
@@ -224,12 +254,14 @@ class NovelChapterTranslator(
          * 章行显示「已翻 1/1」却还有几十段没翻。
          */
         markEnsured: Boolean = true,
+        availableImageIndexes: Set<Int>? = null,
     ) {
         val key = ensureKey(book, chapterIndex, includeImages)
         if (markEnsured && !ensuredChapters.add(key)) return
         try {
             val rows = idleRows(
                 book, chapterIndex, paragraphs, translatorName, sourceLang, targetLang, includeImages,
+                availableImageIndexes,
             )
             if (rows.isNotEmpty()) dao.insertIgnore(rows)
         } catch (e: Exception) {
@@ -261,15 +293,17 @@ class NovelChapterTranslator(
         includeImages: Boolean = false,
         /** 见 [ensureChapterRows] 的 `markEnsured`（单段调用必须传 false）。 */
         markEnsured: Boolean = true,
+        availableImageIndexes: Set<Int>? = null,
     ) {
         ensureChapterRows(
             book, chapterIndex, paragraphs, translatorName, sourceLang, targetLang, includeImages,
-            markEnsured,
+            markEnsured, availableImageIndexes,
         )
         val inBatch = batch
             .filter {
                 (it.type == NovelParagraphType.TEXT && it.originalText.isNotBlank()) ||
-                    (includeImages && it.type == NovelParagraphType.IMAGE)
+                    (includeImages && it.type == NovelParagraphType.IMAGE &&
+                        (availableImageIndexes == null || it.index in availableImageIndexes))
             }
             .map { it.index }
         if (inBatch.isEmpty()) return
@@ -383,6 +417,21 @@ class NovelChapterTranslator(
         ensuredChapters.remove(ensureKey(book, chapterIndex, includeImages = true))
     }
 
+    /** 解析本章真实可用的插图段号；未注入提供者时返回 null（保持旧口径）。 */
+    private suspend fun resolveAvailableImageIndexes(
+        book: ImportedNovel,
+        chapterIndex: Int,
+    ): Set<Int>? {
+        val provider = availableImageIndexes ?: return null
+        return try {
+            provider(book, chapterIndex)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     /**
      * 翻**一批**并落库（[paraIndexes] 来自 `NovelBatchPlanner.nextBatch`）。
      *
@@ -405,6 +454,7 @@ class NovelChapterTranslator(
         if (paraIndexes.isEmpty()) return NovelBatchResult(emptyMap())
         val host = imageHost?.invoke()
         val includeImages = host != null
+        val availableImages = if (includeImages) resolveAvailableImageIndexes(book, chapterIndex) else null
         // ── 批内**请求单位**（用户口径 2026-10-04，见 `NovelBatchPlanner.requestRuns`）──
         // 连续文本合并成一个请求、**每张插图独占一个请求**；批本身不拆
         //（「图片算段落的一段！每批 3 段，哪怕三张都是图片，也要先后翻译三张图片」）。
@@ -451,6 +501,7 @@ class NovelChapterTranslator(
                 prepareChapterForBatch(
                     book, chapterIndex, imgParas, imgParas, translatorName, sourceLang, targetLang,
                     includeImages = true, markEnsured = false,
+                    availableImageIndexes = availableImages,
                 )
             }
         } else {
@@ -458,6 +509,7 @@ class NovelChapterTranslator(
                 book, chapterIndex, paragraphs,
                 runs.flatMap { run -> run.paraIndexes.mapNotNull { byIndex[it] } },
                 translatorName, sourceLang, targetLang, includeImages,
+                availableImageIndexes = availableImages,
             )
         }
 
@@ -621,6 +673,26 @@ class NovelChapterTranslator(
                 fn = "NovelChapterTranslator.translateBatch()",
                 stage = "API",
             )
+            // 非取消异常也要把本批尚未完成的段落标成 FAILED，别让它们滞留在 TRANSLATING。
+            val unfinished = (textIndexes + imageRuns.map { it.paraIndexes.first() })
+                .filter { it !in got && !(textDeclined && it in textIndexes) }
+            if (unfinished.isNotEmpty()) {
+                try {
+                    dao.markFailed(
+                        novelId = book.id,
+                        novelKey = book.translationKey,
+                        chapterIndex = chapterIndex,
+                        splitVersion = splitVersion,
+                        paraIndexes = unfinished,
+                        failCode = error ?: "${e.javaClass.simpleName}: ${e.message.orEmpty()}",
+                        now = System.currentTimeMillis(),
+                    )
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (markError: Exception) {
+                    LogCollector.w(TAG, "第 $chapterIndex 章标记失败段失败", markError)
+                }
+            }
             throw e
         } finally {
             // 这一批的插图跑完了或异常中止 → 始终清掉"第 i/N 张"的提示，别让它挂到下一批
@@ -743,6 +815,7 @@ class NovelChapterTranslator(
             targetLang = targetLang,
             includeImages = true,
             markEnsured = false,
+            availableImageIndexes = setOf(paraIndex),
         )
         dao.upsert(
             NovelParagraphTranslation(
