@@ -225,6 +225,52 @@ object TranslatorFactory {
         }
     }
 
+    internal data class EffectiveMangaPrompts(
+        val systemPrompt: String,
+        val userPrompt: String,
+        val singleSystemPrompt: String,
+        val singleUserPrompt: String,
+    )
+
+    /**
+     * 解析漫画模式实际生效的四条提示词。
+     *
+     * 自定义 provider 的漫画提示词若留空或保存的就是默认回退值，视为「未自定义」，
+     * 单气泡路径应启用默认单气泡提示词；自定义了其它内容则不再替换单气泡提示词。
+     */
+    internal fun resolveEffectiveMangaPrompts(provider: OpenAIProviderConfig): EffectiveMangaPrompts {
+        val systemPrompt = if (provider.isBuiltin) {
+            provider.mangaSystemPrompt.ifEmpty { provider.defaultMangaSystemPrompt }
+        } else {
+            provider.mangaSystemPrompt.ifEmpty { BuiltinProviders.DEFAULT_MANGA_SYSTEM_PROMPT }
+        }
+        val userPrompt = if (provider.isBuiltin) {
+            provider.mangaUserPrompt.ifEmpty { provider.defaultMangaUserPrompt }
+        } else {
+            provider.mangaUserPrompt.ifEmpty { BuiltinProviders.DEFAULT_MANGA_USER_PROMPT }
+        }
+        val usesDefaultSystemPrompt = provider.mangaSystemPrompt.isBlank() ||
+            (!provider.isBuiltin &&
+                provider.mangaSystemPrompt.trim() == BuiltinProviders.DEFAULT_MANGA_SYSTEM_PROMPT.trim())
+        val usesDefaultUserPrompt = provider.mangaUserPrompt.isBlank() ||
+            (!provider.isBuiltin &&
+                provider.mangaUserPrompt.trim() == BuiltinProviders.DEFAULT_MANGA_USER_PROMPT.trim())
+        return EffectiveMangaPrompts(
+            systemPrompt = systemPrompt,
+            userPrompt = userPrompt,
+            singleSystemPrompt = if (usesDefaultSystemPrompt) {
+                BuiltinProviders.DEFAULT_MANGA_SINGLE_SYSTEM_PROMPT
+            } else {
+                ""
+            },
+            singleUserPrompt = if (usesDefaultUserPrompt) {
+                BuiltinProviders.DEFAULT_MANGA_USER_PROMPT
+            } else {
+                ""
+            },
+        )
+    }
+
     private fun createOpenAI(context: Context, prefs: CustomPreference, mode: Mode): OpenAITranslation? {
         val providerList = ConfigurationStorage.loadAllProviders(prefs)
         val selectedIndex = prefs.getInt("OpenAI_Selected_Provider", 0)
@@ -237,36 +283,21 @@ object TranslatorFactory {
             // 漫画：manga prompt + 续写格式控制（与 MangaFloatingService 原逻辑逐行一致）
             val effectiveContinuationType = if (provider.isBuiltin) provider.continuationType
             else OpenAIProviderConfig.CONTINUATION_NONE
-            val effectiveSystemPrompt = if (provider.isBuiltin)
-                provider.mangaSystemPrompt.ifEmpty { provider.defaultMangaSystemPrompt }
-            else provider.mangaSystemPrompt.ifEmpty { BuiltinProviders.DEFAULT_MANGA_SYSTEM_PROMPT }
-            val effectiveUserPrompt = if (provider.isBuiltin)
-                provider.mangaUserPrompt.ifEmpty { provider.defaultMangaUserPrompt }
-            else provider.mangaUserPrompt.ifEmpty { BuiltinProviders.DEFAULT_MANGA_USER_PROMPT }
-            val effectiveSingleSystemPrompt = if (provider.mangaSystemPrompt.isEmpty()) {
-                BuiltinProviders.DEFAULT_MANGA_SINGLE_SYSTEM_PROMPT
-            } else {
-                ""
-            }
-            val effectiveSingleUserPrompt = if (provider.mangaUserPrompt.isEmpty()) {
-                BuiltinProviders.DEFAULT_MANGA_USER_PROMPT
-            } else {
-                ""
-            }
+            val prompts = resolveEffectiveMangaPrompts(provider)
             OpenAITranslation(
                 apiKey = provider.apiKey,
                 baseUrl = provider.baseUrl,
                 model = provider.modelName,
-                systemPrompt = effectiveSystemPrompt,
-                userPrompt = effectiveUserPrompt,
+                systemPrompt = prompts.systemPrompt,
+                userPrompt = prompts.userPrompt,
                 continuationType = effectiveContinuationType,
                 prefillContent = if (effectiveContinuationType != OpenAIProviderConfig.CONTINUATION_NONE &&
                     effectiveContinuationType != OpenAIProviderConfig.CONTINUATION_JSON) "[1] " else "",
                 autoAppendPath = provider.autoAppendPath,
                 thinkingMode = provider.thinkingMode,
                 appContext = context,
-                singleSystemPrompt = effectiveSingleSystemPrompt,
-                singleUserPrompt = effectiveSingleUserPrompt,
+                singleSystemPrompt = prompts.singleSystemPrompt,
+                singleUserPrompt = prompts.singleUserPrompt,
             )
         } else {
             // 游戏/文本：纯文本 prompt，无续写（与 FloatingBallService 原逻辑逐行一致）

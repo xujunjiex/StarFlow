@@ -1,6 +1,7 @@
 package com.moe.starflow.novel.translate
 
 import com.moe.starflow.manga.config.TranslationTextRules
+import com.moe.starflow.translate.TranslationOutputSanitizer
 
 /**
  * 一个待翻单元：**真实 paraIndex** + 原文。
@@ -71,10 +72,11 @@ object NovelTranslationBatch {
      * 多返回的编号（模型串号 / 幻觉）一律忽略 —— 只认 [paraIndices] 里出现过的。
      */
     fun parse(reply: String, paraIndices: List<Int>): Map<Int, String> {
-        if (reply.isBlank() || paraIndices.isEmpty()) return emptyMap()
+        val cleaned = TranslationOutputSanitizer.clean(reply)
+        if (cleaned.isBlank() || paraIndices.isEmpty()) return emptyMap()
         val allowed = paraIndices.toSet()
         val out = linkedMapOf<Int, String>()
-        for (m in NUMBERED.findAll(reply)) {
+        for (m in NUMBERED.findAll(cleaned)) {
             val idx = m.groupValues[1].toIntOrNull() ?: continue
             if (idx !in allowed) continue
             val text = TranslationTextRules.normalizeEllipsis(m.groupValues[2].trim())
@@ -121,7 +123,8 @@ object NovelTranslationBatch {
         sourceOf: (Int) -> String,
     ): Map<Int, String> {
         if (paraIndices.isEmpty()) return emptyMap()
-        for (chunks in listOf(splitByBlankLine(reply), splitByLine(reply))) {
+        val cleaned = TranslationOutputSanitizer.clean(reply)
+        for (chunks in listOf(splitByBlankLine(cleaned), splitByLine(cleaned))) {
             if (chunks.size != paraIndices.size) continue
             val out = paraIndices.zip(chunks).toMap()
             if (out.all { (pi, t) -> looksLikeTranslation(sourceOf(pi), t) }) return out

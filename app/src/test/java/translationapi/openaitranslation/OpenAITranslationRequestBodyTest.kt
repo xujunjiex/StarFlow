@@ -414,4 +414,70 @@ class OpenAITranslationRequestBodyTest {
         assertEquals(listOf("system", "user"), roles(json))
         assertTrue(messages(json).getJSONObject(0).getString("content").startsWith("SINGLE_PROMPT"))
     }
+
+    @Test
+    fun parseResponse_stripsOrphanAndPairedThinkTagsAndSkipsReasoningArrayParts() {
+        val client = api()
+        val orphanBody = """{"choices":[{"message":{"content":"</think>\n[1] 译文"}}]}"""
+        assertEquals("[1] 译文", client.parseResponse(orphanBody))
+
+        val arrayBody = """{"choices":[{"message":{"content":[{"type":"reasoning","text":"秘密推理"},{"type":"text","text":"<think>再想一下</think>\n正式译文"}]}}]}"""
+        assertEquals("正式译文", client.parseResponse(arrayBody))
+    }
+
+    @Test
+    fun parseResponse_rejectsReasoningOnlyResponseWithDiagnosticError() {
+        val client = api()
+        val body = """{"choices":[{"finish_reason":"length","message":{"content":"<think>仍在思考</think>","reasoning_content":"长思考内容"}}]}"""
+        try {
+            client.parseResponse(body)
+            org.junit.Assert.fail("仅返回思考内容时必须抛出 IOException")
+        } catch (e: java.io.IOException) {
+            assertTrue("错误文案应提示思考/reasoning: ${e.message}",
+                e.message.orEmpty().contains("reasoning", ignoreCase = true) ||
+                    e.message.orEmpty().contains("thinking", ignoreCase = true))
+        }
+    }
+
+    @Test
+    fun parseSseStream_stripsSplitThinkTagsWithoutFlashingToOnPartial() {
+        val client = api()
+        val sse = listOf(
+            """data: {"choices":[{"delta":{"content":"</th"}}]}""",
+            """data: {"choices":[{"delta":{"content":"ink>\n[1] "}}]}""",
+            """data: {"choices":[{"delta":{"content":"你好"}}]}""",
+            """data: {"choices":[{"delta":{"content":"世界"},"finish_reason":"stop"}]}""",
+            "data: [DONE]",
+        ).joinToString("\n") + "\n"
+        val partials = mutableListOf<String>()
+        val source = okio.Buffer().writeUtf8(sse)
+        val result = client.parseSseStream(source, onPartial = { partials.add(it) })
+        assertEquals("[1] 你好世界", result)
+        assertTrue(partials.isNotEmpty())
+        assertTrue("onPartial 不得闪出 </think>: $partials", partials.none { it.contains("<") || it.contains("think", ignoreCase = true) })
+    }
+
+    @Test
+    fun translatorFactory_customProviderWithDefaultSavedMangaPromptStillEnablesSinglePrompt() {
+        val defaultSaved = OpenAIProviderConfig(
+            name = "MyRelay",
+            apiKey = "k",
+            baseUrl = "https://relay.example.com/v1",
+            modelName = "qwen3",
+            systemPrompt = "S",
+            userPrompt = "U",
+            providerType = OpenAIProviderConfig.PROVIDER_TYPE_USER,
+            mangaSystemPrompt = com.moe.starflow.me.apiconfig.BuiltinProviders.DEFAULT_MANGA_SYSTEM_PROMPT,
+            mangaUserPrompt = com.moe.starflow.me.apiconfig.BuiltinProviders.DEFAULT_MANGA_USER_PROMPT,
+        )
+        val resolvedDefault = translationapi.TranslatorFactory.resolveEffectiveMangaPrompts(defaultSaved)
+        assertEquals(
+            com.moe.starflow.me.apiconfig.BuiltinProviders.DEFAULT_MANGA_SINGLE_SYSTEM_PROMPT,
+            resolvedDefault.singleSystemPrompt,
+        )
+
+        val customized = defaultSaved.copy(mangaSystemPrompt = "自定义漫画提示词 usetolang")
+        val resolvedCustom = translationapi.TranslatorFactory.resolveEffectiveMangaPrompts(customized)
+        assertEquals("", resolvedCustom.singleSystemPrompt)
+    }
 }

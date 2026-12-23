@@ -6,6 +6,7 @@ import translationapi.TranslationResponseDiagnostics
 import android.util.Log
 import com.moe.starflow.me.apiconfig.OpenAIProviderConfig
 import com.moe.starflow.translate.CustomLocale
+import com.moe.starflow.translate.TranslationOutputSanitizer
 import com.moe.starflow.translate.TranslationResult
 import com.moe.starflow.translate.TranslationTextAPI
 import kotlinx.coroutines.*
@@ -135,7 +136,7 @@ class DoubaoTranslation(
         parseResponse(responseBody)
     }
 
-    private fun parseResponse(responseBody: String): String {
+    internal fun parseResponse(responseBody: String): String {
         try {
             val jsonObject = JSONObject(responseBody)
 
@@ -171,11 +172,13 @@ class DoubaoTranslation(
                 }
             }
 
-            val text = contentBlocks.mapNotNull { block ->
-                val type = block.optString("type")
-                if (type.isNotBlank() && type != "output_text") return@mapNotNull null
-                block.optString("text").takeIf(String::isNotBlank)
-            }.joinToString("\n").trim()
+            val text = TranslationOutputSanitizer.clean(
+                contentBlocks.mapNotNull { block ->
+                    val type = block.optString("type")
+                    if (type.isNotBlank() && type != "output_text") return@mapNotNull null
+                    block.optString("text").takeIf(String::isNotBlank)
+                }.joinToString("\n")
+            )
             if (text.isEmpty()) {
                 throw IOException(
                     "Doubao Responses API returned no translation text in output content " +

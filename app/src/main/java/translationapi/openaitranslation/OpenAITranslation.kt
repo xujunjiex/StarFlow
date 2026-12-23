@@ -30,6 +30,7 @@ import com.moe.starflow.translate.ContextAwareTranslation
 import com.moe.starflow.translate.CustomLocale
 import com.moe.starflow.translate.TranslationRequest
 import com.moe.starflow.translate.TranslationResult
+import com.moe.starflow.translate.TranslationOutputSanitizer
 import com.moe.starflow.translate.TranslationTextAPI
 import kotlinx.coroutines.*
 import okhttp3.Call
@@ -535,7 +536,7 @@ class OpenAITranslation(
         }.toString()
     }
 
-    private fun parseResponse(responseBody: String): String {
+    internal fun parseResponse(responseBody: String): String {
         val jsonObject = try {
             JSONObject(responseBody)
         } catch (e: Exception) {
@@ -573,13 +574,7 @@ class OpenAITranslation(
             )
         val message = firstChoice.optJSONObject("message")
         val rawContent = message?.opt("content")
-        val content = when (rawContent) {
-            is String -> rawContent.trim()
-            is JSONArray -> (0 until rawContent.length()).mapNotNull { index ->
-                rawContent.optJSONObject(index)?.optString("text")?.takeIf(String::isNotBlank)
-            }.joinToString("\n").trim()
-            else -> ""
-        }
+        val content = TranslationOutputSanitizer.clean(extractContentText(rawContent))
 
         LogCollector.v(TAG, "翻译结果: $content")
 
@@ -590,14 +585,26 @@ class OpenAITranslation(
             val refusalDetail = refusal?.let {
                 "; refusal=${TranslationResponseDiagnostics.responsePreview(it)}"
             }.orEmpty()
+            val reasoningOnly = message?.optString("reasoning_content")?.isNotBlank() == true ||
+                message?.optString("reasoning")?.isNotBlank() == true ||
+                hasNonBlankRawText(rawContent)
+            val reasoningNote = if (reasoningOnly) "; reasoning/thinking only" else ""
             throw IOException(
-                "OpenAI-compatible API returned no translation text: $messageState " +
+                "OpenAI-compatible API returned no translation text: $messageState$reasoningNote " +
                     "(model=$model, finish_reason=$finishReason$refusalDetail); " +
                     "response=${TranslationResponseDiagnostics.responsePreview(responseBody)}"
             )
         }
 
         return content
+    }
+
+    private fun hasNonBlankRawText(rawContent: Any?): Boolean = when (rawContent) {
+        is String -> rawContent.isNotBlank()
+        is JSONArray -> (0 until rawContent.length()).any { index ->
+            rawContent.optJSONObject(index)?.optString("text")?.isNotBlank() == true
+        }
+        else -> false
     }
 
     /**
@@ -611,7 +618,10 @@ class OpenAITranslation(
         onPartial: (String) -> Unit = {},
         isCancelled: () -> Boolean = { false },
     ): String {
-        val accumulated = StringBuilder()
+        val filter = TranslationOutputSanitizer.createStreamFilter()
+        var lastEmitted = ""
+        var sawReasoningContent = false
+        var sawRawContent = false
         var sawSseData = false
         var lastFinishReason: String? = null
         var lastRefusal: String? = null
@@ -663,14 +673,21 @@ class OpenAITranslation(
             if (!delta.isNull("refusal")) {
                 delta.optString("refusal").takeIf(String::isNotBlank)?.let { lastRefusal = it }
             }
+            val reasoningDelta = delta.optString("reasoning_content").takeIf(String::isNotBlank)
+                ?: delta.optString("reasoning").takeIf(String::isNotBlank)
+            if (reasoningDelta != null) sawReasoningContent = true
             val piece = extractContentText(delta.opt("content"))
             if (piece.isNotEmpty()) {
-                accumulated.append(piece)
-                onPartial(accumulated.toString())
+                sawRawContent = true
+                val visible = filter.feed(piece)
+                if (visible.isNotEmpty() && visible != lastEmitted) {
+                    lastEmitted = visible
+                    onPartial(visible)
+                }
             }
         }
 
-        val finalContent = accumulated.toString().trim()
+        val finalContent = filter.finish()
         if (finalContent.isEmpty()) {
             if (!sawSseData) {
                 throw TranslationResponseDiagnostics.emptyBody(
@@ -680,9 +697,11 @@ class OpenAITranslation(
             val refusalDetail = lastRefusal?.let {
                 "; refusal=${TranslationResponseDiagnostics.responsePreview(it)}"
             }.orEmpty()
+            val reasoningNote =
+                if (sawReasoningContent || sawRawContent) "; reasoning/thinking only" else ""
             throw IOException(
                 "OpenAI-compatible API stream returned no translation text " +
-                    "(model=$model, finish_reason=${lastFinishReason ?: "unknown"}$refusalDetail)"
+                    "(model=$model, finish_reason=${lastFinishReason ?: "unknown"}$refusalDetail$reasoningNote)"
             )
         }
         LogCollector.d(TAG, "流式翻译完成: ${finalContent.length} 字符")
@@ -691,11 +710,13 @@ class OpenAITranslation(
 
     private fun extractContentText(rawContent: Any?): String = when (rawContent) {
         is String -> rawContent
-        is JSONArray -> buildString {
-            for (index in 0 until rawContent.length()) {
-                rawContent.optJSONObject(index)?.optString("text")?.takeIf(String::isNotBlank)?.let { append(it) }
+        is JSONArray -> (0 until rawContent.length()).mapNotNull { index ->
+            val part = rawContent.optJSONObject(index) ?: return@mapNotNull null
+            if (TranslationOutputSanitizer.isReasoningPartType(part.optString("type"))) {
+                return@mapNotNull null
             }
-        }
+            part.optString("text").takeIf(String::isNotBlank)
+        }.joinToString("\n")
         else -> ""
     }
 

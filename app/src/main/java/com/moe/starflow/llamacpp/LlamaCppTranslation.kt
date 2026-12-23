@@ -4,6 +4,7 @@ import android.content.Context
 import com.moe.starflow.R
 import com.moe.starflow.model.ManagedLocalEngine
 import com.moe.starflow.translate.ContextAwareTranslation
+import com.moe.starflow.translate.TranslationOutputSanitizer
 import com.moe.starflow.translate.TranslationResult
 import com.moe.starflow.translate.TranslationStatusOverlay
 import com.moe.starflow.translate.TranslationTextAPI
@@ -216,11 +217,33 @@ class LlamaCppTranslation(
             }
             LogCollector.d(TAG, "$modelName 翻译 ${sourceLanguage}→$targetLanguage hy=$hyProfile prefix=${prefix.length}字")
             val started = System.currentTimeMillis()
+            val streamFilter = if (onPartial != null) {
+                TranslationOutputSanitizer.createStreamFilter()
+            } else {
+                null
+            }
+            var lastNativeText = ""
+            var lastEmitted = ""
             val result = task.abortable(abort = { LlamaCppNative.nativeAbort(h) }) {
                 if (onPartial != null) {
                     val cb = object : LlamaCppStreamCallback {
                         override fun onPhase(phase: String) { if (!task.isCancelled) { task.reportProgress(); onPhase?.invoke(phase) } }
-                        override fun onToken(text: String) { if (!task.isCancelled) { task.reportProgress(); onPartial(text) } }
+                        override fun onToken(text: String) {
+                            if (task.isCancelled) return
+                            task.reportProgress()
+                            val filter = streamFilter ?: return
+                            val delta = if (text.startsWith(lastNativeText)) {
+                                text.substring(lastNativeText.length)
+                            } else {
+                                text
+                            }
+                            lastNativeText = text
+                            val visible = filter.feed(delta)
+                            if (visible.isNotEmpty() && visible != lastEmitted) {
+                                lastEmitted = visible
+                                onPartial(visible)
+                            }
+                        }
                     }
                     if (hyProfile) LlamaCppNative.nativeTranslateStreaming(
                         h, prompt, prefix, params.temperature, params.topP, params.topK, params.repetitionPenalty, params.maxTokens, cb)
@@ -236,8 +259,14 @@ class LlamaCppTranslation(
             LogCollector.d(TAG, "$modelName native 耗时=${System.currentTimeMillis() - started}ms")
             when {
                 result == "__PROMPT_TOO_LONG__" -> TranslationResult.Error(Exception(ctx.getString(R.string.llamacpp_error_text_too_long)))
-                result.isEmpty() -> TranslationResult.Error(Exception(ctx.getString(R.string.llamacpp_empty_result)))
-                else -> TranslationResult.Success(result)
+                else -> {
+                    val cleaned = TranslationOutputSanitizer.clean(result)
+                    if (cleaned.isEmpty()) {
+                        TranslationResult.Error(Exception(ctx.getString(R.string.llamacpp_empty_result)))
+                    } else {
+                        TranslationResult.Success(cleaned)
+                    }
+                }
             }
         }
     }

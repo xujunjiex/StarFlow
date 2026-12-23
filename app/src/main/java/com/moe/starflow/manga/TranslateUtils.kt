@@ -12,6 +12,7 @@ import com.moe.starflow.manga.engine.*
 import com.moe.starflow.manga.types.*
 import com.moe.starflow.manga.config.*
 import android.graphics.Color
+import com.moe.starflow.translate.TranslationOutputSanitizer
 import com.moe.starflow.translate.TranslationResult
 import com.moe.starflow.translate.TranslationTextAPI
 import com.moe.starflow.translate.TranslationAwaiter
@@ -622,7 +623,7 @@ object TranslateUtils {
         }
 
         // 按编号解析结果（支持 JSON 格式和编号格式）
-        val result = resultText.trim()
+        val result = TranslationOutputSanitizer.clean(resultText)
         if (!result.startsWith("{") && hasAmbiguousNumbering(result, bubbles.size)) {
             if (!allowAmbiguousAutoRetry) {
                 throw IllegalStateException("Ambiguous numbering in batch response (expected ${bubbles.size})")
@@ -736,7 +737,7 @@ object TranslateUtils {
         val supportsBatchForPair = translator.supportsNumberedBatchFor(sourceLang, targetLang)
 
         fun cleanSingleBubbleReply(raw: String, originalText: String): String {
-            val trimmed = raw.trim()
+            val trimmed = TranslationOutputSanitizer.clean(raw)
             if (!supportsBatchForPair) return trimmed
             // 智谱等 JSON 模式提供商在单气泡模式下仍可能返回 {"translations":["..."]} 或 ["..."]
             if (trimmed.startsWith("{") || trimmed.startsWith("[\"") || trimmed.startsWith("[{")) {
@@ -1407,12 +1408,13 @@ object TranslateUtils {
         expectedCount: Int,
         originalTexts: List<String> = emptyList(),
     ): List<String> {
+        val cleaned = TranslationOutputSanitizer.clean(text)
         return try {
             val results = mutableListOf<String>()
 
             // 尝试解析为 JSON 对象 {"translations": [...]}
             try {
-                val jsonObject = org.json.JSONObject(text)
+                val jsonObject = org.json.JSONObject(cleaned)
                 val translations = jsonObject.getJSONArray("translations")
                 for (i in 0 until translations.length().coerceAtMost(expectedCount)) {
                     results.add(
@@ -1425,7 +1427,7 @@ object TranslateUtils {
                 }
             } catch (_: Exception) {
                 // 尝试解析为 JSON 数组
-                val jsonArray = org.json.JSONArray(text)
+                val jsonArray = org.json.JSONArray(cleaned)
                 for (i in 0 until jsonArray.length().coerceAtMost(expectedCount)) {
                     val item = jsonArray.get(i)
                     when (item) {
@@ -1462,7 +1464,7 @@ object TranslateUtils {
             }
             results.take(expectedCount)
         } catch (e: Exception) {
-            LogCollector.e(TAG, "Failed to parse JSON translations: ${text.take(200)}", e)
+            LogCollector.e(TAG, "Failed to parse JSON translations: ${cleaned.take(200)}", e)
             List(expectedCount) { "" }
         }
     }
@@ -1489,7 +1491,9 @@ object TranslateUtils {
         originalTexts: List<String> = emptyList(),
     ): List<String> {
         if (expectedCount <= 0) return emptyList()
-        val normalized = TranslationTextRules.normalizeEllipsis(text)
+        val normalized = TranslationTextRules.normalizeEllipsis(
+            TranslationOutputSanitizer.clean(text)
+        )
         // 单个区域内的换行和编号都是正文；仅剥去批量请求自身开头的 [1] 编号前缀。
         if (expectedCount == 1) return listOf(singleRegionTranslation(normalized, originalTexts.getOrNull(0)))
         val matches = NUMBERED_TRANSLATION_REGEX.findAll(normalized).toList()
@@ -1558,7 +1562,9 @@ object TranslateUtils {
         expectedCount: Int = Int.MAX_VALUE,
         originalTexts: List<String> = emptyList(),
     ): List<Pair<Int, String>> {
-        val normalized = TranslationTextRules.normalizeEllipsis(text)
+        val normalized = TranslationTextRules.normalizeEllipsis(
+            TranslationOutputSanitizer.clean(text)
+        )
         if (expectedCount == 1) {
             val content = singleRegionTranslation(normalized, originalTexts.getOrNull(0))
             return if (content.isBlank()) emptyList() else listOf(1 to content)
@@ -1620,10 +1626,11 @@ object TranslateUtils {
     /** 多区域结果必须有唯一、完整且均非空的编号；允许服务端续写前缀吞掉第一个 [1]。 */
     private fun hasAmbiguousNumbering(text: String, expectedCount: Int): Boolean {
         if (expectedCount <= 1) return false
-        val matches = NUMBERED_TRANSLATION_REGEX.findAll(text).toList()
+        val cleaned = TranslationOutputSanitizer.clean(text)
+        val matches = NUMBERED_TRANSLATION_REGEX.findAll(cleaned).toList()
         val numbers = matches.map { it.groupValues[1].toIntOrNull() }
         if (numbers.any { it == null || it !in 1..expectedCount } || numbers.distinct().size != numbers.size) return true
-        val prefix = matches.firstOrNull()?.let { text.substring(0, it.range.first).trim() }.orEmpty()
+        val prefix = matches.firstOrNull()?.let { cleaned.substring(0, it.range.first).trim() }.orEmpty()
         val found = numbers.filterNotNull().toMutableSet()
         val bodies = HashMap<Int, String>(expectedCount)
         if (prefix.isNotEmpty()) {

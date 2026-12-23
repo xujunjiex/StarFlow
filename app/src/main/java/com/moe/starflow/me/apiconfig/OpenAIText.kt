@@ -16,6 +16,7 @@
  */
 
 package com.moe.starflow.me.apiconfig
+import com.moe.starflow.translate.TranslationOutputSanitizer
 import com.moe.starflow.translate.widget.*
 import com.moe.starflow.translate.autotranslate.*
 import com.moe.starflow.translate.screenshot.*
@@ -280,8 +281,8 @@ class OpenAIText :Fragment() {
             modelName = binding.editModelName.text.toString().trim(),
             systemPrompt = systemPrompt,
             userPrompt = userPrompt,
-            mangaSystemPrompt = mangaSys,
-            mangaUserPrompt = mangaUsr,
+            mangaSystemPrompt = if (mangaSys.trim() == fallbackMangaSystemPrompt.trim()) "" else mangaSys,
+            mangaUserPrompt = if (mangaUsr.trim() == fallbackMangaUserPrompt.trim()) "" else mangaUsr,
             autoAppendPath = binding.switchAutoAppendPath.isChecked,
             thinkingMode = selectedThinkingMode
         )
@@ -311,8 +312,12 @@ class OpenAIText :Fragment() {
                 gameSystemPromptCache = provider.systemPrompt
                 gameUserPromptCache = provider.userPrompt
                 // 加载漫画提示词
-                mangaSystemPrompt = provider.mangaSystemPrompt.ifEmpty { provider.defaultMangaSystemPrompt }
-                mangaUserPrompt = provider.mangaUserPrompt.ifEmpty { provider.defaultMangaUserPrompt }
+                mangaSystemPrompt = provider.mangaSystemPrompt.ifEmpty {
+                    provider.defaultMangaSystemPrompt.ifEmpty { fallbackMangaSystemPrompt }
+                }
+                mangaUserPrompt = provider.mangaUserPrompt.ifEmpty {
+                    provider.defaultMangaUserPrompt.ifEmpty { fallbackMangaUserPrompt }
+                }
                 defaultMangaSystemPrompt = provider.defaultMangaSystemPrompt
                 defaultMangaUserPrompt = provider.defaultMangaUserPrompt
 
@@ -978,11 +983,12 @@ class OpenAIText :Fragment() {
                         if (response.isSuccessful) {
                             val result = try {
                                 val jsonObj = org.json.JSONObject(body)
-                                jsonObj.getJSONArray("choices")
-                                    .getJSONObject(0)
-                                    .getJSONObject("message")
-                                    .getString("content")
-                                    .trim()
+                                TranslationOutputSanitizer.clean(
+                                    jsonObj.getJSONArray("choices")
+                                        .getJSONObject(0)
+                                        .getJSONObject("message")
+                                        .getString("content")
+                                )
                             } catch (e: Exception) {
                                 body
                             }

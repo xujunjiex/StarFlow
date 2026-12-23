@@ -256,6 +256,74 @@ class TranslateUtilsNumberedParseTest {
         )
     }
 
+    /**
+     * 复现用户截图现场：自定义 API 返回孤立 `</think>\n[1] ... [2] ... [3] ...`。
+     * 必须在单次批量请求内完成解析（不得误判编号歧义触发 3 次逐气泡重发），且最终译文不含 `</think>` 和 `[1]`。
+     */
+    @Test
+    fun orphanClosingThinkTagInBatch_doesNotTriggerAmbiguousRetryOrLeakPrefix() = runBlocking {
+        val requests = mutableListOf<String>()
+        val translator = object : TranslationTextAPI {
+            override val supportsNumberedBatch: Boolean get() = true
+            override fun getTranslation(
+                text: String,
+                sourceLanguage: String,
+                targetLanguage: String,
+                callback: (TranslationResult) -> Unit,
+            ) {
+                requests.add(text)
+                callback(TranslationResult.Success("</think>\n[1] 译文甲\n[2] 译文乙\n[3] 译文丙"))
+            }
+            override fun cancelTranslation() = Unit
+            override fun release() = Unit
+        }
+        val input = listOf(
+            BubbleRegion(Rect(0, 0, 100, 40), listOf("A"), 16f),
+            BubbleRegion(Rect(0, 50, 100, 90), listOf("B"), 16f),
+            BubbleRegion(Rect(0, 100, 100, 140), listOf("C"), 16f),
+        )
+        val result = TranslateUtils.translateBubbles(
+            translator, input, "en", "zh",
+            CustomPreference.getInstance(RuntimeEnvironment.getApplication()),
+            requestMode = MangaPageRequestMode.WHOLE_PAGE,
+        )
+        assertEquals("带 </think> 的完整批量回复不得误判歧义重发", 1, requests.size)
+        assertEquals(listOf("译文甲", "译文乙", "译文丙"), result.map { it.translatedText })
+    }
+
+    @Test
+    fun thinkingTagBeforeJsonOrSingleBubbleOrPartial_isCleanedBeforeParsing() = runBlocking {
+        assertEquals(
+            listOf("甲", "乙"),
+            TranslateUtils.parseJsonTranslations("</think>\n{\"translations\":[\"甲\",\"乙\"]}", 2),
+        )
+        assertEquals(
+            listOf(1 to "甲"),
+            TranslateUtils.parseNumberedTranslationsPartial("</think>\n[1] 甲\n[2] 未完", 2),
+        )
+        val singleTranslator = object : TranslationTextAPI {
+            override val supportsNumberedBatch: Boolean get() = true
+            override fun getTranslation(
+                text: String,
+                sourceLanguage: String,
+                targetLanguage: String,
+                callback: (TranslationResult) -> Unit,
+            ) {
+                callback(TranslationResult.Success("</think>\n[1] 单气泡译文"))
+            }
+            override fun cancelTranslation() = Unit
+            override fun release() = Unit
+        }
+        val singleResult = TranslateUtils.translateBubbles(
+            singleTranslator,
+            listOf(BubbleRegion(Rect(0, 0, 100, 40), listOf("Hello"), 16f)),
+            "en", "zh",
+            CustomPreference.getInstance(RuntimeEnvironment.getApplication()),
+            requestMode = MangaPageRequestMode.PER_BUBBLE,
+        )
+        assertEquals(listOf("单气泡译文"), singleResult.map { it.translatedText })
+    }
+
     @Test
     fun singleBubbleSequential_stripsLeakedHalfFullAndJsonPrefixes() = runBlocking {
         val replies = ArrayDeque(

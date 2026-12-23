@@ -22,6 +22,7 @@ import translationapi.TranslationResponseDiagnostics
 
 import android.util.Log
 import com.moe.starflow.me.apiconfig.CustomTextAPIConfig
+import com.moe.starflow.translate.TranslationOutputSanitizer
 import com.moe.starflow.translate.TranslationResult
 import com.moe.starflow.translate.TranslationTextAPI
 import kotlinx.coroutines.CancellationException
@@ -178,19 +179,24 @@ class CustomTranslationText(private val config: CustomTextAPIConfig): Translatio
         }
     }
 
-    private fun parseResponse(responseBody: String): String {
+    internal fun parseResponse(responseBody: String): String {
         return try {
             val jsonObject = JSONObject(responseBody)
             // 使用配置的 JSON 响应路径解析结果（支持对象属性 + 数组下标，见 JsonPathParser）
             val value = JsonPathParser.valueOf(jsonObject, config.jsonResponsePath)
             val translated = value?.toString()
-            if (value == null || value === JSONObject.NULL || translated.isNullOrBlank()) {
+            val cleaned = if (value == null || value === JSONObject.NULL || translated == null) {
+                ""
+            } else {
+                TranslationOutputSanitizer.clean(translated)
+            }
+            if (value == null || value === JSONObject.NULL || cleaned.isBlank()) {
                 throw IOException(
                     "Custom text API returned an empty value at response path '${config.jsonResponsePath}'; " +
                         "response=${TranslationResponseDiagnostics.responsePreview(responseBody)}"
                 )
             }
-            translated
+            cleaned
         } catch (e: Exception) {
             if (e is IOException) throw e
             throw TranslationResponseDiagnostics.invalidResponse("Custom text API", responseBody, e)

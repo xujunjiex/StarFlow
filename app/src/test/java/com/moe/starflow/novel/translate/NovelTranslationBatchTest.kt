@@ -139,4 +139,20 @@ class NovelTranslationBatchTest {
         assertEquals("甲", map[5])
         assertEquals("乙", map[9])
     }
+
+    @Test
+    fun `编号与位置解析都会先剥离思考标签与孤立闭合标签`() {
+        val orphanMap = NovelTranslationBatch.parse("</think>\n[5] 译文甲\n[9] 译文乙", listOf(5, 9))
+        assertEquals("译文甲", orphanMap[5])
+        assertEquals("译文乙", orphanMap[9])
+
+        val pairedMap = NovelTranslationBatch.parse("<think>[5] 思考草稿</think>\n[5] 最终译文", listOf(5))
+        assertEquals("最终译文", pairedMap[5])
+
+        val positional = NovelTranslationBatch.parseTolerant(
+            "</think>\n" + "译".repeat(25),
+            listOf(3),
+        ) { "字".repeat(40) }
+        assertEquals("译".repeat(25), positional[3])
+    }
 }

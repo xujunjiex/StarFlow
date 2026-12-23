@@ -27,6 +27,7 @@ import com.moe.starflow.translate.ImageApiException
 import com.moe.starflow.translate.ImageTranslationLog
 import com.moe.starflow.translate.ImageTranslationPayload
 import com.moe.starflow.translate.ImageUpload
+import com.moe.starflow.translate.TranslationOutputSanitizer
 import com.moe.starflow.translate.TranslationPicAPI
 import com.moe.starflow.translate.TranslationResult
 import kotlinx.coroutines.CancellationException
@@ -277,20 +278,25 @@ class CustomTranslationImage(
         }
     }
 
-    private fun parseResponse(responseBody: String): String {
+    internal fun parseResponse(responseBody: String): String {
         return try {
             val jsonObject = JSONObject(responseBody)
             // 使用配置的 JSON 响应路径解析结果（支持对象属性 + 数组下标，见 JsonPathParser）
             val value = JsonPathParser.valueOf(jsonObject, config.jsonResponsePath)
             val translated = value?.toString()
-            if (value == null || value === JSONObject.NULL || translated.isNullOrBlank()) {
+            val cleaned = if (value == null || value === JSONObject.NULL || translated == null) {
+                ""
+            } else {
+                TranslationOutputSanitizer.clean(translated)
+            }
+            if (value == null || value === JSONObject.NULL || cleaned.isBlank()) {
                 throw ImageApiException(
                     "Custom image API returned an empty value at response path '${config.jsonResponsePath}'; " +
                         "response=${TranslationResponseDiagnostics.responsePreview(responseBody)}",
                     stage = "empty",
                 )
             }
-            translated
+            cleaned
         } catch (e: ImageApiException) {
             throw e
         } catch (e: Exception) {
