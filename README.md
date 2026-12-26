@@ -160,10 +160,17 @@ StarFlow 是开源 Android 翻译与阅读应用，支持游戏／视频截图�
 <p align="center">
   <img src="images/reader_translation_record_demo.gif" width="200" alt="阅读器翻译记录演示">
   <img src="images/text_reader_demo.gif" width="200" alt="文本阅读器演示">
-  <img src="images/sr_page_demo.gif" width="200" alt="超分页面演示">
 </p>
 <p align="center">
-  <sub>阅读器翻译记录　｜　文本阅读器　｜　超分页面</sub>
+  <sub>阅读器翻译记录　｜　文本阅读器</sub>
+</p>
+
+<p align="center">
+  <img src="images/sr_page_demo.gif" width="200" alt="超分页面演示">
+  <img src="images/manga_detail_demo.gif" width="200" alt="导入漫画详细信息演示">
+</p>
+<p align="center">
+  <sub>超分页面　｜　导入漫画详细信息</sub>
 </p>
 
 ### 漫画书架与阅读器
