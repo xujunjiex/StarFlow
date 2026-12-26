@@ -101,29 +101,25 @@ StarFlow 是开源 Android 翻译与阅读应用，支持游戏／视频截图�
 
 漫画模式识别屏幕上的文字或气泡，翻译后回填到页面；支持译文覆盖、原文覆盖与纯原图切换，点击气泡可复制文字。
 
-- 支持横排／竖排、字体、颜色、字号、字距与行距调整；竖排按日漫习惯处理数字与标点。
-- 检测到页面变化并停稳后可自动翻译当前页，识别与翻译结果可分批显示。
-- 「个性化 → 漫画配置 → 漫画翻译结果设置」提供擦除模式（关闭／快速／精细，默认关闭）和 PP 异常选区尺寸过滤；透出线稿或网点的半透明气泡继续使用局部覆盖。
-- 屏幕方向、分辨率或显示密度变化后，会收起旧译文并取消未完成翻译，需要重新截图。
-- 开发者可在阅读器开启调试，查看识别明细、调整 PP 参数并切换识别图层；调试不会写入翻译记录。
-
-<p align="center">
-  <img src="images/manga_erase_before.jpg" width="200" alt="示例一：漫画原文擦除前（局部覆盖）">
-  <img src="images/manga_erase_after.jpg" width="200" alt="示例一：漫画原文增强擦除后">
-</p>
-<p align="center">
-  <sub>示例一 · 擦除前（局部覆盖）　→　擦除后（增强擦除）</sub>
-</p>
-
-<p align="center">
-  <img src="images/manga_erase_sample_1.jpg" width="200" alt="半透明气泡擦除示例一">
-  <img src="images/manga_erase_sample_2.jpg" width="200" alt="半透明气泡擦除示例二">
-</p>
-
 <p align="center">
   <img src="images/manga_demo.gif" width="200" alt="漫画翻译演示">
   <img src="images/stability_demo.gif" width="200" alt="页面稳定性检测演示">
 </p>
+
+- 支持横排／竖排、字体、颜色、字号、字距与行距调整；竖排按日漫习惯处理数字与标点。
+- 检测到页面变化并停稳后可自动翻译当前页，识别与翻译结果可分批显示。
+- 「个性化 → 漫画配置 → 漫画翻译结果设置」提供擦除模式（关闭／快速／精细，默认关闭）和 PP 异常选区尺寸过滤；透出线稿或网点的半透明气泡继续使用局部覆盖。
+
+<p align="center">
+  <img src="images/manga_erase_before.jpg" width="200" alt="漫画原文擦除前（局部覆盖）">
+  <img src="images/manga_erase_after.jpg" width="200" alt="漫画原文增强擦除后">
+</p>
+<p align="center">
+  <sub>擦除前（局部覆盖）　→　擦除后（增强擦除）</sub>
+</p>
+
+- 屏幕方向、分辨率或显示密度变化后，会收起旧译文并取消未完成翻译，需要重新截图。
+- 开发者可在阅读器开启调试，查看识别明细、调整 PP 参数并切换识别图层；调试不会写入翻译记录。
 
 ### 截屏翻译历史记录
 
