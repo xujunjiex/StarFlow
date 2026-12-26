@@ -119,9 +119,6 @@ StarFlow 是开源 Android 翻译与阅读应用，支持游戏／视频截图�
   <img src="images/manga_erase_sample_1.jpg" width="200" alt="半透明气泡擦除示例一">
   <img src="images/manga_erase_sample_2.jpg" width="200" alt="半透明气泡擦除示例二">
 </p>
-<p align="center">
-  <sub>示例二 · 半透明气泡擦除</sub>
-</p>
 
 <p align="center">
   <img src="images/manga_demo.gif" width="200" alt="漫画翻译演示">
