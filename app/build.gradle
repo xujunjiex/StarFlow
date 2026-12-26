@@ -92,8 +92,8 @@ android {
         applicationId "com.moe.starflow"
         minSdk 29
         targetSdk 35
-        versionCode 1206
-        versionName "0.12.6"
+        versionCode 1300
+        versionName "0.13.0"
 
         externalNativeBuild {
             cmake {
