@@ -36,4 +36,5 @@ Gradle 模块为 `:app`、`:sr`、`:llamacpp`（仅 `arm64-v8a`，版本约束�
 - JNI 按名称反查的回调接口（如 `LlamaCppStreamCallback`）必须配 R8 keep 规则；本地推理在 decode 前校验上下文容量，避免触发原生 abort。
 - 读取设备崩溃日志用只读 `adb logcat -d -b crash`，**禁止先执行 `logcat -c`**，并用时间、PID 和 `.so` BuildId 对照当前构建。
 - Release body 须包含中文网盘下载行（无链接写“暂无”）；公告 Gist 须为单文件 JSON，`content` 使用标准转义的 HTML（不用 Markdown 星号）。
+- 每次版本更新必须更新 README：顶部 `当前版本：X.Y.Z` 与 `versionName` 一致，新功能与演示图放进对应 `###` 小节；演示图 2–3 张一行居中并带标签，禁止单图一组、集中堆图或未引用资源。发布前运行 `python gradle/check_readme.py`，规范见 [release-replace](.agents/skills/release-replace/SKILL.md)。
 - 多任务并发写入必须使用独立工作目录（git worktree），同目录切分支不提供隔离。

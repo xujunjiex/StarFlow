@@ -10,6 +10,7 @@
 | `.\gradlew.bat :app:verificationPlan -PtestClasses=完整类名` | 校验编译裁剪选集，不编译、不执行 |
 | `.\gradlew.bat :app:testFocused -PtestClasses=完整类名` | 仅编译并运行指定 1–3 个单测类（逗号分隔，不支持通配符） |
 | `.\gradlew.bat :app:testAllUnit` | 运行全部调试单测（不含验证驱动），仅在用户明确要求时执行 |
+| `python gradle/check_readme.py` | README 发布门禁：版本行、图片归位/分组/标签/引用；规则单测为 `python -m unittest discover -s gradle -p "test_check_readme.py"` |
 
 ## 裁剪约定
 

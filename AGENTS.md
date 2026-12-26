@@ -16,6 +16,12 @@ StarFlow 是 Android 10+ 翻译应用；源码与测试是实现真值，架构�
 - 纳入远端：`sr/`、`guard/`、`patches/`、`app/src/main/res/` 产品资源、`.agents/skills/`、根 `AGENTS.md` / `CLAUDE.md` 与模块 `CLAUDE.md`。
 - `app/src/main/assets/` 仅存放应用运行时必需资产；`llamacpp/src/main/cpp/llama.cpp/` 遵循上游规则。
 
+## README 与发布
+
+- 每次版本更新必须同步更新 README：顶部 `当前版本：X.Y.Z` 与 `app/build.gradle` 的 `versionName` 一致，并核对功能说明、下载链接、构建说明、项目结构与致谢。
+- README 新增或替换的演示图必须放在对应功能的 `###` 小节正文；同一功能 2–3 张图一行居中、图下 `<sub>` 标签与图片一一对应；不得把无关图片集中堆在概述或节首，不得出现单图一组或未引用图片资源。详细规范见 [release-replace](.agents/skills/release-replace/SKILL.md)。
+- 发布前必须运行 `python gradle/check_readme.py` 并通过；门禁失败不得提交发布改动、打 tag 或上传 APK。
+
 ## 验证、TDD 与设备安全
 
 - 使用 Gradle Wrapper 复用 daemon 与增量缓存；日常不加 `clean`、`--rerun-tasks` 或 `--no-daemon`。用户要求不测试时不追加测试或 lint。
@@ -27,7 +33,7 @@ StarFlow 是 Android 10+ 翻译应用；源码与测试是实现真值，架构�
 
 ## 规则与自动强制器对照表
 
-下列规则已由代码/构建强制拦截，无需靠人工记忆；临时豁免须写在违例同行并注明原因、到期日与人工批准（`// starflow-allow: <reason> (expires YYYY-MM-DD, approved: <name>)`）。
+下列规则已由代码、构建或发布门禁强制拦截，无需靠人工记忆；临时豁免须写在违例同行并注明原因、到期日与人工批准（`// starflow-allow: <reason> (expires YYYY-MM-DD, approved: <name>)`）。
 
 | 规则 | 强制器 |
 |---|---|
@@ -40,6 +46,7 @@ StarFlow 是 Android 10+ 翻译应用；源码与测试是实现真值，架构�
 | 规范文档统一 UTF-8 + LF 且无本机路径 | `:app:checkStarFlowInvariants` |
 | 禁止卸载、`connected*` 及 `managedDevice` 任务抹用户数据 | `guard/gradle-init/device-guard.gradle` + `guard/install_safe.py` |
 | 发布包必须匹配历史签名证书指纹 | `:app:verifyReleaseCertificate`（`app/build.gradle`） |
+| README 版本行、图片归位与分组布局 | `python gradle/check_readme.py`（release-replace 发布前必跑；`gradle/test_check_readme.py` 覆盖规则） |
 
 ## 模块指南
 

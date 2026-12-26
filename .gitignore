@@ -96,3 +96,5 @@ test_image.jpg
 MANGA_CACHE_FLOW.md
 bilibili-intro.md
 bilibili-tutorial.md
+
+__pycache__/

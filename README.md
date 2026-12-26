@@ -2,6 +2,8 @@
 
 StarFlow 是开源 Android 翻译与阅读应用，支持游戏／视频截图翻译、漫画翻译、漫画与小说导入阅读，以及文本翻译和模型对话。
 
+当前版本：0.13.0
+
 <p align="center">
   <img src="images/appicon.png" width="128" height="128" alt="StarFlow 图标">
 </p>
@@ -157,22 +159,6 @@ StarFlow 是开源 Android 翻译与阅读应用，支持游戏／视频截图�
 
 在导入页切换漫画与小说书架，导入本地作品后即可阅读、翻译和导出。
 
-<p align="center">
-  <img src="images/reader_translation_record_demo.gif" width="200" alt="阅读器翻译记录演示">
-  <img src="images/text_reader_demo.gif" width="200" alt="文本阅读器演示">
-</p>
-<p align="center">
-  <sub>阅读器翻译记录　｜　文本阅读器</sub>
-</p>
-
-<p align="center">
-  <img src="images/sr_page_demo.gif" width="200" alt="超分页面演示">
-  <img src="images/manga_detail_demo.gif" width="200" alt="导入漫画详细信息演示">
-</p>
-<p align="center">
-  <sub>超分页面　｜　导入漫画详细信息</sub>
-</p>
-
 ### 漫画书架与阅读器
 
 在导入页选择漫画文件或整个目录，也可将文件放入当前书库的 `manga_import/` 后扫描。压缩包和 PDF 保留原格式并按需读取，目录内可混合图片、子章节、PDF 和漫画压缩包，按名称自然排序。
@@ -188,6 +174,14 @@ StarFlow 是开源 Android 翻译与阅读应用，支持游戏／视频截图�
 | 显示与导出 | 原图／原文覆盖／译文切换，原文／译文／双语导出，可优先使用已保存的超分图 |
 
 漫画页直接对原文件识别，避免屏幕截图缩放影响。已翻译页面可调整字体、颜色和排版，无需重新翻译。
+
+<p align="center">
+  <img src="images/reader_translation_record_demo.gif" width="200" alt="阅读器翻译记录演示">
+  <img src="images/manga_detail_demo.gif" width="200" alt="导入漫画详细信息演示">
+</p>
+<p align="center">
+  <sub>阅读器翻译记录　｜　导入漫画详细信息</sub>
+</p>
 
 漫画和小说阅读器的翻译按钮在手动空闲时单击翻当前页或一批、双击开启自动翻译；前台翻译运行时单击查看提示、双击结束并回到手动。长按按钮可在上方直接选择手动、自动或增量模式，选择后快捷菜单自动关闭。小说选段模式下，空闲单击直接翻译选中段落。
 
@@ -209,6 +203,14 @@ StarFlow 是开源 Android 翻译与阅读应用，支持游戏／视频截图�
 
 支持手动翻译、当前页自动翻译、向后预翻和整章翻译，也可识别并翻译书中插图。
 
+<p align="center">
+  <img src="images/text_reader_translate_demo.gif" width="200" alt="文本阅读器翻译演示">
+  <img src="images/text_reader_layout_demo.gif" width="200" alt="文本阅读器排版演示">
+</p>
+<p align="center">
+  <sub>文本阅读器翻译　｜　文本阅读器排版</sub>
+</p>
+
 整本可导出原文、译文或双语 TXT 到系统 Download，未翻译的段落回填原文。TXT 导出不保留 EPUB 的图片和原排版。
 
 ### 图片超分
@@ -222,6 +224,14 @@ StarFlow 是开源 Android 翻译与阅读应用，支持游戏／视频截图�
 超分由 ncnn 执行，支持 Vulkan；部分模型可在没有 Vulkan 时使用 CPU，Real-ESRGAN 需要 Vulkan。可根据设备性能调整输入尺寸、分块与精度，并选择优先导出超分图。
 
 页面翻译可设置自动超分，也可单独执行整章超分。另提供 Anime4K 阅读显示增强。
+
+<p align="center">
+  <img src="images/sr_quality_demo.gif" width="200" alt="超分画质演示">
+  <img src="images/sr_model_demo.gif" width="200" alt="超分模型演示">
+</p>
+<p align="center">
+  <sub>超分画质　｜　超分模型</sub>
+</p>
 
 ### 书库结构
 
