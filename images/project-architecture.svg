@@ -1,71 +1,131 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="800" viewBox="0 0 1080 800" role="img" aria-labelledby="title desc">
-  <title id="title">StarFlow 项目结构</title>
-  <desc id="desc">主要界面与业务位于 app 模块，使用 ONNX Runtime 和 ML Kit，依赖 llamacpp 与 sr 两个原生模块，并通过网络调用在线翻译和对话服务。分组表示功能归属，实线表示 Gradle 模块依赖，虚线表示在线调用。</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="720" viewBox="0 0 1080 720" role="img" aria-labelledby="t d">
+  <title id="t">StarFlow v0.13.0 模块总览（C4 容器视图）</title>
+  <desc id="d">展示 :app、:llamacpp、:sr 三个 Gradle 模块、双 Room 数据库圆柱、外部云服务与防丢数据护栏。</desc>
   <defs>
-    <marker id="arrow" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto"><path class="arrowhead" d="M0 0 L10 4 L0 8Z"/></marker>
+    <marker id="arr" markerWidth="8" markerHeight="7" refX="7" refY="3.5" orient="auto"><path class="ah" d="M0 0 L8 3.5 L0 7Z"/></marker>
     <style>
-      text { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; fill: #242424; }
-      rect { fill: none; stroke: #909090; }
-      .heading { font-size: 25px; font-weight: 700; }
-      .label { font-size: 19px; font-weight: 700; }
-      .body { font-size: 17px; }
-      .note { font-size: 15px; fill: #626262; }
-      .edge { fill: none; stroke: #707070; stroke-width: 2; marker-end: url(#arrow); }
-      .arrowhead { fill: #707070; }
+      text { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; fill: #1f2328; }
+      .bg { fill: #ffffff; }
+      .app { fill: #f6f8fa; stroke: #57606a; stroke-width: 1.6; }
+      .pill { fill: #ffffff; stroke: #8c959f; stroke-width: 1.3; }
+      .chip { fill: #fff8c5; stroke: #9a6700; stroke-width: 1.25; }
+      .guard { fill: #ffebe9; stroke: #cf222e; stroke-width: 1.3; }
+      .native { fill: #fbefff; stroke: #8250df; stroke-width: 1.4; }
+      .db { fill: #ddf4ff; stroke: #0969da; stroke-width: 1.4; }
+      .dbtop { fill: #b6e3ff; stroke: #0969da; stroke-width: 1.4; }
+      .cloud { fill: #f0f4f8; stroke: #57606a; stroke-width: 1.4; stroke-dasharray: 5 3; }
+      .h { font-size: 23px; font-weight: 700; }
+      .sub { font-size: 13px; fill: #57606a; }
+      .mod { font-size: 16px; font-weight: 700; }
+      .lbl { font-size: 14px; font-weight: 700; }
+      .sm { font-size: 11.5px; fill: #57606a; }
+      .edge { fill: none; stroke: #57606a; stroke-width: 1.7; marker-end: url(#arr); }
+      .ah { fill: #57606a; }
       @media (prefers-color-scheme: dark) {
-        text { fill: #e6e6e6; }
-        .note { fill: #b0b0b0; }
-        rect, .edge { stroke: #909090; }
-        .arrowhead { fill: #909090; }
+        .bg { fill: #0d1117; }
+        text { fill: #e6edf3; }
+        .sub, .sm { fill: #8b949e; }
+        .app { fill: #161b22; stroke: #6e7681; }
+        .pill { fill: #0d1117; stroke: #6e7681; }
+        .chip { fill: #3b2e00; stroke: #d29922; }
+        .guard { fill: #3d1316; stroke: #f85149; }
+        .native { fill: #2b1a4a; stroke: #a371f7; }
+        .db { fill: #0c2d6b; stroke: #388bfd; }
+        .dbtop { fill: #1f6feb; stroke: #388bfd; }
+        .cloud { fill: #161b22; stroke: #8b949e; }
+        .edge { stroke: #8b949e; }
+        .ah { fill: #8b949e; }
       }
     </style>
   </defs>
-  <text x="32" y="43" class="heading">StarFlow 项目结构</text>
-  <text x="32" y="70" class="note">Kotlin / Java / C++ · Android Views · ViewBinding · Material · Navigation · 协程</text>
+  <rect class="bg" width="1080" height="720"/>
+  <text x="36" y="42" class="h">StarFlow v0.13.0 · 模块总览</text>
+  <text x="36" y="65" class="sub">3 个 Gradle 模块 · arm64-v8a · Android 10+ · C4 容器视角</text>
 
-  <rect x="32" y="94" width="1016" height="468" rx="4" stroke-width="1.5"/>
-  <text x="56" y="130" class="label">:app — Android 应用与主要业务</text>
+  <!-- :app container -->
+  <rect class="app" x="36" y="88" width="1008" height="402" rx="14"/>
+  <text x="58" y="118" class="mod">:app</text>
+  <text x="108" y="118" class="sm">16 个顶层包 · translationapi/ · SentencePiece CMake</text>
 
-  <text x="56" y="168" class="note">功能入口</text>
-  <rect x="56" y="182" width="304" height="78" rx="4"/>
-  <text x="76" y="213" class="label">游戏 / 视频 / 漫画截图翻译</text>
-  <text x="76" y="240" class="body">translate/ · manga/</text>
-  <rect x="388" y="182" width="304" height="78" rx="4"/>
-  <text x="408" y="213" class="label">漫画与小说书架、阅读器</text>
-  <text x="408" y="240" class="body">mangaimport/ · novel/</text>
-  <rect x="720" y="182" width="304" height="78" rx="4"/>
-  <text x="740" y="213" class="label">文本翻译与模型对话</text>
-  <text x="740" y="240" class="body">translate/ · chat/</text>
+  <!-- Top row: 4 host pills -->
+  <rect class="pill" x="58" y="140" width="228" height="76" rx="12"/>
+  <text x="172" y="172" text-anchor="middle" class="lbl">截屏 &amp; 悬浮球</text>
+  <text x="172" y="195" text-anchor="middle" class="sm">translate/ · manga/ · Tile</text>
 
-  <text x="56" y="295" class="note">处理能力与模型管理</text>
-  <rect x="56" y="309" width="968" height="83" rx="4"/>
-  <text x="76" y="340" class="label">OCR / 检测 / 排版渲染 · 翻译适配 · 对话引擎 · 图片超分 · 模型下载</text>
-  <text x="76" y="369" class="body">ONNX Runtime：PP-OCR、RT-DETR、MangaOCR、NLLB；ML Kit：文字识别</text>
+  <rect class="pill" x="304" y="140" width="228" height="76" rx="12"/>
+  <text x="418" y="172" text-anchor="middle" class="lbl">漫画书架 &amp; 阅读器</text>
+  <text x="418" y="195" text-anchor="middle" class="sm">mangaimport/ · Webtoon</text>
 
-  <text x="56" y="427" class="note">数据与应用内原生代码</text>
-  <rect x="56" y="441" width="968" height="94" rx="4"/>
-  <text x="76" y="474" class="body">library/ · data/：书库、阅读进度、翻译历史与处理记录</text>
-  <text x="76" y="507" class="body">Room · 文件 / SAF · SharedPreferences；SentencePiece 由 :app 的 CMake 编译</text>
+  <rect class="pill" x="550" y="140" width="228" height="76" rx="12"/>
+  <text x="664" y="172" text-anchor="middle" class="lbl">小说书架 &amp; 阅读器</text>
+  <text x="664" y="195" text-anchor="middle" class="sm">novel/ · 插图翻译</text>
 
-  <path d="M208 562 V625" class="edge"/>
-  <text x="220" y="599" class="note">模块依赖</text>
-  <path d="M540 562 V625" class="edge"/>
-  <text x="552" y="599" class="note">模块依赖</text>
-  <path d="M872 562 V625" class="edge" stroke-dasharray="6 5"/>
-  <text x="884" y="599" class="note">在线调用</text>
+  <rect class="pill" x="796" y="140" width="226" height="76" rx="12"/>
+  <text x="909" y="172" text-anchor="middle" class="lbl">对话 · 历史 · 设置</text>
+  <text x="909" y="195" text-anchor="middle" class="sm">chat/ · ui/ · me/ · launch/</text>
 
-  <rect x="56" y="627" width="304" height="112" rx="4"/>
-  <text x="76" y="660" class="label">:llamacpp</text>
-  <text x="76" y="690" class="body">llama.cpp + JNI</text>
-  <text x="76" y="717" class="body">本地 GGUF 翻译与对话</text>
-  <rect x="388" y="627" width="304" height="112" rx="4"/>
-  <text x="408" y="660" class="label">:sr</text>
-  <text x="408" y="690" class="body">ncnn + JNI</text>
-  <text x="408" y="717" class="body">图片超分 · Vulkan / CPU</text>
-  <rect x="720" y="627" width="304" height="112" rx="4"/>
-  <text x="740" y="660" class="label">外部在线服务</text>
-  <text x="740" y="690" class="body">机器翻译 · OpenAI 兼容接口</text>
-  <text x="740" y="717" class="body">图片翻译 · 自定义接口</text>
+  <!-- Middle row: Capability chips -->
+  <text x="58" y="250" class="sm">核心自研与 AAR 推理引擎</text>
+  <rect class="chip" x="58" y="262" width="300" height="58" rx="29"/>
+  <text x="208" y="290" text-anchor="middle" class="lbl">ONNX Runtime 1.19</text>
+  <text x="208" y="309" text-anchor="middle" class="sm">PP-OCR · RT-DETR · BubblePop · NLLB</text>
 
-  <text x="32" y="778" class="note">框内分组表示功能归属；实线为 Gradle 模块依赖，虚线为网络调用。仅 :app、:llamacpp、:sr 是工程模块。</text>
+  <rect class="chip" x="374" y="262" width="144" height="58" rx="29"/>
+  <text x="446" y="290" text-anchor="middle" class="lbl">ML Kit 16</text>
+  <text x="446" y="309" text-anchor="middle" class="sm">文字识别 AAR</text>
+
+  <rect class="chip" x="534" y="262" width="154" height="58" rx="29"/>
+  <text x="611" y="290" text-anchor="middle" class="lbl">model/ 回收</text>
+  <text x="611" y="309" text-anchor="middle" class="sm">9 槽位 · download/</text>
+
+  <rect class="chip" x="704" y="262" width="174" height="58" rx="29"/>
+  <text x="791" y="290" text-anchor="middle" class="lbl">telemetry/ 追踪</text>
+  <text x="791" y="309" text-anchor="middle" class="sm">ui/telemetry/ Gantt v2</text>
+
+  <rect class="chip" x="894" y="262" width="128" height="58" rx="29"/>
+  <text x="958" y="290" text-anchor="middle" class="lbl">OpenCC</text>
+  <text x="958" y="309" text-anchor="middle" class="sm">translate/cc/</text>
+
+  <!-- Bottom inside :app: 2 DB cylinders + SAF/Prefs pill -->
+  <g transform="translate(76, 354)">
+    <path class="db" d="M0,14 L0,86 A110,14 0 0,0 220,86 L220,14 Z"/>
+    <ellipse class="dbtop" cx="110" cy="14" rx="110" ry="14"/>
+    <text x="110" y="50" text-anchor="middle" class="lbl">HistoryDB v25</text>
+    <text x="110" y="72" text-anchor="middle" class="sm">全局历史 · trace</text>
+  </g>
+  <g transform="translate(336, 354)">
+    <path class="db" d="M0,14 L0,86 A110,14 0 0,0 220,86 L220,14 Z"/>
+    <ellipse class="dbtop" cx="110" cy="14" rx="110" ry="14"/>
+    <text x="110" y="50" text-anchor="middle" class="lbl">LibraryDB v1</text>
+    <text x="110" y="72" text-anchor="middle" class="sm">按书库独立 · 待写队列</text>
+  </g>
+  <rect class="pill" x="596" y="362" width="426" height="88" rx="12"/>
+  <text x="809" y="392" text-anchor="middle" class="lbl">SAF · 5 份偏好隔离 · 共享基础设施</text>
+  <text x="809" y="414" text-anchor="middle" class="sm">default / manga_reader / manga_import / novel_shelf / library_locations</text>
+  <text x="809" y="434" text-anchor="middle" class="sm">utils/: LogCollector · DisplaySize　｜　translationapi/: SharedHttpClient</text>
+
+  <!-- Down connectors -->
+  <path class="edge" d="M210 490 V536"/>
+  <text x="222" y="518" class="sm">Gradle 依赖</text>
+  <path class="edge" d="M540 490 V536"/>
+  <text x="552" y="518" class="sm">Gradle 依赖</text>
+  <path class="edge" d="M870 490 V536" stroke-dasharray="6 4"/>
+  <text x="882" y="518" class="sm">OkHttp 连接池</text>
+
+  <!-- Native modules & Cloud -->
+  <rect class="native" x="58" y="540" width="304" height="88" rx="12"/>
+  <text x="210" y="574" text-anchor="middle" class="mod">:llamacpp</text>
+  <text x="210" y="600" text-anchor="middle" class="sm">llama.cpp + C++ JNI 桥</text>
+
+  <rect class="native" x="388" y="540" width="304" height="88" rx="12"/>
+  <text x="540" y="574" text-anchor="middle" class="mod">:sr</text>
+  <text x="540" y="600" text-anchor="middle" class="sm">ncnn + Vulkan + C++ JNI 桥</text>
+
+  <rect class="cloud" x="718" y="540" width="304" height="88" rx="44"/>
+  <text x="870" y="574" text-anchor="middle" class="mod">外部在线服务</text>
+  <text x="870" y="600" text-anchor="middle" class="sm">OpenAI / 机翻 / 图片直传</text>
+
+  <!-- Elevated Guard Bar -->
+  <rect class="guard" x="36" y="648" width="1008" height="48" rx="10"/>
+  <text x="540" y="677" text-anchor="middle" class="lbl">防丢数据与构建护栏（非 Gradle 模块）：guard/ install_safe · device-guard · verifyReleaseCertificate · gradle/invariants（7 规则）</text>
 </svg>

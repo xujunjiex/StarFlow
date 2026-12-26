@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="580" viewBox="0 0 1080 580" role="img" aria-labelledby="t d">
+  <title id="t">模型回收状态机与真实诊断数据流</title>
+  <desc id="d">左侧展示 ModelLifecycleManager 状态流转与 3 套协作机制；右侧展示真实的追踪采集、Room v25 落盘、脱敏导出与 LogCollector 环形缓冲（无假示意甘特条）。</desc>
+  <defs>
+    <marker id="arr" markerWidth="8" markerHeight="7" refX="7" refY="3.5" orient="auto"><path class="ah" d="M0 0 L8 3.5 L0 7Z"/></marker>
+    <style>
+      text { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; fill: #1f2328; }
+      .bg { fill: #ffffff; }
+      .panel { fill: #f6f8fa; stroke: #8c959f; stroke-width: 1.3; }
+      .st { fill: #ffffff; stroke: #57606a; stroke-width: 1.4; }
+      .stG { fill: #dafbe1; stroke: #1a7f37; stroke-width: 1.4; }
+      .stY { fill: #fff8c5; stroke: #9a6700; stroke-width: 1.4; }
+      .stR { fill: #ffebe9; stroke: #cf222e; stroke-width: 1.4; }
+      .stB { fill: #ddf4ff; stroke: #0969da; stroke-width: 1.4; }
+      .badge { fill: #fbefff; stroke: #8250df; stroke-width: 1.25; }
+      .h { font-size: 22px; font-weight: 700; }
+      .sub { font-size: 13px; fill: #57606a; }
+      .lbl { font-size: 14.5px; font-weight: 700; }
+      .sm { font-size: 11.5px; fill: #57606a; }
+      .smB { font-size: 12px; font-weight: 700; }
+      .edge { fill: none; stroke: #57606a; stroke-width: 1.6; marker-end: url(#arr); }
+      .ah { fill: #57606a; }
+      @media (prefers-color-scheme: dark) {
+        .bg { fill: #0d1117; }
+        text { fill: #e6edf3; }
+        .sub, .sm { fill: #8b949e; }
+        .panel { fill: #161b22; stroke: #6e7681; }
+        .st { fill: #0d1117; stroke: #6e7681; }
+        .stG { fill: #0f3d1e; stroke: #3fb950; }
+        .stY { fill: #3b2e00; stroke: #d29922; }
+        .stR { fill: #3d1316; stroke: #f85149; }
+        .stB { fill: #0c2d6b; stroke: #388bfd; }
+        .badge { fill: #2b1a4a; stroke: #a371f7; }
+        .edge { stroke: #8b949e; }
+        .ah { fill: #8b949e; }
+      }
+    </style>
+  </defs>
+  <rect class="bg" width="1080" height="580"/>
+  <text x="36" y="40" class="h">模型回收状态机 &amp; 诊断数据流</text>
+  <text x="36" y="62" class="sub">左：9 槽位回收与三把独立锁 ｜ 右：真实追踪采集与日志落盘链（甘特图实机见演示 GIF）</text>
+
+  <!-- LEFT PANEL: State Machine -->
+  <rect class="panel" x="36" y="88" width="490" height="436" rx="14"/>
+  <text x="60" y="120" class="lbl">ModelLifecycleManager 状态流转</text>
+  <text x="60" y="140" class="sm">9 槽位 · ONNX 禁自旋 · Llama 解码后 pause 线程池</text>
+
+  <rect class="st" x="88" y="166" width="140" height="50" rx="25"/>
+  <text x="158" y="196" text-anchor="middle" class="lbl">Unloaded</text>
+
+  <rect class="stG" x="316" y="166" width="158" height="50" rx="25"/>
+  <text x="395" y="196" text-anchor="middle" class="lbl">Warm 复用中</text>
+
+  <rect class="stY" x="316" y="264" width="158" height="58" rx="29"/>
+  <text x="395" y="289" text-anchor="middle" class="lbl">Idle 倒计时</text>
+  <text x="395" y="308" text-anchor="middle" class="sm">槽位 180s / 300s</text>
+
+  <rect class="stR" x="88" y="264" width="140" height="58" rx="29"/>
+  <text x="158" y="289" text-anchor="middle" class="lbl">Evicting</text>
+  <text x="158" y="308" text-anchor="middle" class="sm">临时 60s / 忙重试</text>
+
+  <path class="edge" d="M228 191 H316"/>
+  <text x="272" y="183" text-anchor="middle" class="sm">指纹加载</text>
+  <path class="edge" d="M395 216 V264"/>
+  <text x="444" y="244" class="sm">空闲计时</text>
+  <path class="edge" d="M316 293 H228"/>
+  <text x="272" y="284" text-anchor="middle" class="sm">TTL / 宽限</text>
+  <path class="edge" d="M158 264 V216"/>
+  <text x="110" y="244" class="sm">守护释放</text>
+
+  <text x="60" y="366" class="lbl">三套互不混用的协作机制</text>
+  <rect class="stR" x="60" y="382" width="442" height="38" rx="19"/>
+  <text x="281" y="406" text-anchor="middle" class="smB">1. OcrLock　·　OCR / 检测 / ncnn SR</text>
+  <rect class="badge" x="60" y="428" width="442" height="38" rx="19"/>
+  <text x="281" y="452" text-anchor="middle" class="smB">2. LocalTranslationCoordinator　·　Mutex + nativeGate</text>
+  <rect class="stY" x="60" y="474" width="442" height="38" rx="19"/>
+  <text x="281" y="498" text-anchor="middle" class="smB">3. TranslationBusyRegistry　·　全局忙计数</text>
+
+  <!-- RIGHT PANEL: REAL Diagnostic & Log Pipeline (NO fake Gantt bars!) -->
+  <rect class="panel" x="554" y="88" width="490" height="436" rx="14"/>
+  <text x="578" y="120" class="lbl">诊断追踪与日志数据流（真实链路）</text>
+  <text x="578" y="140" class="sm">4 宿主采集 → 异步落盘 → 关联日志脱敏打包</text>
+
+  <!-- Trace Chain -->
+  <rect class="st" x="578" y="164" width="442" height="54" rx="10"/>
+  <text x="799" y="187" text-anchor="middle" class="lbl">4 采集模块（8 泳道）</text>
+  <text x="799" y="206" text-anchor="middle" class="sm">manga_reader · manga_floating · game_floating · novel_reader</text>
+
+  <rect class="stY" x="578" y="242" width="442" height="54" rx="10"/>
+  <text x="799" y="265" text-anchor="middle" class="lbl">PipelineTraceRecorder → Store</text>
+  <text x="799" y="284" text-anchor="middle" class="sm">单次 ≤120 span · 异步写 HistoryDB v25（上限 3000 条）</text>
+
+  <rect class="stB" x="578" y="320" width="212" height="62" rx="10"/>
+  <text x="684" y="347" text-anchor="middle" class="lbl">ui/telemetry/</text>
+  <text x="684" y="367" text-anchor="middle" class="sm">GanttView · LogBlockGrouper</text>
+
+  <rect class="stB" x="808" y="320" width="212" height="62" rx="10"/>
+  <text x="914" y="347" text-anchor="middle" class="lbl">DiagnosticExporter</text>
+  <text x="914" y="367" text-anchor="middle" class="sm">关联 runTag · sanitize 脱敏</text>
+
+  <!-- LogCollector -->
+  <rect class="stG" x="578" y="422" width="442" height="80" rx="12"/>
+  <text x="799" y="450" text-anchor="middle" class="lbl">LogCollector（统一入口 · 最先初始化）</text>
+  <text x="799" y="472" text-anchor="middle" class="sm">1500 条内存环形 → 异步单线程写私有目录 starflow.log</text>
+  <text x="799" y="491" text-anchor="middle" class="sm">超限滚动保护最近 native crash 块 · 接入 LlamaCpp 原生日志</text>
+
+  <path class="edge" d="M799 218 V242"/>
+  <path class="edge" d="M684 296 V320"/>
+  <path class="edge" d="M914 296 V320"/>
+  <path class="edge" d="M914 382 V422" stroke-dasharray="5 4"/>
+
+  <!-- Compact footer strip (Network/Sanitizer/OpenCC) -->
+  <text x="540" y="556" text-anchor="middle" class="sm">共享适配：SharedHttpClient 连接池 · OpenAI SSE（显式 onPartial + 开关） · TranslationOutputSanitizer（&lt;think&gt; 清洗） · OpenCC 离线词典</text>
+</svg>

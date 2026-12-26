@@ -292,27 +292,44 @@ StarFlow 使用 Kotlin／Java 与 C++ 开发，界面采用 Android Views、View
 
 ![StarFlow 项目结构](images/project-architecture.svg)
 
-结构图文件：[images/project-architecture.svg](images/project-architecture.svg)。主要业务位于 `:app`，实线表示 Gradle 模块依赖，虚线表示在线服务调用。
+结构图文件：[images/project-architecture.svg](images/project-architecture.svg)。完整的 4 张技术架构与流程图（含线程、锁边界、缓存层级与 `path:line` 核对依据）见 [ARCHITECTURE.md](ARCHITECTURE.md)。主要业务位于 `:app`，实线表示 Gradle 模块依赖，虚线表示在线服务调用。
 
 | Gradle 模块 | 职责 |
 |---|---|
-| `:app` | 应用界面、截图翻译、漫画与小说阅读、模型管理和数据存储 |
+| `:app` | 应用界面、截图翻译、漫画与小说阅读、模型管理、双 Room 数据库与追踪诊断 |
 | `:llamacpp` | llama.cpp 本地大模型推理与 JNI 桥接 |
 | `:sr` | 基于 ncnn 的图片超分与 JNI 桥接 |
 
-主要业务源码位于 `app/src/main/java/`：
+主要业务源码位于 `app/src/main/java/`（16 个顶层包 + `translationapi/` 包根）：
 
 | 路径 | 功能 |
 |---|---|
-| `com/moe/starflow/translate/` | 截图服务与文本翻译 |
-| `com/moe/starflow/manga/` | 漫画检测、OCR、翻译与排版渲染 |
-| `com/moe/starflow/mangaimport/` | 漫画导入、书架与阅读器 |
-| `com/moe/starflow/novel/` | 小说解析、阅读、翻译与导出 |
-| `com/moe/starflow/library/`、`com/moe/starflow/data/` | 书库、数据存储与翻译历史 |
-| `com/moe/starflow/download/` | 模型管理与下载 |
-| `com/moe/starflow/llamacpp/`、`com/moe/starflow/sr/` | 本地模型适配与图片超分 |
-| `com/moe/starflow/chat/`、`com/moe/starflow/ui/` | 模型对话与共享界面 |
-| `translationapi/` | 翻译引擎接口与服务商适配 |
+| `com/moe/starflow/translate/` | 悬浮球与截图服务、快捷磁贴、章节任务调度、文本翻译与离线简繁转换（`cc/`） |
+| `com/moe/starflow/manga/` | 漫画检测（`PPOcrPipelineCore` / `BubblePop`）、合并、原文擦除（`render/erase/`）、排版与悬浮窗管线 |
+| `com/moe/starflow/mangaimport/` | 漫画导入、书架、Webtoon/整页阅读器与阅读器翻译/超分控制 |
+| `com/moe/starflow/novel/` | 小说解析、阅读、章节加载协调、前台队列、插图翻译与导出 |
+| `com/moe/starflow/library/`、`com/moe/starflow/data/` | 书库 SAF 存储与 `LibraryDatabase` v1；全局 `TranslationHistoryDatabase` v25 与缓存 |
+| `com/moe/starflow/model/`、`com/moe/starflow/download/` | 统一模型生命周期与 9 槽位回收、共享本地引擎缓存、模型下载 |
+| `com/moe/starflow/llamacpp/`、`com/moe/starflow/sr/` | 本地 GGUF 适配、ncnn 超分封装与 Anime4K GLES3 显示增强 |
+| `com/moe/starflow/telemetry/`、`com/moe/starflow/ui/` | 流水线追踪存储与诊断导出、甘特图与结构化日志中心、历史与查看器 |
+| `com/moe/starflow/me/`、`com/moe/starflow/chat/`、`com/moe/starflow/launch/`、`com/moe/starflow/utils/` | 设置与模型管理、多轮对话、启动引导、日志与显示几何等基础设施 |
+| `translationapi/` | 翻译引擎适配、`SharedHttpClient` 连接池、NLLB/LlamaCpp JNI 声明 |
+
+### 核心模块流程图
+
+以下流程图说明核心子系统的锁边界、队列拓扑与数据流归属；各节点源码行号依据见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+
+**漫画翻译、事务性擦除与渲染管线**
+
+![漫画翻译、事务性擦除与渲染数据流管道](images/arch-manga-pipeline.svg)
+
+**章节任务队列、通知镜像与超分双轨**
+
+![章节任务队列、通知镜像与超分双轨](images/arch-reader-scheduling.svg)
+
+**模型回收状态机与诊断数据流**
+
+![模型回收状态机与诊断数据流](images/arch-models-diagnostics.svg)
 
 ## 项目构建
 
@@ -350,7 +367,7 @@ Debug APK 输出到 `app/build/outputs/apk/debug/app-debug.apk`。构建 Release
 - [manga-image-translator](https://github.com/zyddnys/manga-image-translator)、[Kototoro](https://github.com/Kototoro-app/Kototoro)：漫画翻译与阅读交互。
 - [llama.cpp](https://github.com/ggml-org/llama.cpp)、[ONNX Runtime](https://onnxruntime.ai/)、[SentencePiece](https://github.com/google/sentencepiece)：本地推理与分词。
 - [ncnn](https://github.com/Tencent/ncnn)、[waifu2x-ncnn-vulkan](https://github.com/nihui/waifu2x-ncnn-vulkan)、[realcugan-ncnn-vulkan](https://github.com/nihui/realcugan-ncnn-vulkan)、[Anime4K](https://github.com/bloc97/Anime4K)：超分与显示处理。
-- [pixelmatch](https://github.com/mapbox/pixelmatch)、[JTS](https://locationtech.github.io/jts/)：像素比较与几何处理。
+- [pixelmatch](https://github.com/mapbox/pixelmatch)、[JTS](https://locationtech.github.io/jts/)、[OpenCC](https://github.com/BYVoid/OpenCC)：像素比较、几何处理与简繁转换词典。
 
 ## 许可证
 

@@ -1,0 +1,137 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="590" viewBox="0 0 1080 590" role="img" aria-labelledby="t d">
+  <title id="t">章节任务队列、通知所有权与超分双轨</title>
+  <desc id="d">生产者-消费者队列拓扑，区分 Hub 的翻译任务与独立 SrChapterQueue，并准确把 lease 归属到 NcnnSrEngine。</desc>
+  <defs>
+    <marker id="arr" markerWidth="8" markerHeight="7" refX="7" refY="3.5" orient="auto"><path class="ah" d="M0 0 L8 3.5 L0 7Z"/></marker>
+    <style>
+      text { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; fill: #1f2328; }
+      .bg { fill: #ffffff; }
+      .hub { fill: #f6f8fa; stroke: #57606a; stroke-width: 1.4; }
+      .qbox { fill: #fff8c5; stroke: #9a6700; stroke-width: 1.4; }
+      .gate { fill: #ffebe9; stroke: #cf222e; stroke-width: 1.6; }
+      .slot { fill: #ffffff; stroke: #9a6700; stroke-width: 1.3; }
+      .notif { fill: #ddf4ff; stroke: #0969da; stroke-width: 1.4; }
+      .sr { fill: #fbefff; stroke: #8250df; stroke-width: 1.4; }
+      .iso { fill: none; stroke: #8c959f; stroke-width: 1.3; stroke-dasharray: 5 4; }
+      .h { font-size: 22px; font-weight: 700; }
+      .sub { font-size: 13px; fill: #57606a; }
+      .lbl { font-size: 14px; font-weight: 700; }
+      .sm { font-size: 11.5px; fill: #57606a; }
+      .red { font-size: 11.5px; font-weight: 700; fill: #cf222e; }
+      .edge { fill: none; stroke: #57606a; stroke-width: 1.7; marker-end: url(#arr); }
+      .ah { fill: #57606a; }
+      @media (prefers-color-scheme: dark) {
+        .bg { fill: #0d1117; }
+        text { fill: #e6edf3; }
+        .sub, .sm { fill: #8b949e; }
+        .hub { fill: #161b22; stroke: #6e7681; }
+        .qbox { fill: #3b2e00; stroke: #d29922; }
+        .gate { fill: #3d1316; stroke: #f85149; }
+        .red { fill: #f85149; }
+        .slot { fill: #0d1117; stroke: #d29922; }
+        .notif { fill: #0c2d6b; stroke: #388bfd; }
+        .sr { fill: #2b1a4a; stroke: #a371f7; }
+        .edge { stroke: #8b949e; }
+        .ah { fill: #8b949e; }
+      }
+    </style>
+  </defs>
+  <rect class="bg" width="1080" height="590"/>
+  <text x="36" y="40" class="h">章节队列、通知镜像与超分双轨</text>
+  <text x="36" y="62" class="sub">队列拓扑视角 · 翻译走 ChapterJobRunner，SR 走独立 SrChapterQueue，Service 仅做镜像</text>
+
+  <!-- Producers -->
+  <rect class="hub" x="36" y="102" width="210" height="72" rx="12"/>
+  <text x="141" y="133" text-anchor="middle" class="lbl">ReaderTranslationHub</text>
+  <text x="141" y="155" text-anchor="middle" class="sm">聚合翻译与超分章节任务</text>
+
+  <rect class="hub" x="36" y="196" width="210" height="72" rx="12"/>
+  <text x="141" y="227" text-anchor="middle" class="lbl">NovelChapterJobHost</text>
+  <text x="141" y="249" text-anchor="middle" class="sm">小说整章 · imageGate</text>
+
+  <!-- ChapterJobRunner -->
+  <rect class="qbox" x="302" y="96" width="474" height="196" rx="14"/>
+  <text x="324" y="124" class="lbl">ChapterJobRunner（翻译任务所有权）</text>
+
+  <rect class="slot" x="322" y="144" width="122" height="96" rx="8"/>
+  <text x="383" y="176" text-anchor="middle" class="lbl">OCR 道</text>
+  <text x="383" y="198" text-anchor="middle" class="sm">容量 = 1</text>
+  <text x="383" y="218" text-anchor="middle" class="sm">串行执行</text>
+
+  <rect class="gate" x="472" y="140" width="44" height="104" rx="6"/>
+  <text x="494" y="182" text-anchor="middle" class="red">cap</text>
+  <text x="494" y="200" text-anchor="middle" class="red">= 0</text>
+  <text x="494" y="266" text-anchor="middle" class="sm">背压闸门</text>
+
+  <rect class="slot" x="544" y="140" width="210" height="32" rx="6"/>
+  <text x="649" y="161" text-anchor="middle" class="sm">Worker #1（Task.id）</text>
+  <rect class="slot" x="544" y="180" width="210" height="32" rx="6"/>
+  <text x="649" y="201" text-anchor="middle" class="sm">Worker #2（本地=1）</text>
+  <rect class="slot" x="544" y="220" width="210" height="32" rx="6"/>
+  <text x="649" y="241" text-anchor="middle" class="sm">Worker #N（批≥3→≤2）</text>
+
+  <text x="539" y="280" text-anchor="middle" class="sm">暂停留队列 · 排空后才重建工人</text>
+
+  <!-- Notification mirror -->
+  <rect class="notif" x="816" y="102" width="228" height="114" rx="12"/>
+  <text x="930" y="136" text-anchor="middle" class="lbl">TranslationJobService</text>
+  <text x="930" y="160" text-anchor="middle" class="sm">镜像 activeJobs（非本体）</text>
+  <text x="930" y="180" text-anchor="middle" class="sm">通道：translation_progress</text>
+  <text x="930" y="200" text-anchor="middle" class="sm">含 SR · API35 超时取消</text>
+
+  <rect class="iso" x="816" y="236" width="228" height="62" rx="12"/>
+  <text x="930" y="263" text-anchor="middle" class="lbl">ReaderTranslationNotify</text>
+  <text x="930" y="283" text-anchor="middle" class="sm">ID 9997 · 仅 NovelReader</text>
+
+  <!-- Arrows top -->
+  <path class="edge" d="M246 138 H302"/>
+  <text x="274" y="130" text-anchor="middle" class="sm">翻译</text>
+  <path class="edge" d="M246 232 H302"/>
+  <path class="edge" d="M444 192 H472"/>
+  <path class="edge" d="M516 192 H544"/>
+  <path class="edge" d="M776 158 H816"/>
+
+  <!-- SR Dual Track -->
+  <text x="36" y="346" class="lbl">超分与显示增强双轨（SR 不经过 ChapterJobRunner）</text>
+
+  <rect class="sr" x="36" y="366" width="210" height="72" rx="10"/>
+  <text x="141" y="398" text-anchor="middle" class="lbl">SrChapterQueue</text>
+  <text x="141" y="420" text-anchor="middle" class="sm">章/页全串行 · UPSCALE</text>
+
+  <rect class="sr" x="286" y="366" width="226" height="72" rx="10"/>
+  <text x="399" y="396" text-anchor="middle" class="lbl">NcnnSrEngine (:sr)</text>
+  <text x="399" y="418" text-anchor="middle" class="sm">OcrLock · lease 归零可回收</text>
+
+  <rect class="notif" x="552" y="366" width="194" height="72" rx="10"/>
+  <text x="649" y="398" text-anchor="middle" class="lbl">SrStore（2× 产物）</text>
+  <text x="649" y="420" text-anchor="middle" class="sm">generation 校验</text>
+
+  <!-- Direct line Hub -> SrChapterQueue along clean left margin -->
+  <path class="edge" d="M36 138 H16 V402 H36" stroke-dasharray="5 4"/>
+  <rect class="bg" x="6" y="252" width="20" height="76" rx="3"/>
+  <text x="20" y="290" text-anchor="middle" class="sm" transform="rotate(-90 20 290)">SR 任务直达</text>
+
+  <path class="edge" d="M246 402 H286"/>
+  <path class="edge" d="M512 402 H552"/>
+
+  <!-- Track 2: Anime4K -->
+  <rect class="sr" x="36" y="464" width="210" height="68" rx="10"/>
+  <text x="141" y="494" text-anchor="middle" class="lbl">Anime4kEngine</text>
+  <text x="141" y="516" text-anchor="middle" class="sm">GLES3 · Anime4KGL</text>
+
+  <rect class="hub" x="286" y="464" width="460" height="68" rx="10"/>
+  <text x="516" y="494" text-anchor="middle" class="lbl">实时显示底图增强（尺寸不变）</text>
+  <text x="516" y="516" text-anchor="middle" class="sm">仅 SR 关闭且 Anime4K 开启时使用 · 不写 SrStore</text>
+
+  <path class="edge" d="M246 498 H286"/>
+
+  <!-- Test-only badge -->
+  <rect class="iso" x="786" y="366" width="258" height="166" rx="12"/>
+  <text x="915" y="416" text-anchor="middle" class="lbl">未接入生产</text>
+  <text x="915" y="444" text-anchor="middle" class="sm">resolveSteps()</text>
+  <text x="915" y="468" text-anchor="middle" class="sm">仅 SrRouteTest 调用</text>
+  <text x="915" y="496" text-anchor="middle" class="sm">Webtoon 当前仍展示</text>
+  <text x="915" y="516" text-anchor="middle" class="sm">单页三态按钮</text>
+
+  <text x="36" y="566" class="sm">注：纯文本小说批不持 OcrLock；含插图批先经 NovelChapterJobHost.imageGate 串行，再进 NovelImagePipeline 取锁。</text>
+</svg>
