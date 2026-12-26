@@ -148,6 +148,12 @@ StarFlow 是开源 Android 翻译与阅读应用，支持游戏／视频截图�
 
 在导入页切换漫画与小说书架，导入本地作品后即可阅读、翻译和导出。
 
+<p align="center">
+  <img src="images/reader_translation_record_demo.gif" width="200" alt="阅读器翻译记录演示">
+  <img src="images/text_reader_demo.gif" width="200" alt="文本阅读器演示">
+  <img src="images/sr_page_demo.gif" width="200" alt="超分页面演示">
+</p>
+
 ### 漫画书架与阅读器
 
 在导入页选择漫画文件或整个目录，也可将文件放入当前书库的 `manga_import/` 后扫描。压缩包和 PDF 保留原格式并按需读取，目录内可混合图片、子章节、PDF 和漫画压缩包，按名称自然排序。
