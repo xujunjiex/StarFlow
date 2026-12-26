@@ -226,11 +226,11 @@ StarFlow 是开源 Android 翻译与阅读应用，支持游戏／视频截图�
 页面翻译可设置自动超分，也可单独执行整章超分。另提供 Anime4K 阅读显示增强。
 
 <p align="center">
-  <img src="images/sr_quality_demo.gif" width="200" alt="超分画质演示">
-  <img src="images/sr_model_demo.gif" width="200" alt="超分模型演示">
+  <img src="images/sr_before.jpg" width="200" alt="超分前效果">
+  <img src="images/sr_after.jpg" width="200" alt="超分后效果">
 </p>
 <p align="center">
-  <sub>超分画质　｜　超分模型</sub>
+  <sub>超分前　｜　超分后</sub>
 </p>
 
 ### 书库结构
