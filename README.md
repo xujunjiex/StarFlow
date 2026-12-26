@@ -204,8 +204,8 @@ StarFlow 是开源 Android 翻译与阅读应用，支持游戏／视频截图�
 支持手动翻译、当前页自动翻译、向后预翻和整章翻译，也可识别并翻译书中插图。
 
 <p align="center">
-  <img src="images/text_reader_translate_demo.gif" width="200" alt="文本阅读器翻译演示">
-  <img src="images/text_reader_layout_demo.gif" width="200" alt="文本阅读器排版演示">
+  <img src="images/text_reader_translate.jpg" width="200" alt="文本阅读器翻译设置">
+  <img src="images/text_reader_layout.jpg" width="200" alt="文本阅读器排版设置">
 </p>
 <p align="center">
   <sub>文本阅读器翻译　｜　文本阅读器排版</sub>
