@@ -17,7 +17,6 @@
 | 双 Room 库：`TranslationHistoryDatabase` v25（全局）与 `LibraryDatabase` v1（按书库位置） | `app/src/main/java/com/moe/starflow/data/TranslationHistoryDatabase.kt:11-24`、`app/src/main/java/com/moe/starflow/library/LibraryDatabase.kt:60-63` |
 | Manifest 导出入口与 FGS 类型（`mediaProjection` / `specialUse` / `dataSync`） | `app/src/main/AndroidManifest.xml:60-163` |
 | 偏好隔离：`default` / `manga_reader` / `manga_import` / `novel_shelf` / `library_locations` | `CustomPreference.kt:121`、`MangaReaderActivity.kt:135`、`NovelPanelStyle.kt:26`、`ImportedMangaStore.kt:11`、`NovelStore.kt:12`、`LibraryScanner.kt:59` |
-| 构建护栏与设备安全脚本（非 Gradle 模块） | `gradle/invariants.gradle:21-181`、`guard/install_safe.py:3-11` |
 
 ## 2. 漫画翻译、缓存、BubblePop 擦除与渲染管线
 
