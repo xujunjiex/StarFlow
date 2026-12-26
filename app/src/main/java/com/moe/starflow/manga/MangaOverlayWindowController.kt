@@ -110,16 +110,6 @@ class MangaOverlayWindowController(
             ),
         )
     }
-    private val resultOverlayParams = WindowManager.LayoutParams().apply {
-        type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-        format = PixelFormat.RGBA_8888
-        flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-        width = WindowManager.LayoutParams.MATCH_PARENT
-        height = WindowManager.LayoutParams.MATCH_PARENT
-        gravity = Gravity.START or Gravity.TOP
-    }
-
     /** `resultOverlayView` 是否已注册到 WindowManager（addView 后立即为 true，removeView 后归 false）。 */
     internal var isResultOverlayAdded = false
         private set
@@ -227,8 +217,12 @@ class MangaOverlayWindowController(
         fromCache: Boolean = false,
         showCopyButton: Boolean = true,
     ): Boolean {
+        if (host.isTranslationCancelled()) {
+            bitmap.recycle()
+            return false
+        }
         val mapping = host.overlayMapping()
-        if (host.isTranslationCancelled() || mapping == null ||
+        if (mapping == null ||
             mapping.display != DisplaySize.geometry(context) ||
             !mapping.matchesBitmap(bitmap.width, bitmap.height)
         ) {

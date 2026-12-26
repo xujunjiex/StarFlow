@@ -24,7 +24,16 @@ class AlignedResultGuard(
         if (DisplaySize.geometry(view.context) == mapping.display &&
             mapping.matchesWindow(view.width, view.height, origin[0], origin[1])) return true
         invalid = true
-        com.moe.starflow.utils.LogCollector.w("ResultGeometry", "拒绝错位绘制: expected=$mapping actual=${view.width}x${view.height}@(${origin[0]},${origin[1]}) display=${DisplaySize.geometry(view.context)}")
+        val insetsDesc = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            val sys = view.rootWindowInsets?.getInsetsIgnoringVisibility(
+                android.view.WindowInsets.Type.systemBars() or android.view.WindowInsets.Type.displayCutout()
+            )
+            sys?.let { " insets=[${it.left},${it.top},${it.right},${it.bottom}]" }.orEmpty()
+        } else ""
+        com.moe.starflow.utils.LogCollector.w(
+            "ResultGeometry",
+            "拒绝错位绘制: expected=$mapping actual=${view.width}x${view.height}@(${origin[0]},${origin[1]}) display=${DisplaySize.geometry(view.context)}$insetsDesc"
+        )
         // 不在 WMS 正在遍历的调用栈中移除窗口。
         view.post { onInvalid() }
         return false

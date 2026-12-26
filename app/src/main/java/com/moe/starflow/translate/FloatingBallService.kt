@@ -203,6 +203,7 @@ class FloatingBallService : LifecycleService() {
      */
     private var mRectFrameSize: android.util.Size? = null
     private var cropDisplayGeometry: DisplayGeometry? = null
+    private var selectionDisplayGeometry: DisplayGeometry? = null
     private var displayMonitor: DisplayGeometryMonitor? = null
     private var activeCaptureRequest = -1L
 
@@ -364,9 +365,13 @@ class FloatingBallService : LifecycleService() {
                     return@launch
                 }
                 if (frame != null) {
-                    ScreenshotManager.emitScreenshot(if (frame.display == requestedDisplay) {
+                    val emitted = ScreenshotManager.emitScreenshot(if (frame.display == requestedDisplay) {
                         ScreenshotManager.createData(frame, requestedCrop, requestedOffset, requestId)
                     } else ScreenshotData(frame.bitmap, null, requestId = requestId), ScreenshotTarget.GAME)
+                    if (!emitted) {
+                        isAwaitingScreenshot.set(false)
+                        isTranslating.set(false)
+                    }
                 } else if (!provider.ensureInitialized()) {
                     // Shooter 已断开（系统回收录屏），停止自动翻译并提示重新授权
                     LogCollector.w(TAG, "Shooter not ready, stopping auto-translate")
@@ -837,27 +842,7 @@ class FloatingBallService : LifecycleService() {
         // 设置裁剪框视图参数（必须用屏幕真实尺寸，MATCH_PARENT 会被系统栏截断）
         val cropScreenSize = getScreenSize()
         cropViewParams = com.moe.starflow.translate.screenshot.OverlayWindow.fullDisplayParams().apply {
-            type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
             format = PixelFormat.TRANSLUCENT
-            flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
-            // ⚠️ 用 MATCH_PARENT 而不是像素值钉死：Service 的 Display 取值会被冻结在
-            // 进程初始化方向，照它定尺寸会让框选窗口与真实显示不一致 —— CropView 用
-            // 自己的 width/height 算居中框，于是横屏下叠出竖屏形状的框（用户实测报障）。
-            // MATCH_PARENT 由 WMS 按**当前**显示几何解析。
-            //
-            // ⚠️ 必须 ALWAYS：默认挖孔模式下窗口会**避开刘海**（横屏实测：display 2712x1220，
-            // 窗口只有 2574x1220、原点 (138,0)），于是「窗口坐标」与「显示坐标」相差 138px ——
-            // 而结果浮层的 x/y 是按显示原点解释的，crop.left 却是窗口局部坐标，
-            // 翻译结果因此整体偏移（竖屏刘海在顶部、窗口铺满，所以只有横屏暴露）。
-            // 让窗口覆盖整个 display，两套坐标即重合，无需任何补偿。
-            com.moe.starflow.translate.screenshot.OverlayWindow.applyFullDisplayCutout(this)
-            width = WindowManager.LayoutParams.MATCH_PARENT
-            height = WindowManager.LayoutParams.MATCH_PARENT
-            gravity = Gravity.START or Gravity.TOP
-            x = 0
-            y = 0
         }
 
         // 创建悬浮球视图
@@ -1669,6 +1654,7 @@ class FloatingBallService : LifecycleService() {
             LogCollector.d(TAG, "框选模式：暂停自动翻译")
         }
 
+        selectionDisplayGeometry = com.moe.starflow.utils.DisplaySize.geometry(this)
         val screenSize = getScreenSize()
         // ⚠️ 与漫画同一套判据：**有框 且 几何没变** 才套用旧框。
         // 只判 `mRectF != null` 是弱的 —— 它依赖「几何变了上游一定已清空 mRectF」这个前提；
@@ -1712,7 +1698,13 @@ class FloatingBallService : LifecycleService() {
         val physical = com.moe.starflow.utils.DisplaySize.geometry(this)
         val origin = IntArray(2)
         cropView.getLocationOnScreen(origin)
-        if (origin[0] != 0 || origin[1] != 0 || cropView.width != physical.width || cropView.height != physical.height) {
+        if ((selectionDisplayGeometry != null && physical != selectionDisplayGeometry) ||
+            origin[0] != 0 || origin[1] != 0 || cropView.width != physical.width || cropView.height != physical.height) {
+            LogCollector.w(
+                TAG,
+                "confirmCrop rejected: selection=$selectionDisplayGeometry physical=$physical " +
+                    "cropView=${cropView.width}x${cropView.height}@(${origin[0]},${origin[1]})"
+            )
             clearCropForScreenChange()
             statusOverlay.showSticky(getString(R.string.screenshot_geometry_changed))
             return
@@ -1788,6 +1780,8 @@ class FloatingBallService : LifecycleService() {
             LogCollector.d(TAG, "屏幕变化：清除旧框选，要求重新框选")
             mRectF = null
             mRectFrameSize = null
+            cropDisplayGeometry = null
+            selectionDisplayGeometry = null
             cropClearedByScreenChange = true
         }
         autoTranslateEngine?.onCropRegionChanged()
@@ -1838,6 +1832,12 @@ class FloatingBallService : LifecycleService() {
      * 基准与比较都用 `getScreenSize()`（同源），见 [mRectFrameSize] 的说明。
      */
     private fun cropGeometryChanged(): Boolean {
+        cropDisplayGeometry?.let {
+            val now = com.moe.starflow.utils.DisplaySize.geometry(this)
+            if (it == now) return false
+            LogCollector.d(TAG, "显示几何变化（框选时 $it → 现在 $now）")
+            return true
+        }
         val saved = mRectFrameSize ?: return false
         val now = getScreenSize()
         if (now.width == saved.width && now.height == saved.height) return false

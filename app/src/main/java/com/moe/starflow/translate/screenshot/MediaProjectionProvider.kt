@@ -25,13 +25,14 @@ class MediaProjectionProvider(private val context: Context) : ScreenshotProvider
     }
 
     private val shooter = Shooter(context)
-    private var isInitialized = false
+    @Volatile private var isInitialized = false
     val frameSeq: Long get() = shooter.frameSeq
     val lastFrameSeqChangeTime: Long get() = shooter.lastFrameSeqChangeTime
 
     override fun isAvailable(): Boolean = MediaProjectionIntentHolder.intent != null
     override fun needsPermission(): Boolean = true
 
+    @Synchronized
     fun ensureInitialized(): Boolean {
         if (isInitialized && shooter.ready) return true
         val intent = MediaProjectionIntentHolder.intent ?: run {
@@ -61,8 +62,8 @@ class MediaProjectionProvider(private val context: Context) : ScreenshotProvider
 
     suspend fun captureFrame(): CapturedScreen? = if (ensureInitialized()) shooter.captureFrame() else null
 
-    suspend fun captureFreshFrame(timeoutMs: Long = 150L, requireNewFrame: Boolean = true): CapturedScreen? =
-        if (ensureInitialized()) shooter.captureFreshFrame(timeoutMs, requireNewFrame) else null
+    suspend fun captureFreshFrame(timeoutMs: Long = 150L, requireNewFrame: Boolean = true, allowFallback: Boolean = true): CapturedScreen? =
+        if (ensureInitialized()) shooter.captureFreshFrame(timeoutMs, requireNewFrame, allowFallback) else null
 
     suspend fun captureLatestFrame(knownFrameSeq: Long = -1L): Shooter.FramePollResult =
         if (ensureInitialized()) shooter.captureLatestFrame(knownFrameSeq) else Shooter.FramePollResult.Unavailable
@@ -79,6 +80,7 @@ class MediaProjectionProvider(private val context: Context) : ScreenshotProvider
         shooter.setOnFrameAvailableListener(listener)
     }
 
+    @Synchronized
     override fun release() {
         shooter.release()
         isInitialized = false

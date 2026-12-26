@@ -134,8 +134,18 @@ class ScreenShotAccessibilityService: AccessibilityService() {
                                     closeBufferOnce()
                                 }
                                 fullBitmap = full
+                                val currentGeometry = com.moe.starflow.utils.DisplaySize.geometry(this@ScreenShotAccessibilityService)
+                                if (full.width != requestedGeometry.width || full.height != requestedGeometry.height) {
+                                    LogCollector.w(
+                                        TAG,
+                                        "screenshot buffer size mismatch: full=${full.width}x${full.height} " +
+                                            "requested=$requestedGeometry current=$currentGeometry"
+                                    )
+                                    ScreenshotManager.emitFailure(ScreenshotFailure(target, requestId, ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR))
+                                    return@launch
+                                }
                                 // cropBitmap 裁不出有效区域时返回 null（不再退化成返回 fullBitmap 本身）
-                                val data = if (requestedGeometry == com.moe.starflow.utils.DisplaySize.geometry(this@ScreenShotAccessibilityService)) {
+                                val data = if (requestedGeometry == currentGeometry) {
                                     ScreenshotManager.createData(CapturedScreen(full, requestedGeometry), requestedCrop, requestedOffset, requestId)
                                 } else ScreenshotData(full, null, requestId = requestId)
                                 val cropped = data.croppedBitmap

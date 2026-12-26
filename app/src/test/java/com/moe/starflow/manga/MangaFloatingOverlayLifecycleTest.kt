@@ -66,6 +66,7 @@ class MangaFloatingOverlayLifecycleTest {
     ) : MangaOverlayWindowController.Host {
         var mapping: ScreenshotMapping? = null
         var geometryInvalidated = false
+        var cancelled = false
 
         override val overlayContext: Context get() = app
         override val overlayWindowManager: WindowManager get() = windowManager
@@ -74,7 +75,7 @@ class MangaFloatingOverlayLifecycleTest {
         override fun overlayConfig(): MangaModeConfig = MangaModeConfig()
         override fun overlayMapping(): ScreenshotMapping? = mapping
         override fun isTranslationRunning(): Boolean = false
-        override fun isTranslationCancelled(): Boolean = false
+        override fun isTranslationCancelled(): Boolean = cancelled
         override fun isAutoTranslateActive(): Boolean = false
         override fun dp(value: Int): Int = value
         override fun screenSize(): android.util.Size = android.util.Size(1080, 2340)
@@ -226,6 +227,19 @@ class MangaFloatingOverlayLifecycleTest {
         assertTrue(wrong.isRecycled)
         assertEquals(0, wm.addCountFor(controller.resultOverlayView))
         assertTrue(host.geometryInvalidated)
+    }
+
+    @Test
+    fun cancelledTranslationDoesNotInvalidateDisplayGeometry() {
+        val display = DisplaySize.geometry(host.overlayContext)
+        host.mapping = ScreenshotMapping(display, 0, 0, display.width, display.height)
+        host.cancelled = true
+        val bmp = Bitmap.createBitmap(display.width, display.height, Bitmap.Config.ARGB_8888)
+
+        assertFalse(controller.showResultOverlay(bmp, fromCache = false, showCopyButton = false))
+        assertTrue(bmp.isRecycled)
+        assertEquals(0, wm.addCountFor(controller.resultOverlayView))
+        assertFalse(host.geometryInvalidated)
     }
 
     /**

@@ -1014,18 +1014,33 @@ class MangaCapturePipeline(
                     autoTranslateEngine.lastTranslatedHash = currentPHash
                     autoTranslateEngine.lastTranslatedTime = System.currentTimeMillis()
                     withContext(Dispatchers.Main) {
-                        val overlay = host.overlay() ?: return@withContext
-                        overlay.recordCachedFrame(
-                            bubbles = cachedBubbles,
-                            eraseSnapshot = cachedSnapshot,
-                            source = bitmap,
-                            bubbleRects = cached.bubbleRects,
-                            originals = originals,
-                            translations = translations,
-                        )
-                        // 若实时渲染成功，释放 buildCacheResult 加载的原图（不再需要）
-                        if (rendered != null) cached.resultBitmap?.recycle()
-                        overlay.showResultOverlay(rendered ?: cached.resultBitmap, fromCache = true)
+                        var renderedOwned = false
+                        var cachedOwned = false
+                        try {
+                            if (translationCancelled) return@withContext
+                            val overlay = host.overlay() ?: return@withContext
+                            overlay.recordCachedFrame(
+                                bubbles = cachedBubbles,
+                                eraseSnapshot = cachedSnapshot,
+                                source = bitmap,
+                                bubbleRects = cached.bubbleRects,
+                                originals = originals,
+                                translations = translations,
+                            )
+                            // 若实时渲染成功，释放 buildCacheResult 加载的原图（不再需要）
+                            if (rendered != null) {
+                                cachedOwned = true
+                                cached.resultBitmap.recycle()
+                                renderedOwned = true
+                                overlay.showResultOverlay(rendered, fromCache = true)
+                            } else {
+                                cachedOwned = true
+                                overlay.showResultOverlay(cached.resultBitmap, fromCache = true)
+                            }
+                        } finally {
+                            if (!renderedOwned) rendered?.takeUnless { it.isRecycled }?.recycle()
+                            if (!cachedOwned) cached.resultBitmap.takeUnless { it.isRecycled }?.recycle()
+                        }
                     }
                     trace.markTtfp()
                     traceStatus = com.moe.starflow.telemetry.TraceStatus.CACHE_HIT

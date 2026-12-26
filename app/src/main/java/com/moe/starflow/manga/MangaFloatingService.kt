@@ -142,6 +142,7 @@ class MangaFloatingService : LifecycleService(),
 
     companion object {
         private const val TAG = "MangaFloatingService"
+        private const val CAPTURE_TIMEOUT_MS = 2500L
         /** 图片直传日志的 `ctx=` 字段（悬浮窗整屏截图；不写页号，因为没有"页"的概念）。 */
         private const val IMAGE_CTX = "manga-overlay"
         /** 自动翻译下连续多少次 OCR 空才提示（节流） */
@@ -252,6 +253,10 @@ class MangaFloatingService : LifecycleService(),
     private var activeCaptureRequest = -1L
     private var processingMapping: ScreenshotMapping? = null
     private var processingFrameActive = false
+    private var isFullyInitialized = false
+    private var captureTimeoutRunnable: Runnable? = null
+    private var activeCaptureJob: kotlinx.coroutines.Job? = null
+    private var ballHiddenForManualCapture = false
 
     private lateinit var prefs: CustomPreference
     private lateinit var config: MangaModeConfig
@@ -509,6 +514,14 @@ class MangaFloatingService : LifecycleService(),
         }
 
         // 权限就绪，正常初始化 UI
+        completeFullInit()
+
+        LogCollector.d(TAG, "MangaFloatingService created")
+    }
+
+    private fun completeFullInit() {
+        if (isFullyInitialized) return
+        isFullyInitialized = true
         initializeViews()
         com.moe.starflow.translate.StarFlowTileService.requestRefresh(this)
         displayMonitor = DisplayGeometryMonitor(this) { invalidateDisplayGeometry() }
@@ -518,8 +531,6 @@ class MangaFloatingService : LifecycleService(),
         if (!TranslationExecutionMode.isImage(this)) {
             initOcrEnginesForTextMode()
         }
-
-        LogCollector.d(TAG, "MangaFloatingService created")
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
@@ -535,6 +546,7 @@ class MangaFloatingService : LifecycleService(),
             val initialized = (screenshotProvider as? MediaProjectionProvider)?.ensureInitialized() ?: false
             LogCollector.d(TAG, "Shooter init result: $initialized")
             if (initialized) {
+                completeFullInit()
                 com.moe.starflow.translate.StarFlowTileService.requestRefresh(this)
             }
             if (pendingAutoStart && initialized) {
@@ -553,6 +565,7 @@ class MangaFloatingService : LifecycleService(),
         try {
             languageMenuController?.dismissSubDialog()
             languageMenuController = null
+            clearCaptureTimeout()
             debugController?.release()
             displayMonitor?.close()
             displayMonitor = null
@@ -859,21 +872,7 @@ class MangaFloatingService : LifecycleService(),
         // 而该方法在横屏下会被冻结成竖屏 → 窗口与真实显示不一致）。此值虽会被
         // startCropSelection() 覆盖，但留着错误的初值是误导 —— 任何"只 addView 一次"的路径都会中招。
         cropViewParams = com.moe.starflow.translate.screenshot.OverlayWindow.fullDisplayParams().apply {
-            type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
             format = PixelFormat.TRANSLUCENT
-            flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
-            // ⚠️ ALWAYS：默认挖孔模式下窗口会避开刘海（横屏实测 display 2712x1220 而窗口
-            // 只有 2574x1220、原点 (138,0)），于是「窗口坐标」与「显示坐标」相差一个刘海宽度，
-            // 结果浮层按显示原点定位、crop 却是窗口局部坐标 → 译文整体偏移。
-            // 覆盖整个 display 让两套坐标重合。
-            com.moe.starflow.translate.screenshot.OverlayWindow.applyFullDisplayCutout(this)
-            width = WindowManager.LayoutParams.MATCH_PARENT
-            height = WindowManager.LayoutParams.MATCH_PARENT
-            gravity = Gravity.START or Gravity.TOP
-            x = 0
-            y = 0
         }
     }
 
@@ -1483,6 +1482,11 @@ class MangaFloatingService : LifecycleService(),
         cropView.getLocationOnScreen(origin)
         if (physical != selectionDisplayGeometry || origin[0] != 0 || origin[1] != 0 ||
             cropView.width != physical.width || cropView.height != physical.height) {
+            LogCollector.w(
+                TAG,
+                "confirmCrop rejected: selection=$selectionDisplayGeometry physical=$physical " +
+                    "cropView=${cropView.width}x${cropView.height}@(${origin[0]},${origin[1]})"
+            )
             invalidateDisplayGeometry()
             return
         }
@@ -1667,13 +1671,18 @@ class MangaFloatingService : LifecycleService(),
         val requestedOffset = Point(cropView.absolutePointOffset)
         val requestedDisplay = com.moe.starflow.utils.DisplaySize.geometry(this)
         val requestId = ScreenshotManager.newRequestId().also { activeCaptureRequest = it }
+        scheduleCaptureTimeout(requestId)
         val knownSeq = if (autoTranslateEngine.canSkipUnchangedFrame()) lastAutoFrameSeq else -1L
 
-        lifecycleScope.launch {
+        activeCaptureJob = lifecycleScope.launch {
             try {
-                when (val poll = provider.captureLatestFrame(knownFrameSeq = knownSeq)) {
+                val poll = kotlinx.coroutines.withTimeoutOrNull(CAPTURE_TIMEOUT_MS) {
+                    provider.captureLatestFrame(knownFrameSeq = knownSeq)
+                } ?: Shooter.FramePollResult.Unavailable
+                when (poll) {
                     is Shooter.FramePollResult.Unchanged -> {
                         if (requestId != activeCaptureRequest) return@launch
+                        clearCaptureTimeout()
                         if (!autoTranslateEngine.isAutoTranslating) {
                             isProcessing = false
                             return@launch
@@ -1690,6 +1699,7 @@ class MangaFloatingService : LifecycleService(),
                             poll.screen.bitmap.recycle()
                             return@launch
                         }
+                        clearCaptureTimeout()
                         lastAutoFrameSeq = poll.frameSeq
                         val emitted = ScreenshotManager.emitScreenshot(
                             if (poll.screen.display == requestedDisplay) {
@@ -1707,6 +1717,7 @@ class MangaFloatingService : LifecycleService(),
                     }
                     Shooter.FramePollResult.Unavailable -> {
                         if (requestId != activeCaptureRequest) return@launch
+                        clearCaptureTimeout()
                         isProcessing = false
                         if (!provider.ensureInitialized()) {
                             showToast(getString(R.string.toast_capture_disconnected), true)
@@ -1716,8 +1727,11 @@ class MangaFloatingService : LifecycleService(),
                         }
                     }
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 if (requestId != activeCaptureRequest) return@launch
+                clearCaptureTimeout()
                 LogCollector.e(TAG, "Auto-detect capture exception", e)
                 isProcessing = false
                 if (autoTranslateEngine.isAutoTranslating) {
@@ -1790,6 +1804,7 @@ class MangaFloatingService : LifecycleService(),
         val requestedOffset = Point(offset)
         val requestedDisplay = com.moe.starflow.utils.DisplaySize.geometry(this)
         val requestId = ScreenshotManager.newRequestId().also { activeCaptureRequest = it }
+        scheduleCaptureTimeout(requestId)
         LogCollector.d(TAG, "takeScreenshotWithProvider: provider=${provider.javaClass.simpleName}, cropRect=$cropRect")
 
         var ballWasShowing = false
@@ -1797,6 +1812,7 @@ class MangaFloatingService : LifecycleService(),
         if (provider is MediaProjectionProvider) {
             // MediaProjection 模式：需要已初始化（权限在服务启动时请求）
             if (!provider.ensureInitialized()) {
+                clearCaptureTimeout()
                 LogCollector.w(TAG, "MediaProjection not initialized, permission not granted yet")
                 showToast(getString(R.string.toast_screen_capture_permission), true)
                 return false
@@ -1809,8 +1825,9 @@ class MangaFloatingService : LifecycleService(),
                     floatingBallView.visibility == View.VISIBLE
             }
             // 异步截图：先获取全屏，再由服务层裁剪（保留全屏 bitmap 供缓存使用）
-            lifecycleScope.launch {
+            activeCaptureJob = lifecycleScope.launch {
                 if (!autoTranslateEngine.isAutoTranslating && ballWasShowing) {
+                    ballHiddenForManualCapture = true
                     floatingBallView.visibility = View.GONE
                     LogCollector.d(TAG, "takeScreenshotWithProvider: 手动模式隐藏悬浮球")
                     // 等至少一个 VSYNC 周期，确保 VD 产出无球的新帧
@@ -1823,10 +1840,14 @@ class MangaFloatingService : LifecycleService(),
                         frame?.bitmap?.recycle()
                         return@launch
                     }
+                    clearCaptureTimeout()
                     if (frame != null) {
-                        ScreenshotManager.emitScreenshot(if (frame.display == requestedDisplay) {
+                        val emitted = ScreenshotManager.emitScreenshot(if (frame.display == requestedDisplay) {
                             ScreenshotManager.createData(frame, requestedCrop, requestedOffset, requestId)
                         } else ScreenshotData(frame.bitmap, null, requestId = requestId))
+                        if (!emitted && !processingFrameActive) {
+                            isProcessing = false
+                        }
                     } else {
                         LogCollector.w(TAG, "Screenshot returned null")
                         isProcessing = false
@@ -1834,8 +1855,11 @@ class MangaFloatingService : LifecycleService(),
                             stopAutoTranslate()
                         }
                     }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     if (requestId != activeCaptureRequest) return@launch
+                    clearCaptureTimeout()
                     LogCollector.e(TAG, "Screenshot exception", e)
                     isProcessing = false
                     if (autoTranslateEngine.isAutoTranslating) {
@@ -1843,7 +1867,10 @@ class MangaFloatingService : LifecycleService(),
                     }
                 } finally {
                     if (ballWasShowing) {
-                        floatingBallView.visibility = View.VISIBLE
+                        ballHiddenForManualCapture = false
+                        if (::floatingBallView.isInitialized && isViewAdded(floatingBallView)) {
+                            floatingBallView.visibility = View.VISIBLE
+                        }
                         LogCollector.d(TAG, "takeScreenshotWithProvider: 恢复悬浮球")
                     }
                 }
@@ -1911,6 +1938,7 @@ class MangaFloatingService : LifecycleService(),
                     data.recycle()
                     return@collect
                 }
+                clearCaptureTimeout()
                 accessibilityBackoffMs = 0L
                 if (!data.isCurrent(com.moe.starflow.utils.DisplaySize.geometry(this@MangaFloatingService))) {
                     data.recycle()
@@ -2010,7 +2038,7 @@ class MangaFloatingService : LifecycleService(),
                             val cleanRequest = data.requestId
                             val cleanFrame = try {
                                 if (ballWasShowing) delay(24)
-                                mpProvider.captureFreshFrame(timeoutMs = 120L, requireNewFrame = true)
+                                mpProvider.captureFreshFrame(timeoutMs = 120L, requireNewFrame = true, allowFallback = false)
                             } finally {
                                 if (ballWasShowing) floatingBallView.visibility = View.VISIBLE
                             }
@@ -2084,6 +2112,7 @@ class MangaFloatingService : LifecycleService(),
                                 pendingDetectionPHash = pHash
                                 pendingDetectionExtHashes = null
                                 pendingCleanScreenshot = true
+                                scheduleCaptureTimeout(cleanRequest)
                                 screenshotProvider!!.takeScreenshot(cropRect?.let { RectF(it) }, Point(cropView.absolutePointOffset), cleanRequest)
                                 // 异步截图返回（collector/failure）时会立刻恢复悬浮球；此处加 250ms 兜底防永久隐藏
                                 delay(250)
@@ -2183,6 +2212,7 @@ class MangaFloatingService : LifecycleService(),
         lifecycleScope.launch {
             ScreenshotManager.failuresFor(ScreenshotTarget.MANGA).collect { failure ->
                 if (failure.requestId != activeCaptureRequest) return@collect
+                clearCaptureTimeout()
                 pendingCleanScreenshot = false
                 pendingDetectionPHash = 0L
                 pendingDetectionExtHashes = null
@@ -2289,11 +2319,16 @@ class MangaFloatingService : LifecycleService(),
      * showMessage=false 用于强制关闭自动翻译时（由「自动翻译已停止」提示代替）。
      */
     private fun cancelInFlightTranslation(showMessage: Boolean = true) {
+        clearCaptureTimeout()
+        activeCaptureJob?.cancel()
+        activeCaptureJob = null
         debugController?.dismissBoundaryDebug()
         activeCaptureRequest = -1L
         pendingCleanScreenshot = false
         pendingDetectionPHash = 0L
         pendingDetectionExtHashes = null
+        restoreBallAfterManualCapture()
+        restoreBallAfterCleanCapture()
         translationCancelled = true
         translationGeneration.incrementAndGet()
         partialRenderShown = false  // 已停止：再点悬浮球不再弹确认，直接幂等终止
@@ -2301,10 +2336,46 @@ class MangaFloatingService : LifecycleService(),
         translatorPic?.cancelTranslation()
         imageBusyToken?.release()
         imageBusyToken = null
+        if (!processingFrameActive) isProcessing = false
         dismissProgressOverlay()
         dismissResultOverlay()
         ballStateManager?.setState(BallStateManager.State.Idle)
         if (showMessage) statusOverlay.showImmediate(getString(R.string.translation_stopped), autoDismiss = true)
+    }
+
+    private fun restoreBallAfterManualCapture() {
+        if (!ballHiddenForManualCapture) return
+        ballHiddenForManualCapture = false
+        if (::floatingBallView.isInitialized && isViewAdded(floatingBallView)) {
+            floatingBallView.visibility = View.VISIBLE
+            LogCollector.d(TAG, "恢复手动录屏隐藏的悬浮球")
+        }
+    }
+
+    private fun scheduleCaptureTimeout(requestId: Long) {
+        clearCaptureTimeout()
+        val runnable = Runnable {
+            captureTimeoutRunnable = null
+            if (activeCaptureRequest != requestId || processingFrameActive) return@Runnable
+            LogCollector.w(TAG, "Screenshot capture timed out (requestId=$requestId), resetting isProcessing")
+            activeCaptureJob?.cancel()
+            activeCaptureJob = null
+            activeCaptureRequest = -1L
+            pendingCleanScreenshot = false
+            restoreBallAfterManualCapture()
+            restoreBallAfterCleanCapture()
+            isProcessing = false
+            if (autoTranslateEngine.isAutoTranslating) {
+                autoTranslateEngine.scheduleNextDetection(MangaAutoTranslateEngine.DETECT_INTERVAL_MS)
+            }
+        }
+        captureTimeoutRunnable = runnable
+        handler.postDelayed(runnable, CAPTURE_TIMEOUT_MS)
+    }
+
+    private fun clearCaptureTimeout() {
+        captureTimeoutRunnable?.let { handler.removeCallbacks(it) }
+        captureTimeoutRunnable = null
     }
 
     /** 旧几何只允许结束，不能在新屏幕上继续回填或沿用旧框选。 */
@@ -2450,7 +2521,7 @@ class MangaFloatingService : LifecycleService(),
     // ---------- MangaOverlayWindowController.Host ----------
     // 只暴露窗口环境与显式动作；覆盖层状态/位图归控制器，服务不重复持有。
 
-    override val overlayContext: Context get() = this
+    override val overlayContext: Context get() = com.moe.starflow.translate.screenshot.OverlayWindow.context(this)
     override val overlayWindowManager: WindowManager get() = windowManager
     override val overlayScope: kotlinx.coroutines.CoroutineScope get() = lifecycleScope
     override val overlayPrefs: CustomPreference get() = prefs

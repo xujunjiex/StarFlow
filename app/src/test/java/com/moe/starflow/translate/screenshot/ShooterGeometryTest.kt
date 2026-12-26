@@ -148,4 +148,83 @@ class ShooterGeometryTest {
         monitor.check()
         assertTrue(invalidations == 2)
     }
+
+    @Test
+    fun initReturnsFalseWhenCreateVirtualDisplayReturnsNull() {
+        val app = RuntimeEnvironment.getApplication()
+        val manager = mock(MediaProjectionManager::class.java)
+        val projection = mock(MediaProjection::class.java)
+        val intent = Intent()
+        `when`(manager.getMediaProjection(-1, intent)).thenReturn(projection)
+        `when`(projection.createVirtualDisplay(anyString(), anyInt(), anyInt(), anyInt(), anyInt(), any(), any(), any()))
+            .thenReturn(null)
+        val context = object : ContextWrapper(app) {
+            override fun getSystemService(name: String): Any? =
+                if (name == Context.MEDIA_PROJECTION_SERVICE) manager else super.getSystemService(name)
+        }
+        val shooter = Shooter(context)
+        try {
+            org.junit.Assert.assertFalse(shooter.init(intent))
+            org.junit.Assert.assertFalse(shooter.ready)
+        } finally {
+            shooter.release()
+        }
+    }
+
+    @Test
+    fun captureFreshFrameWithoutFallbackReturnsNullWhenNoNewFrameArrives() = runTest {
+        physical = physical.copy(width = 4, height = 6)
+        val app = RuntimeEnvironment.getApplication()
+        val manager = mock(MediaProjectionManager::class.java)
+        val projection = mock(MediaProjection::class.java)
+        val display = mock(VirtualDisplay::class.java)
+        val intent = Intent()
+        `when`(manager.getMediaProjection(-1, intent)).thenReturn(projection)
+        `when`(projection.createVirtualDisplay(anyString(), anyInt(), anyInt(), anyInt(), anyInt(), any(), any(), any())).thenReturn(display)
+        val context = object : ContextWrapper(app) {
+            override fun getSystemService(name: String): Any? =
+                if (name == Context.MEDIA_PROJECTION_SERVICE) manager else super.getSystemService(name)
+        }
+        val shooter = Shooter(context)
+        try {
+            assertTrue(shooter.init(intent))
+            val stale = android.graphics.Bitmap.createBitmap(4, 6, android.graphics.Bitmap.Config.ARGB_8888)
+            org.robolectric.util.ReflectionHelpers.setField(shooter, "lastBitmap", stale)
+            org.robolectric.util.ReflectionHelpers.setField(shooter, "lastBitmapGeometry", physical)
+            val result = shooter.captureFreshFrame(timeoutMs = 20L, requireNewFrame = true, allowFallback = false)
+            assertNull(result)
+        } finally {
+            shooter.release()
+        }
+    }
+
+    @Test
+    fun hiddenCapturedContentInvalidatesCachedFrame() = runTest {
+        physical = physical.copy(width = 4, height = 6)
+        val app = RuntimeEnvironment.getApplication()
+        val manager = mock(MediaProjectionManager::class.java)
+        val projection = mock(MediaProjection::class.java)
+        val display = mock(VirtualDisplay::class.java)
+        val intent = Intent()
+        `when`(manager.getMediaProjection(-1, intent)).thenReturn(projection)
+        `when`(projection.createVirtualDisplay(anyString(), anyInt(), anyInt(), anyInt(), anyInt(), any(), any(), any())).thenReturn(display)
+        val context = object : ContextWrapper(app) {
+            override fun getSystemService(name: String): Any? =
+                if (name == Context.MEDIA_PROJECTION_SERVICE) manager else super.getSystemService(name)
+        }
+        val shooter = Shooter(context)
+        try {
+            assertTrue(shooter.init(intent))
+            val callback = ArgumentCaptor.forClass(MediaProjection.Callback::class.java)
+            verify(projection).registerCallback(callback.capture(), any(Handler::class.java))
+            val stale = android.graphics.Bitmap.createBitmap(4, 6, android.graphics.Bitmap.Config.ARGB_8888)
+            org.robolectric.util.ReflectionHelpers.setField(shooter, "lastBitmap", stale)
+            org.robolectric.util.ReflectionHelpers.setField(shooter, "lastBitmapGeometry", physical)
+            callback.value.onCapturedContentVisibilityChanged(false)
+            assertTrue(stale.isRecycled)
+            assertNull(shooter.shotNoWait())
+        } finally {
+            shooter.release()
+        }
+    }
 }

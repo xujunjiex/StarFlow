@@ -62,6 +62,7 @@ class Shooter(private val context: Context) {
         private const val IMAGE_BUFFER_COUNT = 3
         private const val FRESH_FRAME_TIMEOUT_MS = 150L
         private const val FRAME_NOTIFY_THROTTLE_MS = 100L
+        private const val CAPTURED_SIZE_MISMATCH_GRACE_MS = 500L
     }
 
     @Volatile private var mediaProjection: MediaProjection? = null
@@ -76,10 +77,24 @@ class Shooter(private val context: Context) {
     @Volatile private var listenerHandler: Handler? = null
     private val bitmapLock = Any()  // 保护 lastBitmap 的并发访问
 
-    // 以下字段严格仅由 listenerThread 读写与关闭，避免跨线程访问 native Image 引发 SIGSEGV
-    private var latestImage: Image? = null
-    private var latestImageGeometry: DisplayGeometry? = null
-    private var latestImageSeq: Long = 0L
+    // 每个 listener 线程持有独立的 Image 状态实例，避免 release() join 超时后旧线程延迟关闭误伤新一代 session 的 latestImage
+    private class ListenerImageState {
+        var latestImage: Image? = null
+        var latestImageGeometry: DisplayGeometry? = null
+        var latestImageSeq: Long = 0L
+
+        fun close() {
+            try {
+                latestImage?.close()
+            } catch (_: Exception) {
+            }
+            latestImage = null
+            latestImageGeometry = null
+            latestImageSeq = 0L
+        }
+    }
+
+    @Volatile private var listenerImageState = ListenerImageState()
     private var lastFrameNotifyElapsedMs: Long = 0L
 
     private val waiterLock = Any()
@@ -93,12 +108,13 @@ class Shooter(private val context: Context) {
 
     /** API 34+ 由系统告知真正的投影尺寸；与 Service 窗口读数分离。 */
     @Volatile private var capturedSize: Point? = null
+    @Volatile private var capturedSizeMismatchSinceMs: Long = 0L
 
     @Volatile var ready = false
         private set
 
-    @Volatile var frameSeq = 0L
-        private set
+    private val frameSeqRef = java.util.concurrent.atomic.AtomicLong(0L)
+    val frameSeq: Long get() = frameSeqRef.get()
 
     /** frameSeq 最后一次变化的时间戳，用于检测 VirtualDisplay 是否长时间不产帧 */
     @Volatile var lastFrameSeqChangeTime: Long = 0L
@@ -108,14 +124,8 @@ class Shooter(private val context: Context) {
         onFrameAvailable = listener
     }
 
-    private fun closeLatestImageOnListenerThread() {
-        try {
-            latestImage?.close()
-        } catch (_: Exception) {
-        }
-        latestImage = null
-        latestImageGeometry = null
-        latestImageSeq = 0L
+    private fun closeLatestImageOnListenerThread(state: ListenerImageState = listenerImageState) {
+        state.close()
     }
 
     private fun notifyFreshFrameWaiter(seq: Long) {
@@ -152,12 +162,12 @@ class Shooter(private val context: Context) {
                 return@OnImageAvailableListener
             }
 
-            closeLatestImageOnListenerThread()
-            latestImage = image
-            latestImageGeometry = geometry
-            val seq = frameSeq + 1L
-            frameSeq = seq
-            latestImageSeq = seq
+            val state = listenerImageState
+            state.close()
+            state.latestImage = image
+            state.latestImageGeometry = geometry
+            val seq = frameSeqRef.incrementAndGet()
+            state.latestImageSeq = seq
             hasFrameForCurrentGeometry = true
             imageAvailable = true
             lastFrameSeqChangeTime = System.currentTimeMillis()
@@ -205,9 +215,32 @@ class Shooter(private val context: Context) {
                 override fun onCapturedContentResize(width: Int, height: Int) {
                     if (mediaProjection !== projection || width <= 0 || height <= 0) return
                     capturedSize = Point(width, height)
+                    capturedSizeMismatchSinceMs = 0L
                     LogCollector.d(TAG, "Captured content resize: ${width}x${height}")
                 }
+
+                override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
+                    if (mediaProjection !== projection || isVisible) return
+                    LogCollector.d(TAG, "Captured content hidden; invalidating stale frames")
+                    hasFrameForCurrentGeometry = false
+                    imageAvailable = false
+                    val state = listenerImageState
+                    listenerHandler?.post { state.close() }
+                    synchronized(bitmapLock) {
+                        lastBitmap?.recycle()
+                        lastBitmap = null
+                        lastBitmapGeometry = null
+                        lastBitmapSeq = 0L
+                    }
+                    completeFreshFrameWaiter(-1L)
+                }
             }, Handler(Looper.getMainLooper()))
+
+            if (projection == null) {
+                LogCollector.e(TAG, "getMediaProjection returned null")
+                release()
+                return false
+            }
 
             // 获取实际屏幕尺寸，一律走 DisplaySize（见其注释：Display API 在本机会被冻结）
             val geometry = com.moe.starflow.utils.DisplaySize.geometry(context)
@@ -218,6 +251,7 @@ class Shooter(private val context: Context) {
 
             // 创建专用后台线程处理 ImageAvailable 回调
             // 不能用主线程 —— 主线程被 OCR/翻译阻塞时回调无法执行
+            listenerImageState = ListenerImageState()
             listenerThread = HandlerThread("Shooter-ImageListener").also { it.start() }
             listenerHandler = Handler(listenerThread!!.looper)
 
@@ -229,13 +263,19 @@ class Shooter(private val context: Context) {
             imageReader!!.setOnImageAvailableListener(imageListener, listenerHandler)
 
             // 创建 VirtualDisplay
-            virtualDisplay = mediaProjection?.createVirtualDisplay(
+            val vd = mediaProjection?.createVirtualDisplay(
                 "MoeTranslate",
                 screenWidth, screenHeight, dpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                 imageReader!!.surface,
                 null, null
             )
+            if (vd == null) {
+                LogCollector.e(TAG, "createVirtualDisplay returned null")
+                release()
+                return false
+            }
+            virtualDisplay = vd
 
             ready = true
             initRotation = geometry.rotation
@@ -279,7 +319,8 @@ class Shooter(private val context: Context) {
      */
     suspend fun captureFreshFrame(
         timeoutMs: Long = FRESH_FRAME_TIMEOUT_MS,
-        requireNewFrame: Boolean = true
+        requireNewFrame: Boolean = true,
+        allowFallback: Boolean = true
     ): CapturedScreen? = withContext(Dispatchers.IO) {
         if (!ready) {
             LogCollector.w(TAG, "Not ready, returning null")
@@ -302,15 +343,19 @@ class Shooter(private val context: Context) {
                 }
             }
             displaced?.complete(-1L)
-            try {
-                val arrivedSeq = withTimeoutOrNull(timeoutMs) { waiter.await() }
-                if (arrivedSeq == null || arrivedSeq < 0L) {
-                    LogCollector.d(TAG, "captureFreshFrame fallback (arrived=$arrivedSeq, timeout=${timeoutMs}ms, frameSeq=$frameSeq)")
-                }
+            val arrivedSeq = try {
+                withTimeoutOrNull(timeoutMs) { waiter.await() }
             } finally {
                 synchronized(waiterLock) {
                     if (freshFrameWaiter === waiter) freshFrameWaiter = null
                 }
+            }
+            if (arrivedSeq == null || arrivedSeq < 0L) {
+                if (!allowFallback) {
+                    LogCollector.d(TAG, "captureFreshFrame timed out without new frame (arrived=$arrivedSeq, timeout=${timeoutMs}ms, frameSeq=$frameSeq)")
+                    return@withContext null
+                }
+                LogCollector.d(TAG, "captureFreshFrame fallback (arrived=$arrivedSeq, timeout=${timeoutMs}ms, frameSeq=$frameSeq)")
             }
             if (!ready) return@withContext null
         }
@@ -444,10 +489,11 @@ class Shooter(private val context: Context) {
         }
 
     private fun materializeFullFrameOnListener(currentDisplay: DisplayGeometry): Pair<CapturedScreen?, Long> {
-        val img = latestImage
-        val imgGeom = latestImageGeometry
-        val imgSeq = latestImageSeq
-        if (img != null && imgGeom == currentDisplay && imgGeom == bufferGeometry) {
+        val state = listenerImageState
+        val img = state.latestImage
+        val imgGeom = state.latestImageGeometry
+        val imgSeq = state.latestImageSeq
+        if (hasFrameForCurrentGeometry && img != null && imgGeom == currentDisplay && imgGeom == bufferGeometry) {
             // 若该帧已缓存为全屏 lastBitmap，直接复制，避免重复 convert
             val cachedMatches = synchronized(bitmapLock) {
                 lastBitmap != null && lastBitmapGeometry == currentDisplay && lastBitmapSeq == imgSeq
@@ -476,12 +522,13 @@ class Shooter(private val context: Context) {
         currentDisplay: DisplayGeometry,
         bounds: Rect
     ): Pair<Bitmap?, Long> {
-        val img = latestImage
-        val imgGeom = latestImageGeometry
-        if (img != null && imgGeom == currentDisplay && imgGeom == bufferGeometry) {
+        val state = listenerImageState
+        val img = state.latestImage
+        val imgGeom = state.latestImageGeometry
+        if (hasFrameForCurrentGeometry && img != null && imgGeom == currentDisplay && imgGeom == bufferGeometry) {
             val cropped = convert(img, bounds)
             if (cropped != null) {
-                return cropped to latestImageSeq
+                return cropped to state.latestImageSeq
             }
         }
         // 回退到已缓存的全屏 lastBitmap 裁剪，返回该缓存位图对应的真实帧号
@@ -539,7 +586,27 @@ class Shooter(private val context: Context) {
             val newW = geometry.width
             val newH = geometry.height
             val content = capturedSize
-            if (content != null && (content.x != newW || content.y != newH)) return false
+            if (content != null && (content.x != newW || content.y != newH)) {
+                val nowElapsed = SystemClock.elapsedRealtime()
+                val since = capturedSizeMismatchSinceMs
+                if (since == 0L) {
+                    capturedSizeMismatchSinceMs = nowElapsed
+                    LogCollector.d(TAG, "Deferring buffer resize: capturedSize=${content.x}x${content.y} != display=${newW}x${newH}")
+                    return false
+                }
+                if (nowElapsed - since < CAPTURED_SIZE_MISMATCH_GRACE_MS) {
+                    return false
+                }
+                LogCollector.w(
+                    TAG,
+                    "capturedSize=${content.x}x${content.y} remained mismatched with display=${newW}x${newH} " +
+                        "for ${nowElapsed - since}ms; clearing stale capturedSize and proceeding with display geometry"
+                )
+                capturedSize = null
+                capturedSizeMismatchSinceMs = 0L
+            } else {
+                capturedSizeMismatchSinceMs = 0L
+            }
             if (newW <= 0 || newH <= 0) return false
             if (newW == reader.width && newH == reader.height && bufferGeometry == geometry) return true
 
@@ -569,12 +636,30 @@ class Shooter(private val context: Context) {
                 return false
             }
 
+            val prevGeometry = bufferGeometry
+            val prevHasFrame = hasFrameForCurrentGeometry
+            val prevAvailable = imageAvailable
+            // 先推进全局帧号并清零旧状态，再注册新监听与绑定 surface，
+            // 防止新帧在 setSurface 后、frameSeq++ 前到达导致 latestImageSeq < frameSeq，
+            // 从而让 Unchanged 快速路径永久失配。
             val newReader = ImageReader.newInstance(newW, newH, PixelFormat.RGBA_8888, IMAGE_BUFFER_COUNT)
+            imageReader = newReader
+            bufferGeometry = geometry
+            hasFrameForCurrentGeometry = false
+            imageAvailable = false
+            frameSeqRef.incrementAndGet()
+            completeFreshFrameWaiter(-1L)
+            newReader.setOnImageAvailableListener(imageListener, handler)
             try {
                 vd.setSurface(null)
                 vd.resize(newW, newH, dpi)
                 vd.setSurface(newReader.surface)
             } catch (e: Exception) {
+                newReader.setOnImageAvailableListener(null, null)
+                imageReader = reader
+                bufferGeometry = prevGeometry
+                hasFrameForCurrentGeometry = prevHasFrame
+                imageAvailable = prevAvailable
                 try {
                     vd.resize(reader.width, reader.height, dpi)
                     vd.setSurface(reader.surface)
@@ -585,12 +670,6 @@ class Shooter(private val context: Context) {
                 throw e
             }
             reader.close()
-            imageReader = newReader
-            bufferGeometry = geometry
-            hasFrameForCurrentGeometry = false
-            imageAvailable = false
-            frameSeq++  // 递增帧号并清零当前几何有效标记，避免旧 knownFrameSeq 被误判为 Unchanged
-            completeFreshFrameWaiter(-1L)
             synchronized(bitmapLock) {
                 lastBitmap?.recycle()
                 lastBitmap = null
@@ -599,7 +678,6 @@ class Shooter(private val context: Context) {
             }
             lastFrameSeqChangeTime = System.currentTimeMillis()
             initRotation = currentRotation
-            newReader.setOnImageAvailableListener(imageListener, handler)
             true
         } catch (e: Exception) {
             LogCollector.e(TAG, "ensureBufferOrientation failed", e)
@@ -741,18 +819,29 @@ class Shooter(private val context: Context) {
         imageAvailable = false
         ready = false
         capturedSize = null
+        capturedSizeMismatchSinceMs = 0L
         bufferGeometry = null
 
         // 1. 先移除 listener，防止新回调入队
-        imageReader?.setOnImageAvailableListener(null, null)
+        val readerToClose = imageReader
+        readerToClose?.setOnImageAvailableListener(null, null)
 
         // 2. 释放 VirtualDisplay（停止生产新帧）
         virtualDisplay?.release()
         virtualDisplay = null
 
-        // 3. 在 listener 线程关闭持有的 latestImage，再退出线程并 join（必须在 imageReader.close() 之前）
+        // 3. 按当前代次的 ListenerImageState 隔离延迟关闭，确保 join 超时后旧线程
+        //    不会误关随后 init() 创建的新一代 ImageReader/latestImage。
         val thread = listenerThread
-        listenerHandler?.post { closeLatestImageOnListenerThread() }
+        val handler = listenerHandler
+        val stateToClose = listenerImageState
+        val closeQueuedOnListener = handler?.post {
+            stateToClose.close()
+            try {
+                readerToClose?.close()
+            } catch (_: Exception) {
+            }
+        } == true
         thread?.quitSafely()
         var threadExited = true
         try {
@@ -765,11 +854,11 @@ class Shooter(private val context: Context) {
         listenerThread = null
         listenerHandler = null
 
-        // 4. 仅在 listener 线程确认退出后再关闭 ImageReader，防止极端卡顿下 native buffer SIGSEGV
-        if (threadExited) {
-            imageReader?.close()
-        } else {
-            LogCollector.w(TAG, "release: listener thread did not exit in 1s, skipping unsafe ImageReader.close()")
+        // 4. 仅在未成功入队 listener 且确认线程不在运行时直接关闭 ImageReader
+        if (!closeQueuedOnListener && threadExited) {
+            readerToClose?.close()
+        } else if (!threadExited) {
+            LogCollector.w(TAG, "release: listener thread did not exit in 1s; deferred ImageReader.close() to listener thread")
         }
         imageReader = null
 
