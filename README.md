@@ -74,6 +74,9 @@ StarFlow 是开源 Android 翻译与阅读应用，支持游戏／视频截图�
   <img src="images/game_demo.gif" width="320" alt="游戏翻译演示">
   <img src="images/video_demo.gif" width="320" alt="视频翻译演示">
 </p>
+<p align="center">
+  <sub>游戏翻译　｜　视频翻译</sub>
+</p>
 
 从翻译页启动悬浮球，可手动翻译全屏或框选区域，也可开启自动翻译。识别后的文字交给所选引擎，译文显示在可拖动的结果框中。
 
@@ -105,6 +108,9 @@ StarFlow 是开源 Android 翻译与阅读应用，支持游戏／视频截图�
   <img src="images/manga_demo.gif" width="200" alt="漫画翻译演示">
   <img src="images/stability_demo.gif" width="200" alt="页面稳定性检测演示">
 </p>
+<p align="center">
+  <sub>漫画翻译　｜　页面稳定性检测</sub>
+</p>
 
 - 支持横排／竖排、字体、颜色、字号、字距与行距调整；竖排按日漫习惯处理数字与标点。
 - 检测到页面变化并停稳后可自动翻译当前页，识别与翻译结果可分批显示。
@@ -135,6 +141,9 @@ StarFlow 是开源 Android 翻译与阅读应用，支持游戏／视频截图�
   <img src="images/pipeline_gantt_demo.gif" width="200" alt="流水线甘特图演示">
   <img src="images/history_retranslate.gif" width="200" alt="历史记录重新翻译演示">
 </p>
+<p align="center">
+  <sub>翻译历史　｜　流水线甘特图　｜　历史记录重新翻译</sub>
+</p>
 
 ### 文本与对话翻译
 
@@ -152,6 +161,9 @@ StarFlow 是开源 Android 翻译与阅读应用，支持游戏／视频截图�
   <img src="images/reader_translation_record_demo.gif" width="200" alt="阅读器翻译记录演示">
   <img src="images/text_reader_demo.gif" width="200" alt="文本阅读器演示">
   <img src="images/sr_page_demo.gif" width="200" alt="超分页面演示">
+</p>
+<p align="center">
+  <sub>阅读器翻译记录　｜　文本阅读器　｜　超分页面</sub>
 </p>
 
 ### 漫画书架与阅读器
